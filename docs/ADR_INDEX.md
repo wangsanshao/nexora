@@ -1,0 +1,130 @@
+# Nexora 架构决策索引
+
+> 本文件记录需要在实现前后固化的架构决策主题。ADR 应包含背景、决策、替代方案、后果和复审条件。当前不创建大量空 ADR 文件；进入相应阶段时再形成独立决策记录。
+
+## 状态说明
+
+- **Accepted**：正式 ADR 已落地并接受，实施必须遵循。
+- **Proposed**：正式 ADR 草案已落地，但必须满足其中的验证门槛后才能接受。
+- **已确定**：技术方案已经明确，实施前写入正式 ADR。
+- **阶段验证**：方向已确定，但需要 spike 数据确认具体实现。
+- **后续决策**：不阻塞当前阶段，在功能进入范围前处理。
+
+## 决策列表
+
+| 编号 | 主题 | 状态 | 落地阶段 | 核心结论 |
+| --- | --- | --- | --- | --- |
+| [ADR-0001](./adr/ADR-0001-single-public-package-and-private-testkit.md) | 单一公开包和 private testkit | Accepted | 0 | 首版只发布一个 npm CLI 包，不把内部边界过早拆成公共包 |
+| ADR-0002 | Thread Actor 与生命周期层次 | 已确定 | 1 | 每 Thread 单 actor；Thread/Turn/Sampling Step 分层 |
+| ADR-0003 | 四类数据分离 | 已确定 | 1 | ModelItem、AgentItem、DurableRecord、CoreEvent 不复用同一类型 |
+| ADR-0004 | Command/Event/Record 标识和顺序 | 已确定 | 1 | 独立 ID、causation/correlation、activity sequence 和 record sequence |
+| [ADR-0005](./adr/ADR-0005-jsonl-source-and-sqlite-projection.md) | 分段 JSONL 事实源与 SQLite 投影 | Proposed | 0/4 | JSONL canonical、SQLite 可重建；等待 durability 与 driver 六格矩阵 |
+| [ADR-0006](./adr/ADR-0006-openai-first-provider-port.md) | OpenAI-first Provider Port | Proposed | 0/2 | 本地 fake SSE 通过；等待六格矩阵后接受，第二 Provider 在 1.0 后验证抽象 |
+| ADR-0007 | 不可变 StepSnapshot | 已确定 | 2 | 每次 sampling 固定模型、工具、环境、Context 和策略 revision |
+| ADR-0008 | 完整 response 后执行工具 | 已确定 | 2 | 首版不在半截模型流中启动副作用工具 |
+| ADR-0009 | Tool registry/spec 分离与并发顺序 | 已确定 | 2/3 | registry 与 model-visible specs 分离；并发执行、按 call index 回填 |
+| ADR-0010 | 不确定副作用恢复 | 已确定 | 3/4 | executionStarted 后崩溃不自动重试，恢复为 uncertain |
+| [ADR-0011](./adr/ADR-0011-node-only-sandbox-boundary.md) | Node-only sandbox 边界 | Accepted | 0/3 | 首版只承诺逻辑约束和审批，不宣称 OS sandbox |
+| ADR-0012 | AbortController 取消树 | 已确定 | 1/3 | 模型、审批、工具、子进程、MCP、retry 共用 Turn 取消树 |
+| ADR-0013 | Context 预算与 Compaction | 已确定 | 4 | 所有内容有硬上限；压缩是 durable checkpoint |
+| ADR-0014 | Public JSONL 与 Internal Journal 分离 | 已确定 | 4/5 | 对外协议是脱敏投影，不直接暴露内部存储记录 |
+| ADR-0015 | AgentClient 和 stdio app-server | 已确定 | 5 | TUI/headless 共用 AgentClient；app-server 首版仅 stdio |
+| ADR-0016 | JSONC 配置与项目 Trust | 已确定 | 6 | 项目配置不可信，不能放宽权限或设置敏感 endpoint/命令 |
+| [ADR-0017](./adr/ADR-0017-credential-storage.md) | 凭据存储 | Proposed | 0/6 | 环境变量优先、无明文 fallback；本地 Keychain 通过，等待六格矩阵 |
+| [ADR-0018](./adr/ADR-0018-sqlite-driver-and-worker.md) | SQLite Driver 与 Worker | Proposed | 0/4 | 首选 node:sqlite 与单 worker；等待六格 contract/clean-install 矩阵后接受 |
+| [ADR-0019](./adr/ADR-0019-ink-tui.md) | Ink TUI | Proposed | 0/5 | 本地双 Node contract 通过；等待三平台 CJK、resize、Ctrl+C 矩阵 |
+| ADR-0020 | 结构化命令与 Raw Shell 分离 | 已确定 | 3 | 默认 `program + args[]`；raw shell 是独立高风险工具 |
+| [ADR-0021](./adr/ADR-0021-structured-patch.md) | 结构化 Patch 与 Partial Apply | Proposed | 0/3 | 全量预检、最终复检和 partial result 已验证；等待 metadata/temp-record 与六格矩阵 |
+| ADR-0022 | MCP 作为 ToolRouter Adapter | 已确定 | 7 | MCP 工具复用 schema、policy、approval、journal 和 cancellation |
+| ADR-0023 | Skills 作为受限 Context | 后续决策 | 9 | Skills 只注入有界内容，不自动执行代码 |
+| ADR-0024 | Out-of-process Plugins | 后续决策 | 9 | 禁止把任意插件 JS import 到主进程 |
+| ADR-0025 | Native Sandbox Helper | 后续决策 | 9 | 作为版本化 ExecutionBackend 接入；不可用时 fail closed |
+| [ADR-0026](./adr/ADR-0026-npm-supply-chain.md) | npm OIDC、Provenance 与供应链 | Proposed | 0/8 | 本地供应物检查已完成；等待真实 OIDC/provenance/SBOM release 演练 |
+| [ADR-0027](./adr/ADR-0027-toolchain-baseline.md) | Node、TypeScript 与 pnpm 版本基线 | Accepted | 0 | Node >= 22.13.1；TypeScript 7.0.2；pnpm 11.24.0 |
+| ADR-0028 | 公共协议兼容策略 | 已确定 | 5/8 | 稳定 JSONL v1 与 experimental app-server 分离；unknown event tolerance |
+| [ADR-0029](./adr/ADR-0029-thread-lock-and-fencing.md) | Thread Exclusive Lock 与 Fencing | Proposed | 0/4 | 原子 mkdir + generation + 人工 repair；无自动 stale takeover，等待六格矩阵 |
+| ADR-0030 | Artifact Store | 已确定 | 3/4 | 大输出外置；先 durable 再写 journal 引用，并实现引用追踪/GC/配额 |
+| [ADR-0031](./adr/ADR-0031-durability-contract.md) | Durability Contract 与故障模型 | Proposed | 0/3/4 | 定义 file/directory sync、rename、artifact 顺序及进程/OS/断电承诺；等待 durability 与 lock/fencing spike |
+| [ADR-0032](./adr/ADR-0032-session-data-privacy.md) | Session Data Privacy | Accepted | 0/4 | journal/artifact 保存恢复内容；日志/遥测/公开协议单独脱敏，状态目录受保护 |
+| ADR-0033 | Provider Reasoning 与 Opaque State | 阶段验证 | 2/6 | 不存原始 CoT；区分可展示 summary 和仅同 Provider 可解释的敏感 opaque state |
+| ADR-0034 | Audience-specific Event Projection | 已确定 | 2/5 | TUI 授权事件、默认脱敏 JSONL、experimental app-server、日志/OTel 使用不同 DTO 投影 |
+| ADR-0035 | Canonical Intent Protocol | 已确定 | 3 | 版本化 canonical bytes、跨平台路径/环境规范和 SHA-256，approval 绑定该 hash |
+| ADR-0036 | Process Cancellation Outcome | 已确定 | 3 | 仅确认进程树停止时标 cancelled；无法确认时标 uncertain 且不重试 |
+| [ADR-0037](./adr/ADR-0037-token-estimation.md) | Token Estimate 与 Exact Usage 分离 | Accepted | 0/4 | 请求前 estimate 与 Provider exact usage 分离；未知 encoding 的 byte heuristic 不宣称绝对上界 |
+
+## ADR 编写模板
+
+```markdown
+# ADR-NNNN：标题
+
+## 状态
+
+Proposed / Accepted / Superseded / Deprecated
+
+## 背景
+
+需要解决的问题、约束和当前证据。
+
+## 决策
+
+明确说明选择什么，以及关键不变量。
+
+## 替代方案
+
+列出认真考虑过的方案和未采用原因。
+
+## 后果
+
+正面影响、代价、迁移成本和运维影响。
+
+## 验证
+
+需要哪些测试、指标或 spike 证明决策成立。
+
+## 复审条件
+
+什么事实变化后需要重新评估。
+```
+
+## 第一批必须形成正式 ADR 的顺序
+
+阶段 0：
+
+1. ADR-0001 单一公开包。
+2. ADR-0005 JSONL + SQLite。
+3. ADR-0011 Sandbox 边界。
+4. ADR-0017 凭据存储。
+5. ADR-0018 SQLite Worker。
+6. ADR-0019 Ink TUI。
+7. ADR-0021 Patch。
+8. ADR-0026 发布与供应链。
+9. ADR-0027 工具链版本。
+10. ADR-0029 Thread Lock/Fencing。
+11. ADR-0031 Durability Contract。
+12. ADR-0032 Session Data Privacy。
+
+阶段 1～2：
+
+1. ADR-0002 Thread Actor。
+2. ADR-0003 四类数据。
+3. ADR-0004 ID 和 sequence。
+4. ADR-0006 Provider Port。
+5. ADR-0007 StepSnapshot。
+6. ADR-0008 完整 response 后执行工具。
+7. ADR-0009 Tool 并发顺序。
+8. ADR-0012 Cancellation Tree。
+9. ADR-0033 Provider Reasoning/Opaque State。
+10. ADR-0034 Audience-specific Event Projection。
+
+阶段 3～5：
+
+1. ADR-0010 不确定副作用恢复。
+2. ADR-0013 Context/Compaction。
+3. ADR-0014 Public JSONL 与 Journal 分离。
+4. ADR-0015 AgentClient/App-server。
+5. ADR-0016 Config/Trust。
+6. ADR-0020 Command/Shell 分离。
+7. ADR-0028 Protocol Compatibility。
+8. ADR-0030 Artifact Store。
+9. ADR-0035 Canonical Intent Protocol。
+10. ADR-0036 Process Cancellation Outcome。

@@ -1,0 +1,9 @@
+{
+  "name": "@nexora-codeworks/testkit",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.1"
+  }
+}

@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+.cache/
+*.tsbuildinfo
+.pnpm-store/
+*.tgz
+
+.env
+.env.*
+!.env.example
+*.log
+
+.DS_Store

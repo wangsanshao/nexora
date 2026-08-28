@@ -1,0 +1,118 @@
+# ADR-0026：npm OIDC、Provenance 与供应链
+
+## 状态
+
+Proposed
+
+本地 pack/install 与 CI 配置已建立；等待真实仓库、保护规则、npm Trusted Publishing、provenance、SBOM 和 clean-machine release 演练后接受。
+
+## 背景
+
+Nexora 通过 npm 发布可执行 CLI。发布链需要防止：
+
+- 未预期文件、测试 fixture、spike、源码或 secret 进入 tarball；
+- dependency lifecycle script 任意执行；
+- CI action 浮动 tag 被替换；
+- 长期 npm token 泄漏；
+- provenance、版本、commit 和 tarball 不一致；
+- native optional package 在部分平台缺失或被替换。
+
+## 决策
+
+### 单一发布物
+
+只有 `@nexora-codeworks/nexora-code` 可公开发布。根 workspace 和 testkit 必须 private。公开 package 使用 `files` allowlist，JavaScript imports 默认由 `exports: {}` 封闭，只暴露 `nexora` bin。
+
+`npm pack --json` 必须验证：
+
+- 只包含 package manifest 与允许的 `dist/**`；
+- 不含 src/test/spikes/testkit；
+- 必需 bin 存在；
+- package name、version、engines 和 bin 映射正确；
+- 压缩 tarball ≤ 5 MiB；
+- unpacked package ≤ 20 MiB；
+- 单文件 ≤ 5 MiB；
+- 安装后内部路径返回 `ERR_PACKAGE_PATH_NOT_EXPORTED`；
+- 安装后的 help/version 正确。
+
+大小阈值是初始安全上限，不是永久产品预算；提高必须有独立 review 和发布理由。
+
+### Dependency lifecycle scripts
+
+pnpm 默认不信任依赖 build script。阶段 0 仅精确允许 `better-sqlite3` 候选执行 build，用于 SQLite 对比；不允许通配。ADR-0018 接受并移除未选 candidate 后，应删除不再需要的 allowBuilds 条目。
+
+正式 runtime dependency 若需要 install script，必须：
+
+- 单独 ADR/升级 PR；
+- lockfile 和发布来源审查；
+- 三平台双 Node clean install；
+- install script 被阻止时提供真实失败诊断；
+- 不宣称应用启动后自动虚假降级。
+
+### CI action 与权限
+
+GitHub Actions 使用审核过的完整 commit SHA，不使用浮动 tag。默认 `permissions: contents: read`，发布 job 才按最小范围增加 OIDC `id-token: write`。
+
+### npm 发布认证
+
+正式发布使用 npm Trusted Publishing/OIDC，不保存长期 npm automation token。发布 environment 必须有保护规则和审批；PR/fork job 不获得发布权限。
+
+### Provenance、SBOM 和版本绑定
+
+Release 必须：
+
+1. 从受保护 tag/commit 的 clean checkout 构建；
+2. frozen install、全测试、pack allowlist 和 clean install；
+3. 生成 npm provenance；
+4. 生成依赖/license SBOM；
+5. 校验 package version、Git tag、commit 和 provenance subject；
+6. 发布后从 registry 下载 tarball，再运行 help/version 和完整性 smoke；
+7. 保存不可变 release evidence。
+
+## 替代方案
+
+### 长期 npm token 存在 CI secret
+
+未采用。Secret 可被错误 workflow、依赖或维护者环境泄漏，且难以绑定特定仓库与 workflow。
+
+### 使用浮动 GitHub Action tag
+
+未采用。Tag 可移动，不能形成可复现供应链证据。
+
+### 只依赖 package `files`
+
+未采用。需要对实际 tarball 做 allowlist、大小和安装验证，防止构建产物漂移。
+
+### 允许所有依赖 build scripts
+
+未采用。它把 install 阶段变成未经审核的任意代码执行。
+
+## 后果
+
+- 发布链可审计并减少长期 secret；
+- action、dependency 和 native candidate 升级需要更多 review；
+- tarball 大小和 exports 边界可自动防回归；
+- 当前尚无真实 npm/OIDC release 证据，因此 ADR 保持 Proposed。
+
+## 验证
+
+接受前必须：
+
+1. 真实 GitHub repository 与 protected release environment；
+2. npm Trusted Publishing 绑定精确 repository/workflow/environment；
+3. fork/PR 无发布权限；
+4. action SHA 审计和依赖更新流程；
+5. 三平台双 Node pack/clean install；
+6. provenance subject 与 tag/commit/package 校验；
+7. SBOM、license 和 dependency audit；
+8. 发布后 registry tarball smoke；
+9. 回滚/撤回流程演练；
+10. 无长期 npm token。
+
+## 复审条件
+
+- CI/provider 或 npm Trusted Publishing 机制变化；
+- 新增公开包、native runtime dependency 或 install script；
+- tarball 阈值、bundling 或 package exports 变化；
+- provenance/SBOM 标准变化；
+- 发生依赖投毒、action compromise、secret 泄漏或错误发布。

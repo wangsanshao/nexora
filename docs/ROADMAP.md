@@ -1,0 +1,654 @@
+# Nexora 分阶段实施路线图
+
+> 本路线图以生产级 Coding Agent CLI 为目标。阶段 2 的最小 Agent 闭环只是架构验证，不代表产品完成。
+
+## 1. 阶段总览
+
+| 阶段 | 名称 | 主要结果 | 发布状态 |
+| --- | --- | --- | --- |
+| 0 | 技术风险关闭与 ADR 基线 | 关键选型可行、架构边界固定 | 不发布 |
+| 1 | 领域内核与 Thread Actor | 确定性状态机和事件内核 | 不发布 |
+| 2 | 最小端到端闭环验证 | OpenAI → Tool → OpenAI 跑通 | 开发预览 |
+| 3 | 生产工具、安全与取消 | 可受控地执行真实副作用 | 开发预览 |
+| 4 | 持久化、恢复与 Context 治理 | 可长期运行和崩溃恢复 | Pre-Alpha |
+| 5 | 产品 Surface | TUI、headless、JSONL、app-server | Pre-Alpha |
+| 6 | OpenAI 完整化与运维 | 内部持续使用版本 | Alpha |
+| 7 | MCP 扩展 | 外部工具生态 | Beta |
+| 8 | 稳定化与正式发布 | 兼容面冻结、跨平台发布 | RC → 1.0 |
+| 9 | 后续增强 | 第二 Provider、Skills、Plugins、原生 sandbox | 1.x |
+
+## 2. 全阶段质量门槛
+
+任何阶段都必须遵守：
+
+1. 新的状态变化有 reducer 和状态机测试。
+2. 新的副作用有 policy、approval、cancellation 和 durable output。
+3. 新的外部输入有运行时 schema 校验和大小限制。
+4. 新的后台任务有 owner、AbortSignal 和 shutdown。
+5. 新的公共事件有版本化 Schema 和 golden fixture。
+6. 新的上下文内容有硬上限。
+7. 新的敏感数据经过中央 redaction。
+8. 阶段退出条件未满足时，不以功能数量代替质量门槛。
+
+---
+
+## 阶段 0：技术风险关闭与 ADR 基线
+
+### 目标
+
+验证所有可能推翻 npm 分发、跨平台运行或核心架构的技术风险。
+
+### 依赖
+
+无。
+
+### 交付
+
+- Node.js 最低版本固定为 22.13.1，并同时确定当前 LTS 的验证矩阵；ESM、TypeScript、pnpm 版本固定。
+- npm 包名检查，确定 package name 和 `nexora` bin。
+- 初始 workspace 和 CI 方案，但不开始业务实现。
+- SQLite、Ink、OpenAI、Execa、Thread exclusive lock/fencing、Patch 六个阻塞性 spike。
+- 文件/目录同步、rename 和 artifact 引用顺序的 durability spike。
+- OS keychain、tokenizer 和系统 `rg` 的 timeboxed spike。
+- 首版 Threat Model，明确同机进程、文件系统、host process 和网络边界。
+- 初始 ADR 结论。
+- macOS、Linux、Windows CI 矩阵。
+- sandbox 降级文案和安全承诺。
+
+### Spike 内容
+
+#### SQLite 与 npm pack
+
+验证：
+
+- 比较 `better-sqlite3` 与 Node 22.13.1、当前 LTS 中 `node:sqlite` 的稳定性、API 和分发成本。
+- 若使用 better-sqlite3，验证 Node 22.13.1 和当前 LTS 的安装矩阵；安装失败时明确失败，不假设运行时降级。
+- worker 独占连接。
+- WAL、migration、transaction、shutdown。
+- `npm pack` 后在干净目录安装。
+
+#### Ink
+
+验证：
+
+- ESM/TypeScript 构建。
+- resize、Ctrl+C、CJK、无颜色和非 TTY。
+- 快照测试稳定性。
+
+#### OpenAI Responses
+
+验证：
+
+- text/reasoning summary/tool delta 和 Provider opaque state。
+- parallel tool calls。
+- structured output。
+- usage、request ID。
+- abort、429、5xx、partial stream。
+- fixture 录制和脱敏。
+
+#### Execa
+
+验证：
+
+- timeout、AbortSignal。
+- stdout/stderr 流式读取。
+- POSIX/Windows process tree。
+- shell 与结构化 argv 的差异。
+
+#### Thread exclusive lock 与 fencing
+
+验证：
+
+- 两进程不能同时写同一 Thread。
+- 原子 exclusive lock acquisition。
+- owner token、heartbeat 和单调 fencing generation；heartbeat 只用于诊断，不能单独授权 takeover。
+- append/barrier/manifest publication 必须持有 takeover 不能穿过的 mutation critical section；仅在操作前读 fencing token 不足够。
+- 旧 owner 恢复后不能与新 owner 并发 append/barrier 或发布 manifest。
+- 无可靠跨平台实现时取消自动 stale takeover，改为 fail closed 的人工 repair。
+
+#### Durability
+
+验证：
+
+- `barrier` 使用文件级同步而不是 stream flush。
+- 首次创建、segment rotation、manifest/artifact rename 的父目录同步策略。
+- `artifact durable → journal reference → journal barrier` 顺序。
+- 进程崩溃、OS 崩溃与断电故障模型的承诺边界。
+- 不支持可靠目录同步、rename 或 fencing 语义的文件系统如何对真实副作用 fail closed，并只允许明确的无副作用 ephemeral 降级。
+
+#### Patch
+
+验证：
+
+- 编码、换行、symlink、preimage hash。
+- 临时写入、fsync、rename。
+- 多文件失败和 best-effort rollback。
+
+### 测试
+
+- pack/install smoke。
+- 三平台运行 smoke。
+- fake SSE server。
+- child process cancellation。
+- 双进程 lock/fencing 测试。
+- 文件与目录 durability 测试。
+- patch property test 原型。
+
+### 退出条件
+
+- 不存在会推翻整体架构的未决 native dependency。
+- SQLite、Ink、OpenAI、Execa 在目标矩阵可行。
+- TypeScript 版本和生态兼容性确认。
+- 纯 Node sandbox 能力边界已明确，不存在虚假安全承诺。
+- Threat Model 在第一次真实副作用前完成。
+- journal/artifact durability contract 和 lock/fencing 策略已验证。
+- 阻塞 ADR 已批准。
+
+---
+
+## 阶段 1：领域内核与 Thread Actor
+
+### 目标
+
+建立不依赖真实模型、工具、数据库和 UI 的确定性 Agent kernel。
+
+### 依赖
+
+阶段 0。
+
+### 交付
+
+- Thread、Turn、Sampling Step、ModelItem、AgentItem。
+- Command/Event/DurableRecord envelope。
+- Thread actor、mailbox、supervisor。
+- bounded AsyncQueue。
+- AbortController cancellation tree。
+- 内存 Journal 和 ProjectionStore。
+- 纯 reducer 和 invariant checker。
+- fake model、fake tools、fake clock、deterministic IDs。
+- interrupt、steer、resume、recover 的领域语义。
+
+### 关键状态机
+
+```text
+Thread runtime:
+loading → idle → running → idle
+                    ├→ stopping → stopped
+                    └→ faulted
+
+Turn:
+queued → preparing → sampling
+                       ├→ executing_tools → sampling
+                       ├→ awaiting_approval → executing_tools
+                       ├→ compacting → sampling
+                       ├→ completed
+                       ├→ failed
+                       └→ interrupted/recoverable
+```
+
+### 测试
+
+- actor 串行性。
+- sequence 单调性。
+- command causation/correlation。
+- Turn 状态机合法转换。
+- interrupt 和 steer 不混淆。
+- 重复 command ID 的幂等处理。
+- fast-check 随机事件序列 replay。
+- completed Turn 不接收新 Item。
+
+### 退出条件
+
+- 同一 record 序列重复 replay 得到完全相同状态。
+- 100% Thread 状态变化由 actor 驱动。
+- 非法状态转换、sequence 空洞和重复 terminal event 被测试拦截。
+- domain 不依赖 Provider、TUI、SQLite 和日志实现。
+
+---
+
+## 阶段 2：最小端到端闭环验证
+
+### 目标
+
+证明 `用户 → 模型 → 工具 → 模型 → 最终回答` 的完整架构可行。
+
+### 依赖
+
+阶段 1。
+
+### 交付
+
+- OpenAI Responses 最小 adapter。
+- Provider-neutral ModelRequest/ModelStreamEvent。
+- StepSnapshot。
+- ContextManager 基础实现。
+- ToolRegistry 与 ToolRouter snapshot。
+- Zod 工具输入校验。
+- 内存虚拟文件系统上的 fake `read_file` 工具。
+- 完全无真实文件、进程、网络副作用的 fake tool。
+- 最小 JSONL journal 仅用于验证记录模型，不作为真实副作用的 durability 基础。
+- 首次落盘前创建当前用户独享的 state 目录，设置 Windows ACL、拒绝路径 symlink，并对已知 credential 字段执行 canonical-storage redaction。
+- 开发预览提供 Thread 删除和最小 retention 行为。
+- 开发版 `nexora exec`。
+- public CoreEvent projection 草案。
+
+### 一致性要求
+
+```text
+完整 response
+→ tool calls 写入并 flush
+→ fake executionStarted 写入并 flush
+→ 执行无副作用 fake tool
+→ fake output 写入并 flush
+→ 下一次 sampling
+```
+
+### 测试
+
+- 单次和多次 sampling。
+- 单 tool 和 parallel tool call。
+- 并发执行、按 call index 提交结果。
+- 未知工具和无效参数产生匹配 output。
+- partial stream 不执行工具。
+- Provider abort。
+- OpenAI fixture contract tests 主要通过本地 fake SSE 执行。
+- 可选 live OpenAI smoke 必须显式提供凭据和数据出站确认，不作为普通测试默认路径。
+- 模型最终无工具时正常结束 Turn。
+- state 目录权限、ACL、symlink 和已知凭据脱敏。
+
+### 退出条件
+
+- model→tool→model 的端到端闭环稳定通过。
+- 每个 tool call 有且只有一个 terminal output。
+- Provider SDK 类型停留在 adapter。
+- 模型 response 未完成时不会执行工具。
+- 本阶段没有真实工具副作用；默认测试不访问真实文件、进程或外部系统。
+- 可选 live OpenAI smoke 仅产生明确授权的模型 API 网络请求和计费，不执行任何模型提出的副作用工具。
+
+### 阶段声明
+
+此阶段只是验证里程碑，不是 Alpha，也不是可以大量使用的产品。
+
+---
+
+## 阶段 3：生产工具、安全与取消
+
+### 目标
+
+让 Nexora 可以受控地执行真实的文件和进程副作用。
+
+### 依赖
+
+阶段 2，以及阶段 0 已批准的 Threat Model、durability contract、exclusive lock/fencing 和 patch 安全结论。
+
+### 阶段内强制顺序
+
+真实副作用工具不能与安全基础并行上线。必须先通过“副作用安全基础门槛”，再启用 file/process 工具：
+
+1. production journal writer、文件级 durability barrier 和 terminal failure 传播。
+2. 最小可靠 Thread exclusive lock/fencing enforcement；没有可靠 stale takeover 时 fail closed。
+3. `tool.executionStarted → barrier → execute → output → barrier` 协议。
+4. 缺失 output 的 uncertain recovery。
+5. 最小 artifact durable commit、单文件/全局容量保护和 orphan 启动扫描。
+6. secure state-directory creation、Windows ACL、路径 symlink 拒绝和已知凭据字段脱敏。
+7. Policy、Approval、versioned canonical intent hash 和取消树。
+8. 完成上述测试后，才启用真实 file/process 工具。
+
+### 交付
+
+- production journal writer 和经过阶段 0 验证的 durability barrier。
+- 最小 Thread exclusive lock/fencing 的运行时 enforcement；完整 stale repair UX 留到阶段 4。
+- `executionStarted`/terminal output 协议与 uncertain recovery 最小实现。
+- 最小 durable artifact store；严格遵守 artifact 先 durable、journal 后引用，并具备单 artifact 上限、全局紧急配额、磁盘余量保护和启动 orphan 扫描。
+- secure state/thread directory、Windows ACL、symlink 防护和已知 credential 字段脱敏。
+- PolicyEngine。
+- ApprovalBroker 和 approval lifecycle。
+- versioned canonical intent protocol/hash，定义 key 顺序、UTF-8/Unicode、数字、Windows 路径/环境变量规范，绑定工具版本、参数、cwd/realpath、preimage、policy/backend revision。
+- Permission profile 与 approval mode。
+- `read_file`、`list_files`、`search_text`、`apply_patch`、`exec`。
+- parallel-safe/exclusive scheduler。
+- Execa process backend。
+- tool timeout、output cap。
+- workspace root、realpath、symlink/junction、hard-link alias、文件类型与 metadata 检查；workspace-only 的内容读取和修改默认拒绝 `nlink > 1`。
+- structured command 与 raw shell 分离。
+- 所有 host process 均按 `dangerous-host-access` 处理。
+- degraded sandbox 状态和提示。
+- SIGINT：第一次 interrupt，第二次 shutdown。
+
+### 测试
+
+- path traversal、symlink/junction escape，以及 `read_file`、`search_text`、`apply_patch` 对 hard-link alias 的拒绝。
+- approval 与 cancellation race。
+- exclusive tool 屏障。
+- 并发完成、稳定结果顺序。
+- 超大 stdout/stderr 截断。
+- timeout 和 process tree kill。
+- patch preimage 冲突。
+- patch rollback、metadata 保留和 partial apply。
+- approval 后 intent/path/preimage 改变时重新审批。
+- crash 位于 `executionStarted` 与 output 之间，恢复为 uncertain 且不自动重试。
+- 子进程取消后只有确认整个受跟踪进程树退出才写 `cancelled`；无法确认时写 `uncertain`。
+- artifact 写入与 journal 引用各 durability 窗口的 crash fault injection。
+- 紧急配额、磁盘空间不足和 orphan 启动扫描。
+- Windows shell 与 `.cmd/.bat` 行为。
+
+### 退出条件
+
+- 所有副作用统一经过 schema、policy、approval、backend、persistence。
+- 所有副作用发生前，intent 和 `executionStarted` 已通过文件级 durability barrier。
+- Thread exclusive lock/fencing 已在运行时强制执行，不能出现双 writer。
+- state 目录权限、ACL、symlink 防护和已知凭据脱敏在首次 production record 前生效。
+- crash 后 uncertain 副作用不会自动重放。
+- approval wait、模型、工具和子进程均可被同一 Turn signal 取消。
+- 不存在绕过 ToolRouter 的文件或命令修改入口。
+- `workspace-write` 仅适用于自有 file backend；所有 host process 按完整主机权限提示和审批。
+- UI 和文档没有把 host execution 描述成 sandbox。
+
+---
+
+## 阶段 4：持久化、恢复与 Context 治理
+
+### 目标
+
+从可运行原型升级为可以长期使用、崩溃恢复和管理长上下文的 Agent runtime。
+
+### 依赖
+
+阶段 3。
+
+### 交付
+
+- 将逻辑 per-thread journal 扩展为 manifest + 有界 segments。
+- segment rotation、checksum、manifest 原子更新和归档。
+- 单 writer、有界队列、persist/barrier/shutdown ack 的完整化。
+- 完整化 Thread lock/fencing：heartbeat、stale takeover 或 fail-closed repair UX、诊断和崩溃清理。
+- artifact 引用追踪、完整 GC、保留期、归档和长期容量配额。
+- Thread/session data 的删除、导出和 retention；覆盖 journal、artifact、SQLite、WAL、SHM、migration/corruption backup。
+- 阶段 0 选定的 SQLite projection worker。
+- schema migration、watermark、rebuild。
+- thread list/read/resume/archive。
+- orphaned Turn 检测。
+- uncertain tool output 和 recover 流程。
+- token estimator 与 exact usage 分离。
+- Context normalization。
+- pre-turn/mid-turn compaction checkpoint。
+- model switch/context limit 处理。
+
+### 测试
+
+- 每个 persistence barrier 前后 kill 子进程。
+- JSONL 尾部半行恢复。
+- JSONL 中间损坏 fail closed。
+- 删除 SQLite 后完整重建。
+- SQLite 不得领先 JSONL。
+- migration golden fixtures。
+- segment rotation、manifest 损坏、单 segment 损坏和归档恢复。
+- artifact orphan/GC、配额和悬空引用检测。
+- lock fencing：旧 owner 恢复后无法继续写。
+- state 目录权限和 symlink 攻击。
+- `executionStarted` 无 output 恢复为 uncertain。
+- compact 前后 call/output invariant。
+- mid-turn compact 后继续 sampling。
+- compact 后退出并 resume。
+- 超长 Thread、超大输出和模型 context exceeded。
+
+### 退出条件
+
+- 任意已 barrier-confirmed record 可在声明支持的故障模型内恢复。
+- SQLite 可随时删除重建。
+- 恢复不会自动重放 uncertain 副作用。
+- segment/manifest 方案满足约定的启动和 rebuild 性能上限。
+- artifact 无永久 orphan，并有引用、GC、保留和配额测试。
+- context、item、tool output、artifact 和扫描均有硬上限。
+- Compaction checkpoint 未完整持久化前不会被使用。
+
+---
+
+## 阶段 5：产品 Surface
+
+### 目标
+
+在同一 AgentClient 上建立交互、自动化和外部协议三种入口。
+
+### 依赖
+
+阶段 4。
+
+### 交付
+
+- AgentClient。
+- InProcessTransport。
+- 正式候选 `nexora exec`。
+- stable-candidate public JSONL v1，使用独立 `jsonl/v1` 版本空间。
+- Ink TUI。
+- experimental stdio app-server，使用独立 experimental 版本空间，不共享 JSONL 的稳定承诺。
+- threads/auth/config/doctor 命令骨架。
+- JSONL 与 app-server 各自独立的 schema fixtures。
+- 稳定 exit code 候选。
+- stdout/stderr 隔离。
+- event backpressure、delta coalescing 和 resync。
+
+### TUI 范围
+
+- Composer。
+- Thread history。
+- 流式 Agent message/reasoning summary。
+- command 和 file change cards。
+- approval modal。
+- usage/context/status。
+- resume picker。
+- degraded sandbox 提示。
+
+不包括完整终端模拟器和 PTY pane。
+
+### 测试
+
+- TUI snapshot：80/120 列、CJK、无颜色、审批、diff、stream、resize、interrupt、resume。
+- JSONL golden fixture。
+- app-server initialize、request、notification ordering。
+- queue overload。
+- 慢订阅者和 delta 合并。
+- sequence gap 后 resync。
+- 非 TTY 行为。
+- exit code。
+- stdout 零污染。
+
+### 退出条件
+
+- TUI、exec、app-server 共用 AgentClient。
+- TUI 不引用核心 Thread、ToolRouter、Provider 或 SQLite。
+- JSONL stdout 只有合法协议行。
+- 慢 UI 不阻塞核心 request/response 和 durable writer。
+
+---
+
+## 阶段 6：OpenAI 完整化、配置与运维
+
+### 目标
+
+补齐 OpenAI 能力和生产运维，进入 Alpha。
+
+### 依赖
+
+阶段 5。
+
+### 交付
+
+- OpenAI reasoning summary、Provider opaque state、image input、structured output。
+- usage、cached tokens、service tier、request ID。
+- retry budget 和错误分类。
+- JSONC config layering、origin、trust、migration。
+- CredentialProvider 和 OS keychain 结论。
+- Pino 本地日志，以及覆盖日志、公开 JSONL、OTel 和 doctor bundle 的 audience-aware redaction；canonical storage 的已知凭据脱敏已在更早阶段启用。
+- OTel traces/metrics opt-in。
+- 完整 `nexora doctor`。
+- npm pack、provenance 和 install smoke pipeline。
+- config/protocol schema 生成。
+
+### 测试
+
+- 429、5xx、timeout、partial SSE。
+- retry 不重复模型 Item 和工具副作用。
+- config precedence property tests。
+- untrusted project config 不提升权限。
+- credential/log/doctor redaction。
+- OTel exporter 不可用不影响 Agent。
+- npm pack 三平台安装。
+- 受保护的 live OpenAI smoke。
+
+### Alpha 退出条件
+
+- 内部团队可持续用于真实仓库。
+- 无未解决的持久性、安全和协议 P0。
+- OpenAI 主要 Agent 能力有 fixture contract tests。
+- doctor 能定位常见安装、配置、凭据和存储问题。
+
+---
+
+## 阶段 7：MCP 与 Beta
+
+### 目标
+
+证明统一工具、安全、持久化和 Context 抽象可以承载外部工具生态。
+
+### 依赖
+
+阶段 6；ToolRouter、CoreEvent 和 approval API 已冻结候选。
+
+### 交付
+
+- 官方 MCP TypeScript SDK v2 adapter。
+- stdio transport。
+- Streamable HTTP。
+- required/optional server。
+- startup/tool timeout。
+- catalog snapshot 和 revision。
+- Ajv 2020 schema validation。
+- namespace 和 collision policy。
+- MCP policy/approval。
+- output cap、cancel、reconnect。
+- MCP doctor/status。
+
+### 测试
+
+- 恶意/无效 schema。
+- 巨大 catalog 和 output。
+- server crash、hang、invalid JSON。
+- cancellation。
+- name collision。
+- catalog 在 Step 中保持稳定。
+- annotation 不被盲信。
+- fake MCP server e2e。
+
+### Beta 退出条件
+
+- MCP 不绕过 ToolRouter、policy、approval、journal 和 redaction。
+- MCP server 故障不破坏 Thread actor。
+- catalog/schema/output 有硬上限。
+- required/optional server 行为可预测。
+
+---
+
+## 阶段 8：RC 与 1.0
+
+### 目标
+
+冻结兼容面，完成安全、恢复、性能和发布验证。
+
+### 依赖
+
+阶段 7。若 MCP 未达到门槛，可从 1.0 stable 范围移除，但不能降低核心质量。
+
+### 交付
+
+- JSONL v1 stable。
+- CLI flags 和 exit codes stable。
+- app-server 继续保持 experimental，不纳入 1.0 稳定兼容面；后续通过独立 ADR 决定何时提升为 stable v1。
+- storage/config migration 和 rollback。
+- 对阶段 0 Threat Model 的 1.0 最终复审和安全评估。
+- Sandbox boundary 文档。
+- Recovery runbook。
+- 发布和回滚流程。
+- npm provenance、SBOM 和支持矩阵。
+- benchmark baseline。
+- known limitations。
+
+### 测试
+
+- macOS/Linux/Windows 的 Node 22.13.1 最低版本矩阵和当前 LTS 完整矩阵。
+- 前两版本 storage/config fixture 升级。
+- 长时间 soak。
+- crash/fault matrix。
+- 大型仓库和长 Thread。
+- clean machine install。
+- TUI/exec/app-server parity。
+- dependency、license 和 security scan。
+- RC 真实使用周期。
+
+### 1.0 退出条件
+
+- 零未解决 P0/P1 durability、安全和协议问题。
+- migration 与 rollback 演练完成。
+- package provenance 可验证。
+- 所有公开兼容面有 golden fixture。
+- 安装、运行、恢复、升级和卸载在支持平台可复现。
+
+---
+
+## 阶段 9：1.0 后增强
+
+建议顺序：
+
+1. 第二 Provider，用真实实现验证 Provider 抽象。
+2. Skills，作为受限 Context 内容。
+3. out-of-process Plugins。
+4. native sandbox helper。
+5. PTY 和长进程 session tool。
+6. app-server daemon/HTTP。
+7. 多 Agent。
+8. 远程执行和云同步。
+
+每项增强必须复用现有：
+
+- Thread actor。
+- Command/Event。
+- StepSnapshot。
+- ToolRouter。
+- policy/approval。
+- journal/reducer。
+- ContextFragment。
+- cancellation tree。
+- observability。
+
+## 3. 跨阶段测试矩阵
+
+| 测试 | 每个 PR | Nightly | Release |
+| --- | ---: | ---: | ---: |
+| Unit/Property | 是 | 是 | 是 |
+| OpenAI fixtures | 是 | 是 | 是 |
+| JSONL replay/recovery | 是 | 是 | 是 |
+| SQLite migration/rebuild | 是 | 是 | 是 |
+| Process cancellation | 核心场景 | 全矩阵 | 全矩阵 |
+| File/Patch security | 是 | 是 | 是 |
+| TUI snapshots | 是 | 是 | 是 |
+| JSONL/App-server contract | 是 | 是 | 是 |
+| npm pack/install | Linux 主矩阵 | 三平台 | 三平台全矩阵 |
+| Crash fault injection | 关键窗口 | 全窗口 | 全窗口 |
+| Live OpenAI | 否 | 可选 | RC 受保护执行 |
+| MCP malicious fixtures | 阶段 7 后 | 是 | 是 |
+| Soak/Performance | 否 | 是 | 是 |
+
+## 4. 风险处置优先级
+
+任何阶段发现以下问题时，应停止新增功能并先修复：
+
+1. durability barrier 后仍丢失记录。
+2. 同一副作用被自动执行两次。
+3. 自有 file backend 越过授权路径，或未经 policy/approval 执行命令。
+4. secret 进入日志、公开 JSONL 或诊断包；已知凭据字段未经脱敏进入 canonical session storage。
+5. cancellation 后仍有未知后台进程长期运行。
+6. SQLite 投影领先 journal。
+7. Context 或队列无界增长。
+8. 公共 JSONL 输出被日志污染。
+9. migration 破坏旧会话。
+10. TUI 与 headless 使用不同业务路径。

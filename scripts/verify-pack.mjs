@@ -1,0 +1,202 @@
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
+const repositoryRoot = path.resolve(scriptDirectory, "..");
+const packageRoot = path.join(repositoryRoot, "packages", "nexora");
+const packageManagerCli = process.env.npm_execpath;
+const npmCli = findNpmCli();
+const temporaryRoot = await mkdtemp(path.join(tmpdir(), "nexora-pack-"));
+const packDirectory = path.join(temporaryRoot, "pack");
+const installDirectory = path.join(temporaryRoot, "install");
+const npmCacheDirectory = path.join(temporaryRoot, "npm-cache");
+const MAX_TARBALL_BYTES = 5 * 1024 * 1024;
+const MAX_UNPACKED_BYTES = 20 * 1024 * 1024;
+const MAX_SINGLE_FILE_BYTES = 5 * 1024 * 1024;
+
+function assert(condition, message) {
+  if (!condition) {
+    throw new Error(message);
+  }
+}
+
+function run(command, args, options = {}) {
+  const result = spawnSync(command, args, {
+    cwd: options.cwd ?? repositoryRoot,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      NPM_CONFIG_UPDATE_NOTIFIER: "false",
+      ...options.env,
+    },
+    shell: false,
+    windowsHide: true,
+  });
+
+  if (result.error) {
+    throw result.error;
+  }
+
+  if (result.status !== 0) {
+    throw new Error(
+      [
+        `Command failed: ${command} ${args.join(" ")}`,
+        result.signal ? `Signal: ${result.signal}` : undefined,
+        result.stdout,
+        result.stderr,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
+  }
+
+  return result.stdout.trim();
+}
+
+function runPackageManager(args) {
+  assert(packageManagerCli, "Run this verification through pnpm verify:pack");
+  return run(process.execPath, [packageManagerCli, ...args]);
+}
+
+function findNpmCli() {
+  const nodeDirectory = path.dirname(process.execPath);
+  const candidates = [
+    path.join(nodeDirectory, "node_modules", "npm", "bin", "npm-cli.js"),
+    path.resolve(nodeDirectory, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
+    path.resolve(nodeDirectory, "..", "node_modules", "npm", "bin", "npm-cli.js"),
+  ];
+  const resolved = candidates.find(existsSync);
+  assert(resolved, `Unable to locate npm CLI from ${process.execPath}`);
+  return resolved;
+}
+
+function runNpm(args, options = {}) {
+  return run(process.execPath, [npmCli, ...args], options);
+}
+
+function runInstalledCommand(executable, args) {
+  if (process.platform === "win32") {
+    assert(args.every((arg) => /^--[a-z-]+$/.test(arg)), "Windows shim arguments must be fixed flags");
+    const commandProcessor = process.env.ComSpec ?? "cmd.exe";
+    const commandLine = `""%NEXORA_PACK_EXECUTABLE%" ${args.join(" ")}"`;
+    return run(commandProcessor, ["/d", "/s", "/c", commandLine], {
+      cwd: installDirectory,
+      env: { NEXORA_PACK_EXECUTABLE: executable },
+    });
+  }
+
+  return run(executable, args, { cwd: installDirectory });
+}
+
+try {
+  runPackageManager(["clean"]);
+  await rm(path.join(packageRoot, "dist"), { recursive: true, force: true });
+  runPackageManager(["build"]);
+
+  await mkdir(packDirectory, { recursive: true });
+  await mkdir(installDirectory, { recursive: true });
+  await mkdir(npmCacheDirectory, { recursive: true });
+  await writeFile(
+    path.join(installDirectory, "package.json"),
+    `${JSON.stringify({ name: "nexora-pack-verification", private: true }, null, 2)}\n`,
+  );
+
+  const sourcePackage = JSON.parse(await readFile(path.join(packageRoot, "package.json"), "utf8"));
+  for (const section of ["dependencies", "optionalDependencies"]) {
+    assert(
+      Object.keys(sourcePackage[section] ?? {}).length === 0,
+      `Empty-cache offline verification requires ${section} to remain empty`,
+    );
+  }
+
+  const packOutput = runNpm(["pack", "--json", "--pack-destination", packDirectory], {
+    cwd: packageRoot,
+  });
+  const [packResult] = JSON.parse(packOutput);
+  assert(packResult, "npm pack did not return a package result");
+
+  assert(packResult.size <= MAX_TARBALL_BYTES, `Tarball exceeds ${MAX_TARBALL_BYTES} bytes`);
+  assert(packResult.unpackedSize <= MAX_UNPACKED_BYTES, `Unpacked package exceeds ${MAX_UNPACKED_BYTES} bytes`);
+  const oversizedFiles = packResult.files.filter((file) => file.size > MAX_SINGLE_FILE_BYTES);
+  assert(
+    oversizedFiles.length === 0,
+    `Package files exceed ${MAX_SINGLE_FILE_BYTES} bytes: ${oversizedFiles.map((file) => file.path).join(", ")}`,
+  );
+
+  const filePaths = packResult.files.map((file) => file.path).sort();
+  const allowedFiles = new Set(["package.json"]);
+  const unexpectedFiles = filePaths.filter(
+    (filePath) => !allowedFiles.has(filePath) && !filePath.startsWith("dist/"),
+  );
+
+  assert(unexpectedFiles.length === 0, `Unexpected files in tarball: ${unexpectedFiles.join(", ")}`);
+  assert(filePaths.includes("dist/bin/nexora.js"), "Tarball is missing dist/bin/nexora.js");
+  assert(filePaths.includes("dist/cli/run-cli.js"), "Tarball is missing dist/cli/run-cli.js");
+  assert(!filePaths.some((filePath) => filePath.includes("testkit")), "Tarball contains testkit files");
+  assert(!filePaths.some((filePath) => filePath.startsWith("test/")), "Tarball contains tests");
+  assert(!filePaths.some((filePath) => filePath.startsWith("src/")), "Tarball contains TypeScript source");
+
+  const tarballPath = path.join(packDirectory, packResult.filename);
+  runNpm(
+    [
+      "install",
+      "--offline",
+      "--ignore-scripts",
+      "--no-audit",
+      "--no-fund",
+      "--package-lock=false",
+      "--cache",
+      npmCacheDirectory,
+      tarballPath,
+    ],
+    { cwd: installDirectory },
+  );
+
+  const installedPackage = JSON.parse(
+    await readFile(
+      path.join(installDirectory, "node_modules", "@nexora-codeworks", "nexora-code", "package.json"),
+      "utf8",
+    ),
+  );
+  assert(installedPackage.name === "@nexora-codeworks/nexora-code", "Installed package name is invalid");
+  assert(installedPackage.version === packResult.version, "Installed package version is invalid");
+  assert(installedPackage.engines?.node === ">=22.13.1", "Installed package Node engine is invalid");
+  assert(installedPackage.bin?.nexora === "./dist/bin/nexora.js", "Installed package bin is invalid");
+  assert(
+    installedPackage.exports && Object.keys(installedPackage.exports).length === 0,
+    "Installed package must block JavaScript imports",
+  );
+  const importBoundary = run(
+    process.execPath,
+    [
+      "-e",
+      "try{require.resolve('@nexora-codeworks/nexora-code/dist/cli/run-cli.js');process.exit(1)}catch(error){if(error?.code!=='ERR_PACKAGE_PATH_NOT_EXPORTED')throw error}",
+    ],
+    { cwd: installDirectory },
+  );
+  assert(importBoundary === "", "Internal package path unexpectedly produced output");
+
+  const executable = path.join(
+    installDirectory,
+    "node_modules",
+    ".bin",
+    process.platform === "win32" ? "nexora.cmd" : "nexora",
+  );
+  const help = runInstalledCommand(executable, ["--help"]);
+  const version = runInstalledCommand(executable, ["--version"]);
+
+  assert(help.includes("Usage:"), "Installed nexora --help output is invalid");
+  assert(version === installedPackage.version, "Installed nexora --version does not match package version");
+
+  console.log(`Verified ${packResult.filename}`);
+  console.log(`Files: ${filePaths.length}`);
+  console.log(`Tarball bytes: ${packResult.size}`);
+  console.log(`Unpacked bytes: ${packResult.unpackedSize}`);
+  console.log(`Installed command version: ${version}`);
+} finally {
+  await rm(temporaryRoot, { recursive: true, force: true });
+}

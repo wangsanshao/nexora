@@ -1,0 +1,67 @@
+# ADR-0019：Ink TUI
+
+## 状态
+
+Proposed
+
+等待 macOS、Linux、Windows × Node 22.13.1/24.20.0 六格 spike 通过后接受。
+
+## 背景
+
+Nexora 阶段 5 需要交互式终端界面，同时保持 headless、JSONL 和 app-server 共用 AgentClient。TUI 需要 CJK、resize、Ctrl+C、无颜色、非 TTY 和稳定快照能力，不能把这些行为留到产品实现后才验证。
+
+证据见 [Ink Spike](../spikes/ink.md)。
+
+## 决策
+
+首版 TUI 使用 Ink + React，但 Ink 只存在于 surface 层：
+
+- 不直接依赖 Thread actor、ToolRouter、Provider、journal 或 SQLite；
+- 通过 AgentClient 和 audience-specific event projection 获取状态；
+- stdout/stderr、TTY/non-TTY 和机器协议边界由 CLI surface 决定；
+- Ctrl+C 采用第一次 interrupt 当前 Turn、第二次 shutdown 的产品语义；
+- 所有用户可见 UI 变更必须有确定性 snapshot/结构化 frame 测试；
+- host execution 必须持续显示 ADR-0011 的 degraded sandbox 状态。
+
+## 替代方案
+
+### 手写 ANSI TUI
+
+未采用。输入、布局、CJK 宽度、cursor/raw mode 和组件生命周期成本高，会把精力从 Agent runtime 转移到终端框架。
+
+### 只提供 readline/plain UI
+
+未采用为唯一交互面。它适合 headless/降级路径，但不能承载审批、diff、stream、resume picker 和状态卡片。
+
+### Ink 进入核心 runtime
+
+未采用。它会让 headless/app-server 依赖 React 生命周期，并导致 TUI 与自动化走不同业务路径。
+
+## 后果
+
+- 获得 React 组件模型、flex layout、输入 hook 和测试库；
+- 增加 React/Ink runtime 体积和终端兼容矩阵；
+- 高频 delta 必须在 surface 层合并，不能让 Ink render backpressure 阻塞核心；
+- 非 TTY 必须选择 plain/headless 行为，不能假装完整交互可用；
+- raw mode、异常退出和真实 resize 仍需阶段 5 集成测试。
+
+## 验证
+
+接受前：
+
+1. 六格矩阵通过 ESM/TS 构建；
+2. CJK compact/wide frame 一致；
+3. 无颜色的 mock/non-interactive frame 不输出 ANSI；
+4. TTY-like output stream 的 `columns`/`resize` event 触发新 frame，两阶段 Ctrl+C 输入解析 contract 通过；
+5. Windows 不出现不同换行或宽度快照；
+6. Spike 依赖不进入公开包，直到阶段 5 正式采用。
+
+阶段 5 还必须通过 PTY/真实终端集成覆盖 80/120 列、OS resize/SIGINT、raw mode/cursor 恢复，以及审批、diff、stream、resume、慢订阅者和 stdout 零污染。
+
+## 复审条件
+
+- 六格矩阵出现无法规避的 CJK、输入或非 TTY 差异；
+- Ink/React 停止支持最低 Node；
+- 高频事件导致不可接受的 render/backpressure；
+- 产品需要完整终端模拟器或 PTY pane；
+- TUI 无法保持 AgentClient 边界。

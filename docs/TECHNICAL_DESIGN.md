@@ -1,0 +1,1331 @@
+# Nexora 生产级 Coding Agent CLI 技术方案
+
+> 状态：规划阶段
+>
+> 本文档描述 Nexora 的目标架构和 1.0 技术边界。实现阶段和退出条件见 [ROADMAP.md](./ROADMAP.md)，关键架构决策见 [ADR_INDEX.md](./ADR_INDEX.md)。
+
+## 1. 背景与目标
+
+Nexora 是一个面向开发者本地代码库的通用 Coding Agent CLI。它通过 npm 分发，使用 Node.js 和 TypeScript 实现，支持交互式终端和自动化执行。
+
+Nexora 会参考 Codex 的整体 Agent 设计，包括 Thread/Turn/Item、模型—工具循环、上下文治理、工具路由、会话恢复、审批和扩展边界；但不会机械翻译 Rust 代码，也不会复制为其他官方客户端和历史兼容形成的复杂度。
+
+### 1.1 产品目标
+
+Nexora 1.0 应具备：
+
+1. 理解、检索和修改本地代码库。
+2. 执行命令、测试和构建，并流式展示过程。
+3. 以可靠的多步循环完成 `模型 → 工具 → 模型` 任务。
+4. 支持 Thread 持久化、恢复、归档和上下文压缩。
+5. 对文件修改、命令和外部工具实施统一权限和审批。
+6. 同时支持 Ink TUI、headless exec 和版本化 JSONL 输出。
+7. 首发完整支持 OpenAI，同时保留可验证的 Provider 扩展边界。
+8. 支持 macOS、Linux 和 Windows。
+9. 具有可诊断、可测试、可迁移和可安全发布的工程体系。
+
+### 1.2 非目标
+
+以下能力不阻塞 1.0：
+
+- 多 Agent 协作。
+- 云端同步和远程执行。
+- IDE 插件。
+- 完整终端模拟器和 PTY pane。
+- 第二个模型 Provider。
+- 任意进程内 JavaScript 插件。
+- 插件市场。
+- 完整 Skills 生态。
+- 自研 Node 原生 OS sandbox。
+- 自动 git commit、push 或发布。
+- 对外部副作用提供严格的 exactly-once 保证。
+
+最小模型—工具循环只是验证核心架构的阶段性里程碑，不代表产品完成。
+
+## 2. 质量属性
+
+| 属性 | 目标 |
+| --- | --- |
+| 一致性 | 同一 Thread 的命令、状态和持久化记录由单 actor 定序 |
+| 持久性 | 在声明支持的故障模型内，durability barrier 成功后不得丢失已确认记录 |
+| 可恢复性 | 尾部半写 JSONL 可安全截断；中间损坏停止恢复并报告 |
+| 工具配对 | 每个已接受 tool call 最终有且仅有一个 terminal output |
+| 副作用安全 | 模型 response 未完整结束时不执行工具；call 未落盘时不执行副作用 |
+| 取消 | interrupt 贯穿模型、审批、工具、子进程、MCP 和 retry |
+| 有界资源 | 队列、工具输出、上下文 fragment、文件扫描和 MCP catalog 有硬上限 |
+| 隐私 | 日志、遥测、公开 JSONL 和诊断包默认不记录 prompt、文件正文、工具参数/输出和凭据；会话存储按恢复需要保存受保护内容 |
+| 跨平台 | 领域语义一致，平台执行差异集中在 adapter |
+| 可演进 | 公共协议、配置和存储格式均版本化并有迁移策略 |
+
+## 3. 架构红线
+
+1. Provider SDK 类型不得进入核心领域模型。
+2. TUI 不得直接调用 Thread、ToolRouter 或 Provider。
+3. SQLite 不得成为事实源。
+4. 工具不得自行写 journal 或直接向 UI 发事件。
+5. 所有副作用必须经过 `schema → canonical intent → policy → approval → executionStarted append + durability barrier → backend execution → terminal output append + durability barrier`。
+6. 模型流未完整完成时不得执行该 response 中的工具。
+7. 状态未知的副作用不得自动重试。
+8. 路径检查、命令分类和审批不得宣传为 OS sandbox。
+9. 所有队列、输出和模型上下文必须有硬上限。
+10. 不为架构形式提前拆出大量公共 npm 包。
+11. JSONL 模式的 stdout 不得混入日志和人类提示。
+12. 不允许任意插件代码加载到 Nexora 主进程。
+13. 不建设通用 CQRS/event-sourcing 框架，只实现 Agent Thread 需要的具体 journal 和 reducer。
+
+## 4. 技术选型
+
+### 4.1 工程基线
+
+| 领域 | 推荐方案 | 说明 |
+| --- | --- | --- |
+| Runtime | Node.js >= 22.13.1 | 以 22.13.1 为最低兼容版本，同时持续验证当前 LTS |
+| 语言 | TypeScript strict | ESM-only、`NodeNext`、严格空值和索引检查 |
+| TypeScript 版本 | 当前稳定 TypeScript 7 | 阶段 0 验证生态兼容；必要时临时回退 TS 6，不改变架构 |
+| Workspace | pnpm 11 | 固定当前支持的 major 和精确版本，后续 major 按升级策略评估 |
+| CLI 参数 | Commander | 只负责参数、帮助、校验和命令分发 |
+| TUI | Ink + React | 适合流式事件、审批、diff 和组件化演进 |
+| 内部 Schema | Zod 4 | 类型推导、运行时校验和 JSON Schema 生成 |
+| 外部 Schema | Ajv 2020 | 验证 MCP 等外部 JSON Schema，避免强制转换为 Zod |
+| 模型 | 官方 OpenAI SDK | 仅存在于 OpenAI adapter |
+| 子进程 | Execa | 统一 AbortSignal、流式输出和跨平台行为 |
+| 持久化 | JSONL + SQLite | JSONL 是事实源，SQLite 是可重建投影 |
+| SQLite 驱动 | 阶段 0 在 `better-sqlite3` 与 `node:sqlite` 中确定 | 无论选择哪个，同步连接均由单 worker 独占 |
+| 配置 | JSONC | 注释、尾逗号、Schema 和来源诊断较自然 |
+| 日志 | Pino | 本地结构化日志，stdout 与协议输出隔离 |
+| 遥测 | OpenTelemetry traces/metrics | opt-in；不以 OTel Logs 作为首发日志底座 |
+| 测试 | Vitest + fast-check | 单元、集成、快照、性质和故障注入测试 |
+| 构建 | `tsc -b` | 首版不 bundling，减少 worker/native addon/动态加载问题 |
+| 发布 | npm OIDC + provenance | 不保存长期 npm token |
+
+### 4.2 阶段 0 必须验证的选型
+
+1. 比较 `better-sqlite3` 与最低支持版本可用的 `node:sqlite` 能力，验证 Node 22.13.1 和当前 LTS 下的 worker、`npm pack`、目标平台安装、迁移和关闭行为；若选择原生 addon，它是正式安装前置条件，安装失败时明确失败而非虚假宣称运行时降级。
+2. Ink 在 Node 22.13.1 和当前 LTS 的 ESM、终端 resize、Ctrl+C、CJK 和非 TTY 下的表现。
+3. OpenAI Responses 流式事件、工具调用、reasoning summary/opaque state、usage、abort 和 retry。
+4. Execa 对 timeout、进程树和 Windows 的取消行为。
+5. Thread 跨进程 exclusive lock、fencing generation、heartbeat 和 stale recovery。
+6. Patch 的编码、换行、symlink、preimage hash 和回滚策略。
+7. OS keychain 库在 Node 22.13.1 和当前 LTS 下的三平台兼容性。
+8. npm 包名 `nexora` 是否可用；不可用时使用 scoped package，命令仍为 `nexora`。
+
+## 5. 仓库和模块结构
+
+首版只发布一个公开包，另设 private testkit：
+
+```text
+nexora/
+├── packages/
+│   ├── nexora/                  # 唯一公开 npm 包
+│   └── testkit/                 # 私有 fake、fixture 和 fault injection
+├── docs/
+├── scripts/
+└── .github/
+```
+
+`packages/nexora/src`：
+
+```text
+src/
+├── bin/                         # 极薄 npm bin 入口
+├── bootstrap/                   # 唯一 composition root
+├── domain/                      # 稳定领域类型、状态机、纯 reducer
+├── application/
+│   ├── actor/                   # supervisor、mailbox、Thread actor
+│   ├── agent/                   # 模型—工具循环
+│   ├── context/
+│   ├── tools/
+│   ├── policy/
+│   └── recovery/
+├── ports/                       # Model、Journal、Projection、Execution 等接口
+├── adapters/
+│   ├── model/openai/
+│   ├── persistence/jsonl/
+│   ├── persistence/sqlite/
+│   ├── process/execa/
+│   ├── filesystem/node/
+│   ├── telemetry/
+│   └── mcp/
+├── protocol/
+│   ├── jsonl/v1/                # 稳定公开 JSONL DTO 与 Schema
+│   └── app-server/experimental/ # 实验性 JSON-RPC DTO 与 Schema
+├── client/                      # TUI/headless 共用 AgentClient
+├── transports/
+│   ├── in-process/
+│   └── stdio-jsonrpc/
+├── cli/
+├── exec/
+└── tui/
+```
+
+### 5.1 依赖方向
+
+```text
+domain ← ports ← application ← adapters/client/transports ← cli/exec/tui/bootstrap
+```
+
+约束：
+
+- `domain` 不导入 OpenAI、Ink、Pino、SQLite、Commander。
+- `application` 只依赖 domain 和 ports。
+- adapters 之间不互相依赖。
+- `tui` 只能依赖 `client` 和稳定的公共事件投影。
+- 稳定 JSONL 与实验性 app-server 使用不同版本空间和 export path。
+- 只有 `bootstrap/create-app.ts` 同时导入 application 和具体 adapters。
+- 不引入 DI container，使用显式 factory 和构造参数。
+
+### 5.2 公共 API
+
+首版只公开：
+
+```text
+nexora                              # bin
+nexora/jsonl/v1                     # 稳定 JSONL DTO 和 Schema
+nexora/app-server/experimental      # 实验性 app-server DTO
+nexora/client                       # 稳定 AgentClient
+```
+
+Thread actor、ToolRouter、journal、OpenAI adapter 和 persistence worker 均为内部实现。
+
+## 6. 核心领域模型
+
+### 6.1 Thread、Turn、Sampling Step、Item
+
+- **Thread**：长期会话、配置基线和串行 actor。
+- **Turn**：一次完整用户意图。同一 Thread 同时最多一个 active Turn。
+- **Sampling Step**：一次模型请求，以及由该请求产生的工具执行阶段。一个 Turn 可以包含多个 Step。
+- **Item**：用户消息、Agent 消息、reasoning summary、命令、文件变更、审批等产品对象。
+
+```ts
+interface Thread {
+  id: string;
+  status: "active" | "archived";
+  activeTurnId?: string;
+  createdAt: string;
+  configRevision: string;
+  lastRecordSequence: number;
+}
+
+interface Turn {
+  id: string;
+  threadId: string;
+  recoveredFromTurnId?: string;
+  status:
+    | "queued"
+    | "preparing"
+    | "sampling"
+    | "executing_tools"
+    | "awaiting_approval"
+    | "compacting"
+    | "completed"
+    | "failed"
+    | "interrupted"
+    | "recoverable";
+}
+```
+
+### 6.2 Thread Actor
+
+每个已加载 Thread 拥有：
+
+- 一个有界 command mailbox。
+- 一个 actor loop。
+- 至多一个 active Turn。
+- 一个 event hub。
+- 一个 journal writer handle。
+
+所有 Thread 状态写入由 actor 串行执行。actor 收到 `turn.start` 后启动一个受监督的 Turn orchestration task，然后立即继续消费 mailbox，因此 interrupt、steer 和 approval response 不会被长时间模型或工具调用阻塞。orchestration task 不得直接修改 Thread 状态或写 journal；它只能向 mailbox 提交内部 completion/commit command 并等待 actor acknowledgment。模型流、工具和持久化 worker 的完成结果也必须重新投递给 actor，由 actor 定序和提交。
+
+只有 actor 拥有可变 Thread/Turn state、record sequence 和对 journal 的提交权；后台 task 只持有不可变 StepSnapshot、AbortSignal 和 ports。Node.js 是单线程并不代表没有竞态；每个 `await` 都会允许其他任务进入，因此不能让 `runTurn()` 阻塞 actor loop，也不能让后台 Promise 绕过 actor 单写者原则。
+
+### 6.3 StepSnapshot
+
+一次 sampling 使用不可变快照：
+
+```ts
+interface StepSnapshot {
+  id: string;
+  capturedAt: string;
+  model: {
+    provider: string;
+    model: string;
+    capabilities: ModelCapabilities;
+    parameters: Readonly<Record<string, unknown>>;
+  };
+  tools: {
+    catalogRevision: string;
+    visibleSpecsHash: string;
+    entries: readonly ResolvedToolRef[];
+  };
+  environment: {
+    cwd: string;
+    workspaceRoots: readonly string[];
+    platform: NodeJS.Platform;
+    shell: string;
+    gitHead?: string;
+  };
+  context: {
+    windowId: string;
+    itemIds: readonly string[];
+    estimatedTokens: number;
+    compactionCheckpointId?: string;
+  };
+  configRevision: string;
+  policyRevision: string;
+}
+```
+
+Snapshot 中不保存 API key、handler、AbortController、数据库连接或 MCP client 对象。
+
+### 6.4 四类数据
+
+#### ModelItem
+
+Provider-neutral 的模型 transcript：
+
+- `user_message`
+- `assistant_message`
+- `reasoning_summary`：Provider 允许面向用户展示的推理摘要。
+- `provider_opaque_state`：为同一 Provider 续接工具回合所需的加密或不透明状态，只能由对应 adapter 解释。
+- `tool_call`
+- `tool_output`
+- `compaction_summary`
+- `context_fragment`
+
+Nexora 自己生成稳定 `itemId`，Provider 的 ID 另存为映射字段。Nexora 不请求、持久化或公开原始 chain-of-thought。`reasoning_summary` 只表示 Provider 明确允许展示的摘要；`provider_opaque_state` 是续接同一 Provider 所需的不可展示状态，应按敏感会话数据保护，可进入 journal 和 compaction checkpoint，但不能进入日志、公开 JSONL、TUI 或跨 Provider 请求。切换 Provider 时丢弃不兼容 opaque state，并通过能力降级事件说明。
+
+#### AgentItem
+
+面向产品展示：
+
+- `userMessage`
+- `agentMessage`
+- `reasoningSummary`
+- `commandExecution`
+- `fileChange`
+- `approval`
+- `mcpToolCall`
+- `diagnostic`
+
+AgentItem 是 reducer 生成的当前投影，不直接作为事实源。
+
+#### DurableRecord
+
+记录：
+
+- Thread/Turn/Step 生命周期。
+- 接受的状态变更命令。
+- ModelItem append。
+- AgentItem 生命周期。
+- approval requested/resolved。
+- tool execution started/output。
+- compaction checkpoint。
+- usage、terminal error、recovery repair。
+
+不会把每个 token delta 写入 canonical journal。
+
+#### CoreEvent
+
+实时事件既包括 durable 生命周期，也包括 ephemeral delta：
+
+- `agentMessage.delta`
+- `reasoningSummary.delta`
+- `command.outputDelta`
+- `item.started/updated/completed`
+- `turn.started/completed/failed/interrupted`
+- `approval.requested`
+- `diagnostic.warning`
+
+### 6.5 Envelope 与顺序
+
+```ts
+interface CommandEnvelope<C> {
+  schemaVersion: 1;
+  commandId: string;
+  threadId: string;
+  turnId?: string;
+  sequence: number;
+  issuedAt: string;
+  causationId?: string;
+  correlationId: string;
+  command: C;
+}
+
+interface EventEnvelope<E> {
+  schemaVersion: 1;
+  eventId: string;
+  threadId: string;
+  turnId?: string;
+  itemId?: string;
+  sequence: number;
+  occurredAt: string;
+  causationId: string;
+  correlationId: string;
+  event: E;
+}
+
+interface DurableEnvelope<R> {
+  storageSchemaVersion: 1;
+  recordId: string;
+  recordSequence: number;
+  threadId: string;
+  recordedAt: string;
+  payload: R;
+}
+```
+
+Activity sequence 和 record sequence 分开：ephemeral delta 可以占 activity sequence，但 journal record sequence 必须连续。
+
+## 7. Agent 模型—工具循环
+
+### 7.1 核心流程
+
+```text
+用户输入
+→ Thread actor 接受 Turn
+→ 捕获 StepSnapshot
+→ ContextManager 构建有界 prompt
+→ Provider 流式返回 response
+→ 对外发布临时 delta
+→ response 完整完成后 normalize/validate
+→ assistant/reasoning summary/provider opaque state/tool calls 持久化并通过 barrier
+→ policy/approval
+→ tool.executionStarted 持久化并通过 barrier
+→ 执行工具
+→ tool output 持久化并通过 barrier
+→ 按模型 call 顺序加入下一次 prompt
+→ 必要时压缩
+→ 下一次 sampling 或完成 Turn
+```
+
+### 7.2 伪代码
+
+以下 `appendAndBarrier` 等方法表示向 Thread actor mailbox 提交内部 commit command 并等待 durability acknowledgment；它们不是 orchestration task 直接写 journal。`publishEphemeral` 同样只向 actor/event sequencer 投递有界内部 command，由 actor 分配 activity sequence。队列过载时可以合并或丢弃可重建 delta，但必须在 terminal Item 中提供完整内容；terminal/durable event 不可丢。actor 在 Turn task 运行期间持续处理 interrupt、steer、approval response 和内部 completion command。
+
+```ts
+async function runTurn(runtime: TurnRuntime): Promise<void> {
+  await runtime.appendAndBarrier(turnStarted(runtime.turn));
+
+  while (!runtime.signal.aborted) {
+    const step = await runtime.captureStepSnapshot();
+    await runtime.appendAndBarrier(stepCaptured(step));
+
+    const prompt = await runtime.contextManager.build(step);
+    const response = await runtime.model.collectCompletedResponse({
+      prompt,
+      step,
+      signal: runtime.signal,
+      onDelta: runtime.publishEphemeral,
+    });
+
+    if (!response.completed) {
+      await runtime.appendAndBarrier(stepFailed(step, response.error));
+      throw response.error;
+    }
+
+    const normalized = runtime.normalizeResponse(response, step);
+    await runtime.appendManyAndBarrier(normalized.modelItems);
+
+    if (normalized.toolCalls.length === 0) {
+      await runtime.completeOrCompact(step, normalized);
+      return;
+    }
+
+    const plan = await runtime.policyAndApproval.plan(
+      normalized.toolCalls,
+      step,
+      runtime.signal,
+    );
+
+    const outputs = await runtime.tools.executePlan(plan, step, runtime.signal);
+    await runtime.commitToolOutputsInModelCallOrder(outputs);
+
+    if (await runtime.requiresMidTurnCompaction()) {
+      await runtime.compactor.compactMidTurn(step, runtime.signal);
+    }
+  }
+}
+```
+
+### 7.3 工具一致性顺序
+
+```text
+完整模型 response
+→ tool call durable append
+→ durability barrier
+→ approval requested/resolved durable append
+→ tool.executionStarted durable append
+→ durability barrier
+→ 执行副作用
+→ terminal tool output durable append
+→ durability barrier
+→ 下一次模型请求
+```
+
+首版不在模型 stream 仍未完成时执行工具。这比低延迟更重要，因为半截 stream 的重试可能重复执行命令或修改文件。
+
+### 7.4 不确定副作用
+
+系统可能在副作用已经发生、tool output 尚未落盘时崩溃。通用 CLI 无法完全消除这一窗口。
+
+恢复规则：
+
+1. 发现 `tool.executionStarted` 而没有 terminal output。
+2. 写入 `uncertain` output。
+3. 原 Turn 标记为 `recoverable/interrupted`。
+4. 不自动重新执行。
+5. 明确提示用户检查工作区或外部系统。
+6. 用户继续时创建新 Turn，并通过 `recoveredFromTurnId` 关联原 Turn。
+
+## 8. 模型 Provider
+
+### 8.1 Port
+
+```ts
+interface ModelProvider {
+  readonly id: string;
+
+  resolveModel(requested: string): Promise<ResolvedModel>;
+
+  sample(
+    request: ModelRequest,
+    signal: AbortSignal,
+  ): AsyncIterable<ModelStreamEvent>;
+
+  estimateTokens?(items: readonly ModelItem[]): Promise<number>;
+}
+```
+
+核心统一消息、工具调用、stream event 和错误分类；Provider-specific 能力通过 `ModelCapabilities` 和显式 extension 保存，不强行压成最低公共能力。
+
+### 8.2 OpenAI 首发范围
+
+- Responses API。
+- 流式 text/reasoning summary/tool call，以及不透明 Provider state 的安全续接。
+- parallel tool calls。
+- 图片输入。
+- structured output。
+- token usage、cached tokens、request ID。
+- timeout、AbortSignal、429/5xx/transport retry。
+- 未知 event 的兼容处理。
+
+重试必须区分：
+
+- 请求尚未创建 response。
+- 尚未输出任何 item。
+- 已输出 delta。
+- 已持久化 tool call。
+- 已执行副作用。
+
+一旦工具副作用开始，不允许通过整体 Provider retry 导致重复执行。
+
+### 8.3 第二 Provider
+
+第二 Provider 在 1.0 后引入，用于验证抽象，而不是提前设计一个未经验证的万能接口。允许调整内部 Provider API，但不得破坏 Thread/Turn/Item 和 public JSONL v1。
+
+## 9. Tool 系统
+
+### 9.1 ToolDefinition
+
+```ts
+interface ToolInputContract<I> {
+  readonly modelSchema: JsonSchema202012;
+  validate(input: unknown): ValidationResult<I>;
+}
+
+interface ToolDefinition<I, O> {
+  name: string;
+  description: string;
+  input: ToolInputContract<I>;
+  exposure: "model-visible" | "hidden";
+  concurrency: "parallel-safe" | "exclusive";
+  sideEffect: "none" | "read" | "write" | "process" | "network";
+  risk: "low" | "medium" | "high" | "critical";
+  timeoutMs: number;
+  execute(context: ToolExecutionContext, input: I): Promise<O>;
+}
+```
+
+内置工具通过 Zod adapter 同时生成 `modelSchema` 和 validator；MCP 工具保留原 JSON Schema，并通过 Ajv adapter 实现相同的 `ToolInputContract`。ToolRouter 不直接依赖 `ZodType`，避免强制把外部 Schema 转换为 Zod。后续可增加 deferred exposure，但 1.0 不先做复杂动态工具搜索。
+
+### 9.2 ToolRouter
+
+分开维护：
+
+1. registry：handler、风险、并发、权限和 backend。
+2. model-visible specs：当前 Step 真正发送给模型的 schema。
+
+工具 refresh 只影响未来 Step；已发出的模型请求必须使用当时的 router snapshot 执行。
+
+### 9.3 并发
+
+- `parallel-safe` 工具可以同批并行。
+- `exclusive` 工具形成屏障，与其他工具互斥。
+- 实际完成顺序可以不同。
+- journal 可以记录真实完成顺序。
+- 下一次模型输入必须按原始 model call index 排序。
+
+### 9.4 Terminal output
+
+```ts
+type ToolOutputStatus =
+  | "ok"
+  | "error"
+  | "denied"
+  | "cancelled"
+  | "unknown_tool"
+  | "uncertain";
+```
+
+未知工具、schema 校验失败、审批拒绝和取消也必须产生匹配 call ID 的 output，不能破坏 transcript。`cancelled` 只在系统确认目标工作已经停止时使用；对于子进程，必须确认主进程退出且所有受跟踪子进程已经终止。若 kill 超时、进程树不可枚举或无法确认副作用停止，则写入 `uncertain`，Turn 进入 recoverable/interrupted，不自动重试。
+
+## 10. Context 与压缩
+
+### 10.1 Context 层次
+
+建议构建顺序：
+
+1. Base instructions。
+2. Managed policy。
+3. 用户配置的指令。
+4. 项目指令。
+5. Thread static context。
+6. Turn context。
+7. Step world-state diff。
+8. Conversation transcript。
+9. pending user/steer input。
+10. tool definitions。
+11. output schema。
+
+### 10.2 ContextFragment
+
+```ts
+interface ContextFragment {
+  key: string;
+  role: "developer" | "user";
+  priority: number;
+  replacementPolicy: "append" | "replace-by-key";
+  maxBytes: number;
+  render(): ModelItem;
+}
+```
+
+所有动态 fragment 必须有独立硬上限，总 context 还有全局预算。
+
+### 10.3 Normalization
+
+发送给 Provider 前：
+
+- tool call/output 必须成对。
+- 缺失 output 合成稳定 interrupted/uncertain output。
+- 孤立 output 删除或隔离。
+- 不支持的媒体根据 capability 转换或拒绝。
+- 工具输出统一截断和脱敏。
+- canonical transcript 不被 projection 原地修改。
+
+### 10.4 Compaction
+
+Compaction checkpoint 包括：
+
+```ts
+interface CompactionCheckpoint {
+  checkpointId: string;
+  reason: "manual" | "context_limit" | "model_switch";
+  phase: "pre_turn" | "mid_turn";
+  sourceRecordSequence: number;
+  summaryItem: ModelItem;
+  retainedItems: readonly ModelItem[];
+  contextBaseline: ContextBaseline;
+  tokenAccounting: TokenAccountingSnapshot;
+  previousCheckpointId?: string;
+}
+```
+
+恢复时安装最后一个有效 checkpoint，然后重放之后的 records。压缩失败不能损坏原历史；checkpoint 完整持久化前不能激活。
+
+## 11. 持久化与恢复
+
+### 11.1 JSONL 事实源
+
+每个 Thread 拥有一个逻辑 append-only journal；物理上由 manifest 和多个有界 segment 组成，避免单文件无限增长和单点损坏：
+
+```json
+{"storageSchemaVersion":1,"recordSequence":1,"type":"thread.created","threadId":"..."}
+{"storageSchemaVersion":1,"recordSequence":2,"type":"turn.started","threadId":"...","turnId":"..."}
+```
+
+原则：
+
+- 单 writer、有界队列。
+- `persist`、`barrier`、`shutdown` 有 acknowledgment。
+- writer 进入 terminal failure 后，调用者不能继续假装持久化成功。
+- 每行独立合法 JSON。
+- 每个 record 有 storage schema version、连续 sequence 和 checksum/segment 元数据。
+- segment 按字节数或 record 数 rotation；manifest 原子更新并可校验。
+- 大内容存 artifact，journal 保存引用、hash、大小和摘要。
+- artifact 提交顺序必须是 `临时写入 → 文件同步 → 原子 rename → 必要的目录同步 → journal 引用 append → journal barrier`，不能先持久化悬空引用。
+- artifact 引用追踪、orphan 扫描、GC、Thread 归档和总容量配额进入存储生命周期设计。
+- 尾部半行可恢复；中间损坏 fail closed。
+
+#### Durability contract
+
+Nexora 区分三类故障：
+
+1. **进程崩溃/强制退出**：barrier 成功后的 record 必须可恢复。acknowledgment 是恢复下界；磁盘上的最大连续有效前缀可以包含崩溃前尚未向调用方返回 acknowledgment 的额外完整 record，状态机必须保守处理。
+2. **OS 崩溃**：只在文件级 `sync/datasync`、必要的目录同步、原子 rename 和 fencing 语义均通过阶段 0 支持矩阵验证的组合中承诺。
+3. **断电、磁盘控制器和网络/不可验证文件系统故障**：不作跨平台绝对保证。无法证明所需同步、rename 或 fencing 语义时，真实副作用 fail closed，只允许明确的无副作用 ephemeral 模式，不能仅报告较低 durability 后继续执行。
+
+`barrier` 不是 Node stream flush；它至少要求此前所有 append 串行完成，并对当前 segment 执行文件级同步。首次创建 Thread、创建/切换 segment、原子 rename manifest 或 artifact 时，还必须验证父目录同步策略。patch 的 temp-file rename 采用相同故障模型。阶段 0 定义并验证契约，阶段 3 实现真实副作用前的最小 production writer，阶段 4 完整化 rotation、manifest 和恢复能力。所有保证都要通过独立子进程 kill 和平台故障测试验证。详细规范以 [DURABILITY_CONTRACT.md](./DURABILITY_CONTRACT.md) 为准。
+
+#### Session data privacy
+
+Canonical journal 和 artifact 为了恢复会话，会保存用户消息、模型 transcript、工具参数/输出、文件片段以及 Provider opaque state，因此不能套用“默认不记录内容”的日志承诺。要求：
+
+- 状态目录创建为当前用户独享权限，并在 Windows 设置对应 ACL。
+- 拒绝状态目录和 Thread 路径经过不受信任 symlink。
+- 已知凭据字段强制脱敏；对自由文本 secret 仅承诺 best-effort 扫描，不作绝对保证。
+- 提供 retention、Thread 删除、artifact GC、导出和清理策略。
+- 公开 JSONL、日志、遥测和 doctor bundle 使用单独的脱敏投影。
+
+### 11.2 SQLite 投影
+
+SQLite 保存：
+
+- threads
+- turns
+- items
+- projection watermark
+- approvals
+- configuration metadata
+- migrations
+
+设置：WAL、foreign keys、busy timeout。SQLite worker 独占连接。具体 driver 由阶段 0 在 `better-sqlite3` 与 Node 22.13.1 及当前 LTS 提供的 `node:sqlite` 能力之间验证后通过 ADR 固定；如果选择普通必需的原生 addon，安装失败将使安装明确失败并给出诊断，不能宣称应用启动后自动降级。若要支持无 SQLite 模式，必须把 driver 设为真正 optional 并实现从 journal 扫描的功能降级路径及契约测试。
+
+严格顺序：
+
+```text
+JSONL append + durability barrier
+→ SQLite transaction projection
+→ 更新 projection watermark
+```
+
+SQLite 投影失败不撤销已经成功的 journal；下次启动从 watermark 继续。数据库损坏时备份 DB/WAL/SHM，创建新库并从 journal 重建。
+
+SQLite 可以包含用于列表/搜索的消息摘要、Item 和 approval metadata，因此 DB、WAL、SHM、migration backup、corruption backup 和导出文件都属于敏感会话数据，必须继承 state 目录 ACL、symlink 防护、retention、Thread 删除和安全导出策略。损坏备份设置数量/保留期上限，并由 doctor 明确报告；Thread 删除必须同时删除或重建其 projection，不能只删除 JSONL。
+
+### 11.3 Thread exclusive lock 与 fencing
+
+同一 Thread 同时只允许一个 writer。单纯的 PID、owner token 和 heartbeat 不能防止旧进程暂停后恢复写入，因此实现必须包含：
+
+- 跨平台可靠的原子 exclusive lock acquisition。
+- owner token、PID/process identity、heartbeat 和 acquiredAt。
+- 单调 fencing generation/token。
+- 每次 append、barrier 和 manifest/artifact reference publication 都必须在 takeover 不能并发完成的 mutation critical section 内执行；从 lock/generation 校验开始到 write/sync/rename 与 acknowledgment 所需步骤完成前不得释放。仅在操作前读 token 不构成 fencing。
+- 可接受实现包括 writer 生命周期持有且进程暂停时不会被窃取的 OS exclusive lock，或经阶段 0 spike 证明等价的操作级原子协议；heartbeat 只用于诊断，不能单独授权 takeover。
+- manifest publication 的 rename + 父目录同步成功后，新 manifest 即是可恢复事实，即使 acknowledgment 尚未返回。
+- 失去 lock 的旧 writer 立即进入 terminal failure，不能继续写入或发布 manifest。
+- stale takeover 必须是原子协议，不能只执行“读取后删除 lock file”。
+
+阶段 0 必须验证可靠的 OS/advisory lock 库或 native 能力。如果纯 Node 在目标平台无法可靠实现，1.0 将取消自动 stale takeover：检测到遗留 lock 时 fail closed，由显式 `doctor/repair unlock` 流程在确认原 owner 已停止后处理，而不是冒险形成双 writer。
+
+### 11.4 Resume、interrupt、steer、recover
+
+- **interrupt**：取消当前 Turn，并持久化 interrupted marker；不关闭 Thread。
+- **steer**：将输入加入当前 Turn 的 pending queue，在安全 sampling 边界消费；不隐式中断正在执行的工具。
+- **thread resume**：重建 Thread，使其进入 idle；不自动继续崩溃中的副作用。
+- **turn recover**：显式创建关联新 Turn，不重复执行 uncertain call。
+
+## 12. CLI、TUI 和 App-server
+
+### 12.1 CLI 命令
+
+```text
+nexora
+nexora exec [prompt]
+nexora app-server --stdio
+nexora threads list|show|resume|archive
+nexora auth status|login|logout
+nexora config show|validate
+nexora doctor
+```
+
+### 12.2 Headless 输出
+
+```text
+nexora exec "修复测试" --jsonl
+nexora exec - --jsonl
+nexora exec --resume <threadId> "继续"
+nexora exec --ephemeral "解释代码"
+```
+
+`--ephemeral` 只允许无副作用和只读工具；write/process/network 工具一律拒绝。这样它可以不创建可恢复 journal，同时不违反“副作用前必须 durable”的架构红线。若未来需要 ephemeral write，必须改为临时 durable journal，并单独设计崩溃后的 uncertain recovery，不能仅在进程结束时删除内存状态。
+
+| 模式 | stdout | stderr |
+| --- | --- | --- |
+| TUI | Ink renderer | 启动错误；详细日志写文件 |
+| plain | 最终文本和摘要 | warning/diagnostic |
+| `--json` | 单个最终 JSON | 日志 |
+| `--jsonl` | 版本化事件 | 日志 |
+
+建议退出码：
+
+| Code | 含义 |
+| ---: | --- |
+| 0 | Turn 成功 |
+| 1 | Agent/model/tool 失败 |
+| 2 | CLI 参数或配置错误 |
+| 3 | 凭据或 Provider 错误 |
+| 4 | policy/approval 拒绝 |
+| 5 | 用户 interrupt |
+| 70 | 内部一致性或 durability failure |
+
+### 12.3 AgentClient
+
+```ts
+interface AgentClient {
+  createThread(input: CreateThreadInput): Promise<ThreadSummary>;
+  resumeThread(threadId: string): Promise<ThreadSummary>;
+  startTurn(input: StartTurnInput): Promise<TurnSummary>;
+  steerTurn(input: SteerTurnInput): Promise<void>;
+  interruptTurn(threadId: string, turnId: string): Promise<void>;
+  respondApproval(input: ApprovalResponse): Promise<void>;
+  readThread(input: ReadThreadInput): Promise<ThreadView>;
+  getApprovalDetails(approvalId: string): Promise<AuthorizedApprovalDetails>;
+  events(input: EventSubscription): AsyncIterable<AuthorizedClientEvent>;
+}
+```
+
+TUI、headless 和 app-server 共用该接口，但不直接序列化同一个敏感 payload。`AuthorizedClientEvent` 是本机授权客户端的应用层事件；各 surface 必须经过 audience projector：
+
+- **Local TUI**：可以通过 `getApprovalDetails()` 读取完整命令/diff，用于有效审批。
+- **Public JSONL v1**：默认输出脱敏 `JsonlEventV1`，命令、diff、文件正文、工具参数/输出只保留类型、状态、hash、大小和安全摘要；需要敏感内容的显式 flag 必须另行审批并在协议中标记。
+- **Experimental app-server**：按 initialize capability、连接身份和本地安全边界投影 DTO，不默认获得完整审批详情。
+- **Logs/OTel/doctor**：使用更严格的独立投影。
+
+共用 AgentClient 表示共用业务路径，不表示所有 audience 使用同一个序列化 DTO。
+
+### 12.4 Ink TUI
+
+首版包含：
+
+- Thread history。
+- Composer。
+- Agent message/reasoning summary。
+- command/file change cards。
+- approval modal。
+- status、usage、context indicator。
+- resume/thread picker。
+- degraded sandbox 常驻提示。
+
+首版不做完整终端模拟器、交互式 stdin 和多 pane IDE。
+
+### 12.5 Experimental app-server（protocol revision 1）
+
+JSON-RPC 2.0 over NDJSON/stdio。首版方法：
+
+```text
+initialize
+thread/create
+thread/resume
+thread/list
+thread/read
+turn/start
+turn/steer
+turn/interrupt
+approval/respond
+config/read
+model/list
+shutdown
+```
+
+通知：
+
+```text
+thread/started
+turn/started
+item/started
+item/updated
+item/completed
+item/agentMessage/delta
+item/reasoningSummary/delta
+item/commandExecution/outputDelta
+approval/requested
+turn/completed
+turn/failed
+turn/interrupted
+```
+
+要求：
+
+- initialize 协商 protocol major 和 capabilities。
+- 每条输入 runtime validation。
+- 单消息、单行和 pending request 有硬上限。
+- delta 可以合并，terminal event 不可丢。
+- sequence gap 后通过 `thread/read` 重同步。
+- 1.0 中 app-server 仍为 experimental，不纳入稳定兼容承诺；使用独立 `nexora/app-server/experimental` export path。首个稳定面是 CLI、exit code、AgentClient 和 `nexora/jsonl/v1`。只有后续 ADR 明确提升后，app-server 才进入稳定 v1。
+
+## 13. 安全、审批与执行
+
+### 13.1 权限模型
+
+Permission profile：
+
+- `untrusted`
+- `workspace-write`
+- `dangerous-host-access`
+
+Approval mode：
+
+- `always`
+- `on-risk`
+- `never`
+
+`never` 表示拒绝所有需要审批的操作，不是自动批准。`workspace-write` 只约束 Nexora 自有 file/patch backend；在没有 native sandbox 时，它不能约束任何 host process。所有真实进程，无论使用 `program + args[]` 还是 raw shell，都按 `dangerous-host-access` 处理，因为 git hooks、构建脚本、编译器插件和子进程仍可访问整个主机与网络。未持有该 profile 时，每次进程执行都必须明确展示这一事实并审批，或者直接拒绝。
+
+### 13.2 统一执行流水线
+
+```text
+model call
+→ schema validation
+→ versioned canonical intent
+→ policy evaluation
+→ approval bound to intent hash
+→ executionStarted durable append
+→ durability barrier
+→ execution backend
+→ execution
+→ terminal output durable append
+→ durability barrier
+→ audience-specific event projection
+```
+
+审批请求应包含 thread/turn/call、工具类型、cwd、命令或 diff、请求权限、理由和允许范围。审批结果必须绑定不可变的 canonical intent hash，至少覆盖工具及版本、规范化参数、cwd、目标 realpath、preimage、环境变更、policy revision、StepSnapshot 和 execution backend；执行前重新计算并比较，不匹配时必须重新审批。
+
+Canonical intent 是版本化协议，不使用隐式 `JSON.stringify()`：定义 `intentSchemaVersion`、UTF-8 编码、确定性 key 排序、Unicode normalization、有限数字表示、Windows 路径/驱动器大小写与分隔符规则、环境变量 key 规范化，以及固定的 SHA-256 hash。持久化 approval 时同时保存 canonical bytes hash 与可审计摘要；协议升级不能在恢复时悄悄改变旧 approval 的含义。
+
+### 13.3 Shell
+
+结构化命令：
+
+```ts
+{
+  program: "git",
+  args: ["status", "--short"],
+  cwd: "...",
+  timeoutMs: 30_000
+}
+```
+
+要求：
+
+- 默认 `shell:false`，这只降低 shell 注入风险，不降低程序本身的文件、网络或凭据访问权限。
+- raw shell script 是独立高风险工具。
+- 在没有 native sandbox 时，结构化命令和 raw shell 都属于 `dangerous-host-access`。
+- 使用 allowlist 环境，凭据按需注入。
+- stdin 默认关闭。
+- timeout、输出和 kill grace 有硬限制。
+- POSIX/Windows 尽量终止整个 process tree。
+- 超大输出落 artifact，模型只看到 head/tail 摘要。
+- 非 TTY 遇到审批默认拒绝。
+
+### 13.4 File
+
+首版：
+
+- `read_file`
+- `list_files`
+- `search_text`
+- `apply_patch`
+- 可选 `stat`
+
+路径约束：
+
+- 相对 workspace root 解析。
+- 拒绝 `..` 逃逸。
+- 检查 realpath 和 symlink/junction 最终目标。
+- `nlink > 1` 的 regular file 默认拒绝内容读取和修改；`list_files` 只能返回有界 metadata。需要例外时必须走独立的主机文件权限，不能标记为 workspace-only。
+- 文件大小、遍历深度、条目数和响应字节数有上限。
+- 路径逻辑约束不是 OS sandbox。
+
+### 13.5 Patch
+
+过程：
+
+1. 解析完整结构化 patch。
+2. canonicalize 所有路径并拒绝 symlink、硬链接或非普通文件等无法安全处理的目标，除非存在专门策略。
+3. 读取文件并计算 preimage SHA-256，同时捕获 mode、ACL/xattr 支持状态和换行/编码。
+4. 在任何写入前验证全部 hunk。
+5. 生成包含工具版本、cwd、realpath、preimage、policy/backend revision 的 mutation plan 和 canonical intent hash。
+6. 对全部目标统一审批。
+7. 执行前重新验证 intent、父目录、symlink/realpath、preimage 和 metadata；变化时重新审批。
+8. 写入临时文件、复制受支持的必要 metadata 并执行文件同步。
+9. 同目录 rename 提交，并按 durability contract 验证目录同步。
+10. 失败时 best-effort rollback。
+11. 记录每个文件结果和无法保留的 metadata。
+
+多文件 patch 不宣称真正事务，必须区分 `committed`、`partially_applied` 和 `failed_before_commit`。纯 Node 路径 API 无法对抗所有同机恶意并发进程和目录句柄级 TOCTOU；首版威胁模型默认信任同一用户下的其他本地进程不会恶意竞态，native backend 才能提高这一安全边界。
+
+### 13.6 Sandbox 诚实边界
+
+纯 Node 首版能提供：
+
+- Nexora 自有 file backend 的逻辑约束。
+- 命令 cwd、环境、timeout、输出和 cancellation 管理。
+- 完整 policy 和 approval。
+
+不能保证：
+
+- shell 无法访问 workspace 外文件。
+- shell 无法访问网络。
+- 恶意子进程无法逃逸。
+
+运行 host shell 时必须明确显示：
+
+```text
+Execution backend: host
+OS isolation: unavailable
+Policy and approval are active, but this is not an OS sandbox.
+```
+
+未来 native helper 作为版本化 `ExecutionBackend` 接入；用户显式要求 native sandbox 而 helper 不可用时 fail closed。
+
+## 14. 配置与凭据
+
+### 14.1 配置层级
+
+```text
+built-in defaults
+< user config
+< trusted project config
+< environment variables
+< CLI arguments
+< per-turn overrides
+```
+
+要求：
+
+- 每个最终值保留来源。
+- Thread 创建时固定 config revision。
+- StepSnapshot 固定本次 sampling 的配置。
+- 未知字段默认报错。
+- 项目配置首次发现时要求 trust。
+- 项目配置不能设置 Provider base URL、credential、OTel endpoint、MCP stdio command、shell path 或放宽权限。
+- 生成 `config.schema.json`。
+- migration 先备份再原子替换。
+
+### 14.2 凭据
+
+优先级：
+
+1. `OPENAI_API_KEY`。
+2. OS keychain 的 CredentialProvider。
+3. 若 keychain spike 不通过，1.0 不提供默认明文持久化。
+
+若未来提供不安全文件存储，必须显式启用、二次确认、设置严格文件权限，并确保配置、journal、日志和 doctor bundle 不包含 secret。
+
+## 15. MCP、Skills 和 Plugins
+
+### 15.1 MCP
+
+核心稳定后加入：
+
+- 官方 MCP TypeScript SDK v2。
+- 先 stdio，后 Streamable HTTP。
+- required/optional server。
+- startup timeout 与 tool timeout 分开。
+- 每个 Step 固定 catalog snapshot。
+- 外部 schema 使用 Ajv 2020。
+- MCP tool 进入统一 ToolRouter、policy、approval、cancellation 和 journal。
+- tool 名使用稳定 namespace。
+- catalog 数量、schema 深度/字节、output 字节均有上限。
+- MCP annotation 只是提示，不是信任依据。
+
+### 15.2 Skills
+
+Skills 是：
+
+- Markdown/instruction + manifest。
+- 有固定 root、来源和 trust。
+- discovery 只加载有界 metadata。
+- 正文按需读取并注入 ContextFragment。
+- 不自动执行代码。
+- 不绕过工具权限。
+
+### 15.3 Plugins
+
+1.0 后设计为 out-of-process：
+
+- versioned manifest。
+- capability declaration。
+- 独立进程、取消、资源和日志边界。
+- 安装需明确来源、版本和确认。
+- 禁止任意 npm 包 `import()` 到 Nexora 主进程。
+
+## 16. 日志、遥测与诊断
+
+### 16.1 Pino 日志
+
+- stdout 留给 UI 和机器协议。
+- debug 日志写 `~/.nexora/logs/`。
+- 每次 invocation/session 有结构化日志。
+- child logger 绑定 threadId、turnId、stepId、callId。
+- 默认 redact authorization、cookie、API key、环境变量值和 OAuth token。
+- 默认不记录 prompt、文件正文、patch 全文和工具输出。
+- 日志有保留期和总容量上限。
+
+### 16.2 OpenTelemetry
+
+opt-in traces/metrics：
+
+```text
+nexora.turn
+├── nexora.model.request
+├── nexora.tool.execute
+├── nexora.mcp.call
+├── nexora.persistence.flush
+└── nexora.context.compact
+```
+
+指标：
+
+- Turn latency 和 TTFT。
+- model retry。
+- tool duration/error。
+- token usage。
+- context usage。
+- output truncation。
+- queue depth。
+- journal flush latency。
+- SQLite projection lag。
+
+Thread ID、文件路径和 call ID 不作为 metric label，避免高基数。
+
+### 16.3 Doctor
+
+检查：
+
+- Node、平台和版本。
+- config parse/origin。
+- credential availability。
+- state 目录权限。
+- JSONL 尾部。
+- SQLite integrity/projection lag。
+- Thread exclusive lock/fencing。
+- Git、shell、rg。
+- sandbox backend。
+- MCP server 状态。
+- 磁盘、代理和 TLS。
+
+支持 human 和 `--json` 输出，默认脱敏。
+
+## 17. 取消、超时与关闭
+
+AbortController 树：
+
+```text
+processAbort
+└── connectionAbort
+    └── threadAbort
+        └── turnAbort
+            ├── modelRequestAbort
+            ├── approvalAbort
+            ├── toolAbort
+            ├── mcpAbort
+            └── retrySleepAbort
+```
+
+退出顺序：
+
+1. 停止接受新请求。
+2. 取消 active Turn。
+3. bounded grace wait。
+4. 终止 process tree。
+5. 执行 JSONL durability barrier。
+6. 停止 SQLite worker。
+7. flush logger/OTel。
+8. 超时后强制退出并报告未完成资源。
+
+TUI 中第一次 Ctrl+C interrupt 当前 Turn；短时间内第二次 Ctrl+C 请求关闭进程。
+
+## 18. 测试策略
+
+### 18.1 单元测试
+
+- 状态机和 reducer。
+- schema。
+- config merge/origin。
+- permission evaluator。
+- retry classification。
+- redaction。
+- patch parser。
+- path validation。
+
+### 18.2 性质测试
+
+- record sequence 连续且不重复。
+- replay 结果确定。
+- tool call 只有一个 terminal output。
+- completed Turn 不再接收 Item。
+- compaction 不产生孤立 output。
+- SQLite watermark 不领先 journal。
+
+### 18.3 Adapter contract
+
+同一套契约覆盖：
+
+- ModelProvider。
+- Journal。
+- ProjectionStore。
+- ProcessBackend。
+- MCP Gateway。
+
+### 18.4 集成测试
+
+本地 mock Responses/SSE 服务覆盖：
+
+```text
+用户输入
+→ model tool call
+→ approval
+→ tool execution
+→ tool result
+→ model final answer
+→ journal durable
+→ SQLite projection
+```
+
+覆盖并行工具、分片参数、中断、超时、retry、resume、compaction 和输出截断。
+
+### 18.5 故障注入
+
+在以下窗口强制 kill 子进程：
+
+- Turn start append 前后。
+- model item durability barrier 前后。
+- tool executionStarted barrier 前后。
+- tool 副作用完成但 output 写入前。
+- output durability barrier 前后。
+- compaction checkpoint 前后。
+- SQLite transaction 前后。
+
+### 18.6 TUI 与协议
+
+- Ink snapshot：80/120 列、CJK、审批、diff、stream、resize、interrupt、resume。
+- JSONL golden fixtures。
+- app-server initialize、ordering、overload、disconnect、approval 和 resync。
+- stdout/stderr 分离。
+
+### 18.7 发布测试
+
+每次 release：
+
+1. `npm pack`。
+2. 检查 tarball files allowlist 和大小。
+3. 在全新目录安装 tarball。
+4. 运行 `nexora --version`、`--help`。
+5. 执行 fake-provider Turn。
+6. 在 macOS、Linux、Windows 验证。
+7. 验证 provenance 和 SBOM。
+
+## 19. 版本与兼容策略
+
+### 19.1 npm
+
+使用 SemVer。`0.x` 可以演进，但 storage/config 变化仍必须提供 migration。进入 `1.x` 后不破坏稳定 CLI flags、exit codes、JSONL v1 和 client API。
+
+### 19.2 Public JSONL
+
+- 顶层 `protocolVersion: "1.0"`。
+- minor 只增加字段或非关键事件。
+- 消费者必须容忍未知字段和未知非关键事件。
+- terminal Item 包含完整状态，不要求消费者重放全部 delta。
+- 字段删除、重命名和语义变化进入 v2。
+
+### 19.3 App-server
+
+`initialize` 返回 server version、supported protocol revisions、capabilities 和 experimental methods。1.0 中 app-server 使用独立 experimental namespace，不承诺与稳定 JSONL 相同的兼容级别；每次发布必须说明 breaking change。只有后续 ADR 将其提升为 stable v1 后，才适用“major 内不改变字段含义、破坏性变化进入 v2”的承诺。
+
+### 19.4 Storage
+
+- 每条 record 有 `storageSchemaVersion`。
+- reader 至少支持当前和前两个已发布版本。
+- 优先兼容读取和追加 migration checkpoint，不原地重写完整历史。
+- 必须重写时先完整备份和校验。
+- SQLite 使用 migrations，但始终可删除重建。
+
+### 19.5 Config
+
+- 顶层 schemaVersion。
+- migration 保留备份。
+- 未知字段报错。
+- deprecated key 至少保留一个 minor 周期。
+
+## 20. 发布与供应链
+
+- pnpm lockfile 提交并冻结安装。
+- 依赖使用精确或受控范围。
+- 仅为必要依赖允许 install script。
+- MCP SDK、模型 SDK、native addon 使用单独升级 PR。
+- GitHub Actions 固定第三方 action commit SHA。
+- npm Trusted Publishing/OIDC + provenance。
+- release environment 人工审批。
+- 发布顺序：canary → beta → rc → latest。
+- CLI 只检查更新并提示，不在 active Turn 中自动安装。
+- 更新检查可关闭、有缓存和短 timeout。
+
+## 21. 主要风险
+
+| 风险 | 缓解措施 |
+| --- | --- |
+| SQLite 原生 addon 安装失败 | 阶段 0 比较 better-sqlite3/node:sqlite 并完成三平台 pack；若最终依赖原生 addon，安装失败则明确失败并给出诊断，不作无法兑现的运行时降级承诺 |
+| 两进程同时写 Thread | 原子 exclusive lock、fencing generation、heartbeat；失去 ownership 的 writer fail closed |
+| stream 中断重复副作用 | 完整 response 后执行工具；副作用开始后不整体 retry |
+| 子进程无法完全终止 | process tree 测试、kill grace、残留诊断 |
+| 用户误以为有 sandbox | 常驻 degraded 提示和明确文档 |
+| SQLite/journal 漂移 | JSONL 先通过 durability barrier，再更新 watermark，并持续验证可重建 |
+| Journal 长期增长 | 分段、归档和 artifact 外置；不重写历史事实 |
+| Context 估算误差 | 保守 reserve、usage 校正、context exceeded fallback |
+| TUI 被 delta 压垮 | 有界队列、delta 合并、terminal event 不丢 |
+| MCP 恶意 schema/output | Ajv、深度/大小/数量限制、timeout、approval |
+| 凭据泄漏 | 中央 redaction、默认不持久化、doctor 脱敏 |
+| Patch 部分成功 | 全量预检、preimage hash、rollback、partial 状态 |
+| Provider 抽象过早 | OpenAI-first；第二 Provider 后再验证 |
+| 事件模型膨胀 | durable 和 ephemeral 分离，不存全部 delta |
+
+## 22. 参考 Codex 的核心原则
+
+Nexora 重点参考：
+
+- Thread/Turn/Item 领域模型。
+- Thread 级串行命令处理。
+- Turn 包含多次模型 sampling。
+- Step 级工具和环境快照。
+- Tool registry 与 model-visible specs 分离。
+- 并发工具按模型 call 顺序回填。
+- 工具 call 先持久化、output 后持久化。
+- JSONL 是 canonical history，SQLite 是查询投影。
+- Context normalization 和 compaction checkpoint。
+- interrupt、steer、resume、recover 的不同语义。
+- Core 与 UI/API 解耦。
+
+不会照搬：
+
+- Rust 所有权和 crate 边界形成的结构。
+- v1/v2 双协议历史兼容。
+- 多种官方客户端和远程执行兼容层。
+- 首版不需要的多 Agent、云配置、插件市场和 daemon。
+
+## 23. 结论
+
+Nexora 的核心不是“调用一次模型 API”，而是一个受约束、可恢复、可审计的本地 Agent runtime。实现顺序应优先保证：
+
+```text
+不丢失
+→ 不重复副作用
+→ 不越权
+→ 可恢复
+→ 可诊断
+→ 再增加工具、扩展和低延迟优化
+```
+
+详细实施阶段和退出条件见 [ROADMAP.md](./ROADMAP.md)。

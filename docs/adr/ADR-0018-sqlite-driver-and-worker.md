@@ -1,0 +1,146 @@
+# ADR-0018：SQLite Driver 与 Worker
+
+## 状态
+
+Proposed
+
+本地 macOS/arm64 的 Node 22.13.1 与 Node 24.20.0 验证支持首选方案；等待 GitHub Actions 的 macOS、Linux、Windows 六格矩阵完成后转为 Accepted。
+
+## 背景
+
+Nexora 使用 JSONL journal 作为唯一事实源，SQLite 只承担可删除重建的列表、搜索和元数据投影。同步 SQLite driver 不得阻塞 Agent 主事件循环，因此连接必须由单 worker 独占。
+
+阶段 0 需要在最低 Node 22.13.1 和当前 LTS 上比较 `node:sqlite` 与 `better-sqlite3`，覆盖 WAL、foreign keys、busy timeout、migration、transaction、worker、shutdown 与 npm 分发成本。
+
+可执行证据和完整结果见 [SQLite Driver 与 Worker Spike](../spikes/sqlite-driver-and-worker.md)。
+
+## 决策
+
+### 首版优先使用 `node:sqlite`
+
+六格矩阵通过后，首版 production adapter 使用 Node 内置的 `node:sqlite`，不把 `better-sqlite3` 加入公开包 runtime dependencies。
+
+原因：
+
+- `node:sqlite` 在本地 Node 22.13.1 和 24.20.0 上通过相同 worker/transaction contract；
+- 避免 native addon 的 ABI、prebuild、fallback compiler、lifecycle script 和 clean-install 风险；
+- 公开 npm 包保持纯 JavaScript/TypeScript 分发；
+- `better-sqlite3@12.6.2` 虽能通过固定版本验证，但最新 `13.0.3` 在最低 Node 上实例化时发生 segmentation fault，`engines` 声明不足以证明运行兼容。
+
+### 只暴露经过最低版本验证的窄接口
+
+正式 adapter 只使用 Node 22.13.1 已验证存在的：
+
+- `DatabaseSync(path)`；
+- `exec`、`prepare`、statement `run/get/all`；
+- `close`。
+
+不得直接向 domain/application 暴露 `DatabaseSync`、`StatementSync` 或完整 `@types/node` API。`@types/node@22.20.1` 包含最低运行时尚不存在的 API，类型通过不能替代 Node 22.13.1 runtime contract。
+
+Busy timeout 使用 `PRAGMA busy_timeout`，不使用更晚 Node minor 才加入的 constructor options。SQLite INTEGER 在 adapter 边界统一限制为 JavaScript safe integer；sequence、watermark 和所有整数输入/读取越界时 fail closed，不能让不同 driver 分别表现为报错与静默精度损失。
+
+### 单 worker 独占连接
+
+- 一个进程级 persistence worker 独占 projection DB 连接和 prepared statements；主线程不创建或共享连接。
+- Worker 内执行同步 driver 调用；主线程只通过有界、版本化消息协议交互。
+- Projection transaction 和 watermark 在同一 SQLite transaction 中提交。
+- 正常运行时只投影 journal barrier-confirmed records；恢复后按 durability contract 的 recovered valid prefix 重建。
+- SQLite/WAL 的同步设置不能替代 journal barrier，也不能使 SQLite 成为事实源。
+- 同步调用开始后不能假设 AbortSignal 可中断；必须通过 busy timeout、有界 batch、shutdown grace 和必要时终止 worker 控制阻塞。
+
+### 固定 SQLite 配置基线
+
+连接打开后显式设置并验证：
+
+```text
+PRAGMA journal_mode = WAL
+PRAGMA foreign_keys = ON
+PRAGMA busy_timeout = <bounded value>
+```
+
+Migration 必须在 transaction 中更新 schema 与 `user_version`；失败完整回滚。DB、WAL、SHM、backup 和临时文件均服从 ADR-0032 的权限、retention、delete 与隐私边界。
+
+### Node 22 experimental 状态
+
+Node 22.13.1 导入 `node:sqlite` 会产生 `ExperimentalWarning`，Node 24.20.0 不会。正式实现必须在 worker 边界治理该 warning，确保：
+
+- 不污染 public JSONL stdout；
+- 不把所有其他 warning 全局静默；
+- 在 doctor/debug 中仍可识别当前 driver 与 Node 版本；
+- 最低版本 contract 持续运行，防止 experimental API 漂移。
+
+### 候选依赖生命周期
+
+ADR Accepted 前，`better-sqlite3@12.6.2` 仅作为根 devDependency 用于比较和六格 clean-install，不进入 `packages/nexora`。
+
+ADR Accepted 后移除未选 native dependency 和只服务该候选的一次性 adapter；保留对 `node:sqlite` 最低版本、worker、WAL、migration、transaction 和 shutdown 有持续回归价值的测试。
+
+## 替代方案
+
+### 使用 `better-sqlite3@12.6.2`
+
+暂不采用为默认。固定版本本地验证通过，但它需要 lifecycle script，Node major/minor 矩阵必须分别安装，且 native ABI 构建产物不能跨 Node 版本复用。维护旧固定版本还会延后安全和 SQLite 更新。
+
+如果六格矩阵发现 `node:sqlite` 的阻塞问题而 `12.6.2` 全部通过，可复审本 ADR；此时必须把 addon 作为真实 runtime dependency 做公开 tarball clean-install，不能宣称安装后自动无 SQLite 降级。
+
+### 使用最新 `better-sqlite3`
+
+未采用。`13.0.3` 虽声明 Node `>=22`，但在本机 Node 22.13.1/darwin-arm64 实例化时进程 exit 139。未经最低版本 runtime smoke 不接受 native 依赖升级。
+
+### 运行时自动在两个 driver 间 fallback
+
+未采用。它会形成两套生产行为、错误语义和升级矩阵，并掩盖安装失败。首版选择一个 driver；不可用时明确失败并给出诊断。
+
+### SQLite 作为事实源
+
+未采用。它会与 journal 形成双事实源并破坏 durability ordering。SQLite 必须可删除重建且永不领先 recovered journal prefix。
+
+### 在主线程直接使用同步 driver
+
+未采用。Migration、checkpoint、锁等待或大查询会阻塞 Agent event loop、取消和 UI。连接必须留在 worker。
+
+## 后果
+
+### 正面影响
+
+- 公开包无需 native runtime dependency 和安装脚本。
+- 最低 Node 与当前 LTS 共用一个窄、可运行验证的 adapter 边界。
+- 同步 SQLite 不阻塞 Agent 主事件循环。
+- JSONL canonical source 与 SQLite projection 的职责保持清晰。
+
+### 代价
+
+- Node 22 experimental API 需要持续 contract test 和 warning 治理。
+- Worker protocol、fatal state、queue、shutdown 和 rebuild 需要专门实现。
+- 在 ADR Accepted 前仍需安装 native 候选用于跨平台比较，增加阶段 0 CI 成本。
+- `node:sqlite` 的 SQLite 版本跟随 Node 发行版，不能独立升级。
+
+## 验证
+
+ADR 转为 Accepted 前必须：
+
+1. 六格 CI 在 Node 22.13.1 与 24.20.0、macOS/Linux/Windows 上运行共享 contract；
+2. 两个候选均在 worker 中验证 WAL、foreign keys、busy timeout、migration rollback、projection rollback、safe-integer 边界和 close；
+3. `better-sqlite3@12.6.2` 在每个矩阵单元正常执行 lifecycle script、clean install、加载和查询；
+4. `node:sqlite` warning 不进入协议 stdout，并有 Node 22 最低版本行为记录；
+5. pnpm build-script allowlist 只批准 `better-sqlite3`；
+6. 候选依赖未进入公开包 manifest 或 tarball；
+7. 记录六格结果后，移除未选 runtime candidate 并重新运行 build/test/pack。
+
+Production adapter 在阶段 4 还必须增加：
+
+- worker 消息 schema、队列上限和 fatal/shutdown；
+- migration golden fixtures；
+- journal rebuild 与 SQLite watermark 测试；
+- 删除 DB/WAL/SHM 后重建；
+- corruption backup、ACL、symlink 和 retention 测试。
+
+## 复审条件
+
+- `node:sqlite` 在最低 Node 或当前 LTS 出现 contract 回归；
+- Node 22 的 experimental API 发生不兼容变化；
+- 支持的 Node baseline 提升到稳定 `node:sqlite` 版本；
+- `better-sqlite3` 或其他 driver 提供显著更可靠且通过完整分发矩阵的能力；
+- projection 性能、backup、extension 或加密需求超出内置 driver 能力；
+- worker 隔离无法满足取消、shutdown 或吞吐要求；
+- 发现 SQLite 领先 journal、无法重建或敏感附属文件未受保护。

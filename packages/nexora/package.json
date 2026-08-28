@@ -1,0 +1,23 @@
+{
+  "name": "@nexora-codeworks/nexora-code",
+  "version": "0.0.0",
+  "description": "A production-grade coding agent CLI.",
+  "type": "module",
+  "bin": {
+    "nexora": "./dist/bin/nexora.js"
+  },
+  "exports": {},
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22.13.1"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "tsc -b --clean"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

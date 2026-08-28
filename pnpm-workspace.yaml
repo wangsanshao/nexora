@@ -1,0 +1,10 @@
+packages:
+  - packages/*
+
+allowBuilds:
+  better-sqlite3: true
+
+autoInstallPeers: false
+
+minimumReleaseAgeExclude:
+  - openai@7.7.0
