@@ -20,7 +20,7 @@
 | 单一公开包/private testkit | 完成 | ADR-0001；pack allowlist；`exports: {}` | npm 真实发布后复验 |
 | CLI/测试/typecheck | 完成 | 内存测试、真实子进程测试、测试 TS typecheck | Agent 业务不属于阶段 0 |
 | npm pack/install | 本地通过 | clean build、离线本地 tarball 安装、help/version、大小上限 | 三平台 clean install |
-| GitHub Actions 六格矩阵 | 运行中 | 3 OS × Node 22.13.1/24.20.0 workflow；首次运行发现 pnpm action 重复版本配置并已修复 | 等待修复后六格结果 |
+| GitHub Actions 六格矩阵 | 运行中 | 3 OS × Node 22.13.1/24.20.0 workflow；前两轮暴露 pnpm action 无法解析带 integrity 的 packageManager，改为 setup-node 后精确 npm 安装 pnpm | 等待修复后六格结果 |
 | OIDC/provenance/SBOM | Proposed | ADR-0026 | 真实 repository、npm Trusted Publishing、release 演练 |
 
 ## 技术 Spike
