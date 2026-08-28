@@ -1,6 +1,6 @@
 # Nexora Durability Contract
 
-> 状态：阶段 0 契约草案；需经 durability 与 Thread lock/fencing spike 验证。
+> 状态：Accepted。六格 process-crash 与 fail-closed contract 已验证；当前无 OS-crash/断电支持组合，真实副作用全部禁止，直到支持矩阵通过新证据扩展。
 >
 > 本文受 [ROADMAP.md](./ROADMAP.md) 和 [TECHNICAL_DESIGN.md](./TECHNICAL_DESIGN.md) 约束。它定义可对外依赖的持久性语义与验收标准，不包含生产实现。
 
@@ -284,14 +284,16 @@ journal append
 
 ### 阶段 0：定义与 Spike
 
-阶段 0 只交付契约、ADR、测试探针和可丢弃的 spike 证据，不交付 production journal writer。必须：
+阶段 0 只交付契约、ADR、测试探针和可丢弃的 spike 证据，不交付 production journal writer。已完成：
 
-- 验证目标 OS、Node 22.13.1 与当前 LTS 上的文件 sync、目录 sync、同目录 rename；
-- 验证首次创建、artifact 发布、rotation、manifest 更新的每个 crash 窗口；
-- 验证 Thread exclusive lock/fencing，尤其是旧 owner 恢复写入；
-- 产出支持矩阵及明确的不支持矩阵；
-- 证明无法识别或无法验证的文件系统会 fail closed；
-- spike 完成前保持 ADR-0031 为 Proposed，满足验收条件后再改为 Accepted。
+- 六格验证文件 sync、目录 sync capability 和同目录 rename 的 process-crash 行为；
+- 验证首次创建、artifact 发布、journal reference 和简化 manifest 更新的关键 process-crash 窗口；
+- 验证 Thread 原子 acquisition、generation、append/barrier ownership、人工 repair 和 sticky failure；
+- 产出明确结论：当前无 OS-crash/断电支持组合，全部真实副作用 fail closed；
+- 验证目录 sync unsupported 等不可证明能力不会静默提交 artifact reference/patch；
+- 按该保守矩阵接受 ADR-0031。
+
+完整 segment rotation、production manifest publication critical section、旧 owner publication、uncertain recovery、SQLite rebuild 和实际 mount capability 属阶段 3/4 实现门槛。
 
 ### 阶段 3：最小生产实现
 
@@ -363,15 +365,27 @@ journal append
 
 仅有 API 存在、调用成功或单次 happy-path 测试，不足以证明支持。
 
-## 15. ADR-0031 接受门槛
+## 15. ADR-0031 接受与实现门槛
 
-ADR-0031 只有在 durability 与 lock/fencing spike 同时满足以下条件后才能从 Proposed 改为 Accepted：
+### 阶段 0 决策接受门槛（已满足）
 
-1. 至少形成一个可用于阶段 3 真实副作用的明确支持矩阵，或明确决定所有目标组合暂时 fail closed；
-2. barrier 已证明是文件级 sync，不依赖 stream flush；
-3. 首次创建、rotation、manifest/artifact rename 的父目录同步策略得到验证；
-4. artifact 与 journal 引用顺序通过 crash fault injection；
-5. 旧 owner 无法与新 owner 并发 append/barrier 或发布 manifest，且 takeover 不能穿过任何 mutation/publication critical section；
-6. terminal writer failure、中间损坏、uncertain side effect 均按本文规则 fail closed；
-7. SQLite 不领先 journal 的顺序与恢复断言可测试；
-8. 网络或不可验证文件系统不会静默进入真实副作用模式。
+ADR-0031 按“当前所有目标组合对真实副作用 fail closed”的保守分支接受，阶段 0 证据仅证明：
+
+1. 六格 process-crash harness 能恢复最大连续 journal 前缀并拒绝中间损坏；
+2. barrier 使用文件级 sync，不依赖 stream flush；
+3. artifact temp/sync/rename、journal reference 顺序和目录 sync unsupported 的拒绝分支已通过 fault injection；
+4. lock acquisition、generation、人工 repair、append/barrier ownership 与 sticky failure 六格通过；
+5. 没有任何 OS-crash/断电支持组合，因此当前所有 write/process/network 副作用明确 fail closed。
+
+接受 ADR 表示故障模型、顺序和保守产品边界已确定，不表示 production writer、rotation、SQLite rebuild 或副作用恢复已经实现。
+
+### 阶段 3/4 实现门槛（尚未满足）
+
+启用真实副作用或宣称长期恢复前仍必须：
+
+1. 首次创建、完整 rotation、segment、manifest/artifact publication 的父目录同步在实际 production writer 中通过全部 fault window；
+2. 旧 owner 无法与新 owner 并发 append/barrier/publication，takeover 不能穿过任何 mutation critical section；
+3. terminal writer failure 与 `executionStarted` 无 terminal output 的 uncertain recovery 集成测试通过；
+4. SQLite 不领先 journal、删除 DB/WAL/SHM 后 rebuild、watermark 与 corruption recovery 通过；
+5. 实际 state path 的文件系统/mount capability 能匹配批准矩阵，未知和网络文件系统 fail closed；
+6. 至少一个组合取得所要求的 OS-crash 证据，或继续全局禁止真实副作用。

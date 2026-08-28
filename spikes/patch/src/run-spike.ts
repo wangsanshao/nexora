@@ -14,6 +14,7 @@ import {
   sha256,
   type PatchChange,
 } from "./patch.js";
+import { cleanupRegistryWriteTemps, recoverTempRecord } from "./temp-registry.js";
 
 const temporaryRoot = await mkdtemp(path.join(tmpdir(), "nexora-patch-spike-"));
 
@@ -185,26 +186,67 @@ try {
   assert.equal(unsupported.reason, "directory_sync_unsupported");
   assert.equal(await readFile(path.join(unsupportedRoot, "file.txt"), "utf8"), "original\n");
 
-  const crashRoot = path.join(temporaryRoot, "crash-temp");
-  await createDirectory(crashRoot);
-  const crashTarget = path.join(crashRoot, "file.txt");
-  await writeFile(crashTarget, "original\n");
-  const crashWorker = fork(fileURLToPath(new URL("./crash-worker.js", import.meta.url)), [], {
-    env: { ...process.env, NEXORA_PATCH_CRASH_TARGET: crashTarget },
-    serialization: "json",
-    silent: true,
-  });
-  crashWorker.stdout?.resume();
-  crashWorker.stderr?.pipe(process.stderr);
-  let temporaryPath: string;
-  try {
-    temporaryPath = await waitForCrashCheckpoint(crashWorker);
-  } finally {
-    await stopWorker(crashWorker);
+  const tempRegistryResults: string[] = [];
+  let tempRegistrySupported = true;
+  for (const scenario of [
+    "record-temp-synced",
+    "reserved",
+    "temp-before-record-update",
+    "temp-synced",
+    "published",
+  ] as const) {
+    const crashRoot = path.join(temporaryRoot, `crash-${scenario}`);
+    const registryDirectory = path.join(temporaryRoot, `registry-${scenario}`, "records");
+    await createDirectory(crashRoot);
+    await createDirectory(path.dirname(registryDirectory));
+    const crashTarget = path.join(crashRoot, "file.txt");
+    await writeFile(crashTarget, "original\n");
+    const crashWorker = fork(fileURLToPath(new URL("./crash-worker.js", import.meta.url)), [], {
+      env: {
+        ...process.env,
+        NEXORA_PATCH_CRASH_SCENARIO: scenario,
+        NEXORA_PATCH_CRASH_TARGET: crashTarget,
+        NEXORA_PATCH_REGISTRY_DIRECTORY: registryDirectory,
+      },
+      serialization: "json",
+      silent: true,
+    });
+    crashWorker.stdout?.resume();
+    crashWorker.stderr?.pipe(process.stderr);
+    let outcome: CrashWorkerOutcome;
+    try {
+      outcome = await waitForCrashWorker(crashWorker);
+    } finally {
+      await stopWorker(crashWorker);
+    }
+    if (outcome.type === "unsupported") {
+      tempRegistrySupported = false;
+      break;
+    }
+    if (scenario === "record-temp-synced") {
+      assert.equal(await cleanupRegistryWriteTemps(registryDirectory), 1);
+      tempRegistryResults.push("registry_write_temp_removed");
+      continue;
+    }
+    const recovery = await recoverTempRecord(registryDirectory, outcome.operationId);
+    tempRegistryResults.push(recovery);
+    assert.equal(
+      await recoverTempRecord(registryDirectory, outcome.operationId),
+      "already_recovered",
+      "Patch temp recovery must be idempotent",
+    );
+    const targetContent = await readFile(crashTarget, "utf8");
+    if (scenario === "published") {
+      assert.equal(recovery, "published_confirmed");
+      assert.equal(targetContent, "crash postimage\n");
+    } else if (scenario === "temp-synced" || scenario === "temp-before-record-update") {
+      assert.equal(recovery, "orphan_removed");
+      assert.equal(targetContent, "original\n");
+    } else {
+      assert.equal(recovery, "reservation_removed");
+      assert.equal(targetContent, "original\n");
+    }
   }
-  assert.equal(await readFile(crashTarget, "utf8"), "original\n");
-  assert.equal((await lstat(temporaryPath)).isFile(), true);
-  await rm(temporaryPath, { force: true });
 
   const marker = "__NEXORA_UNIQUE_FIND__";
   await fc.assert(
@@ -248,9 +290,14 @@ try {
           ? "temp-sync-rename-directory-sync"
           : "unsupported-on-this-platform",
         rollbackStatus: rollback.status,
-        metadata: { preserved: ["posixModeBits"], notVerified: ["acl", "ownership", "xattr"] },
+        metadata: {
+          preserved: ["posixModeBits", "posixOwnership"],
+          notVerified: ["acl", "timestamps", "windowsSecurityDescriptor", "xattr"],
+          decidedFuturePolicy: "explicit-metadata-loss-approval-or-fail-closed-not-yet-integrated",
+        },
         directorySyncUnsupported: "failed-before-commit",
-        orphanTempRecovery: "unresolved-production-record-lifecycle",
+        durableTempRegistry: tempRegistrySupported ? "process-crash-recovery-verified" : "fail-closed-unsupported",
+        tempRegistryResults,
         propertyRuns: 200,
       },
       null,
@@ -276,21 +323,27 @@ async function createDirectory(directory: string): Promise<void> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
 }
 
-function waitForCrashCheckpoint(child: ChildProcess): Promise<string> {
+type CrashWorkerOutcome =
+  | { type: "checkpoint"; operationId: string }
+  | { type: "unsupported"; reason: string };
+
+function waitForCrashWorker(child: ChildProcess): Promise<CrashWorkerOutcome> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       cleanup();
       reject(new Error("Patch crash worker checkpoint timed out"));
     }, 5_000);
     const onMessage = (message: unknown) => {
-      if (
-        typeof message === "object" &&
-        message !== null &&
-        Reflect.get(message, "type") === "checkpoint" &&
-        typeof Reflect.get(message, "temporaryPath") === "string"
-      ) {
+      if (typeof message !== "object" || message === null) {
+        return;
+      }
+      const type = Reflect.get(message, "type");
+      if (type === "checkpoint" && typeof Reflect.get(message, "operationId") === "string") {
         cleanup();
-        resolve(Reflect.get(message, "temporaryPath") as string);
+        resolve({ type, operationId: Reflect.get(message, "operationId") as string });
+      } else if (type === "unsupported" && typeof Reflect.get(message, "reason") === "string") {
+        cleanup();
+        resolve({ type, reason: Reflect.get(message, "reason") as string });
       }
     };
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {

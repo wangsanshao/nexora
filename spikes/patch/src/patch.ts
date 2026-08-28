@@ -13,6 +13,8 @@ export interface PlannedFile {
   device: string;
   inode: string;
   mode: number;
+  ownerGroup: string;
+  ownerUser: string;
   newline: "crlf" | "lf" | "none";
   nextBytes: Buffer;
   originalBytes: Buffer;
@@ -29,8 +31,8 @@ export interface PatchPlan {
 
 export interface PatchResult {
   files: readonly {
-    metadataNotVerified: readonly ["acl", "ownership", "xattr"];
-    metadataPreserved: readonly ["posixModeBits"];
+    metadataNotVerified: readonly ["acl", "timestamps", "windowsSecurityDescriptor", "xattr"];
+    metadataPreserved: readonly ["posixModeBits", "posixOwnership"];
     outcome:
       | "committed"
       | "failed"
@@ -151,6 +153,8 @@ export async function planPatch(workspaceRoot: string, changes: readonly PatchCh
       device,
       inode,
       mode: metadata.mode,
+      ownerGroup: bigintMetadata.gid.toString(),
+      ownerUser: bigintMetadata.uid.toString(),
       newline,
       nextBytes,
       originalBytes,
@@ -196,6 +200,7 @@ export async function commitPatch(
         file.targetPath,
         file.nextBytes,
         file.mode,
+        { group: file.ownerGroup, user: file.ownerUser },
         async () => {
           await options.beforePublish?.(index, file);
           await revalidateFile(plan.rootRealPath, file, file.preimageSha256, {
@@ -245,10 +250,16 @@ export async function commitPatch(
         }
         await options.beforeRollback?.(index, file);
         await revalidateFile(plan.rootRealPath, file, sha256(file.nextBytes), committedIdentity);
-        await durableReplace(file.targetPath, file.originalBytes, file.mode, async () => {
-          await options.beforeRollbackPublish?.(index, file);
-          await revalidateFile(plan.rootRealPath, file, sha256(file.nextBytes), committedIdentity);
-        });
+        await durableReplace(
+          file.targetPath,
+          file.originalBytes,
+          file.mode,
+          { group: file.ownerGroup, user: file.ownerUser },
+          async () => {
+            await options.beforeRollbackPublish?.(index, file);
+            await revalidateFile(plan.rootRealPath, file, sha256(file.nextBytes), committedIdentity);
+          },
+        );
         outcomes[index] = fileOutcome(file.relativePath, "rolled_back_with_metadata_limits");
       } catch {
         outcomes[index] = fileOutcome(file.relativePath, "rollback_failed");
@@ -343,7 +354,17 @@ async function revalidateFile(
     expectedIdentity.inode !== "0" &&
     (bigintMetadata.dev.toString() !== expectedIdentity.device ||
       bigintMetadata.ino.toString() !== expectedIdentity.inode);
-  if (!metadata.isFile() || metadata.nlink > 1 || metadata.mode !== file.mode || identityChanged) {
+  const ownershipChanged =
+    process.platform !== "win32" &&
+    (bigintMetadata.uid.toString() !== file.ownerUser ||
+      bigintMetadata.gid.toString() !== file.ownerGroup);
+  if (
+    !metadata.isFile() ||
+    metadata.nlink > 1 ||
+    metadata.mode !== file.mode ||
+    identityChanged ||
+    ownershipChanged
+  ) {
     throw new Error(`Patch target metadata changed: ${file.relativePath}`);
   }
   const currentRealPath = await realpath(file.targetPath);
@@ -360,6 +381,7 @@ async function durableReplace(
   targetPath: string,
   content: Uint8Array,
   mode: number,
+  expectedOwnership: { group: string; user: string },
   beforePublish: () => Promise<void>,
 ): Promise<FileIdentity> {
   const parentDirectory = path.dirname(targetPath);
@@ -378,6 +400,13 @@ async function durableReplace(
       device: temporaryMetadata.dev.toString(),
       inode: temporaryMetadata.ino.toString(),
     };
+    if (
+      process.platform !== "win32" &&
+      (temporaryMetadata.uid.toString() !== expectedOwnership.user ||
+        temporaryMetadata.gid.toString() !== expectedOwnership.group)
+    ) {
+      throw new Error("Patch temp ownership would not preserve the target owner/group");
+    }
     await temporary.close();
     await beforePublish();
     await rename(temporaryPath, targetPath);
@@ -495,8 +524,8 @@ function fileOutcome(
   outcome: PatchResult["files"][number]["outcome"],
 ): PatchResult["files"][number] {
   return {
-    metadataNotVerified: ["acl", "ownership", "xattr"] as const,
-    metadataPreserved: ["posixModeBits"] as const,
+    metadataNotVerified: ["acl", "timestamps", "windowsSecurityDescriptor", "xattr"] as const,
+    metadataPreserved: ["posixModeBits", "posixOwnership"] as const,
     outcome,
     relativePath,
   };

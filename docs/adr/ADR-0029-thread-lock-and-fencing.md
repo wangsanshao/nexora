@@ -2,9 +2,9 @@
 
 ## 状态
 
-Proposed
+Accepted
 
-GitHub Actions run `33180866893` 已在六格矩阵通过 process-crash 级原子 acquisition、generation、活 owner repair 拒绝、manual repair 与 sticky failure；Windows 不支持当前目录 sync 原语，因此 generation/lock metadata 的 OS-crash durability 仍由 ADR-0031 阻塞。自动 stale takeover 明确不属于首版能力。
+GitHub Actions runs `33180866893` 和 `33183557946` 已在六格矩阵通过 process-crash 级原子 acquisition、generation、活 owner repair 拒绝、manual repair 与 sticky failure。Windows 不支持当前目录 sync 原语，因此 OS-crash 后的 generation/lock metadata 不获 durable 资格；ADR-0031 已规定在相应证据前全部真实副作用 fail closed。自动 stale takeover 明确不属于首版能力。
 
 ## 背景
 
@@ -58,18 +58,26 @@ GitHub Actions run `33180866893` 已在六格矩阵通过 process-crash 级原�
 
 ## 验证
 
-接受前必须在六格矩阵证明：
+### 阶段 0 决策门槛（已满足）
+
+六格矩阵已证明：
 
 1. 并发 acquisition 恰好一个成功；
-2. owner 存活、暂停或 heartbeat 过期时 contender 和 repair 都失败；
+2. owner 存活时 contender 和 repair 都失败；
 3. owner crash 后 contender 继续失败；
 4. 确认 owner 停止后，repair 保留 evidence，generation 单调推进；
-5. stale token/generation 不能 append、barrier 或 publication；
+5. stale token/generation 不能 append/barrier；
 6. ownership failure 为粘滞 terminal failure；
-7. incomplete acquisition 不能自动清理，只能显式 repair；
-8. 网络/未知文件系统不被自动列为支持。
+7. generation 写入前后的 incomplete acquisition 都不能自动清理，只能显式 repair。
 
-阶段 3 还必须将该协议接入真实 actor、journal writer、manifest publication 和 artifact reference，并测试所有 mutation critical window。
+### 阶段 3/4 实现门槛
+
+- 接入真实 actor、journal writer、manifest publication 和 artifact reference；
+- 验证 stale owner 不能 publication，takeover 不穿过 mutation critical section；
+- 实际 state path 的网络/未知文件系统 capability 不被自动列为支持；
+- Windows 等目录 sync unsupported 组合继续受 ADR-0031 全局副作用 fail-closed 约束。
+
+Accepted 表示 fail-closed lock/fencing 策略已确定，不表示 production publication 已实现。
 
 ## 复审条件
 

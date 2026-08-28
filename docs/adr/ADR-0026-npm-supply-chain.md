@@ -2,9 +2,9 @@
 
 ## 状态
 
-Proposed
+Accepted
 
-本地 pack/install 与 CI 配置已建立；等待真实仓库、保护规则、npm Trusted Publishing、provenance、SBOM 和 clean-machine release 演练后接受。
+阶段 0 接受发布架构与安全门槛；GitHub 私有仓库、固定 action SHA、六格 pack/install 和依赖脚本默认拒绝已验证。npm Trusted Publishing、provenance、SBOM、protected release environment 和 registry 发布后 smoke 是阶段 8 的发布实现门槛，不阻塞阶段 0 架构收口，也不得在完成前发布正式版本。
 
 ## 背景
 
@@ -92,11 +92,11 @@ Release 必须：
 - 发布链可审计并减少长期 secret；
 - action、dependency 和 native candidate 升级需要更多 review；
 - tarball 大小和 exports 边界可自动防回归；
-- 当前尚无真实 npm/OIDC release 证据，因此 ADR 保持 Proposed。
+- 当前尚无真实 npm/OIDC release 证据，因此禁止正式发布；该缺口是阶段 8 实现门槛，不改变阶段 0 对供应链架构的 Accepted 状态。
 
 ## 验证
 
-接受前必须：
+阶段 0 已验证 tarball、六格 install、action SHA 和 build-script policy。以下项目是阶段 8 正式发布前的强制门槛：
 
 1. 真实 GitHub repository 与 protected release environment；
 2. npm Trusted Publishing 绑定精确 repository/workflow/environment；

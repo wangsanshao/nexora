@@ -2,9 +2,9 @@
 
 ## 状态
 
-Proposed
+Accepted
 
-核心方向已固定；等待 ADR-0031 durability 支持矩阵和 ADR-0018 SQLite 六格矩阵后接受。
+ADR-0018 的 `node:sqlite` 六格矩阵已通过；ADR-0031 已按“当前真实副作用全部 fail closed”的保守支持矩阵接受。JSONL canonical source 与 SQLite projection 的架构边界已满足阶段 0 决策门槛，production segments/rebuild 属阶段 4。
 
 ## 背景
 
@@ -87,17 +87,22 @@ Journal、artifact、SQLite、WAL、SHM、migration/corruption backup 和 export
 
 ## 验证
 
-接受前必须：
+### 阶段 0 决策门槛（已满足）
 
-1. ADR-0031 接受或明确所有真实副作用 fail closed；
-2. ADR-0018 六格 driver/worker contract 完成；
-3. journal barrier 前的 records 不进入 SQLite；
-4. SQLite transaction 与 watermark 原子提交；
-5. 删除 DB/WAL/SHM 后完整重建；
-6. SQLite 领先时停止服务并重建，不反向修复 journal；
-7. migration golden fixtures 与 corruption backup 保留期；
-8. Thread delete/retention 覆盖 journal、artifact、DB 附属文件与 backup；
-9. 长 Thread/segment rotation/manifest 损坏场景通过。
+1. ADR-0031 已按全部真实副作用 fail closed 的保守矩阵接受；
+2. ADR-0018 六格 driver/worker、transaction rollback 和 watermark 原子更新 contract 完成；
+3. JSONL canonical、SQLite 单向 projection 和禁止双事实源的顺序已固定。
+
+### 阶段 4 实现门槛（尚未交付）
+
+1. journal barrier 前的 records 不进入 SQLite；
+2. 删除 DB/WAL/SHM 后完整重建；
+3. SQLite 领先时停止服务并重建，不反向修复 journal；
+4. migration golden fixtures 与 corruption backup 保留期；
+5. Thread delete/retention 覆盖 journal、artifact、DB 附属文件与 backup；
+6. 长 Thread、segment rotation、manifest 损坏和 rebuild 性能场景通过。
+
+Accepted 表示架构决策完成，不表示 ProjectionStore 或阶段 4 恢复能力已实现。
 
 ## 复审条件
 

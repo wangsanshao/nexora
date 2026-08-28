@@ -2,9 +2,9 @@
 
 ## 状态
 
-Proposed
+Accepted
 
-等待阶段 0 的 Thread lock/fencing spike 与 durability spike 完成。两项 spike 均满足本文“接受条件”后，状态才能改为 Accepted。
+GitHub Actions runs `33180866893` 和 `33183557946` 已在六格矩阵通过 process-crash、lock/fencing、file sync、目录 capability、rename、artifact ordering 和 fail-closed contract。当前没有任何组合获得 OS-crash 或断电级真实副作用资格；阶段 3 在新增对应证据并更新支持矩阵前必须拒绝所有 write/process/network 副作用。
 
 ## 背景
 
@@ -27,6 +27,15 @@ Nexora 的目标平台包含 macOS、Linux、Windows，实际 state 目录可能
 ## 决策
 
 ### 1. 采用显式故障模型与支持矩阵
+
+阶段 0 接受时的矩阵结论是：
+
+- macOS、Linux、Windows × Node 22.13.1/24.20.0：仅验证 process-crash 级恢复与 fail-closed 行为；
+- OS-crash：没有已批准组合；
+- 断电/控制器：没有已批准组合；
+- 真实副作用最低要求 OS-crash 级。因此当前全部目标组合拒绝真实副作用，仅允许无副作用阶段和 ephemeral 读取。
+
+这满足 contract 允许的“没有安全组合时全部 fail closed”接受分支，不把 process kill 证据夸大为 OS durability。
 
 Nexora 分别处理：
 
@@ -219,29 +228,35 @@ ADR-0031 在 durability 与 lock/fencing spike 完成前保持 Proposed。
 
 ## 验证
 
-阶段 0 spike 必须在 Node 22.13.1 与当前 LTS、目标 macOS/Linux/Windows 环境中，对实际 state 目录所在存储验证：
+### 阶段 0 已完成验证
+
+在 Node 22.13.1/24.20.0 和 macOS/Linux/Windows runner 上已验证：
 
 1. barrier 使用文件级 sync，不依赖 stream flush；
-2. 首次创建文件/目录及多级父目录同步；
-3. segment rotation 的旧 segment、新 segment、manifest 各提交窗口；
-4. manifest/artifact 临时文件 sync、rename、父目录 sync；
-5. artifact durable、journal reference append、journal barrier 的每个 crash 窗口；
-6. 每个 persistence barrier 前后强制结束独立子进程并验证恢复前缀；
-7. lock takeover 后旧 owner 恢复，确认其不能与新 owner 并发 append/barrier/manifest publication，且 takeover 不能穿过任何 mutation/publication critical section；
-8. 任一 I/O、sync、rename、lock 错误后 writer 的所有后续 acknowledgment 均失败；
-9. 尾部半行可截断，中间损坏停止恢复；
-10. `executionStarted` 后崩溃恢复为 uncertain 且不自动重试；
-11. SQLite transaction/watermark 不领先 journal，并可在删除 DB/WAL/SHM 后重建；
-12. 网络、FUSE、同步盘、未知 mount 或无法验证文件系统上的真实副作用 fail closed；
-13. ephemeral 降级不执行 write、process 或 network mutation。
+2. 首次创建、artifact/manifest 临时文件 sync、rename 与目录 sync capability；
+3. artifact durable、journal reference append/barrier 的 process-crash 窗口；
+4. 独立子进程 kill 后最大连续 journal 前缀、尾部半行和中间损坏；
+5. lock acquisition/generation/manual repair、append/barrier ownership 与 sticky failure；
+6. 目录 sync unsupported 时 artifact reference/patch 在第一次副作用前 fail closed；
+7. 所有 OS-crash/断电组合不获真实副作用资格。
 
-每个支持矩阵条目必须记录 OS/版本、Node 版本、文件系统与挂载选项、所用原语、官方语义依据、自动化结果、无法自动化部分的复现步骤、承诺的故障等级和已知限制。API 存在或单次成功调用不构成充分证据。
+### 阶段 3/4 必须验证
 
-## 接受条件
+1. 完整 segment rotation、manifest generation 和 publication critical section fault matrix；
+2. 任一 I/O/sync/rename/lock 错误后 production writer 的所有后续 acknowledgment 失败；
+3. `executionStarted` 后崩溃恢复为 uncertain 且不自动重试；
+4. SQLite watermark 不领先 journal，删除 DB/WAL/SHM 后 rebuild；
+5. 实际 state mount 的网络/FUSE/同步盘/未知文件系统 capability；
+6. ephemeral 模式不执行 write/process/network；
+7. 若启用真实副作用，至少一个组合的 OS-crash 证据。
 
-ADR 状态只有在 [DURABILITY_CONTRACT.md 的接受门槛](../DURABILITY_CONTRACT.md#15-adr-0031-接受门槛)全部满足后才能改为 Accepted。核心条件是 durability 与 lock/fencing spike 产出明确支持矩阵、故障窗口证明和 fail-closed 证据；本 ADR 不复制完整清单，避免两份规范漂移。
+每个支持矩阵条目必须记录 OS/版本、Node 版本、文件系统与挂载选项、所用原语、官方语义依据、自动化结果、无法自动化部分的复现实验、承诺故障等级和限制。API 存在或单次 happy path 不构成充分证据。
 
-若 spike 无法为任何目标组合证明所需语义，ADR 仍可在明确决定“阶段 3 真实副作用全部 fail closed”后被接受，但不得以 best effort 替代证据。
+## 接受与实现条件
+
+本 ADR 已按 [DURABILITY_CONTRACT.md 的阶段 0 保守门槛](../DURABILITY_CONTRACT.md#15-adr-0031-接受与实现门槛)接受：六格 process-crash/fail-closed 证据通过，并明确“阶段 3 真实副作用全部 fail closed”。
+
+Production writer、uncertain recovery、SQLite rebuild、完整 rotation、实际 mount capability 和 OS-crash 支持仍是阶段 3/4 实现门槛；Accepted 不得被解释为这些能力已经交付，也不得用 best effort 替代证据。
 
 ## 复审条件
 

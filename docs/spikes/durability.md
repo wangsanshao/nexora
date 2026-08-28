@@ -2,7 +2,7 @@
 
 ## 状态
 
-阶段 0 进行中。GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/24.20.0 通过 process-crash contract；OS crash 与断电尚无 VM/硬件证据，ADR-0031 保持 Proposed。
+阶段 0 结论已接受。GitHub Actions runs `33180866893` 和 `33183557946` 已在六格矩阵通过 process-crash 与 fail-closed contract；OS crash 与断电尚无 VM/硬件证据，因此当前没有任何组合允许真实副作用。
 
 ## 目标
 
@@ -59,7 +59,7 @@ pnpm spike:durability
 
 ## 结论
 
-阶段 0 已建立可重复的 process-crash harness 和恢复断言，但不足以接受 ADR-0031。下一步必须：
+阶段 0 已建立可重复的 process-crash harness，并按“真实副作用全部 fail closed”的保守分支接受 ADR-0031。阶段 3 若要启用副作用，必须先：
 
 1. 六格 CI 记录 file sync、directory sync、rename 与 process-crash 结果；
 2. 对 directory sync unsupported 的平台明确只允许无副作用 ephemeral；

@@ -34,6 +34,8 @@
 
 ## 阶段 0：技术风险关闭与 ADR 基线
 
+> 状态：2026-08-28 按保守 fail-closed 范围完成。六格 process-crash contract 已通过；OS-crash/断电无支持组合，因此阶段 3 在新增证据前禁止全部真实副作用。详见 [阶段 0 状态矩阵](./STAGE_0_STATUS.md)。
+
 ### 目标
 
 验证所有可能推翻 npm 分发、跨平台运行或核心架构的技术风险。
@@ -102,8 +104,8 @@
 - 两进程不能同时写同一 Thread。
 - 原子 exclusive lock acquisition。
 - owner token、heartbeat 和单调 fencing generation；heartbeat 只用于诊断，不能单独授权 takeover。
-- append/barrier/manifest publication 必须持有 takeover 不能穿过的 mutation critical section；仅在操作前读 fencing token 不足够。
-- 旧 owner 恢复后不能与新 owner 并发 append/barrier 或发布 manifest。
+- 阶段 0 验证 append/barrier ownership 与 sticky failure；manifest publication 的不可穿越 mutation critical section作为阶段 3/4 production 实现门槛固定在 ADR-0029/0031。
+- 策略上旧 owner 不得与新 owner 并发 append/barrier/publication；阶段 0 通过取消自动 takeover 保证前两者，production publication 仍须后续集成测试。
 - 无可靠跨平台实现时取消自动 stale takeover，改为 fail closed 的人工 repair。
 
 #### Durability
@@ -111,7 +113,7 @@
 验证：
 
 - `barrier` 使用文件级同步而不是 stream flush。
-- 首次创建、segment rotation、manifest/artifact rename 的父目录同步策略。
+- 阶段 0 验证首次创建、artifact/manifest rename 与父目录 sync 的 process-crash/fail-closed 策略；完整 segment rotation fault matrix 是阶段 4 production 实现门槛。
 - `artifact durable → journal reference → journal barrier` 顺序。
 - 进程崩溃、OS 崩溃与断电故障模型的承诺边界。
 - 不支持可靠目录同步、rename 或 fencing 语义的文件系统如何对真实副作用 fail closed，并只允许明确的无副作用 ephemeral 降级。

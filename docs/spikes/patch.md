@@ -2,7 +2,7 @@
 
 ## 状态
 
-阶段 0 进行中。GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/24.20.0 通过当前 contract；metadata 策略与 durable temp-record 生命周期仍未决。该代码是实验，不是 production `apply_patch`。
+阶段 0 结论已接受。GitHub Actions runs `33180866893` 和 `33183557946` 已在六格矩阵通过基础 contract；后续 durable temp registry 在支持目录 sync 的平台验证五个 process-crash 窗口，不支持的平台 fail closed。该代码是实验，不是 production `apply_patch`。
 
 ## 范围
 
@@ -38,24 +38,24 @@ pnpm spike:patch
 - 注入第二文件提交前失败时，Patch 状态为 `partially_applied`，首文件逆序恢复；即使内容恢复，也不声称从未对外可见；
 - hard-link 与 symlink 目标被拒绝；
 - postimage 在构造大字符串和 Buffer 前先计算 UTF-8 预测大小；
-- temp sync 后强杀进程会留下 orphan temp，正式目标保持原值。
+- durable registry 自身 record-temp-synced、reservation、patch temp 已 sync 但 identity record 尚未更新、temp-synced、published 五个 checkpoint 强杀后分别恢复为 `registry_write_temp_removed`、`reservation_removed`、`orphan_removed`、`orphan_removed`、`published_confirmed`；正式 record 的每个结果再次恢复返回 `already_recovered`，不依赖内存或宽泛文件名扫描；
+- registry 绑定目标原始 bigint identity/preimage/owner-group、temp bigint identity/owner-group 和 postimage hash；inode 为 0 或 publish/recovery 任一 identity、ownership、内容不匹配都 fail closed。
 
 ## Metadata 结论
 
-当前只验证并声明保存 POSIX mode bits。以下 metadata 没有便携、可证明的保留实现：
+当前验证并声明保存 POSIX mode bits 与 owner/group：temp inode 在 rename 前必须与目标 ownership 一致。以下 metadata 没有便携、可证明的保留实现：
 
-- ownership；
 - ACL；
 - xattr；
 - Windows security descriptor；
 - timestamps。
 
-因此 rollback outcome 使用 `rolled_back_with_metadata_limits`，不宣称完整 metadata 恢复。正式产品必须在 ADR 接受前决定：遇到不可保留 metadata 时拒绝，还是在审批和结果中明确有损提交。
+因此 rollback outcome 使用 `rolled_back_with_metadata_limits`，不宣称完整 metadata 恢复。产品策略已固定：交互模式必须展示未验证字段并取得独立 metadata-loss 审批；strict、`never` 和无交互预授权模式 fail closed。
 
 ## Crash 与 TOCTOU 边界
 
 - Spike 覆盖 temp write/sync 后、rename 前 crash，证明目标不会出现部分 postimage；
-- 当前没有 production durable temp-record 生命周期。父进程能从测试 IPC 得到临时路径，但真实进程 crash 后不能依赖内存定位；该问题明确 unresolved，阶段 3 必须把 temp identity/path 绑定到 durable mutation record 或安全专用目录，再实现幂等 orphan cleanup；
+- durable temp registry 已验证 process-crash 生命周期：record 在 temp 创建前持久化，temp identity 使用 bigint dev/ino 更新，rename 后可由 postimage 收口；恢复对歧义状态 fail closed；
 - 最终复检紧邻 rename，但纯 Node 仍不能消除复检 syscall 与 rename syscall 之间的同用户恶意 TOCTOU；该对手不在首版 Threat Model 防御范围，不能据此宣传 OS isolation。
 
 ## 平台结论
@@ -79,5 +79,5 @@ pnpm spike:patch
 - production approval/canonical intent；
 - production journal、executionStarted barrier 或 uncertain recovery；
 - 多文件事务；
-- 完整 metadata 保留；
-- 安全 orphan cleanup 生命周期。
+- 未获 metadata-loss 审批时的 ACL/xattr/security descriptor 有损提交；
+- OS-crash/断电级 orphan recovery。

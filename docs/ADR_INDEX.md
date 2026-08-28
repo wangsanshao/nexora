@@ -18,7 +18,7 @@
 | ADR-0002 | Thread Actor 与生命周期层次 | 已确定 | 1 | 每 Thread 单 actor；Thread/Turn/Sampling Step 分层 |
 | ADR-0003 | 四类数据分离 | 已确定 | 1 | ModelItem、AgentItem、DurableRecord、CoreEvent 不复用同一类型 |
 | ADR-0004 | Command/Event/Record 标识和顺序 | 已确定 | 1 | 独立 ID、causation/correlation、activity sequence 和 record sequence |
-| [ADR-0005](./adr/ADR-0005-jsonl-source-and-sqlite-projection.md) | 分段 JSONL 事实源与 SQLite 投影 | Proposed | 0/4 | JSONL canonical、SQLite 可重建；等待 durability 与 driver 六格矩阵 |
+| [ADR-0005](./adr/ADR-0005-jsonl-source-and-sqlite-projection.md) | 分段 JSONL 事实源与 SQLite 投影 | Accepted | 0/4 | JSONL canonical、SQLite 可重建；production segments/rebuild 属阶段 4 |
 | [ADR-0006](./adr/ADR-0006-openai-first-provider-port.md) | OpenAI-first Provider Port | Accepted | 0/2 | 六格 fake SSE 通过；第二 Provider 在 1.0 后验证抽象 |
 | ADR-0007 | 不可变 StepSnapshot | 已确定 | 2 | 每次 sampling 固定模型、工具、环境、Context 和策略 revision |
 | ADR-0008 | 完整 response 后执行工具 | 已确定 | 2 | 首版不在半截模型流中启动副作用工具 |
@@ -34,17 +34,17 @@
 | [ADR-0018](./adr/ADR-0018-sqlite-driver-and-worker.md) | SQLite Driver 与 Worker | Accepted | 0/4 | 六格 contract/native clean-install 通过；首选 node:sqlite，未选 native 候选已移除 |
 | [ADR-0019](./adr/ADR-0019-ink-tui.md) | Ink TUI | Accepted | 0/5 | 六格 CJK、无颜色、resize、Ctrl+C contract 通过 |
 | ADR-0020 | 结构化命令与 Raw Shell 分离 | 已确定 | 3 | 默认 `program + args[]`；raw shell 是独立高风险工具 |
-| [ADR-0021](./adr/ADR-0021-structured-patch.md) | 结构化 Patch 与 Partial Apply | Proposed | 0/3 | 全量预检、最终复检和 partial result 已验证；等待 metadata/temp-record 与六格矩阵 |
+| [ADR-0021](./adr/ADR-0021-structured-patch.md) | 结构化 Patch 与 Partial Apply | Accepted | 0/3 | 六格预检/复检/partial contract 与 process-crash temp registry 通过；未授权 metadata loss fail closed |
 | ADR-0022 | MCP 作为 ToolRouter Adapter | 已确定 | 7 | MCP 工具复用 schema、policy、approval、journal 和 cancellation |
 | ADR-0023 | Skills 作为受限 Context | 后续决策 | 9 | Skills 只注入有界内容，不自动执行代码 |
 | ADR-0024 | Out-of-process Plugins | 后续决策 | 9 | 禁止把任意插件 JS import 到主进程 |
 | ADR-0025 | Native Sandbox Helper | 后续决策 | 9 | 作为版本化 ExecutionBackend 接入；不可用时 fail closed |
-| [ADR-0026](./adr/ADR-0026-npm-supply-chain.md) | npm OIDC、Provenance 与供应链 | Proposed | 0/8 | 本地供应物检查已完成；等待真实 OIDC/provenance/SBOM release 演练 |
+| [ADR-0026](./adr/ADR-0026-npm-supply-chain.md) | npm OIDC、Provenance 与供应链 | Accepted | 0/8 | 阶段 0 接受发布架构；OIDC/provenance/SBOM 是阶段 8 正式发布门槛 |
 | [ADR-0027](./adr/ADR-0027-toolchain-baseline.md) | Node、TypeScript 与 pnpm 版本基线 | Accepted | 0 | Node >= 22.13.1；TypeScript 7.0.2；pnpm 11.24.0 |
 | ADR-0028 | 公共协议兼容策略 | 已确定 | 5/8 | 稳定 JSONL v1 与 experimental app-server 分离；unknown event tolerance |
-| [ADR-0029](./adr/ADR-0029-thread-lock-and-fencing.md) | Thread Exclusive Lock 与 Fencing | Proposed | 0/4 | 六格 process-crash contract 通过；Windows generation/lock metadata durability 仍由 ADR-0031 阻塞 |
+| [ADR-0029](./adr/ADR-0029-thread-lock-and-fencing.md) | Thread Exclusive Lock 与 Fencing | Accepted | 0/4 | 六格 process-crash contract 通过；OS-crash durability 由 ADR-0031 的全局副作用 fail-closed 约束 |
 | ADR-0030 | Artifact Store | 已确定 | 3/4 | 大输出外置；先 durable 再写 journal 引用，并实现引用追踪/GC/配额 |
-| [ADR-0031](./adr/ADR-0031-durability-contract.md) | Durability Contract 与故障模型 | Proposed | 0/3/4 | 定义 file/directory sync、rename、artifact 顺序及进程/OS/断电承诺；等待 durability 与 lock/fencing spike |
+| [ADR-0031](./adr/ADR-0031-durability-contract.md) | Durability Contract 与故障模型 | Accepted | 0/3/4 | 六格 process-crash contract 通过；OS-crash/断电无支持组合，阶段 3 证据前全部真实副作用 fail closed |
 | [ADR-0032](./adr/ADR-0032-session-data-privacy.md) | Session Data Privacy | Accepted | 0/4 | journal/artifact 保存恢复内容；日志/遥测/公开协议单独脱敏，状态目录受保护 |
 | ADR-0033 | Provider Reasoning 与 Opaque State | 阶段验证 | 2/6 | 不存原始 CoT；区分可展示 summary 和仅同 Provider 可解释的敏感 opaque state |
 | ADR-0034 | Audience-specific Event Projection | 已确定 | 2/5 | TUI 授权事件、默认脱敏 JSONL、experimental app-server、日志/OTel 使用不同 DTO 投影 |

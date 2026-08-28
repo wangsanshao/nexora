@@ -2,9 +2,9 @@
 
 ## 状态
 
-Proposed
+Accepted
 
-等待六格 Patch spike、metadata 策略和 durable temp-record 生命周期结论后接受。
+GitHub Actions run `33183557946` 已在六格矩阵通过基础 Patch contract；后续 durable temp-record spike又验证 registry record temp 已 sync 未 rename、reserved、patch temp 已 sync 但 identity record 未更新、temp-synced、published 五个 process-crash 恢复窗口及重复恢复。Node-only metadata 策略已固定：POSIX mode/ownership 必须精确保留；ACL、xattr、timestamps 和 Windows security descriptor 未验证时需要显式 metadata-loss 审批，严格/非交互模式 fail closed。ADR-0031 当前仍禁止真实副作用，因此接受本 ADR 不会提前启用文件修改。
 
 ## 背景
 
@@ -62,9 +62,22 @@ Per-file 结果必须包含 committed、failed、not_started、rollback_failed�
 
 ### Metadata 与 orphan temp
 
-当前 spike 只证明 POSIX mode bits。Ownership、ACL、xattr、Windows security descriptor 和 timestamps 尚未形成可移植策略，ADR 在该决策完成前保持 Proposed。
+Node-only backend 只对实际验证的 metadata 作承诺：
 
-真实提交的 temp path/identity 必须在 crash 前进入可恢复记录或受控专用目录，才能做安全、幂等 orphan cleanup。不能按宽泛文件名前缀扫描删除。当前该生命周期尚未实现。
+- POSIX mode bits 与 owner/group 必须在 temp inode 上与目标一致，否则 rename 前拒绝；
+- ACL、xattr、timestamps 和 Windows security descriptor 不宣称保留；
+- 默认 `workspace-write` 不能静默接受 metadata loss。阶段 0 只决定策略，尚未实现 approval：未来交互模式必须展示未验证字段并取得独立审批；strict、`never` 和无交互预授权模式 fail closed；
+- Windows 当前还因目录 sync 不支持而在第一次 rename 前 fail closed。
+
+真实提交的 temp path/identity 在创建前写入 durable registry。Registry 使用原子 JSON replace、文件 sync 和目录 sync；恢复只处理精确 operation ID 与 bigint file identity，不扫描宽泛前缀。Process-crash spike 已验证：
+
+- registry record 临时文件 sync 后、rename 前崩溃：只清理严格 UUID 命名且 private/stable identity 的 registry temp；
+- reservation 后崩溃：验证 target identity/preimage 后删除 reservation；
+- temp sync 后、identity record 更新前崩溃：验证精确路径、regular/nlink、postimage hash 和 target identity/preimage 后删除 orphan；
+- temp identity record 完成后崩溃：额外验证 bigint temp identity、postimage hash 和 owner/group 后删除 orphan；
+- rename + directory sync 后、record clear 前崩溃：target identity 必须等于已记录 temp identity，且 postimage hash 匹配，随后清理 record；
+- record 已清理后重复恢复返回 `already_recovered`；
+- 目标匹配 neither recorded preimage identity nor recorded postimage identity/hash 时 fail closed。
 
 ## 替代方案
 
@@ -107,8 +120,8 @@ Per-file 结果必须包含 committed、failed、not_started、rollback_failed�
 5. directory sync unsupported 时第一次 rename 前失败；
 6. postimage 资源上限在大对象构造前生效；
 7. property test seed 可复现；
-8. metadata preservation/loss 形成明确产品策略；
-9. durable temp record 与幂等 orphan cleanup fault-window 通过；
+8. metadata preservation/loss 已形成显式审批或 fail-closed 策略；
+9. durable temp record 与幂等 orphan cleanup 的五个 process-crash fault window 已通过；
 10. OS crash/断电承诺只覆盖经过支持矩阵验证的文件系统。
 
 ## 复审条件
