@@ -82,8 +82,8 @@ function runInstalledCommand(executable, args) {
   if (process.platform === "win32") {
     assert(args.every((arg) => /^--[a-z-]+$/.test(arg)), "Windows shim arguments must be fixed flags");
     const commandProcessor = process.env.ComSpec ?? "cmd.exe";
-    const commandLine = `""%NEXORA_PACK_EXECUTABLE%" ${args.join(" ")}"`;
-    return run(commandProcessor, ["/d", "/s", "/c", commandLine], {
+    const commandLine = `call "%NEXORA_PACK_EXECUTABLE%" ${args.join(" ")}`;
+    return run(commandProcessor, ["/d", "/c", commandLine], {
       cwd: installDirectory,
       env: { NEXORA_PACK_EXECUTABLE: executable },
     });
