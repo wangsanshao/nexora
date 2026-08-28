@@ -2,7 +2,7 @@
 
 ## 状态
 
-阶段 0 进行中。macOS 14.7.4 / APFS / arm64 / Node 22.13.1 与 24.20.0 的进程崩溃窗口通过；Linux/Windows 等待六格 CI。OS crash 与断电尚无 VM/硬件证据，ADR-0031 保持 Proposed。
+阶段 0 进行中。GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/24.20.0 通过 process-crash contract；OS crash 与断电尚无 VM/硬件证据，ADR-0031 保持 Proposed。
 
 ## 目标
 

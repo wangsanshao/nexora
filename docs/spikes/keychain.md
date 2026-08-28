@@ -2,7 +2,7 @@
 
 ## 状态
 
-阶段 0 进行中。macOS arm64 / Node 22.13.1 与 24.20.0 均使用真实随机凭据完成 set/get/delete；Linux/Windows 等待六格 CI。
+阶段 0 结论已形成。GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/24.20.0 完成候选加载、随机凭据 write/delete 或预期 headless 分类。
 
 ## 候选
 

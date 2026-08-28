@@ -1,4 +1,4 @@
-export type DriverId = "better-sqlite3" | "node:sqlite";
+export type DriverId = "node:sqlite";
 
 export type SqlValue = number | string | null | Uint8Array;
 export type SqlRow = Record<string, SqlValue>;

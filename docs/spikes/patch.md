@@ -2,7 +2,7 @@
 
 ## 状态
 
-阶段 0 进行中。macOS arm64 / Node 22.13.1 与 24.20.0 本地通过；Linux/Windows 等待六格 CI。该代码是实验，不是 production `apply_patch`。
+阶段 0 进行中。GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/24.20.0 通过当前 contract；metadata 策略与 durable temp-record 生命周期仍未决。该代码是实验，不是 production `apply_patch`。
 
 ## 范围
 

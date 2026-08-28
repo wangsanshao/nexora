@@ -19,7 +19,7 @@
 | ADR-0003 | 四类数据分离 | 已确定 | 1 | ModelItem、AgentItem、DurableRecord、CoreEvent 不复用同一类型 |
 | ADR-0004 | Command/Event/Record 标识和顺序 | 已确定 | 1 | 独立 ID、causation/correlation、activity sequence 和 record sequence |
 | [ADR-0005](./adr/ADR-0005-jsonl-source-and-sqlite-projection.md) | 分段 JSONL 事实源与 SQLite 投影 | Proposed | 0/4 | JSONL canonical、SQLite 可重建；等待 durability 与 driver 六格矩阵 |
-| [ADR-0006](./adr/ADR-0006-openai-first-provider-port.md) | OpenAI-first Provider Port | Proposed | 0/2 | 本地 fake SSE 通过；等待六格矩阵后接受，第二 Provider 在 1.0 后验证抽象 |
+| [ADR-0006](./adr/ADR-0006-openai-first-provider-port.md) | OpenAI-first Provider Port | Accepted | 0/2 | 六格 fake SSE 通过；第二 Provider 在 1.0 后验证抽象 |
 | ADR-0007 | 不可变 StepSnapshot | 已确定 | 2 | 每次 sampling 固定模型、工具、环境、Context 和策略 revision |
 | ADR-0008 | 完整 response 后执行工具 | 已确定 | 2 | 首版不在半截模型流中启动副作用工具 |
 | ADR-0009 | Tool registry/spec 分离与并发顺序 | 已确定 | 2/3 | registry 与 model-visible specs 分离；并发执行、按 call index 回填 |
@@ -30,9 +30,9 @@
 | ADR-0014 | Public JSONL 与 Internal Journal 分离 | 已确定 | 4/5 | 对外协议是脱敏投影，不直接暴露内部存储记录 |
 | ADR-0015 | AgentClient 和 stdio app-server | 已确定 | 5 | TUI/headless 共用 AgentClient；app-server 首版仅 stdio |
 | ADR-0016 | JSONC 配置与项目 Trust | 已确定 | 6 | 项目配置不可信，不能放宽权限或设置敏感 endpoint/命令 |
-| [ADR-0017](./adr/ADR-0017-credential-storage.md) | 凭据存储 | Proposed | 0/6 | 环境变量优先、无明文 fallback；本地 Keychain 通过，等待六格矩阵 |
-| [ADR-0018](./adr/ADR-0018-sqlite-driver-and-worker.md) | SQLite Driver 与 Worker | Proposed | 0/4 | 首选 node:sqlite 与单 worker；等待六格 contract/clean-install 矩阵后接受 |
-| [ADR-0019](./adr/ADR-0019-ink-tui.md) | Ink TUI | Proposed | 0/5 | 本地双 Node contract 通过；等待三平台 CJK、resize、Ctrl+C 矩阵 |
+| [ADR-0017](./adr/ADR-0017-credential-storage.md) | 凭据存储 | Accepted | 0/6 | 环境变量优先、无明文 fallback；六格 Keychain/headless 分类通过 |
+| [ADR-0018](./adr/ADR-0018-sqlite-driver-and-worker.md) | SQLite Driver 与 Worker | Accepted | 0/4 | 六格 contract/native clean-install 通过；首选 node:sqlite，未选 native 候选已移除 |
+| [ADR-0019](./adr/ADR-0019-ink-tui.md) | Ink TUI | Accepted | 0/5 | 六格 CJK、无颜色、resize、Ctrl+C contract 通过 |
 | ADR-0020 | 结构化命令与 Raw Shell 分离 | 已确定 | 3 | 默认 `program + args[]`；raw shell 是独立高风险工具 |
 | [ADR-0021](./adr/ADR-0021-structured-patch.md) | 结构化 Patch 与 Partial Apply | Proposed | 0/3 | 全量预检、最终复检和 partial result 已验证；等待 metadata/temp-record 与六格矩阵 |
 | ADR-0022 | MCP 作为 ToolRouter Adapter | 已确定 | 7 | MCP 工具复用 schema、policy、approval、journal 和 cancellation |
@@ -42,7 +42,7 @@
 | [ADR-0026](./adr/ADR-0026-npm-supply-chain.md) | npm OIDC、Provenance 与供应链 | Proposed | 0/8 | 本地供应物检查已完成；等待真实 OIDC/provenance/SBOM release 演练 |
 | [ADR-0027](./adr/ADR-0027-toolchain-baseline.md) | Node、TypeScript 与 pnpm 版本基线 | Accepted | 0 | Node >= 22.13.1；TypeScript 7.0.2；pnpm 11.24.0 |
 | ADR-0028 | 公共协议兼容策略 | 已确定 | 5/8 | 稳定 JSONL v1 与 experimental app-server 分离；unknown event tolerance |
-| [ADR-0029](./adr/ADR-0029-thread-lock-and-fencing.md) | Thread Exclusive Lock 与 Fencing | Proposed | 0/4 | 原子 mkdir + generation + 人工 repair；无自动 stale takeover，等待六格矩阵 |
+| [ADR-0029](./adr/ADR-0029-thread-lock-and-fencing.md) | Thread Exclusive Lock 与 Fencing | Proposed | 0/4 | 六格 process-crash contract 通过；Windows generation/lock metadata durability 仍由 ADR-0031 阻塞 |
 | ADR-0030 | Artifact Store | 已确定 | 3/4 | 大输出外置；先 durable 再写 journal 引用，并实现引用追踪/GC/配额 |
 | [ADR-0031](./adr/ADR-0031-durability-contract.md) | Durability Contract 与故障模型 | Proposed | 0/3/4 | 定义 file/directory sync、rename、artifact 顺序及进程/OS/断电承诺；等待 durability 与 lock/fencing spike |
 | [ADR-0032](./adr/ADR-0032-session-data-privacy.md) | Session Data Privacy | Accepted | 0/4 | journal/artifact 保存恢复内容；日志/遥测/公开协议单独脱敏，状态目录受保护 |

@@ -2,7 +2,7 @@
 
 ## 状态
 
-阶段 0 进行中。macOS arm64 的 Node 22.13.1 与 24.20.0 已通过基础 contract；Linux/Windows 等待 GitHub Actions 六格矩阵。
+阶段 0 结论已形成。GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/24.20.0 通过基础 contract。
 
 ## 范围
 

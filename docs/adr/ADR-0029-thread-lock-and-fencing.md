@@ -4,7 +4,7 @@
 
 Proposed
 
-等待 macOS、Linux、Windows × Node 22.13.1/24.20.0 六格 spike 通过后接受。自动 stale takeover 明确不属于首版接受条件。
+GitHub Actions run `33180866893` 已在六格矩阵通过 process-crash 级原子 acquisition、generation、活 owner repair 拒绝、manual repair 与 sticky failure；Windows 不支持当前目录 sync 原语，因此 generation/lock metadata 的 OS-crash durability 仍由 ADR-0031 阻塞。自动 stale takeover 明确不属于首版能力。
 
 ## 背景
 

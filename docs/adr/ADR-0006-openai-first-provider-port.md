@@ -2,9 +2,9 @@
 
 ## 状态
 
-Proposed
+Accepted
 
-等待 fake SSE 六格矩阵通过后接受；真实 live smoke 不作为阶段 0 默认门槛。
+GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/24.20.0 通过 fake SSE 矩阵；真实 live smoke 不作为阶段 0 默认门槛。
 
 ## 背景
 

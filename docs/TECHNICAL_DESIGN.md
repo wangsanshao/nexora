@@ -90,7 +90,7 @@ Nexora 1.0 应具备：
 | 模型 | 官方 OpenAI SDK | 仅存在于 OpenAI adapter |
 | 子进程 | Execa | 统一 AbortSignal、流式输出和跨平台行为 |
 | 持久化 | JSONL + SQLite | JSONL 是事实源，SQLite 是可重建投影 |
-| SQLite 驱动 | 阶段 0 在 `better-sqlite3` 与 `node:sqlite` 中确定 | 无论选择哪个，同步连接均由单 worker 独占 |
+| SQLite 驱动 | 阶段 0 六格比较后选择 `node:sqlite`，见 ADR-0018 | 同步连接由单 worker 独占；只使用 Node 22.13.1 已验证的窄 API |
 | 配置 | JSONC | 注释、尾逗号、Schema 和来源诊断较自然 |
 | 日志 | Pino | 本地结构化日志，stdout 与协议输出隔离 |
 | 遥测 | OpenTelemetry traces/metrics | opt-in；不以 OTel Logs 作为首发日志底座 |
@@ -699,7 +699,7 @@ SQLite 保存：
 - configuration metadata
 - migrations
 
-设置：WAL、foreign keys、busy timeout。SQLite worker 独占连接。具体 driver 由阶段 0 在 `better-sqlite3` 与 Node 22.13.1 及当前 LTS 提供的 `node:sqlite` 能力之间验证后通过 ADR 固定；如果选择普通必需的原生 addon，安装失败将使安装明确失败并给出诊断，不能宣称应用启动后自动降级。若要支持无 SQLite 模式，必须把 driver 设为真正 optional 并实现从 journal 扫描的功能降级路径及契约测试。
+设置：WAL、foreign keys、busy timeout。SQLite worker 独占连接。阶段 0 六格比较后由 ADR-0018 选择 `node:sqlite`，不在公开包中引入 SQLite native addon；正式 adapter 只使用 Node 22.13.1 已验证的窄 API。若未来支持无 SQLite 模式，必须实现从 journal 扫描的功能降级路径及契约测试，不能只捕获 import error 后继续。
 
 严格顺序：
 
@@ -1277,7 +1277,7 @@ TUI 中第一次 Ctrl+C interrupt 当前 Turn；短时间内第二次 Ctrl+C 请
 
 | 风险 | 缓解措施 |
 | --- | --- |
-| SQLite 原生 addon 安装失败 | 阶段 0 比较 better-sqlite3/node:sqlite 并完成三平台 pack；若最终依赖原生 addon，安装失败则明确失败并给出诊断，不作无法兑现的运行时降级承诺 |
+| SQLite driver 兼容性 | 阶段 0 六格比较后选择内置 `node:sqlite` 并移除 native candidate；持续运行最低 Node contract，未来若重新引入 addon 必须独立验证安装失败语义 |
 | 两进程同时写 Thread | 原子 exclusive lock、fencing generation、heartbeat；失去 ownership 的 writer fail closed |
 | stream 中断重复副作用 | 完整 response 后执行工具；副作用开始后不整体 retry |
 | 子进程无法完全终止 | process tree 测试、kill grace、残留诊断 |

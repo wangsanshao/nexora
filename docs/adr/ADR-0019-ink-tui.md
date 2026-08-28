@@ -2,9 +2,9 @@
 
 ## 状态
 
-Proposed
+Accepted
 
-等待 macOS、Linux、Windows × Node 22.13.1/24.20.0 六格 spike 通过后接受。
+GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/24.20.0 通过 CJK、无颜色、TTY-like resize 和 Ctrl+C 输入 contract。
 
 ## 背景
 

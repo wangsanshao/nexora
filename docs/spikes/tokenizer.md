@@ -2,7 +2,7 @@
 
 ## 状态
 
-阶段 0 结论草案。Node 22.13.1 本地验证完成；双 Node/三平台由 CI 复验。
+阶段 0 结论已接受。GitHub Actions run `33180866893` 已完成双 Node/三平台回归；未选 tokenizer 依赖和一次性可执行 spike 已移除，本文保留比较证据。
 
 ## 候选
 
@@ -32,4 +32,4 @@
 - token count 还需包含 message framing、tools、images 和 Provider-specific hidden overhead；字符串 encoding 相等不代表完整 request token 相等。
 - byte heuristic 不是未知 tokenizer 的数学上界，只能配合 safety factor、较低软阈值和输入硬上限使用，不能长期替代受控 encoding 与可观测的预算调优。
 - 模型与 encoding 映射会变化，不能根据模型名字静默猜测；映射必须来自受控 model metadata。
-- 阶段 0 完成后移除未选 tokenizer dev dependency，除非其 contract test 仍作为 ADR 证据保留。
+- 比较完成后已移除两个 tokenizer dev dependency；正式 ContextManager 只有在观测证明 exact preflight 必要时才重新引入候选。

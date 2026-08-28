@@ -2,7 +2,7 @@
 
 ## 状态
 
-阶段 0 进行中。macOS arm64 的 Node 22.13.1 与 24.20.0 已通过；Linux/Windows 等待 GitHub Actions 六格矩阵。
+阶段 0 结论已形成。GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/24.20.0 通过。
 
 ## 范围
 
@@ -26,6 +26,6 @@ Node 22.13.1 和 Node 24.20.0 的 compact/wide frame 完全一致，CJK wrap 稳
 
 ## 结论
 
-Ink 适合作为阶段 5 TUI 候选，但 ADR-0019 在六格矩阵前保持 Proposed。当前 spike 证明纯渲染、TTY-like output 的 resize event 和输入解析 contract；它不等价于 OS 真实 SIGWINCH/SIGINT 或 PTY 测试，也不证明 raw mode 恢复、异常退出后的 cursor 状态、高频 delta backpressure 或不同终端模拟器行为。
+Ink 已通过阶段 0 六格 contract，ADR-0019 为 Accepted。当前 spike 证明纯渲染、TTY-like output 的 resize event 和输入解析 contract；它不等价于 OS 真实 SIGWINCH/SIGINT 或 PTY 测试，也不证明 raw mode 恢复、异常退出后的 cursor 状态、高频 delta backpressure 或不同终端模拟器行为。
 
 正式 TUI 仍须增加 80/120 列、Windows Terminal、真实 SIGINT、resize、审批/diff/stream、慢订阅者和 stdout/stderr 隔离测试。

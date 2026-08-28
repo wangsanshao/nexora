@@ -49,14 +49,7 @@ async function validateCandidate(candidate: DriverId, databasePath: string): Pro
 const temporaryRoot = await mkdtemp(path.join(tmpdir(), "nexora-sqlite-spike-"));
 
 try {
-  const requested = process.argv.slice(2);
-  const candidates: readonly DriverId[] =
-    requested.length === 0
-      ? ["node:sqlite", "better-sqlite3"]
-      : requested.map((candidate) => {
-          assert(candidate === "node:sqlite" || candidate === "better-sqlite3", `Unknown candidate: ${candidate}`);
-          return candidate;
-        });
+  const candidates: readonly DriverId[] = ["node:sqlite"];
   const results: DriverValidationResult[] = [];
 
   for (const candidate of candidates) {

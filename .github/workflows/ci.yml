@@ -47,8 +47,5 @@ jobs:
       - name: Run checks
         run: pnpm check
 
-      - name: Verify SQLite native dependency install
-        run: pnpm spike:sqlite:install
-
       - name: Verify OS credential store
         run: pnpm spike:keychain -- --write-test

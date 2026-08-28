@@ -2,9 +2,9 @@
 
 ## 状态
 
-Proposed
+Accepted
 
-等待 `@napi-rs/keyring` 六格 write/delete 矩阵与 headless 分类结果后接受。
+GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/24.20.0 完成候选加载、write/delete 或预期 headless 分类；无明文 fallback。
 
 ## 背景
 

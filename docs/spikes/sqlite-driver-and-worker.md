@@ -2,7 +2,7 @@
 
 ## 状态
 
-阶段 0 进行中。macOS arm64 上的 Node 22.13.1 本地验证已完成；Node 24.20.0 的 `node:sqlite` 本地验证已完成。Linux、Windows 和各矩阵中的 native clean install 仍需 GitHub Actions 实际结果，因此 ADR-0018 暂为 Proposed。
+阶段 0 结论已形成。GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/24.20.0 通过 `node:sqlite` worker contract 和 `better-sqlite3@12.6.2` clean-install。ADR-0018 已接受，未选 native 候选已移除。
 
 ## 目标
 
@@ -19,17 +19,20 @@
 
 ## 可执行内容
 
-- `spikes/sqlite/src/driver-contract.ts`：只包含两个候选都需要的窄同步接口。
-- `spikes/sqlite/src/worker.ts`：按候选动态加载 driver，确保另一候选不被意外导入。
-- `spikes/sqlite/src/validation.ts`：共享 WAL、PRAGMA、migration rollback、projection rollback 和 foreign-key contract。
-- `spikes/sqlite/src/run-spike.ts`：在独立 worker 中运行候选并验证正常关闭。
-- `spikes/sqlite/verify-clean-install.mjs`：在干净临时目录中正常执行 npm lifecycle scripts，安装并加载固定版本的 `better-sqlite3`。
+当前保留的回归内容：
 
-命令：
+- `spikes/sqlite/src/driver-contract.ts`：只包含选定 `node:sqlite` adapter 需要的窄同步接口。
+- `spikes/sqlite/src/node-sqlite-driver.ts`：最低 Node 22.13.1 已验证的 API 边界。
+- `spikes/sqlite/src/worker.ts`：worker 内独占创建、使用和关闭连接。
+- `spikes/sqlite/src/validation.ts`：WAL、PRAGMA、migration rollback、projection rollback 和 foreign-key contract。
+- `spikes/sqlite/src/run-spike.ts`：在独立 worker 中验证正常关闭。
+
+历史比较阶段还存在 `better-sqlite3` adapter 和 clean-install 脚本；六格证据完成后已删除，结果保留在本文和提交历史中。
+
+当前命令：
 
 ```text
 pnpm spike:sqlite
-pnpm spike:sqlite:install
 ```
 
 ## 本地结果
@@ -75,7 +78,7 @@ Node 22.13.1 的 `node:sqlite` 已提供本 spike 使用的最小 API：
 prebuild-install || node-gyp rebuild --release
 ```
 
-根 workspace 仅对 `better-sqlite3` 设置 `allowBuilds: true`，不批准其他依赖脚本。该设置只约束 pnpm 开发/CI 安装，不能替代最终用户的 npm clean-install 验证。
+比较期间根 workspace 仅对 `better-sqlite3` 设置 `allowBuilds: true`，不批准其他依赖脚本；六格 clean-install 完成并选择 `node:sqlite` 后，该候选和 allowBuilds 条目均已移除。
 
 `better-sqlite3` 是 ABI 相关原生模块：每条 Node 版本线必须分别安装，不能把 Node 22 构建产物拿给 Node 24 使用。最新 `13.0.3` 在最低 Node 上发生段错误，也说明采用 native driver 会增加升级、预编译产物、fallback 编译和崩溃风险。
 
@@ -88,18 +91,17 @@ prebuild-install || node-gyp rebuild --release
 3. worker 可以隔离同步调用与 experimental warning；
 4. `better-sqlite3` 虽在固定旧版本通过，但最新版本已在最低 Node 出现进程级崩溃，升级风险更高。
 
-接受该结论前仍必须满足：
+接受条件已满足：
 
-- GitHub Actions 六格矩阵全部运行 `pnpm spike:sqlite`；
-- 六格矩阵分别执行 `better-sqlite3@12.6.2` 正常 lifecycle 的 clean install，确认备选方案真实可分发；
-- Node 22.13.1 的 experimental warning 被 worker 捕获或明确治理，不污染协议 stdout；
-- 正式实现只使用已经由最低版本 runtime probe 验证的窄接口。
-
-在矩阵完成前保留两个候选和根 devDependency。ADR-0018 Accepted 后，应移除未选 native 候选依赖和一次性 adapter，只保留对选定 driver 有持续回归价值的 contract fixture。
+- GitHub Actions run `33180866893` 六格运行共享 contract；
+- 同一六格分别完成 `better-sqlite3@12.6.2` 正常 lifecycle clean-install；
+- Node 22.13.1 experimental warning 只出现在 worker stderr，不污染协议 stdout；
+- 保留的 `node:sqlite` adapter 只使用最低版本 runtime probe 验证的窄接口；
+- 未选 native 候选、allowBuilds 条目和一次性 adapter 已移除。
 
 ## 不代表什么
 
 - WAL 通过不代表 SQLite 是事实源；JSONL journal 仍是唯一 canonical source。
 - Transaction 通过不代表 journal 与 SQLite 可以原子双写；严格顺序仍是 journal barrier 后投影。
 - Worker 正常关闭不代表同步 SQLite 调用可由 AbortSignal 中断；正式实现仍需有界 batch、busy timeout 和 worker fatal/shutdown 语义。
-- 本地 macOS 结果不能替代 Linux/Windows CI。
+- 六格 CI 证明当前 runner 矩阵，不自动推广到所有文件系统、CPU 架构或未来 Node 版本。

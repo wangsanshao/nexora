@@ -2,9 +2,9 @@
 
 ## 状态
 
-Proposed
+Accepted
 
-本地 macOS/arm64 的 Node 22.13.1 与 Node 24.20.0 验证支持首选方案；等待 GitHub Actions 的 macOS、Linux、Windows 六格矩阵完成后转为 Accepted。
+GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/24.20.0 通过共享 worker contract；`better-sqlite3@12.6.2` 的六格 clean-install 也通过。首选 `node:sqlite` 后，未选 native 候选已从 workspace 移除。
 
 ## 背景
 
@@ -71,9 +71,7 @@ Node 22.13.1 导入 `node:sqlite` 会产生 `ExperimentalWarning`，Node 24.20.0
 
 ### 候选依赖生命周期
 
-ADR Accepted 前，`better-sqlite3@12.6.2` 仅作为根 devDependency 用于比较和六格 clean-install，不进入 `packages/nexora`。
-
-ADR Accepted 后移除未选 native dependency 和只服务该候选的一次性 adapter；保留对 `node:sqlite` 最低版本、worker、WAL、migration、transaction 和 shutdown 有持续回归价值的测试。
+比较期间，`better-sqlite3@12.6.2` 仅作为根 devDependency 用于六格 clean-install，从未进入 `packages/nexora`。ADR 接受后已移除该 native dependency、allowBuilds 和一次性 adapter；只保留对 `node:sqlite` 最低版本、worker、WAL、migration、transaction 和 shutdown 有持续回归价值的测试。
 
 ## 替代方案
 
@@ -112,20 +110,20 @@ ADR Accepted 后移除未选 native dependency 和只服务该候选的一次性
 
 - Node 22 experimental API 需要持续 contract test 和 warning 治理。
 - Worker protocol、fatal state、queue、shutdown 和 rebuild 需要专门实现。
-- 在 ADR Accepted 前仍需安装 native 候选用于跨平台比较，增加阶段 0 CI 成本。
+- 阶段 0 曾安装 native 候选完成跨平台比较；接受决策并清理候选后，常规 CI 不再承担该 native 构建成本。
 - `node:sqlite` 的 SQLite 版本跟随 Node 发行版，不能独立升级。
 
 ## 验证
 
-ADR 转为 Accepted 前必须：
+GitHub Actions run `33180866893` 已满足 1–6；候选清理后本地 build/test/pack 已通过，第 7 条等待清理后的六格回归：
 
 1. 六格 CI 在 Node 22.13.1 与 24.20.0、macOS/Linux/Windows 上运行共享 contract；
 2. 两个候选均在 worker 中验证 WAL、foreign keys、busy timeout、migration rollback、projection rollback、safe-integer 边界和 close；
 3. `better-sqlite3@12.6.2` 在每个矩阵单元正常执行 lifecycle script、clean install、加载和查询；
 4. `node:sqlite` warning 不进入协议 stdout，并有 Node 22 最低版本行为记录；
-5. pnpm build-script allowlist 只批准 `better-sqlite3`；
+5. 比较期间 pnpm build-script allowlist 只批准 `better-sqlite3`，候选移除后 allowlist 同步删除；
 6. 候选依赖未进入公开包 manifest 或 tarball；
-7. 记录六格结果后，移除未选 runtime candidate 并重新运行 build/test/pack。
+7. 记录六格结果后已移除未选 runtime candidate，本地 build/test/pack 已通过；六格清理后回归待下一次 CI。
 
 Production adapter 在阶段 4 还必须增加：
 

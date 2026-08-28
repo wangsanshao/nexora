@@ -12,13 +12,8 @@ const input = workerData as WorkerInput;
 let connection: SyncConnection | undefined;
 
 try {
-  if (input.candidate === "node:sqlite") {
-    const { openNodeSqlite } = await import("./node-sqlite-driver.js");
-    connection = openNodeSqlite(input.databasePath);
-  } else {
-    const { openBetterSqlite3 } = await import("./better-sqlite3-driver.js");
-    connection = openBetterSqlite3(input.databasePath);
-  }
+  const { openNodeSqlite } = await import("./node-sqlite-driver.js");
+  connection = openNodeSqlite(input.databasePath);
   const validation = validateConnection(input.candidate, connection);
   connection.close();
   connection = undefined;
