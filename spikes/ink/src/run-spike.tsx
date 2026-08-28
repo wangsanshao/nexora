@@ -103,8 +103,9 @@ await terminal.waitUntilRenderFlush();
 const beforeResize = terminalFrames;
 Object.assign(terminalOutput, { columns: 32 });
 terminalOutput.emit("resize");
+await waitForOutputGrowth(() => terminalFrames.length, beforeResize.length);
 await terminal.waitUntilRenderFlush();
-const resizedOutput = terminalFrames.slice(beforeResize.length);
+const resizedOutput = stripAnsi(terminalFrames.slice(beforeResize.length));
 assert(
   resizedOutput.includes("分析中：你好世界 TypeScript\nworkspace\nExecution backend: host\nOS isolation: unavailable"),
   "Resize event did not render the expected 32-column frame",
@@ -112,6 +113,18 @@ assert(
 terminal.unmount();
 await terminal.waitUntilExit();
 terminal.cleanup();
+
+async function waitForOutputGrowth(readLength: () => number, previousLength: number): Promise<void> {
+  const deadline = Date.now() + 2_000;
+  while (readLength() <= previousLength && Date.now() < deadline) {
+    await waitForImmediate();
+  }
+  assert(readLength() > previousLength, "Resize event did not produce output before timeout");
+}
+
+function stripAnsi(value: string): string {
+  return value.replace(/\u001B\[[0-9;?]*[ -/]*[@-~]/g, "");
+}
 
 console.log(JSON.stringify({
   node: process.version,
