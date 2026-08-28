@@ -20,7 +20,7 @@
 | 单一公开包/private testkit | 完成 | ADR-0001；pack allowlist；`exports: {}` | npm 真实发布后复验 |
 | CLI/测试/typecheck | 完成 | 内存测试、真实子进程测试、测试 TS typecheck | Agent 业务不属于阶段 0 |
 | npm pack/install | 本地通过 | clean build、离线本地 tarball 安装、help/version、大小上限 | 三平台 clean install |
-| GitHub Actions 六格矩阵 | 运行中 | 第五轮 Linux/macOS 四格通过；Windows 两格仅在 npm 安装后执行 `.cmd` shim 的 quoting 失败，已改为 `cmd /d /c call` | 等待 Windows pack 修复后六格结果 |
+| GitHub Actions 六格矩阵 | 运行中 | 第六轮 Linux/macOS 四格通过；Windows `.cmd` 绝对路径仍被 cmd 引号规则破坏，改为在 `.bin` cwd 中按 basename 执行 | 等待 Windows pack 修复后六格结果 |
 | OIDC/provenance/SBOM | Proposed | ADR-0026 | 真实 repository、npm Trusted Publishing、release 演练 |
 
 ## 技术 Spike
