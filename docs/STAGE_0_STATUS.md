@@ -20,7 +20,7 @@
 | 单一公开包/private testkit | 完成 | ADR-0001；pack allowlist；`exports: {}` | npm 真实发布后复验 |
 | CLI/测试/typecheck | 完成 | 内存测试、真实子进程测试、测试 TS typecheck | Agent 业务不属于阶段 0 |
 | npm pack/install | 完成 | 六格 clean build、tarball allowlist/大小、隔离安装、help/version 和 Windows `.cmd` shim | 真实 registry 发布后复验 |
-| GitHub Actions 六格矩阵 | 完成 | CI run `33180866893`：macOS、Linux、Windows × Node 22.13.1/24.20.0 全部通过 | 清理未选候选后再跑一次回归 |
+| GitHub Actions 六格矩阵 | 完成 | run `33180866893` 完成候选矩阵；清理未选依赖后的 run `33183557946` 再次六格全通过 | 后续 Node LTS 升级时复验 |
 | OIDC/provenance/SBOM | Proposed | ADR-0026 | 真实 repository、npm Trusted Publishing、release 演练 |
 
 ## 技术 Spike
@@ -65,10 +65,9 @@
 
 ## 当前最小阻塞路径
 
-1. 清理未选候选后重新运行六格回归。
-2. 决定 ADR-0031 的承诺等级：
+1. 决定 ADR-0031 的承诺等级：
    - 增加 disposable VM power-off 测试；或
    - 只承诺 process-crash，OS-crash/断电组合 fail closed。
-3. 固化 Patch metadata 与 durable temp-record 生命周期。
-4. 完成真实 npm Trusted Publishing/provenance/SBOM release 演练，或明确将 ADR-0026 的发布部分留到阶段 8。
-5. 根据上述结论接受 ADR-0005/0021/0031，并签署阶段 0 退出。
+2. 固化 Patch metadata 与 durable temp-record 生命周期。
+3. 完成真实 npm Trusted Publishing/provenance/SBOM release 演练，或明确将 ADR-0026 的发布部分留到阶段 8。
+4. 根据上述结论接受 ADR-0005/0021/0031，并签署阶段 0 退出。
