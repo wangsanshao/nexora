@@ -94,6 +94,7 @@ terminalOutput.on("data", (chunk) => {
 const terminal = renderInk(<TerminalLayout />, {
   debug: true,
   exitOnCtrlC: false,
+  interactive: true,
   patchConsole: false,
   stderr: terminalError,
   stdin: terminalInput,
