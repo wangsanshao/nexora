@@ -1,0 +1,617 @@
+import { assertPositiveSafeSequence } from "./envelopes.js";
+import { assertThreadInvariants } from "./invariants.js";
+import {
+  DomainRecordError,
+  isTerminalTurnStatus,
+  type ActiveTurnStatus,
+  type AgentItem,
+  type ModelItem,
+  type SamplingStep,
+  type SamplingStepId,
+  type ThreadState,
+  type Turn,
+  type TurnId,
+} from "./model.js";
+import type {
+  AgentItemRecordData,
+  ModelItemRecordData,
+  ThreadRecord,
+  ThreadRecordPayload,
+} from "./records.js";
+
+const turnTransitions: Readonly<Record<ActiveTurnStatus, readonly ActiveTurnStatus[]>> = {
+  queued: ["preparing"],
+  preparing: ["sampling"],
+  sampling: ["executingTools", "awaitingApproval", "compacting"],
+  executingTools: ["sampling"],
+  awaitingApproval: ["executingTools", "sampling"],
+  compacting: ["sampling"],
+};
+
+interface MutableThreadState {
+  thread: ThreadState["thread"];
+  turns: Turn[];
+  samplingSteps: SamplingStep[];
+  modelItems: ModelItem[];
+  agentItems: AgentItem[];
+  pendingSteers: ThreadState["pendingSteers"][number][];
+}
+
+/**
+ * Applies records incrementally while keeping mutable indexes private to the owner.
+ * `state()` always returns a detached snapshot, so callers cannot mutate reducer state.
+ */
+export class ThreadRecordReducer {
+  readonly #recordIds = new Set<string>();
+  readonly #turnIndexes = new Map<string, number>();
+  readonly #stepIndexes = new Map<string, number>();
+  readonly #modelItems = new Map<string, ModelItem>();
+  readonly #agentItemIds = new Set<string>();
+  readonly #stepCountByTurn = new Map<string, number>();
+  readonly #activeStepByTurn = new Map<string, SamplingStepId>();
+  #state: MutableThreadState | undefined;
+
+  apply(record: ThreadRecord): void {
+    if (this.#recordIds.has(record.recordId)) {
+      throw new DomainRecordError(`Duplicate recordId: ${record.recordId}`);
+    }
+    this.#applyRecord(record);
+    this.#recordIds.add(record.recordId);
+  }
+
+  state(): ThreadState {
+    if (!this.#state) {
+      throw new DomainRecordError("No Thread records have been applied");
+    }
+    return structuredClone(this.#state) as ThreadState;
+  }
+
+  assertValid(): void {
+    assertThreadInvariants(this.state());
+  }
+
+  #applyRecord(record: ThreadRecord): void {
+    assertPositiveSafeSequence(record.recordSequence, "recordSequence");
+    if (!this.#state) {
+      this.#createThread(record);
+      return;
+    }
+    const state = this.#state;
+    if (record.threadId !== state.thread.id) {
+      throw new DomainRecordError("DurableRecord belongs to another Thread");
+    }
+    if (record.recordSequence !== state.thread.lastRecordSequence + 1) {
+      throw new DomainRecordError(
+        `Expected recordSequence ${state.thread.lastRecordSequence + 1}, received ${record.recordSequence}`,
+      );
+    }
+    if (state.thread.lifecycle === "archived") {
+      throw new DomainRecordError("Archived Thread cannot accept new DurableRecords");
+    }
+
+    this.#applyPayload(record);
+    state.thread = { ...state.thread, lastRecordSequence: record.recordSequence };
+  }
+
+  #createThread(record: ThreadRecord): void {
+    if (record.recordSequence !== 1) {
+      throw new DomainRecordError("The first Thread recordSequence must be 1");
+    }
+    if (record.payload.type !== "thread.created") {
+      throw new DomainRecordError("The first DurableRecord must be thread.created");
+    }
+    if (record.payload.configRevision.length === 0) {
+      throw new DomainRecordError("Thread configRevision must not be empty");
+    }
+    this.#state = {
+      thread: {
+        id: record.threadId,
+        lifecycle: "active",
+        activeTurnId: null,
+        createdAt: record.recordedAt,
+        archivedAt: null,
+        configRevision: record.payload.configRevision,
+        lastRecordSequence: 1,
+      },
+      turns: [],
+      samplingSteps: [],
+      modelItems: [],
+      agentItems: [],
+      pendingSteers: [],
+    };
+  }
+
+  #applyPayload(record: ThreadRecord): void {
+    const payload = record.payload;
+    switch (payload.type) {
+      case "thread.created":
+        throw new DomainRecordError("Thread cannot be created more than once");
+      case "thread.archived":
+        this.#archiveThread(record.recordedAt);
+        return;
+      case "turn.queued":
+        this.#queueTurn(payload.turnId, null, record.recordedAt);
+        return;
+      case "turn.steerQueued":
+        this.#queueSteer(payload, record.recordSequence);
+        return;
+      case "turn.recoveryQueued":
+        this.#queueTurn(payload.turnId, payload.recoveredFromTurnId, record.recordedAt);
+        return;
+      case "turn.phaseChanged":
+        this.#changeTurnPhase(payload, record.recordedAt);
+        return;
+      case "turn.completed":
+        this.#completeTurn(payload.turnId, record.recordedAt);
+        return;
+      case "turn.failed":
+        this.#failTurn(
+          payload.turnId,
+          payload.failure,
+          record.recordedAt,
+          record.recordSequence,
+        );
+        return;
+      case "turn.interrupted":
+        this.#interruptTurn(
+          payload.turnId,
+          payload.reason,
+          record.recordedAt,
+          record.recordSequence,
+        );
+        return;
+      case "turn.recoverable":
+        this.#markTurnRecoverable(
+          payload.turnId,
+          payload.failure,
+          payload.interruptionReason,
+          record.recordedAt,
+          record.recordSequence,
+        );
+        return;
+      case "samplingStep.started":
+        this.#startSamplingStep(payload, record.recordedAt, record.recordSequence);
+        return;
+      case "samplingStep.completed":
+        this.#endSamplingStep(
+          payload.turnId,
+          payload.stepId,
+          "completed",
+          null,
+          record.recordedAt,
+          record.recordSequence,
+        );
+        return;
+      case "samplingStep.failed":
+        this.#endSamplingStep(
+          payload.turnId,
+          payload.stepId,
+          "failed",
+          payload.failure,
+          record.recordedAt,
+          record.recordSequence,
+        );
+        return;
+      case "modelItem.appended":
+        this.#appendModelItem(projectModelItem(payload.item, record.recordSequence));
+        return;
+      case "agentItem.appended":
+        this.#appendAgentItem(projectAgentItem(payload.item, record.recordSequence));
+        return;
+    }
+  }
+
+  #archiveThread(recordedAt: string): void {
+    const state = this.#requireState();
+    if (state.thread.activeTurnId !== null) {
+      throw new DomainRecordError("Thread cannot be archived while a Turn is active");
+    }
+    state.thread = { ...state.thread, lifecycle: "archived", archivedAt: recordedAt };
+  }
+
+  #queueTurn(id: TurnId, recoveredFromTurnId: TurnId | null, recordedAt: string): void {
+    const state = this.#requireState();
+    if (state.thread.activeTurnId !== null) {
+      throw new DomainRecordError("Thread already has an active Turn");
+    }
+    if (this.#turnIndexes.has(id)) {
+      throw new DomainRecordError(`Duplicate Turn ID: ${id}`);
+    }
+    if (recoveredFromTurnId !== null) {
+      const recoveredIndex = this.#turnIndexes.get(recoveredFromTurnId);
+      const recoveredTurn = recoveredIndex === undefined ? undefined : state.turns[recoveredIndex];
+      if (!recoveredTurn || recoveredTurn.status !== "recoverable") {
+        throw new DomainRecordError("Recovered Turn must reference a recoverable Turn");
+      }
+    }
+    const turn: Turn = {
+      id,
+      threadId: state.thread.id,
+      status: "queued",
+      createdAt: recordedAt,
+      updatedAt: recordedAt,
+      recoveredFromTurnId,
+      interruptionReason: null,
+      terminalFailure: null,
+    };
+    this.#turnIndexes.set(id, state.turns.length);
+    state.turns.push(turn);
+    state.thread = { ...state.thread, activeTurnId: id };
+  }
+
+  #queueSteer(
+    payload: Extract<ThreadRecordPayload, { type: "turn.steerQueued" }>,
+    recordSequence: number,
+  ): void {
+    const turn = this.#requireActiveTurn(payload.turnId);
+    if (payload.item.turnId !== turn.id) {
+      throw new DomainRecordError("Steer ModelItem belongs to another Turn");
+    }
+    const item = projectModelItem(payload.item, recordSequence);
+    this.#appendModelItem(item);
+    this.#requireState().pendingSteers.push({
+      itemId: item.id,
+      turnId: turn.id,
+      enqueuedRecordSequence: recordSequence,
+    });
+  }
+
+  #changeTurnPhase(
+    payload: Extract<ThreadRecordPayload, { type: "turn.phaseChanged" }>,
+    recordedAt: string,
+  ): void {
+    const turn = this.#requireActiveTurn(payload.turnId);
+    if (turn.status !== payload.from) {
+      throw new DomainRecordError(`Turn phase mismatch: expected ${turn.status}, received ${payload.from}`);
+    }
+    if (!turnTransitions[payload.from].includes(payload.to)) {
+      throw new DomainRecordError(`Illegal Turn transition: ${payload.from} -> ${payload.to}`);
+    }
+    if (turn.status === "sampling" && this.#activeStepByTurn.has(turn.id)) {
+      throw new DomainRecordError("Turn cannot leave sampling while a SamplingStep is active");
+    }
+    this.#replaceTurn({ ...turn, status: payload.to, updatedAt: recordedAt });
+  }
+
+  #completeTurn(id: TurnId, recordedAt: string): void {
+    const turn = this.#requireActiveTurn(id);
+    if (turn.status !== "sampling") {
+      throw new DomainRecordError("Turn can only complete from sampling");
+    }
+    this.#assertNoActiveStep(id);
+    if (this.#requireState().pendingSteers.length > 0) {
+      throw new DomainRecordError("Turn cannot complete with pending steer input");
+    }
+    this.#terminalTurn({ ...turn, status: "completed", updatedAt: recordedAt });
+  }
+
+  #failTurn(
+    id: TurnId,
+    failure: { readonly code: string; readonly message: string },
+    recordedAt: string,
+    recordSequence: number,
+  ): void {
+    const turn = this.#requireActiveTurn(id);
+    assertFailure(failure);
+    this.#failActiveStep(id, failure, recordedAt, recordSequence);
+    this.#terminalTurn({
+      ...turn,
+      status: "failed",
+      updatedAt: recordedAt,
+      terminalFailure: { ...failure },
+    });
+  }
+
+  #interruptTurn(
+    id: TurnId,
+    reason: Extract<ThreadRecordPayload, { type: "turn.interrupted" }>["reason"],
+    recordedAt: string,
+    recordSequence: number,
+  ): void {
+    const turn = this.#requireActiveTurn(id);
+    this.#interruptActiveStep(id, recordedAt, recordSequence);
+    this.#terminalTurn({
+      ...turn,
+      status: "interrupted",
+      updatedAt: recordedAt,
+      interruptionReason: reason,
+      terminalFailure: null,
+    });
+  }
+
+  #markTurnRecoverable(
+    id: TurnId,
+    failure: { readonly code: string; readonly message: string },
+    interruptionReason: Extract<ThreadRecordPayload, { type: "turn.recoverable" }>["interruptionReason"],
+    recordedAt: string,
+    recordSequence: number,
+  ): void {
+    const turn = this.#requireActiveTurn(id);
+    assertFailure(failure);
+    this.#interruptActiveStep(id, recordedAt, recordSequence);
+    this.#terminalTurn({
+      ...turn,
+      status: "recoverable",
+      updatedAt: recordedAt,
+      interruptionReason,
+      terminalFailure: { ...failure },
+    });
+  }
+
+  #interruptActiveStep(turnId: TurnId, recordedAt: string, recordSequence: number): void {
+    const activeStepId = this.#activeStepByTurn.get(turnId);
+    if (!activeStepId) {
+      return;
+    }
+    const step = this.#requireStep(activeStepId);
+    this.#replaceStep({
+      ...step,
+      status: "interrupted",
+      endedAt: recordedAt,
+      terminalRecordSequence: recordSequence,
+      terminalFailure: null,
+    });
+    this.#activeStepByTurn.delete(turnId);
+  }
+
+  #failActiveStep(
+    turnId: TurnId,
+    failure: { readonly code: string; readonly message: string },
+    recordedAt: string,
+    recordSequence: number,
+  ): void {
+    const activeStepId = this.#activeStepByTurn.get(turnId);
+    if (!activeStepId) {
+      return;
+    }
+    const step = this.#requireStep(activeStepId);
+    this.#replaceStep({
+      ...step,
+      status: "failed",
+      endedAt: recordedAt,
+      terminalRecordSequence: recordSequence,
+      terminalFailure: { ...failure },
+    });
+    this.#activeStepByTurn.delete(turnId);
+  }
+
+  #startSamplingStep(
+    payload: Extract<ThreadRecordPayload, { type: "samplingStep.started" }>,
+    recordedAt: string,
+    recordSequence: number,
+  ): void {
+    const state = this.#requireState();
+    const turn = this.#requireActiveTurn(payload.turnId);
+    if (turn.status !== "sampling") {
+      throw new DomainRecordError("SamplingStep can only start while Turn is sampling");
+    }
+    if (this.#stepIndexes.has(payload.stepId)) {
+      throw new DomainRecordError(`Duplicate SamplingStep ID: ${payload.stepId}`);
+    }
+    this.#assertNoActiveStep(turn.id);
+    const expectedOrdinal = (this.#stepCountByTurn.get(turn.id) ?? 0) + 1;
+    if (payload.ordinal !== expectedOrdinal) {
+      throw new DomainRecordError(
+        `Expected SamplingStep ordinal ${expectedOrdinal}, received ${payload.ordinal}`,
+      );
+    }
+    const pendingIds = state.pendingSteers.map(({ itemId }) => itemId);
+    if (
+      payload.consumedSteerItemIds.length !== pendingIds.length ||
+      payload.consumedSteerItemIds.some((id, index) => id !== pendingIds[index])
+    ) {
+      throw new DomainRecordError("SamplingStep must consume all pending steer input in FIFO order");
+    }
+    const step: SamplingStep = {
+      id: payload.stepId,
+      threadId: state.thread.id,
+      turnId: turn.id,
+      ordinal: payload.ordinal,
+      consumedSteerItemIds: [...payload.consumedSteerItemIds],
+      status: "active",
+      startedAt: recordedAt,
+      startedRecordSequence: recordSequence,
+      endedAt: null,
+      terminalRecordSequence: null,
+      terminalFailure: null,
+    };
+    this.#stepIndexes.set(step.id, state.samplingSteps.length);
+    this.#stepCountByTurn.set(turn.id, expectedOrdinal);
+    this.#activeStepByTurn.set(turn.id, step.id);
+    state.samplingSteps.push(step);
+    state.pendingSteers = [];
+  }
+
+  #endSamplingStep(
+    turnId: TurnId,
+    stepId: SamplingStepId,
+    status: "completed" | "failed",
+    failure: { readonly code: string; readonly message: string } | null,
+    recordedAt: string,
+    recordSequence: number,
+  ): void {
+    const turn = this.#requireActiveTurn(turnId);
+    if (turn.status !== "sampling") {
+      throw new DomainRecordError("SamplingStep can only end while Turn is sampling");
+    }
+    const step = this.#requireStep(stepId);
+    if (step.turnId !== turn.id || step.status !== "active") {
+      throw new DomainRecordError("SamplingStep is not the active Step for this Turn");
+    }
+    if (status === "failed") {
+      if (!failure) {
+        throw new DomainRecordError("Failed SamplingStep must include a failure");
+      }
+      assertFailure(failure);
+    }
+    this.#replaceStep({
+      ...step,
+      status,
+      endedAt: recordedAt,
+      terminalRecordSequence: recordSequence,
+      terminalFailure: failure ? { ...failure } : null,
+    });
+    this.#activeStepByTurn.delete(turn.id);
+  }
+
+  #appendModelItem(item: ModelItem): void {
+    const state = this.#requireState();
+    const turn = this.#requireActiveTurn(item.turnId);
+    if (item.threadId !== state.thread.id) {
+      throw new DomainRecordError("ModelItem belongs to another Thread");
+    }
+    if (this.#modelItems.has(item.id)) {
+      throw new DomainRecordError(`Duplicate ModelItem ID: ${item.id}`);
+    }
+    if (item.type !== "user_message") {
+      const step = this.#requireStep(item.stepId);
+      if (step.turnId !== turn.id) {
+        throw new DomainRecordError("ModelItem SamplingStep belongs to another Turn");
+      }
+      if (step.status !== "active") {
+        throw new DomainRecordError("Terminal SamplingStep cannot accept ModelItems");
+      }
+    }
+    this.#modelItems.set(item.id, item);
+    state.modelItems.push(item);
+  }
+
+  #appendAgentItem(item: AgentItem): void {
+    const state = this.#requireState();
+    this.#requireActiveTurn(item.turnId);
+    if (item.threadId !== state.thread.id) {
+      throw new DomainRecordError("AgentItem belongs to another Thread");
+    }
+    if (this.#agentItemIds.has(item.id)) {
+      throw new DomainRecordError(`Duplicate AgentItem ID: ${item.id}`);
+    }
+    const source = this.#modelItems.get(item.sourceModelItemId);
+    if (!source || source.turnId !== item.turnId) {
+      throw new DomainRecordError("AgentItem source ModelItem is missing or belongs to another Turn");
+    }
+    if (!agentItemMatchesSource(source, item)) {
+      throw new DomainRecordError("AgentItem does not match its source ModelItem");
+    }
+    this.#agentItemIds.add(item.id);
+    state.agentItems.push(item);
+  }
+
+  #requireActiveTurn(id: TurnId): Turn {
+    const state = this.#requireState();
+    const index = this.#turnIndexes.get(id);
+    const turn = index === undefined ? undefined : state.turns[index];
+    if (!turn || state.thread.activeTurnId !== id || isTerminalTurnStatus(turn.status)) {
+      throw new DomainRecordError(`Turn is not active: ${id}`);
+    }
+    return turn;
+  }
+
+  #requireStep(id: SamplingStepId): SamplingStep {
+    const state = this.#requireState();
+    const index = this.#stepIndexes.get(id);
+    const step = index === undefined ? undefined : state.samplingSteps[index];
+    if (!step) {
+      throw new DomainRecordError(`SamplingStep does not exist: ${id}`);
+    }
+    return step;
+  }
+
+  #assertNoActiveStep(turnId: TurnId): void {
+    if (this.#activeStepByTurn.has(turnId)) {
+      throw new DomainRecordError("Turn cannot become terminal while a SamplingStep is active");
+    }
+  }
+
+  #replaceTurn(replacement: Turn): void {
+    const state = this.#requireState();
+    const index = this.#turnIndexes.get(replacement.id);
+    if (index === undefined) {
+      throw new DomainRecordError(`Turn does not exist: ${replacement.id}`);
+    }
+    state.turns[index] = replacement;
+  }
+
+  #replaceStep(replacement: SamplingStep): void {
+    const state = this.#requireState();
+    const index = this.#stepIndexes.get(replacement.id);
+    if (index === undefined) {
+      throw new DomainRecordError(`SamplingStep does not exist: ${replacement.id}`);
+    }
+    state.samplingSteps[index] = replacement;
+  }
+
+  #terminalTurn(replacement: Turn): void {
+    const state = this.#requireState();
+    this.#replaceTurn(replacement);
+    state.pendingSteers = [];
+    state.thread = { ...state.thread, activeTurnId: null };
+  }
+
+  #requireState(): MutableThreadState {
+    if (!this.#state) {
+      throw new DomainRecordError("Thread has not been created");
+    }
+    return this.#state;
+  }
+}
+
+/** Pure replay entry point: it never mutates input records and returns a detached state snapshot. */
+export function replayThread(records: readonly ThreadRecord[]): ThreadState {
+  if (records.length === 0) {
+    throw new DomainRecordError("Cannot replay an empty Thread history");
+  }
+  const reducer = new ThreadRecordReducer();
+  for (const record of records) {
+    reducer.apply(record);
+  }
+  reducer.assertValid();
+  return reducer.state();
+}
+
+function projectModelItem(item: ModelItemRecordData, recordSequence: number): ModelItem {
+  if (item.itemType === "user_message") {
+    return {
+      type: item.itemType,
+      id: item.itemId,
+      threadId: item.threadId,
+      turnId: item.turnId,
+      appendedRecordSequence: recordSequence,
+      text: item.text,
+    };
+  }
+  return {
+    type: item.itemType,
+    id: item.itemId,
+    threadId: item.threadId,
+    turnId: item.turnId,
+    stepId: item.stepId,
+    appendedRecordSequence: recordSequence,
+    text: item.text,
+  };
+}
+
+function projectAgentItem(item: AgentItemRecordData, recordSequence: number): AgentItem {
+  return {
+    type: item.itemType,
+    id: item.itemId,
+    threadId: item.threadId,
+    turnId: item.turnId,
+    sourceModelItemId: item.sourceModelItemId,
+    appendedRecordSequence: recordSequence,
+    text: item.text,
+  };
+}
+
+function agentItemMatchesSource(source: ModelItem, item: AgentItem): boolean {
+  const typeMatches =
+    (source.type === "user_message" && item.type === "userMessage") ||
+    (source.type === "assistant_message" && item.type === "agentMessage") ||
+    (source.type === "reasoning_summary" && item.type === "reasoningSummary");
+  return typeMatches && source.text === item.text;
+}
+
+function assertFailure(failure: { readonly code: string; readonly message: string }): void {
+  if (failure.code.length === 0 || failure.message.length === 0) {
+    throw new DomainRecordError("DomainFailure code and message must not be empty");
+  }
+}

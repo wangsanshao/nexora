@@ -1,0 +1,226 @@
+import type {
+  ActiveTurnStatus,
+  ActivityRef,
+  AgentItemId,
+  CommandId,
+  CorrelationId,
+  DomainFailure,
+  ModelItemId,
+  SamplingStepId,
+  ThreadId,
+  TurnId,
+  TurnInterruptionReason,
+} from "../../domain/model.js";
+import type { ThreadRecordPayload } from "../../domain/records.js";
+
+export type ModelItemCommandData =
+  | {
+      readonly itemType: "user_message";
+      readonly itemId: ModelItemId;
+      readonly threadId: ThreadId;
+      readonly turnId: TurnId;
+      readonly text: string;
+    }
+  | {
+      readonly itemType: "assistant_message" | "reasoning_summary";
+      readonly itemId: ModelItemId;
+      readonly threadId: ThreadId;
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+      readonly text: string;
+    };
+
+export interface AgentItemCommandData {
+  readonly itemType: "userMessage" | "agentMessage" | "reasoningSummary";
+  readonly itemId: AgentItemId;
+  readonly threadId: ThreadId;
+  readonly turnId: TurnId;
+  readonly sourceModelItemId: ModelItemId;
+  readonly text: string;
+}
+
+export type ThreadCommand =
+  | { readonly type: "thread.create"; readonly configRevision: string }
+  | { readonly type: "thread.archive" }
+  | { readonly type: "turn.queue"; readonly turnId: TurnId }
+  | {
+      readonly type: "turn.steer";
+      readonly turnId: TurnId;
+      readonly item: Extract<ModelItemCommandData, { itemType: "user_message" }>;
+    }
+  | {
+      readonly type: "turn.changePhase";
+      readonly turnId: TurnId;
+      readonly from: ActiveTurnStatus;
+      readonly to: ActiveTurnStatus;
+    }
+  | { readonly type: "turn.complete"; readonly turnId: TurnId }
+  | { readonly type: "turn.fail"; readonly turnId: TurnId; readonly failure: DomainFailure }
+  | { readonly type: "turn.interrupt"; readonly turnId: TurnId; readonly reason: TurnInterruptionReason }
+  | {
+      readonly type: "turn.markRecoverable";
+      readonly turnId: TurnId;
+      readonly failure: DomainFailure;
+      readonly interruptionReason: TurnInterruptionReason | null;
+    }
+  | {
+      readonly type: "turn.queueRecovery";
+      readonly turnId: TurnId;
+      readonly recoveredFromTurnId: TurnId;
+    }
+  | {
+      readonly type: "samplingStep.start";
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+      readonly ordinal: number;
+      readonly consumedSteerItemIds: readonly ModelItemId[];
+    }
+  | { readonly type: "samplingStep.complete"; readonly turnId: TurnId; readonly stepId: SamplingStepId }
+  | {
+      readonly type: "samplingStep.fail";
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+      readonly failure: DomainFailure;
+    }
+  | { readonly type: "modelItem.append"; readonly item: ModelItemCommandData }
+  | { readonly type: "agentItem.append"; readonly item: AgentItemCommandData };
+
+export interface ThreadCommandSubmission {
+  readonly commandId: CommandId;
+  readonly causationId: ActivityRef | null;
+  readonly correlationId: CorrelationId;
+  readonly command: ThreadCommand;
+}
+
+export function threadCommandTurnId(command: ThreadCommand): TurnId | null {
+  switch (command.type) {
+    case "thread.create":
+    case "thread.archive":
+      return null;
+    case "turn.queue":
+    case "turn.steer":
+    case "turn.changePhase":
+    case "turn.complete":
+    case "turn.fail":
+    case "turn.interrupt":
+    case "turn.markRecoverable":
+    case "turn.queueRecovery":
+    case "samplingStep.start":
+    case "samplingStep.complete":
+    case "samplingStep.fail":
+      return command.turnId;
+    case "modelItem.append":
+    case "agentItem.append":
+      return command.item.turnId;
+  }
+}
+
+export function threadCommandToRecordPayload(command: ThreadCommand): ThreadRecordPayload {
+  switch (command.type) {
+    case "thread.create":
+      return { type: "thread.created", configRevision: command.configRevision };
+    case "thread.archive":
+      return { type: "thread.archived" };
+    case "turn.queue":
+      return { type: "turn.queued", turnId: command.turnId };
+    case "turn.steer":
+      return {
+        type: "turn.steerQueued",
+        turnId: command.turnId,
+        item: {
+          itemType: "user_message",
+          itemId: command.item.itemId,
+          threadId: command.item.threadId,
+          turnId: command.item.turnId,
+          text: command.item.text,
+        },
+      };
+    case "turn.changePhase":
+      return {
+        type: "turn.phaseChanged",
+        turnId: command.turnId,
+        from: command.from,
+        to: command.to,
+      };
+    case "turn.complete":
+      return { type: "turn.completed", turnId: command.turnId };
+    case "turn.fail":
+      return {
+        type: "turn.failed",
+        turnId: command.turnId,
+        failure: { ...command.failure },
+      };
+    case "turn.interrupt":
+      return { type: "turn.interrupted", turnId: command.turnId, reason: command.reason };
+    case "turn.markRecoverable":
+      return {
+        type: "turn.recoverable",
+        turnId: command.turnId,
+        failure: { ...command.failure },
+        interruptionReason: command.interruptionReason,
+      };
+    case "turn.queueRecovery":
+      return {
+        type: "turn.recoveryQueued",
+        turnId: command.turnId,
+        recoveredFromTurnId: command.recoveredFromTurnId,
+      };
+    case "samplingStep.start":
+      return {
+        type: "samplingStep.started",
+        turnId: command.turnId,
+        stepId: command.stepId,
+        ordinal: command.ordinal,
+        consumedSteerItemIds: [...command.consumedSteerItemIds],
+      };
+    case "samplingStep.complete":
+      return {
+        type: "samplingStep.completed",
+        turnId: command.turnId,
+        stepId: command.stepId,
+      };
+    case "samplingStep.fail":
+      return {
+        type: "samplingStep.failed",
+        turnId: command.turnId,
+        stepId: command.stepId,
+        failure: { ...command.failure },
+      };
+    case "modelItem.append":
+      if (command.item.itemType === "user_message") {
+        return {
+          type: "modelItem.appended",
+          item: {
+            itemType: command.item.itemType,
+            itemId: command.item.itemId,
+            threadId: command.item.threadId,
+            turnId: command.item.turnId,
+            text: command.item.text,
+          },
+        };
+      }
+      return {
+        type: "modelItem.appended",
+        item: {
+          itemType: command.item.itemType,
+          itemId: command.item.itemId,
+          threadId: command.item.threadId,
+          turnId: command.item.turnId,
+          stepId: command.item.stepId,
+          text: command.item.text,
+        },
+      };
+    case "agentItem.append":
+      return {
+        type: "agentItem.appended",
+        item: {
+          itemType: command.item.itemType,
+          itemId: command.item.itemId,
+          threadId: command.item.threadId,
+          turnId: command.item.turnId,
+          sourceModelItemId: command.item.sourceModelItemId,
+          text: command.item.text,
+        },
+      };
+  }
+}

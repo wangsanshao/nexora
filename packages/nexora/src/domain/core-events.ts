@@ -1,0 +1,331 @@
+import { assertPositiveSafeSequence } from "./envelopes.js";
+import { recordRef } from "./model.js";
+import type {
+  ActivityRef,
+  AgentItemId,
+  CorrelationId,
+  DomainFailure,
+  EventId,
+  IsoTimestamp,
+  ModelItemId,
+  SamplingStepId,
+  ThreadId,
+  TurnId,
+  TurnInterruptionReason,
+} from "./model.js";
+import type { ThreadRecord } from "./records.js";
+
+export type CoreEventPayload = DurableCoreEventPayload | EphemeralCoreEventPayload;
+
+export type DurableCoreEventPayload =
+  | { readonly durability: "durable"; readonly type: "thread.created"; readonly configRevision: string }
+  | { readonly durability: "durable"; readonly type: "thread.archived" }
+  | { readonly durability: "durable"; readonly type: "turn.queued"; readonly turnId: TurnId }
+  | {
+      readonly durability: "durable";
+      readonly type: "turn.steerQueued";
+      readonly turnId: TurnId;
+      readonly itemId: ModelItemId;
+    }
+  | {
+      readonly durability: "durable";
+      readonly type: "turn.phaseChanged";
+      readonly turnId: TurnId;
+      readonly from: "queued" | "preparing" | "sampling" | "executingTools" | "awaitingApproval" | "compacting";
+      readonly to: "queued" | "preparing" | "sampling" | "executingTools" | "awaitingApproval" | "compacting";
+    }
+  | { readonly durability: "durable"; readonly type: "turn.completed"; readonly turnId: TurnId }
+  | {
+      readonly durability: "durable";
+      readonly type: "turn.failed";
+      readonly turnId: TurnId;
+      readonly failure: DomainFailure;
+    }
+  | {
+      readonly durability: "durable";
+      readonly type: "turn.interrupted";
+      readonly turnId: TurnId;
+      readonly reason: TurnInterruptionReason;
+    }
+  | {
+      readonly durability: "durable";
+      readonly type: "turn.recoverable";
+      readonly turnId: TurnId;
+      readonly failure: DomainFailure;
+      readonly interruptionReason: TurnInterruptionReason | null;
+    }
+  | {
+      readonly durability: "durable";
+      readonly type: "turn.recoveryQueued";
+      readonly turnId: TurnId;
+      readonly recoveredFromTurnId: TurnId;
+    }
+  | {
+      readonly durability: "durable";
+      readonly type: "samplingStep.started";
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+      readonly ordinal: number;
+      readonly consumedSteerItemIds: readonly ModelItemId[];
+    }
+  | {
+      readonly durability: "durable";
+      readonly type: "samplingStep.completed";
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+    }
+  | {
+      readonly durability: "durable";
+      readonly type: "samplingStep.failed";
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+      readonly failure: DomainFailure;
+    }
+  | {
+      readonly durability: "durable";
+      readonly type: "modelItem.appended";
+      readonly item:
+        | {
+            readonly itemType: "user_message";
+            readonly itemId: ModelItemId;
+            readonly turnId: TurnId;
+          }
+        | {
+            readonly itemType: "assistant_message" | "reasoning_summary";
+            readonly itemId: ModelItemId;
+            readonly turnId: TurnId;
+            readonly stepId: SamplingStepId;
+          };
+    }
+  | {
+      readonly durability: "durable";
+      readonly type: "agentItem.appended";
+      readonly item: {
+        readonly itemType: "userMessage" | "agentMessage" | "reasoningSummary";
+        readonly itemId: AgentItemId;
+        readonly turnId: TurnId;
+        readonly sourceModelItemId: ModelItemId;
+        readonly text: string;
+      };
+    };
+
+export type EphemeralCoreEventPayload =
+  | {
+      readonly durability: "ephemeral";
+      readonly type: "agentMessage.delta";
+      readonly itemId: AgentItemId;
+      readonly turnId: TurnId;
+      readonly delta: string;
+    }
+  | {
+      readonly durability: "ephemeral";
+      readonly type: "reasoningSummary.delta";
+      readonly itemId: AgentItemId;
+      readonly turnId: TurnId;
+      readonly delta: string;
+    }
+  | {
+      readonly durability: "ephemeral";
+      readonly type: "command.outputDelta";
+      readonly itemId: AgentItemId;
+      readonly turnId: TurnId;
+      readonly stream: "stdout" | "stderr";
+      readonly delta: string;
+    };
+
+/** A realtime projection. It is neither a journal record nor a replay input. */
+export interface CoreEvent {
+  readonly schemaVersion: 1;
+  readonly eventId: EventId;
+  readonly threadId: ThreadId;
+  readonly turnId: TurnId | null;
+  readonly itemId: ModelItemId | AgentItemId | null;
+  readonly activitySequence: number;
+  readonly occurredAt: IsoTimestamp;
+  readonly causationId: ActivityRef;
+  readonly correlationId: CorrelationId;
+  readonly event: CoreEventPayload;
+}
+
+export interface CoreEventProjectionInput {
+  readonly eventId: EventId;
+  readonly activitySequence: number;
+}
+
+export function projectThreadRecordToCoreEvent(
+  record: ThreadRecord,
+  input: CoreEventProjectionInput,
+): CoreEvent {
+  assertPositiveSafeSequence(input.activitySequence, "activitySequence");
+  const base = {
+    schemaVersion: 1 as const,
+    eventId: input.eventId,
+    threadId: record.threadId,
+    activitySequence: input.activitySequence,
+    occurredAt: record.recordedAt,
+    causationId: recordRef(record.recordId),
+    correlationId: record.correlationId,
+  };
+  const payload = record.payload;
+
+  switch (payload.type) {
+    case "thread.created":
+      return {
+        ...base,
+        turnId: null,
+        itemId: null,
+        event: { durability: "durable", type: payload.type, configRevision: payload.configRevision },
+      };
+    case "thread.archived":
+      return { ...base, turnId: null, itemId: null, event: { durability: "durable", type: payload.type } };
+    case "turn.queued":
+    case "turn.completed":
+      return {
+        ...base,
+        turnId: payload.turnId,
+        itemId: null,
+        event: { durability: "durable", type: payload.type, turnId: payload.turnId },
+      };
+    case "turn.steerQueued":
+      return {
+        ...base,
+        turnId: payload.turnId,
+        itemId: payload.item.itemId,
+        event: {
+          durability: "durable",
+          type: payload.type,
+          turnId: payload.turnId,
+          itemId: payload.item.itemId,
+        },
+      };
+    case "turn.phaseChanged":
+      return {
+        ...base,
+        turnId: payload.turnId,
+        itemId: null,
+        event: { durability: "durable", type: payload.type, turnId: payload.turnId, from: payload.from, to: payload.to },
+      };
+    case "turn.failed":
+      return {
+        ...base,
+        turnId: payload.turnId,
+        itemId: null,
+        event: { durability: "durable", type: payload.type, turnId: payload.turnId, failure: { ...payload.failure } },
+      };
+    case "turn.recoverable":
+      return {
+        ...base,
+        turnId: payload.turnId,
+        itemId: null,
+        event: {
+          durability: "durable",
+          type: payload.type,
+          turnId: payload.turnId,
+          failure: { ...payload.failure },
+          interruptionReason: payload.interruptionReason,
+        },
+      };
+    case "turn.interrupted":
+      return {
+        ...base,
+        turnId: payload.turnId,
+        itemId: null,
+        event: { durability: "durable", type: payload.type, turnId: payload.turnId, reason: payload.reason },
+      };
+    case "turn.recoveryQueued":
+      return {
+        ...base,
+        turnId: payload.turnId,
+        itemId: null,
+        event: {
+          durability: "durable",
+          type: payload.type,
+          turnId: payload.turnId,
+          recoveredFromTurnId: payload.recoveredFromTurnId,
+        },
+      };
+    case "samplingStep.started":
+      return {
+        ...base,
+        turnId: payload.turnId,
+        itemId: null,
+        event: {
+          durability: "durable",
+          type: payload.type,
+          turnId: payload.turnId,
+          stepId: payload.stepId,
+          ordinal: payload.ordinal,
+          consumedSteerItemIds: [...payload.consumedSteerItemIds],
+        },
+      };
+    case "samplingStep.completed":
+      return {
+        ...base,
+        turnId: payload.turnId,
+        itemId: null,
+        event: { durability: "durable", type: payload.type, turnId: payload.turnId, stepId: payload.stepId },
+      };
+    case "samplingStep.failed":
+      return {
+        ...base,
+        turnId: payload.turnId,
+        itemId: null,
+        event: {
+          durability: "durable",
+          type: payload.type,
+          turnId: payload.turnId,
+          stepId: payload.stepId,
+          failure: { ...payload.failure },
+        },
+      };
+    case "modelItem.appended":
+      if (payload.item.itemType === "user_message") {
+        return {
+          ...base,
+          turnId: payload.item.turnId,
+          itemId: payload.item.itemId,
+          event: {
+            durability: "durable",
+            type: payload.type,
+            item: {
+              itemType: payload.item.itemType,
+              itemId: payload.item.itemId,
+              turnId: payload.item.turnId,
+            },
+          },
+        };
+      }
+      return {
+        ...base,
+        turnId: payload.item.turnId,
+        itemId: payload.item.itemId,
+        event: {
+          durability: "durable",
+          type: payload.type,
+          item: {
+            itemType: payload.item.itemType,
+            itemId: payload.item.itemId,
+            turnId: payload.item.turnId,
+            stepId: payload.item.stepId,
+          },
+        },
+      };
+    case "agentItem.appended":
+      return {
+        ...base,
+        turnId: payload.item.turnId,
+        itemId: payload.item.itemId,
+        event: {
+          durability: "durable",
+          type: payload.type,
+          item: {
+            itemType: payload.item.itemType,
+            itemId: payload.item.itemId,
+            turnId: payload.item.turnId,
+            sourceModelItemId: payload.item.sourceModelItemId,
+            text: payload.item.text,
+          },
+        },
+      };
+  }
+}

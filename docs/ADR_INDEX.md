@@ -15,9 +15,9 @@
 | 编号 | 主题 | 状态 | 落地阶段 | 核心结论 |
 | --- | --- | --- | --- | --- |
 | [ADR-0001](./adr/ADR-0001-single-public-package-and-private-testkit.md) | 单一公开包和 private testkit | Accepted | 0 | 首版只发布一个 npm CLI 包，不把内部边界过早拆成公共包 |
-| ADR-0002 | Thread Actor 与生命周期层次 | 已确定 | 1 | 每 Thread 单 actor；Thread/Turn/Sampling Step 分层 |
-| ADR-0003 | 四类数据分离 | 已确定 | 1 | ModelItem、AgentItem、DurableRecord、CoreEvent 不复用同一类型 |
-| ADR-0004 | Command/Event/Record 标识和顺序 | 已确定 | 1 | 独立 ID、causation/correlation、activity sequence 和 record sequence |
+| [ADR-0002](./adr/ADR-0002-thread-actor-and-lifecycle.md) | Thread Actor 与生命周期层次 | Accepted | 1 | 持久生命周期与 runtime 分离；基础 actor、bounded mailbox、串行提交和已提交命令幂等已实现 |
+| [ADR-0003](./adr/ADR-0003-four-data-kinds.md) | 四类数据分离 | Accepted | 1 | ModelItem、AgentItem、DurableRecord、CoreEvent 类型独立；reducer 只消费 DurableRecord |
+| [ADR-0004](./adr/ADR-0004-identities-causation-and-sequences.md) | Command/Event/Record 标识和顺序 | Accepted | 1 | 独立 ID 与直接 causation/贯穿 correlation；activitySequence 与连续 recordSequence 分离 |
 | [ADR-0005](./adr/ADR-0005-jsonl-source-and-sqlite-projection.md) | 分段 JSONL 事实源与 SQLite 投影 | Accepted | 0/4 | JSONL canonical、SQLite 可重建；production segments/rebuild 属阶段 4 |
 | [ADR-0006](./adr/ADR-0006-openai-first-provider-port.md) | OpenAI-first Provider Port | Accepted | 0/2 | 六格 fake SSE 通过；第二 Provider 在 1.0 后验证抽象 |
 | ADR-0007 | 不可变 StepSnapshot | 已确定 | 2 | 每次 sampling 固定模型、工具、环境、Context 和策略 revision |
@@ -25,7 +25,7 @@
 | ADR-0009 | Tool registry/spec 分离与并发顺序 | 已确定 | 2/3 | registry 与 model-visible specs 分离；并发执行、按 call index 回填 |
 | ADR-0010 | 不确定副作用恢复 | 已确定 | 3/4 | executionStarted 后崩溃不自动重试，恢复为 uncertain |
 | [ADR-0011](./adr/ADR-0011-node-only-sandbox-boundary.md) | Node-only sandbox 边界 | Accepted | 0/3 | 首版只承诺逻辑约束和审批，不宣称 OS sandbox |
-| ADR-0012 | AbortController 取消树 | 已确定 | 1/3 | 模型、审批、工具、子进程、MCP、retry 共用 Turn 取消树 |
+| [ADR-0012](./adr/ADR-0012-abort-controller-cancellation-tree.md) | AbortController 取消树 | Accepted | 1/3 | 父子取消作用域；Turn task 回投 mailbox；interrupt、graceful stop 与 actor abort 分离 |
 | ADR-0013 | Context 预算与 Compaction | 已确定 | 4 | 所有内容有硬上限；压缩是 durable checkpoint |
 | ADR-0014 | Public JSONL 与 Internal Journal 分离 | 已确定 | 4/5 | 对外协议是脱敏投影，不直接暴露内部存储记录 |
 | ADR-0015 | AgentClient 和 stdio app-server | 已确定 | 5 | TUI/headless 共用 AgentClient；app-server 首版仅 stdio |

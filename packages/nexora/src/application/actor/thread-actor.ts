@@ -1,0 +1,1245 @@
+import { isDeepStrictEqual } from "node:util";
+
+import type { CommandEnvelope } from "../../domain/envelopes.js";
+import {
+  commandId,
+  commandRef,
+  DomainRecordError,
+  recordId,
+  type CommandId,
+  type CorrelationId,
+  type DomainFailure,
+  type ModelItemId,
+  type RecordId,
+  type SamplingStepId,
+  type ThreadId,
+  type ThreadState,
+  type TurnId,
+  type TurnInterruptionReason,
+} from "../../domain/model.js";
+import { ThreadRecordReducer } from "../../domain/reducer.js";
+import type { ThreadRecord } from "../../domain/records.js";
+import type { Clock } from "../../ports/clock.js";
+import type { IdSource } from "../../ports/id-source.js";
+import type { ThreadJournal } from "../../ports/thread-journal.js";
+import { BoundedMailbox, MAILBOX_CLOSED } from "./bounded-mailbox.js";
+import { CancellationScope } from "./cancellation-scope.js";
+import {
+  threadCommandToRecordPayload,
+  threadCommandTurnId,
+  type ThreadCommand,
+  type ThreadCommandSubmission,
+} from "./thread-command.js";
+import type { TurnTaskOutcome, TurnTaskRunner } from "./turn-task.js";
+
+export type ThreadActorRuntimeState = "loading" | "idle" | "running" | "stopped" | "faulted";
+
+export interface CommittedCommandResult {
+  readonly status: "committed";
+  readonly commandId: CommandId;
+  readonly recordId: RecordId;
+  readonly recordSequence: number;
+  readonly activitySequence: number | null;
+}
+
+export interface ThreadInterruptRequest {
+  readonly commandId: CommandId;
+  readonly turnId: TurnId;
+  readonly reason: TurnInterruptionReason;
+  readonly correlationId: CorrelationId;
+}
+
+export interface ThreadActorOptions {
+  readonly threadId: ThreadId;
+  readonly mailboxCapacity: number;
+  readonly completedResultCapacity: number;
+  readonly journal: ThreadJournal;
+  readonly clock: Clock;
+  readonly recordIds: IdSource;
+  readonly internalCommandIds: IdSource;
+  readonly maxPendingSteerItems: number;
+  readonly maxPendingSteerBytes: number;
+  readonly maxSteerItemBytes: number;
+}
+
+export class ThreadActorLoadingError extends Error {
+  constructor() {
+    super("ThreadActor is still loading");
+    this.name = "ThreadActorLoadingError";
+  }
+}
+
+export class ThreadActorStoppedError extends Error {
+  constructor() {
+    super("ThreadActor is stopped");
+    this.name = "ThreadActorStoppedError";
+  }
+}
+
+export class ThreadActorFaultedError extends Error {
+  constructor(cause: unknown) {
+    super("ThreadActor is faulted", { cause });
+    this.name = "ThreadActorFaultedError";
+  }
+}
+
+export class ThreadActorMailboxFullError extends Error {
+  constructor() {
+    super("ThreadActor mailbox is full");
+    this.name = "ThreadActorMailboxFullError";
+  }
+}
+
+export class ThreadActorBusyError extends Error {
+  constructor() {
+    super("ThreadActor has an uncommitted command");
+    this.name = "ThreadActorBusyError";
+  }
+}
+
+export class CommandIdCollisionError extends Error {
+  constructor(id: CommandId) {
+    super(`Command ID was reused with a different submission: ${id}`);
+    this.name = "CommandIdCollisionError";
+  }
+}
+
+interface QueuedCommand {
+  readonly kind: "command";
+  readonly source: "external" | "internal";
+  readonly submission: ThreadCommandSubmission;
+  readonly resolve: (result: CommittedCommandResult) => void;
+  readonly reject: (reason: unknown) => void;
+}
+
+interface StartTurnTaskMessage {
+  readonly kind: "startTurnTask";
+  readonly turnId: TurnId;
+  readonly correlationId: CorrelationId;
+  readonly runner: TurnTaskRunner;
+  readonly resolve: () => void;
+  readonly reject: (reason: unknown) => void;
+}
+
+interface InterruptTurnMessage {
+  readonly kind: "interruptTurn";
+  readonly request: ThreadInterruptRequest;
+}
+
+interface CaptureSamplingStepMessage {
+  readonly kind: "captureSamplingStep";
+  readonly token: number;
+  readonly turnId: TurnId;
+  readonly stepId: SamplingStepId;
+  readonly ordinal: number;
+  readonly correlationId: CorrelationId;
+  readonly resolve: (consumedSteerItemIds: readonly ModelItemId[]) => void;
+  readonly reject: (reason: unknown) => void;
+}
+
+interface FinishSamplingStepMessage {
+  readonly kind: "finishSamplingStep";
+  readonly token: number;
+  readonly turnId: TurnId;
+  readonly stepId: SamplingStepId;
+  readonly correlationId: CorrelationId;
+  readonly failure: DomainFailure | null;
+  readonly resolve: () => void;
+  readonly reject: (reason: unknown) => void;
+}
+
+interface TurnTaskCompletionMessage {
+  readonly kind: "turnTaskCompletion";
+  readonly token: number;
+  readonly turnId: TurnId;
+  readonly correlationId: CorrelationId;
+  readonly outcome: TurnTaskOutcome;
+}
+
+type ActorMessage =
+  | QueuedCommand
+  | StartTurnTaskMessage
+  | InterruptTurnMessage
+  | CaptureSamplingStepMessage
+  | FinishSamplingStepMessage
+  | TurnTaskCompletionMessage;
+
+interface ActiveTurnTask {
+  readonly token: number;
+  readonly turnId: TurnId;
+  readonly correlationId: CorrelationId;
+  readonly scope: CancellationScope;
+  readonly settled: Promise<void>;
+  readonly resolveSettled: () => void;
+  interruptRequest: PendingInterrupt | null;
+  interruptionReason: TurnInterruptionReason | null;
+}
+
+interface PendingInterrupt {
+  readonly request: ThreadInterruptRequest;
+  readonly promise: Promise<void>;
+  readonly resolve: () => void;
+  readonly reject: (reason: unknown) => void;
+}
+
+interface PendingCommand {
+  readonly submission: ThreadCommandSubmission;
+  readonly promise: Promise<CommittedCommandResult>;
+  readonly reject: (reason: unknown) => void;
+}
+
+interface CompletedCommand {
+  readonly submission: ThreadCommandSubmission;
+  readonly result: CommittedCommandResult;
+}
+
+function isTurnTerminalCommand(command: ThreadCommand): boolean {
+  return (
+    command.type === "turn.complete" ||
+    command.type === "turn.fail" ||
+    command.type === "turn.interrupt" ||
+    command.type === "turn.markRecoverable"
+  );
+}
+
+function isSameCommand(
+  left: ThreadCommandSubmission,
+  right: ThreadCommandSubmission,
+): boolean {
+  return (
+    left.commandId === right.commandId &&
+    left.correlationId === right.correlationId &&
+    isDeepStrictEqual(left.command, right.command)
+  );
+}
+
+function isSameInterruptCommand(
+  request: ThreadInterruptRequest,
+  submission: ThreadCommandSubmission,
+): boolean {
+  if (request.commandId !== submission.commandId || request.correlationId !== submission.correlationId) {
+    return false;
+  }
+  const command = submission.command;
+  return (
+    (command.type === "turn.interrupt" &&
+      command.turnId === request.turnId &&
+      command.reason === request.reason) ||
+    (command.type === "turn.markRecoverable" &&
+      command.turnId === request.turnId &&
+      command.interruptionReason === request.reason)
+  );
+}
+
+function awaitWithAbort<T>(value: T | PromiseLike<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(value).then(
+      (result) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(result);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+export class ThreadActor {
+  readonly #threadId: ThreadId;
+  readonly #journal: ThreadJournal;
+  readonly #clock: Clock;
+  readonly #recordIds: IdSource;
+  readonly #internalCommandIds: IdSource;
+  readonly #mailbox: BoundedMailbox<ActorMessage>;
+  readonly #completedResultCapacity: number;
+  readonly #maxPendingSteerItems: number;
+  readonly #maxPendingSteerBytes: number;
+  readonly #maxSteerItemBytes: number;
+  readonly #pendingCommands = new Map<CommandId, PendingCommand>();
+  readonly #completedCommands = new Map<CommandId, CompletedCommand>();
+  readonly #operationAbort = new AbortController();
+  #reducer: ThreadRecordReducer | null = null;
+  #runtimeState: ThreadActorRuntimeState = "loading";
+  #faultCause: unknown;
+  #faultError: ThreadActorFaultedError | null = null;
+  #lastRecordSequence = 0;
+  #lastActivitySequence = 0;
+  #commitInProgress = false;
+  #currentCommand: QueuedCommand | null = null;
+  #activeTurnTask: ActiveTurnTask | null = null;
+  #pendingInterrupt: PendingInterrupt | null = null;
+  #nextTurnTaskToken = 1;
+  #startPromise: Promise<void> | null = null;
+  #loopPromise: Promise<void> | null = null;
+  #stopPromise: Promise<void> | null = null;
+  #stopping = false;
+
+  constructor(options: ThreadActorOptions) {
+    const capacities = [
+      [options.completedResultCapacity, "completed result capacity"],
+      [options.maxPendingSteerItems, "max pending steer items"],
+      [options.maxPendingSteerBytes, "max pending steer bytes"],
+      [options.maxSteerItemBytes, "max steer item bytes"],
+    ] as const;
+    for (const [value, name] of capacities) {
+      if (!Number.isSafeInteger(value) || value <= 0) {
+        throw new RangeError(`${name} must be a positive safe integer`);
+      }
+    }
+    this.#threadId = options.threadId;
+    this.#journal = options.journal;
+    this.#clock = options.clock;
+    this.#recordIds = options.recordIds;
+    this.#internalCommandIds = options.internalCommandIds;
+    this.#mailbox = new BoundedMailbox(options.mailboxCapacity);
+    this.#completedResultCapacity = options.completedResultCapacity;
+    this.#maxPendingSteerItems = options.maxPendingSteerItems;
+    this.#maxPendingSteerBytes = options.maxPendingSteerBytes;
+    this.#maxSteerItemBytes = options.maxSteerItemBytes;
+  }
+
+  get runtimeState(): ThreadActorRuntimeState {
+    return this.#runtimeState;
+  }
+
+  get faultCause(): unknown {
+    return this.#faultCause;
+  }
+
+  get mailboxSize(): number {
+    return this.#mailbox.size;
+  }
+
+  state(): ThreadState | null {
+    if (this.#commitInProgress) {
+      throw new ThreadActorBusyError();
+    }
+    return this.#reducer?.state() ?? null;
+  }
+
+  start(): Promise<void> {
+    if (this.#runtimeState === "stopped") {
+      return Promise.reject(new ThreadActorStoppedError());
+    }
+    if (this.#runtimeState === "faulted") {
+      return Promise.reject(this.#faultError ?? new ThreadActorFaultedError(this.#faultCause));
+    }
+    if (this.#startPromise) {
+      return this.#startPromise;
+    }
+    this.#startPromise = this.#loadAndStartLoop();
+    return this.#startPromise;
+  }
+
+  submit(submission: ThreadCommandSubmission): Promise<CommittedCommandResult> {
+    const ownedSubmission = structuredClone(submission) as ThreadCommandSubmission;
+    if (this.#pendingInterrupt?.request.commandId === ownedSubmission.commandId) {
+      return Promise.reject(new CommandIdCollisionError(ownedSubmission.commandId));
+    }
+    const pending = this.#pendingCommands.get(ownedSubmission.commandId);
+    if (pending) {
+      return this.#reusePending(ownedSubmission, pending);
+    }
+    const completed = this.#completedCommands.get(ownedSubmission.commandId);
+    if (completed) {
+      return this.#reuseCompleted(ownedSubmission, completed);
+    }
+    if (this.#runtimeState === "loading") {
+      return Promise.reject(new ThreadActorLoadingError());
+    }
+    if (this.#runtimeState === "faulted") {
+      return Promise.reject(this.#faultError ?? new ThreadActorFaultedError(this.#faultCause));
+    }
+    if (this.#runtimeState === "stopped" || this.#stopping) {
+      return Promise.reject(new ThreadActorStoppedError());
+    }
+
+    let resolveCommand!: (result: CommittedCommandResult) => void;
+    let rejectCommand!: (reason: unknown) => void;
+    const promise = new Promise<CommittedCommandResult>((resolve, reject) => {
+      resolveCommand = resolve;
+      rejectCommand = reject;
+    });
+    const queued: QueuedCommand = {
+      kind: "command",
+      source: "external",
+      submission: ownedSubmission,
+      resolve: resolveCommand,
+      reject: rejectCommand,
+    };
+    const offerResult = this.#mailbox.offer(queued);
+    if (offerResult === "full") {
+      rejectCommand(new ThreadActorMailboxFullError());
+      return promise;
+    }
+    if (offerResult === "closed") {
+      rejectCommand(new ThreadActorStoppedError());
+      return promise;
+    }
+
+    this.#pendingCommands.set(ownedSubmission.commandId, {
+      submission: ownedSubmission,
+      promise,
+      reject: rejectCommand,
+    });
+    return promise;
+  }
+
+  startTurnTask(
+    turnId: TurnId,
+    correlationId: CorrelationId,
+    runner: TurnTaskRunner,
+  ): Promise<void> {
+    if (this.#runtimeState === "loading") {
+      return Promise.reject(new ThreadActorLoadingError());
+    }
+    if (this.#runtimeState === "faulted") {
+      return Promise.reject(this.#faultError ?? new ThreadActorFaultedError(this.#faultCause));
+    }
+    if (this.#runtimeState === "stopped" || this.#stopping) {
+      return Promise.reject(new ThreadActorStoppedError());
+    }
+    let resolveTask!: () => void;
+    let rejectTask!: (reason: unknown) => void;
+    const promise = new Promise<void>((resolve, reject) => {
+      resolveTask = resolve;
+      rejectTask = reject;
+    });
+    const result = this.#mailbox.offer({
+      kind: "startTurnTask",
+      turnId,
+      correlationId,
+      runner,
+      resolve: resolveTask,
+      reject: rejectTask,
+    });
+    if (result === "full") {
+      rejectTask(new ThreadActorMailboxFullError());
+    } else if (result === "closed") {
+      rejectTask(new ThreadActorStoppedError());
+    }
+    return promise;
+  }
+
+  interruptTurn(request: ThreadInterruptRequest): Promise<void> {
+    const ownedRequest = structuredClone(request) as ThreadInterruptRequest;
+    if (this.#pendingInterrupt) {
+      return isDeepStrictEqual(ownedRequest, this.#pendingInterrupt.request)
+        ? this.#pendingInterrupt.promise
+        : Promise.reject(new CommandIdCollisionError(ownedRequest.commandId));
+    }
+    if (this.#pendingCommands.has(ownedRequest.commandId)) {
+      return Promise.reject(new CommandIdCollisionError(ownedRequest.commandId));
+    }
+    const completed = this.#completedCommands.get(ownedRequest.commandId);
+    if (completed) {
+      return isSameInterruptCommand(ownedRequest, completed.submission)
+        ? Promise.resolve()
+        : Promise.reject(new CommandIdCollisionError(ownedRequest.commandId));
+    }
+    if (this.#runtimeState === "loading") {
+      return Promise.reject(new ThreadActorLoadingError());
+    }
+    if (this.#runtimeState === "faulted") {
+      return Promise.reject(this.#faultError ?? new ThreadActorFaultedError(this.#faultCause));
+    }
+    if (this.#runtimeState === "stopped" || this.#stopping) {
+      return Promise.reject(new ThreadActorStoppedError());
+    }
+    let resolveInterrupt!: () => void;
+    let rejectInterrupt!: (reason: unknown) => void;
+    const promise = new Promise<void>((resolve, reject) => {
+      resolveInterrupt = resolve;
+      rejectInterrupt = reject;
+    });
+    const pending: PendingInterrupt = {
+      request: ownedRequest,
+      promise,
+      resolve: resolveInterrupt,
+      reject: rejectInterrupt,
+    };
+    const result = this.#mailbox.offer({ kind: "interruptTurn", request: ownedRequest });
+    if (result === "full") {
+      rejectInterrupt(new ThreadActorMailboxFullError());
+      return promise;
+    }
+    if (result === "closed") {
+      rejectInterrupt(new ThreadActorStoppedError());
+      return promise;
+    }
+    this.#pendingInterrupt = pending;
+    return promise;
+  }
+
+  waitForTurnTask(): Promise<void> {
+    return this.#activeTurnTask?.settled ?? Promise.resolve();
+  }
+
+  stop(): Promise<void> {
+    if (!this.#stopPromise) {
+      this.#stopPromise = this.#stop();
+    }
+    return this.#stopPromise;
+  }
+
+  abort(cause: unknown = new Error("ThreadActor aborted")): void {
+    if (this.#runtimeState === "stopped" || this.#runtimeState === "faulted") {
+      return;
+    }
+    this.#enterFault(cause);
+  }
+
+  async #loadAndStartLoop(): Promise<void> {
+    try {
+      const records = structuredClone(
+        await awaitWithAbort(
+          this.#journal.readAll(this.#operationAbort.signal),
+          this.#operationAbort.signal,
+        ),
+      ) as ThreadRecord[];
+      if (this.#runtimeState === "faulted") {
+        throw this.#faultError;
+      }
+      const reducer = records.length === 0 ? null : this.#buildReducer(records);
+      const state = reducer?.state() ?? null;
+      if (state && state.thread.id !== this.#threadId) {
+        throw new Error("Thread journal does not belong to this ThreadActor");
+      }
+      this.#reducer = reducer;
+      this.#lastRecordSequence = state?.thread.lastRecordSequence ?? 0;
+      this.#lastActivitySequence = this.#lastRecordSequence;
+      this.#refreshAvailableRuntimeState();
+      this.#loopPromise = this.#runLoop();
+    } catch (error) {
+      const fault = this.#enterFault(error);
+      throw fault;
+    }
+  }
+
+  async #runLoop(): Promise<void> {
+    while (true) {
+      let queued: ActorMessage | typeof MAILBOX_CLOSED;
+      try {
+        queued = await this.#mailbox.take();
+      } catch (error) {
+        if (this.#runtimeState !== "faulted") {
+          this.#enterFault(error);
+        }
+        return;
+      }
+      if (queued === MAILBOX_CLOSED) {
+        if (this.#runtimeState !== "faulted") {
+          this.#runtimeState = "stopped";
+        }
+        return;
+      }
+      switch (queued.kind) {
+        case "command":
+          this.#currentCommand = queued;
+          await this.#processCommand(queued);
+          if (this.#currentCommand === queued) {
+            this.#currentCommand = null;
+          }
+          break;
+        case "startTurnTask":
+          this.#handleStartTurnTask(queued);
+          break;
+        case "interruptTurn":
+          await this.#handleInterruptTurn(queued);
+          break;
+        case "captureSamplingStep":
+          await this.#handleCaptureSamplingStep(queued);
+          break;
+        case "finishSamplingStep":
+          await this.#handleFinishSamplingStep(queued);
+          break;
+        case "turnTaskCompletion":
+          await this.#handleTurnTaskCompletion(queued);
+          break;
+      }
+      if (this.#runtimeState === "faulted") {
+        return;
+      }
+    }
+  }
+
+  #handleStartTurnTask(message: StartTurnTaskMessage): void {
+    if (this.#stopping) {
+      message.reject(new ThreadActorStoppedError());
+      return;
+    }
+    if (this.#activeTurnTask) {
+      message.reject(new DomainRecordError("ThreadActor already supervises a Turn task"));
+      return;
+    }
+    const state = this.#reducer?.state();
+    if (!state || state.thread.activeTurnId !== message.turnId) {
+      message.reject(new DomainRecordError(`Turn is not active: ${message.turnId}`));
+      return;
+    }
+
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      resolveSettled = resolve;
+    });
+    const task: ActiveTurnTask = {
+      token: this.#nextTurnTaskToken,
+      turnId: message.turnId,
+      correlationId: message.correlationId,
+      scope: new CancellationScope(this.#operationAbort.signal),
+      settled,
+      resolveSettled,
+      interruptRequest: null,
+      interruptionReason: null,
+    };
+    this.#nextTurnTaskToken += 1;
+    this.#activeTurnTask = task;
+    this.#refreshAvailableRuntimeState();
+    message.resolve();
+    void this.#runTurnTask(task, message.runner);
+  }
+
+  async #runTurnTask(task: ActiveTurnTask, runner: TurnTaskRunner): Promise<void> {
+    let outcome: TurnTaskOutcome;
+    try {
+      outcome = await runner.run({
+        turnId: task.turnId,
+        signal: task.scope.signal,
+        startSamplingStep: (stepId, ordinal) =>
+          this.#captureSamplingStep(task, stepId, ordinal),
+        completeSamplingStep: (stepId) =>
+          this.#finishSamplingStep(task, stepId, null),
+        failSamplingStep: (stepId, failure) =>
+          this.#finishSamplingStep(task, stepId, failure),
+      });
+    } catch (error) {
+      outcome = task.scope.signal.aborted
+        ? { type: "cancelled" }
+        : {
+            type: "failed",
+            failure: {
+              code: "turn_task_failed",
+              message: error instanceof Error ? error.message : String(error),
+            },
+          };
+    }
+    try {
+      const result = await this.#mailbox.put(
+        {
+          kind: "turnTaskCompletion",
+          token: task.token,
+          turnId: task.turnId,
+          correlationId: task.correlationId,
+          outcome,
+        },
+        this.#operationAbort.signal,
+      );
+      if (result === "closed" && this.#runtimeState !== "faulted") {
+        this.#enterFault(new Error("Turn task completion could not be delivered"));
+      }
+    } catch (error) {
+      if (this.#runtimeState !== "faulted") {
+        this.#enterFault(error);
+      }
+    }
+  }
+
+  async #captureSamplingStep(
+    task: ActiveTurnTask,
+    stepId: SamplingStepId,
+    ordinal: number,
+  ): Promise<readonly ModelItemId[]> {
+    let resolveCapture!: (ids: readonly ModelItemId[]) => void;
+    let rejectCapture!: (reason: unknown) => void;
+    const promise = new Promise<readonly ModelItemId[]>((resolve, reject) => {
+      resolveCapture = resolve;
+      rejectCapture = reject;
+    });
+    const result = await this.#mailbox.put(
+      {
+        kind: "captureSamplingStep",
+        token: task.token,
+        turnId: task.turnId,
+        stepId,
+        ordinal,
+        correlationId: task.correlationId,
+        resolve: resolveCapture,
+        reject: rejectCapture,
+      },
+      task.scope.signal,
+    );
+    if (result === "closed") {
+      throw new ThreadActorStoppedError();
+    }
+    return promise;
+  }
+
+  async #handleCaptureSamplingStep(message: CaptureSamplingStepMessage): Promise<void> {
+    const task = this.#activeTurnTask;
+    if (!task || task.token !== message.token || task.turnId !== message.turnId) {
+      message.reject(new DomainRecordError("SamplingStep capture belongs to a stale Turn task"));
+      return;
+    }
+    const consumedSteerItemIds = this.#reducer?.state().pendingSteers.map(({ itemId }) => itemId) ?? [];
+    try {
+      await this.#commitInternalCommand(
+        {
+          type: "samplingStep.start",
+          turnId: message.turnId,
+          stepId: message.stepId,
+          ordinal: message.ordinal,
+          consumedSteerItemIds,
+        },
+        message.correlationId,
+      );
+      message.resolve(consumedSteerItemIds);
+    } catch (error) {
+      message.reject(error);
+    }
+  }
+
+  async #finishSamplingStep(
+    task: ActiveTurnTask,
+    stepId: SamplingStepId,
+    failure: DomainFailure | null,
+  ): Promise<void> {
+    let resolveFinish!: () => void;
+    let rejectFinish!: (reason: unknown) => void;
+    const promise = new Promise<void>((resolve, reject) => {
+      resolveFinish = resolve;
+      rejectFinish = reject;
+    });
+    const result = await this.#mailbox.put(
+      {
+        kind: "finishSamplingStep",
+        token: task.token,
+        turnId: task.turnId,
+        stepId,
+        correlationId: task.correlationId,
+        failure: failure ? { ...failure } : null,
+        resolve: resolveFinish,
+        reject: rejectFinish,
+      },
+      task.scope.signal,
+    );
+    if (result === "closed") {
+      throw new ThreadActorStoppedError();
+    }
+    return promise;
+  }
+
+  async #handleFinishSamplingStep(message: FinishSamplingStepMessage): Promise<void> {
+    const task = this.#activeTurnTask;
+    if (!task || task.token !== message.token || task.turnId !== message.turnId) {
+      message.reject(new DomainRecordError("SamplingStep completion belongs to a stale Turn task"));
+      return;
+    }
+    const command: ThreadCommand = message.failure
+      ? {
+          type: "samplingStep.fail",
+          turnId: message.turnId,
+          stepId: message.stepId,
+          failure: message.failure,
+        }
+      : {
+          type: "samplingStep.complete",
+          turnId: message.turnId,
+          stepId: message.stepId,
+        };
+    try {
+      await this.#commitInternalCommand(command, message.correlationId);
+      message.resolve();
+    } catch (error) {
+      message.reject(error);
+    }
+  }
+
+  async #handleInterruptTurn(message: InterruptTurnMessage): Promise<void> {
+    const pending = this.#pendingInterrupt;
+    if (!pending || !isDeepStrictEqual(pending.request, message.request)) {
+      return;
+    }
+    let existing: ThreadRecord | null;
+    try {
+      existing = await awaitWithAbort(
+        this.#journal.findByCommandId(message.request.commandId, this.#operationAbort.signal),
+        this.#operationAbort.signal,
+      );
+    } catch (error) {
+      this.#enterFault(error);
+      return;
+    }
+    if (existing) {
+      const payload = existing.payload;
+      const matches =
+        existing.threadId === this.#threadId &&
+        existing.correlationId === message.request.correlationId &&
+        ((payload.type === "turn.interrupted" &&
+          payload.turnId === message.request.turnId &&
+          payload.reason === message.request.reason) ||
+          (payload.type === "turn.recoverable" &&
+            payload.turnId === message.request.turnId &&
+            payload.interruptionReason === message.request.reason));
+      this.#pendingInterrupt = null;
+      if (matches) {
+        pending.resolve();
+      } else {
+        pending.reject(new CommandIdCollisionError(message.request.commandId));
+      }
+      return;
+    }
+
+    const state = this.#reducer?.state();
+    if (!state || state.thread.activeTurnId !== message.request.turnId) {
+      this.#pendingInterrupt = null;
+      pending.reject(new DomainRecordError(`Turn is not active: ${message.request.turnId}`));
+      return;
+    }
+    const task = this.#activeTurnTask;
+    if (task && task.turnId === message.request.turnId) {
+      task.interruptRequest = pending;
+      task.interruptionReason = message.request.reason;
+      task.scope.abort(new Error(`Turn interrupted: ${message.request.reason}`));
+      return;
+    }
+
+    try {
+      await this.#commitInternalCommand(
+        {
+          type: "turn.interrupt",
+          turnId: message.request.turnId,
+          reason: message.request.reason,
+        },
+        message.request.correlationId,
+        message.request.commandId,
+      );
+      this.#pendingInterrupt = null;
+      pending.resolve();
+    } catch (error) {
+      this.#pendingInterrupt = null;
+      pending.reject(error);
+    }
+  }
+
+  async #handleTurnTaskCompletion(message: TurnTaskCompletionMessage): Promise<void> {
+    const task = this.#activeTurnTask;
+    if (!task || task.token !== message.token || task.turnId !== message.turnId) {
+      return;
+    }
+    const command: ThreadCommand = (() => {
+      switch (message.outcome.type) {
+        case "completed":
+          return { type: "turn.complete", turnId: message.turnId };
+        case "failed":
+          return { type: "turn.fail", turnId: message.turnId, failure: message.outcome.failure };
+        case "cancelled":
+          return {
+            type: "turn.interrupt",
+            turnId: message.turnId,
+            reason: task.interruptionReason ?? "user",
+          };
+        case "uncertain":
+          return {
+            type: "turn.markRecoverable",
+            turnId: message.turnId,
+            failure: message.outcome.failure,
+            interruptionReason: task.interruptionReason,
+          };
+      }
+    })();
+
+    const interrupt = task.interruptRequest;
+    const interruptDeterminedOutcome =
+      interrupt && (message.outcome.type === "cancelled" || message.outcome.type === "uncertain");
+    try {
+      await this.#commitInternalCommand(
+        command,
+        interruptDeterminedOutcome ? interrupt.request.correlationId : message.correlationId,
+        interruptDeterminedOutcome ? interrupt.request.commandId : undefined,
+      );
+      if (interrupt) {
+        if (interruptDeterminedOutcome) {
+          interrupt.resolve();
+        } else {
+          interrupt.reject(
+            new DomainRecordError(
+              `Turn reached ${message.outcome.type} before interrupt took effect`,
+            ),
+          );
+        }
+      }
+      task.resolveSettled();
+    } catch (error) {
+      interrupt?.reject(error);
+      task.resolveSettled();
+      const deferredForSteer =
+        message.outcome.type === "completed" &&
+        error instanceof DomainRecordError &&
+        error.message === "Turn cannot complete with pending steer input";
+      if (!deferredForSteer && this.#runtimeState !== "faulted") {
+        this.#enterFault(error);
+      }
+    } finally {
+      if (this.#pendingInterrupt === interrupt) {
+        this.#pendingInterrupt = null;
+      }
+      task.scope.dispose();
+      if (this.#activeTurnTask === task) {
+        this.#activeTurnTask = null;
+      }
+      if (this.#runtimeState !== "faulted") {
+        this.#refreshAvailableRuntimeState();
+      }
+    }
+  }
+
+  async #commitInternalCommand(
+    command: ThreadCommand,
+    correlationId: CorrelationId,
+    requestedCommandId?: CommandId,
+  ): Promise<CommittedCommandResult> {
+    const submission: ThreadCommandSubmission = {
+      commandId: requestedCommandId ?? commandId(this.#internalCommandIds.next()),
+      causationId: null,
+      correlationId,
+      command,
+    };
+    let resolveCommand!: (result: CommittedCommandResult) => void;
+    let rejectCommand!: (reason: unknown) => void;
+    const promise = new Promise<CommittedCommandResult>((resolve, reject) => {
+      resolveCommand = resolve;
+      rejectCommand = reject;
+    });
+    const queued: QueuedCommand = {
+      kind: "command",
+      source: "internal",
+      submission,
+      resolve: resolveCommand,
+      reject: rejectCommand,
+    };
+    this.#pendingCommands.set(submission.commandId, {
+      submission,
+      promise,
+      reject: rejectCommand,
+    });
+    this.#currentCommand = queued;
+    await this.#processCommand(queued);
+    if (this.#currentCommand === queued) {
+      this.#currentCommand = null;
+    }
+    return promise;
+  }
+
+  async #processCommand(queued: QueuedCommand): Promise<void> {
+    const submission = queued.submission;
+    if (
+      queued.source === "external" &&
+      this.#activeTurnTask &&
+      threadCommandTurnId(submission.command) === this.#activeTurnTask.turnId &&
+      isTurnTerminalCommand(submission.command)
+    ) {
+      this.#completeRejected(
+        queued,
+        new DomainRecordError("A live Turn task owns terminal state transitions"),
+      );
+      return;
+    }
+    let existing: ThreadRecord | null;
+    try {
+      existing = await awaitWithAbort(
+        this.#journal.findByCommandId(submission.commandId, this.#operationAbort.signal),
+        this.#operationAbort.signal,
+      );
+    } catch (error) {
+      this.#enterFault(error);
+      return;
+    }
+    if (this.#runtimeState === "faulted") {
+      return;
+    }
+    if (existing) {
+      const expectedPayload = threadCommandToRecordPayload(submission.command);
+      if (
+        existing.threadId !== this.#threadId ||
+        existing.correlationId !== submission.correlationId ||
+        !isDeepStrictEqual(existing.payload, expectedPayload)
+      ) {
+        this.#completeCollision(queued);
+        return;
+      }
+      const result = Object.freeze({
+        status: "committed" as const,
+        commandId: submission.commandId,
+        recordId: existing.recordId,
+        recordSequence: existing.recordSequence,
+        activitySequence: null,
+      });
+      this.#pendingCommands.delete(submission.commandId);
+      this.#cacheCompleted(submission, result);
+      queued.resolve(result);
+      return;
+    }
+
+    let envelope: CommandEnvelope<ThreadCommand>;
+    let record: ThreadRecord;
+    let nextReducer: ThreadRecordReducer;
+    try {
+      this.#assertSteerCapacity(submission.command);
+      if (this.#lastActivitySequence === Number.MAX_SAFE_INTEGER) {
+        throw new RangeError("activitySequence is exhausted");
+      }
+      const activitySequence = this.#lastActivitySequence + 1;
+      envelope = {
+        schemaVersion: 1,
+        commandId: submission.commandId,
+        threadId: this.#threadId,
+        turnId: threadCommandTurnId(submission.command),
+        activitySequence,
+        issuedAt: this.#clock.now().toISOString(),
+        causationId: submission.causationId,
+        correlationId: submission.correlationId,
+        command: submission.command,
+      };
+
+      if (this.#lastRecordSequence === Number.MAX_SAFE_INTEGER) {
+        throw new RangeError("recordSequence is exhausted");
+      }
+      const nextRecordId = recordId(this.#recordIds.next());
+      const duplicateRecord = await awaitWithAbort(
+        this.#journal.findByRecordId(nextRecordId, this.#operationAbort.signal),
+        this.#operationAbort.signal,
+      );
+      if (duplicateRecord) {
+        throw new Error(`Record ID source produced a duplicate ID: ${nextRecordId}`);
+      }
+      record = {
+        storageSchemaVersion: 1,
+        recordId: nextRecordId,
+        recordSequence: this.#lastRecordSequence + 1,
+        threadId: this.#threadId,
+        recordedAt: this.#clock.now().toISOString(),
+        causationId: commandRef(envelope.commandId),
+        correlationId: envelope.correlationId,
+        payload: threadCommandToRecordPayload(envelope.command),
+      };
+      nextReducer = this.#reducer ?? new ThreadRecordReducer();
+      this.#commitInProgress = true;
+      nextReducer.apply(record);
+      this.#lastActivitySequence = activitySequence;
+    } catch (error) {
+      this.#commitInProgress = false;
+      if (this.#operationAbort.signal.aborted) {
+        return;
+      }
+      if (error instanceof DomainRecordError) {
+        this.#completeRejected(queued, error);
+        return;
+      }
+      this.#enterFault(error);
+      return;
+    }
+
+    try {
+      await awaitWithAbort(
+        this.#journal.append(record, this.#operationAbort.signal),
+        this.#operationAbort.signal,
+      );
+    } catch (error) {
+      this.#reducer = null;
+      this.#enterFault(error);
+      return;
+    }
+    if (this.#operationAbort.signal.aborted) {
+      this.#reducer = null;
+      return;
+    }
+
+    this.#reducer = nextReducer;
+    this.#lastRecordSequence = record.recordSequence;
+    this.#commitInProgress = false;
+    this.#refreshAvailableRuntimeState();
+    const result = Object.freeze({
+      status: "committed" as const,
+      commandId: envelope.commandId,
+      recordId: record.recordId,
+      recordSequence: record.recordSequence,
+      activitySequence: envelope.activitySequence,
+    });
+    this.#pendingCommands.delete(envelope.commandId);
+    this.#cacheCompleted(submission, result);
+    queued.resolve(result);
+  }
+
+  #assertSteerCapacity(command: ThreadCommand): void {
+    if (command.type !== "turn.steer") {
+      return;
+    }
+    const state = this.#reducer?.state();
+    if (!state || state.thread.activeTurnId !== command.turnId) {
+      return;
+    }
+    const itemBytes = Buffer.byteLength(command.item.text, "utf8");
+    if (itemBytes > this.#maxSteerItemBytes) {
+      throw new DomainRecordError("Steer input exceeds the per-item byte limit");
+    }
+    if (state.pendingSteers.length >= this.#maxPendingSteerItems) {
+      throw new DomainRecordError("Pending steer item capacity is full");
+    }
+    const modelItems = new Map(state.modelItems.map((item) => [item.id, item]));
+    const pendingBytes = state.pendingSteers.reduce((total, pending) => {
+      const item = modelItems.get(pending.itemId);
+      return total + (item?.type === "user_message" ? Buffer.byteLength(item.text, "utf8") : 0);
+    }, 0);
+    if (pendingBytes + itemBytes > this.#maxPendingSteerBytes) {
+      throw new DomainRecordError("Pending steer byte capacity is full");
+    }
+  }
+
+  #buildReducer(records: readonly ThreadRecord[]): ThreadRecordReducer {
+    const reducer = new ThreadRecordReducer();
+    for (const record of records) {
+      reducer.apply(record);
+    }
+    reducer.assertValid();
+    return reducer;
+  }
+
+  #completeRejected(queued: QueuedCommand, error: DomainRecordError): void {
+    this.#pendingCommands.delete(queued.submission.commandId);
+    queued.reject(error);
+  }
+
+  #completeCollision(queued: QueuedCommand): void {
+    this.#pendingCommands.delete(queued.submission.commandId);
+    queued.reject(new CommandIdCollisionError(queued.submission.commandId));
+  }
+
+  #enterFault(cause: unknown): ThreadActorFaultedError {
+    if (this.#runtimeState === "faulted") {
+      return this.#faultError ?? new ThreadActorFaultedError(this.#faultCause);
+    }
+    this.#faultCause = cause;
+    this.#runtimeState = "faulted";
+    this.#stopping = true;
+    this.#commitInProgress = false;
+    this.#reducer = null;
+    this.#operationAbort.abort(cause);
+    const error = new ThreadActorFaultedError(cause);
+    this.#faultError = error;
+    const queued = this.#mailbox.abort(error);
+    for (const pending of queued) {
+      this.#rejectMessage(pending, error);
+    }
+    if (this.#currentCommand) {
+      this.#pendingCommands.delete(this.#currentCommand.submission.commandId);
+      this.#currentCommand.reject(error);
+    }
+    for (const [id, pending] of this.#pendingCommands) {
+      this.#pendingCommands.delete(id);
+      pending.reject(error);
+    }
+    if (this.#activeTurnTask) {
+      this.#activeTurnTask.scope.abort(cause);
+      this.#activeTurnTask.resolveSettled();
+      this.#activeTurnTask.scope.dispose();
+      this.#activeTurnTask = null;
+    }
+    if (this.#pendingInterrupt) {
+      this.#pendingInterrupt.reject(error);
+      this.#pendingInterrupt = null;
+    }
+    return error;
+  }
+
+  #rejectMessage(message: ActorMessage, error: ThreadActorFaultedError): void {
+    switch (message.kind) {
+      case "command":
+        this.#pendingCommands.delete(message.submission.commandId);
+        message.reject(error);
+        return;
+      case "startTurnTask":
+      case "captureSamplingStep":
+      case "finishSamplingStep":
+        message.reject(error);
+        return;
+      case "interruptTurn":
+        if (this.#pendingInterrupt?.request.commandId === message.request.commandId) {
+          this.#pendingInterrupt.reject(error);
+          this.#pendingInterrupt = null;
+        }
+        return;
+      case "turnTaskCompletion":
+        return;
+    }
+  }
+
+  #refreshAvailableRuntimeState(): void {
+    this.#runtimeState = this.#activeTurnTask ? "running" : "idle";
+  }
+
+  #reusePending(
+    submission: ThreadCommandSubmission,
+    pending: PendingCommand,
+  ): Promise<CommittedCommandResult> {
+    if (!isSameCommand(submission, pending.submission)) {
+      return Promise.reject(new CommandIdCollisionError(submission.commandId));
+    }
+    return pending.promise;
+  }
+
+  #reuseCompleted(
+    submission: ThreadCommandSubmission,
+    completed: CompletedCommand,
+  ): Promise<CommittedCommandResult> {
+    if (!isSameCommand(submission, completed.submission)) {
+      return Promise.reject(new CommandIdCollisionError(submission.commandId));
+    }
+    return Promise.resolve(completed.result);
+  }
+
+  #cacheCompleted(submission: ThreadCommandSubmission, result: CommittedCommandResult): void {
+    while (this.#completedCommands.size >= this.#completedResultCapacity) {
+      const oldest = this.#completedCommands.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      this.#completedCommands.delete(oldest);
+    }
+    this.#completedCommands.set(submission.commandId, {
+      submission: structuredClone(submission) as ThreadCommandSubmission,
+      result,
+    });
+  }
+
+  async #stop(): Promise<void> {
+    if (this.#runtimeState === "faulted" || this.#runtimeState === "stopped") {
+      return;
+    }
+    this.#stopping = true;
+    if (!this.#startPromise) {
+      this.#mailbox.close();
+      this.#runtimeState = "stopped";
+      return;
+    }
+    try {
+      await this.#startPromise;
+    } catch {
+      return;
+    }
+    const activeTask = this.#activeTurnTask;
+    if (activeTask) {
+      activeTask.interruptionReason ??= "shutdown";
+      activeTask.scope.abort(new Error("ThreadActor is stopping"));
+      await activeTask.settled;
+    }
+    this.#mailbox.close();
+    await this.#loopPromise;
+  }
+}

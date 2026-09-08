@@ -150,6 +150,8 @@
 
 ## 阶段 1：领域内核与 Thread Actor
 
+> 状态：2026-09-01 完成。已交付纯领域 reducer、CoreEvent 投影、内存 Journal/ProjectionStore、bounded mailbox、Thread actor/supervisor、串行提交、已提交命令幂等、取消树、后台任务回投、durable steer 及 interrupt/recoverable/recovery 语义。阶段 1 使用 fake Turn task 验证异步边界；fake model → fake tool → fake model 闭环从阶段 2 开始。
+
 ### 目标
 
 建立不依赖真实模型、工具、数据库和 UI 的确定性 Agent kernel。
@@ -162,12 +164,11 @@
 
 - Thread、Turn、Sampling Step、ModelItem、AgentItem。
 - Command/Event/DurableRecord envelope。
-- Thread actor、mailbox、supervisor。
-- bounded AsyncQueue。
+- Thread actor、supervisor，以及作为 bounded AsyncQueue 实现的有界 mailbox。
 - AbortController cancellation tree。
 - 内存 Journal 和 ProjectionStore。
 - 纯 reducer 和 invariant checker。
-- fake model、fake tools、fake clock、deterministic IDs。
+- fake Turn task、fake clock、deterministic IDs；fake model/tool 闭环从阶段 2 开始。
 - interrupt、steer、resume、recover 的领域语义。
 
 ### 关键状态机
@@ -187,6 +188,8 @@ queued → preparing → sampling
                        ├→ failed
                        └→ interrupted/recoverable
 ```
+
+`stopping` 是 shutdown 过程概念；当前 Actor 以私有 stopping 标记表达该过程，不把它暴露为公共 runtime enum 成员。
 
 ### 测试
 

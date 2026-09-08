@@ -1,0 +1,1143 @@
+import {
+  DeterministicIdSource,
+  FakeClock,
+} from "@nexora-codeworks/testkit";
+import { describe, expect, it } from "vitest";
+
+import {
+  CommandIdCollisionError,
+  ThreadActor,
+  ThreadActorBusyError,
+  ThreadActorFaultedError,
+  ThreadActorLoadingError,
+  ThreadActorMailboxFullError,
+  ThreadActorStoppedError,
+} from "../../../src/application/actor/thread-actor.js";
+import type {
+  ThreadCommand,
+  ThreadCommandSubmission,
+} from "../../../src/application/actor/thread-command.js";
+import { InMemoryThreadJournal } from "../../../src/adapters/persistence/in-memory-thread-journal.js";
+import {
+  commandId,
+  commandRef,
+  correlationId,
+  eventId,
+  eventRef,
+  modelItemId,
+  samplingStepId,
+  threadId,
+  turnId,
+  type CommandId,
+  type RecordId,
+} from "../../../src/domain/model.js";
+import type { ThreadRecord } from "../../../src/domain/records.js";
+import type { ThreadJournal } from "../../../src/ports/thread-journal.js";
+import { createRecordFactory } from "../../domain/record-fixture.js";
+
+const THREAD_ID = threadId("thread-1");
+const TURN_ID = turnId("turn-1");
+const STEP_ID = samplingStepId("step-1");
+
+function submission(id: string, command: ThreadCommand): ThreadCommandSubmission {
+  return {
+    commandId: commandId(id),
+    causationId: null,
+    correlationId: correlationId("correlation-1"),
+    command,
+  };
+}
+
+function createActor(
+  journal: ThreadJournal = new InMemoryThreadJournal(THREAD_ID),
+  options: {
+    mailboxCapacity?: number;
+    completedResultCapacity?: number;
+    recordIds?: DeterministicIdSource;
+    maxPendingSteerItems?: number;
+    maxPendingSteerBytes?: number;
+    maxSteerItemBytes?: number;
+  } = {},
+): ThreadActor {
+  return new ThreadActor({
+    threadId: THREAD_ID,
+    mailboxCapacity: options.mailboxCapacity ?? 16,
+    completedResultCapacity: options.completedResultCapacity ?? 16,
+    journal,
+    clock: new FakeClock("2026-01-01T00:00:00.000Z"),
+    recordIds: options.recordIds ?? new DeterministicIdSource("record", 1),
+    internalCommandIds: new DeterministicIdSource("internal-command", 1),
+    maxPendingSteerItems: options.maxPendingSteerItems ?? 4,
+    maxPendingSteerBytes: options.maxPendingSteerBytes ?? 1024,
+    maxSteerItemBytes: options.maxSteerItemBytes ?? 256,
+  });
+}
+
+async function prepareSamplingTurn(actor: ThreadActor): Promise<void> {
+  await actor.submit(submission("setup-create", { type: "thread.create", configRevision: "config-1" }));
+  await actor.submit(submission("setup-queue", { type: "turn.queue", turnId: TURN_ID }));
+  await actor.submit(
+    submission("setup-prepare", {
+      type: "turn.changePhase",
+      turnId: TURN_ID,
+      from: "queued",
+      to: "preparing",
+    }),
+  );
+  await actor.submit(
+    submission("setup-sampling", {
+      type: "turn.changePhase",
+      turnId: TURN_ID,
+      from: "preparing",
+      to: "sampling",
+    }),
+  );
+}
+
+interface Deferred<T> {
+  readonly promise: Promise<T>;
+  readonly resolve: (value: T | PromiseLike<T>) => void;
+  readonly reject: (reason: unknown) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
+class FirstAppendBlockingJournal implements ThreadJournal {
+  readonly #records: ThreadRecord[] = [];
+  readonly #blockStarted = deferred<void>();
+  readonly #blockedAppend = deferred<void>();
+  readonly #blockedAppendNumber: number;
+  #appendCount = 0;
+
+  constructor(blockedAppendNumber = 1) {
+    this.#blockedAppendNumber = blockedAppendNumber;
+  }
+
+  readAll(): readonly ThreadRecord[] {
+    return structuredClone(this.#records);
+  }
+
+  findByRecordId(recordId: RecordId): ThreadRecord | null {
+    return structuredClone(this.#records.find((record) => record.recordId === recordId) ?? null);
+  }
+
+  findByCommandId(id: CommandId): ThreadRecord | null {
+    return structuredClone(
+      this.#records.find(
+        (record) => record.causationId.type === "command" && record.causationId.id === id,
+      ) ?? null,
+    );
+  }
+
+  async append(record: ThreadRecord): Promise<void> {
+    this.#appendCount += 1;
+    if (this.#appendCount === this.#blockedAppendNumber) {
+      this.#blockStarted.resolve();
+      await this.#blockedAppend.promise;
+    }
+    this.#records.push(structuredClone(record));
+  }
+
+  releaseBlockedAppend(): void {
+    this.#blockedAppend.resolve();
+  }
+
+  waitUntilBlocked(): Promise<void> {
+    return this.#blockStarted.promise;
+  }
+}
+
+class FailingAppendJournal implements ThreadJournal {
+  readonly #records: ThreadRecord[] = [];
+
+  readAll(): readonly ThreadRecord[] {
+    return structuredClone(this.#records);
+  }
+
+  findByRecordId(): ThreadRecord | null {
+    return null;
+  }
+
+  findByCommandId(): ThreadRecord | null {
+    return null;
+  }
+
+  append(): Promise<void> {
+    return Promise.reject(new Error("append failed"));
+  }
+}
+
+class CommitThenFailJournal extends InMemoryThreadJournal {
+  #failed = false;
+
+  override append(record: ThreadRecord, signal?: AbortSignal): void {
+    super.append(record, signal);
+    if (!this.#failed) {
+      this.#failed = true;
+      throw new Error("commit outcome unknown");
+    }
+  }
+}
+
+class HangingReadJournal implements ThreadJournal {
+  readAll(): Promise<readonly ThreadRecord[]> {
+    return new Promise(() => undefined);
+  }
+
+  append(): void {}
+
+  findByRecordId(): ThreadRecord | null {
+    return null;
+  }
+
+  findByCommandId(): ThreadRecord | null {
+    return null;
+  }
+}
+
+class HangingAppendJournal extends InMemoryThreadJournal {
+  readonly #started = deferred<void>();
+
+  override append(_record: ThreadRecord, signal?: AbortSignal): Promise<void> {
+    this.#started.resolve();
+    return new Promise((_, reject) => {
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  }
+
+  waitUntilStarted(): Promise<void> {
+    return this.#started.promise;
+  }
+}
+
+describe("ThreadActor", () => {
+  it("loads empty, active, and archived histories into independent runtime states", async () => {
+    const empty = createActor();
+    expect(empty.runtimeState).toBe("loading");
+    await expect(empty.submit(submission("loading", { type: "thread.create", configRevision: "config-1" }))).rejects.toBeInstanceOf(
+      ThreadActorLoadingError,
+    );
+    await empty.start();
+    expect(empty.runtimeState).toBe("idle");
+    expect(empty.state()).toBeNull();
+    await empty.stop();
+
+    const activeFactory = createRecordFactory();
+    const activeJournal = new InMemoryThreadJournal(THREAD_ID);
+    activeJournal.append(activeFactory.record({ type: "thread.created", configRevision: "config-1" }));
+    activeJournal.append(activeFactory.record({ type: "turn.queued", turnId: TURN_ID }));
+    const active = createActor(activeJournal);
+    await active.start();
+    expect(active.runtimeState).toBe("idle");
+    expect(active.state()?.thread.activeTurnId).toBe(TURN_ID);
+    await active.stop();
+
+    const archivedFactory = createRecordFactory();
+    const archivedJournal = new InMemoryThreadJournal(THREAD_ID);
+    archivedJournal.append(archivedFactory.record({ type: "thread.created", configRevision: "config-1" }));
+    archivedJournal.append(archivedFactory.record({ type: "thread.archived" }));
+    const archived = createActor(archivedJournal);
+    await archived.start();
+    expect(archived.runtimeState).toBe("idle");
+    expect(archived.state()?.thread.lifecycle).toBe("archived");
+    await archived.stop();
+  });
+
+  it("serializes concurrent commands into one continuous journal", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const actor = createActor(journal);
+    await actor.start();
+    const commands = [
+      submission("command-1", { type: "thread.create", configRevision: "config-1" }),
+      submission("command-2", { type: "turn.queue", turnId: TURN_ID }),
+      submission("command-3", { type: "turn.changePhase", turnId: TURN_ID, from: "queued", to: "preparing" }),
+      submission("command-4", { type: "turn.changePhase", turnId: TURN_ID, from: "preparing", to: "sampling" }),
+      submission("command-5", { type: "samplingStep.start", turnId: TURN_ID, stepId: STEP_ID, ordinal: 1, consumedSteerItemIds: [] }),
+      submission("command-6", { type: "samplingStep.complete", turnId: TURN_ID, stepId: STEP_ID }),
+      submission("command-7", { type: "turn.complete", turnId: TURN_ID }),
+      submission("command-8", { type: "thread.archive" }),
+    ];
+
+    const results = await Promise.all(commands.map((command) => actor.submit(command)));
+    const records = journal.readAll();
+
+    expect(results.map(({ recordSequence }) => recordSequence)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(results.map(({ activitySequence }) => activitySequence)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(records.map(({ recordSequence }) => recordSequence)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(records.map(({ causationId }) => causationId)).toEqual(
+      commands.map(({ commandId }) => commandRef(commandId)),
+    );
+    expect(records.map(({ correlationId }) => correlationId)).toEqual(
+      Array.from({ length: 8 }, () => correlationId("correlation-1")),
+    );
+    expect(actor.runtimeState).toBe("idle");
+    expect(actor.state()?.thread.lifecycle).toBe("archived");
+    await actor.stop();
+  });
+
+  it("enforces steer capacity and consumes durable steer input at a sampling boundary", async () => {
+    const actor = createActor();
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    const steerIds = Array.from({ length: 4 }, (_, index) => modelItemId(`steer-${index + 1}`));
+    for (const [index, itemId] of steerIds.entries()) {
+      await actor.submit(
+        submission(`steer-command-${index + 1}`, {
+          type: "turn.steer",
+          turnId: TURN_ID,
+          item: {
+            itemType: "user_message",
+            itemId,
+            threadId: THREAD_ID,
+            turnId: TURN_ID,
+            text: `steer-${index + 1}`,
+          },
+        }),
+      );
+    }
+    await expect(
+      actor.submit(
+        submission("steer-overflow", {
+          type: "turn.steer",
+          turnId: TURN_ID,
+          item: {
+            itemType: "user_message",
+            itemId: modelItemId("steer-overflow"),
+            threadId: THREAD_ID,
+            turnId: TURN_ID,
+            text: "overflow",
+          },
+        }),
+      ),
+    ).rejects.toThrow("Pending steer item capacity is full");
+    expect(actor.state()?.pendingSteers.map(({ itemId }) => itemId)).toEqual(steerIds);
+
+    await actor.submit(
+      submission("sampling-with-steer", {
+        type: "samplingStep.start",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        ordinal: 1,
+        consumedSteerItemIds: steerIds,
+      }),
+    );
+
+    expect(actor.state()?.pendingSteers).toEqual([]);
+    expect(actor.state()?.samplingSteps[0]?.consumedSteerItemIds).toEqual(steerIds);
+    await actor.stop();
+  });
+
+  it("lets a Turn task atomically capture pending steer at the sampling boundary", async () => {
+    const actor = createActor();
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    const capture = deferred<void>();
+    let consumed: readonly ReturnType<typeof modelItemId>[] = [];
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
+      run: async ({ startSamplingStep }) => {
+        await capture.promise;
+        consumed = await startSamplingStep(STEP_ID, 1);
+        return { type: "failed", failure: { code: "done", message: "fixture complete" } };
+      },
+    });
+    const steerId = modelItemId("steer-task-boundary");
+    await actor.submit(
+      submission("steer-before-boundary", {
+        type: "turn.steer",
+        turnId: TURN_ID,
+        item: {
+          itemType: "user_message",
+          itemId: steerId,
+          threadId: THREAD_ID,
+          turnId: TURN_ID,
+          text: "include this in the next sample",
+        },
+      }),
+    );
+
+    capture.resolve();
+    await actor.waitForTurnTask();
+
+    expect(consumed).toEqual([steerId]);
+    expect(actor.state()?.samplingSteps[0]?.consumedSteerItemIds).toEqual([steerId]);
+    expect(actor.state()?.pendingSteers).toEqual([]);
+    await actor.stop();
+  });
+
+  it("enforces UTF-8 steer byte limits without consuming command identity", async () => {
+    const actor = createActor(undefined, {
+      maxPendingSteerItems: 4,
+      maxSteerItemBytes: 6,
+      maxPendingSteerBytes: 8,
+    });
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    await expect(
+      actor.submit(
+        submission("steer-byte-id", {
+          type: "turn.steer",
+          turnId: TURN_ID,
+          item: {
+            itemType: "user_message",
+            itemId: modelItemId("steer-too-large"),
+            threadId: THREAD_ID,
+            turnId: TURN_ID,
+            text: "你好呀",
+          },
+        }),
+      ),
+    ).rejects.toThrow("per-item byte limit");
+    const accepted = await actor.submit(
+      submission("steer-byte-id", {
+        type: "turn.steer",
+        turnId: TURN_ID,
+        item: {
+          itemType: "user_message",
+          itemId: modelItemId("steer-small"),
+          threadId: THREAD_ID,
+          turnId: TURN_ID,
+          text: "你",
+        },
+      }),
+    );
+    expect(accepted.recordSequence).toBe(5);
+    expect(accepted.activitySequence).toBe(5);
+    await expect(
+      actor.submit(
+        submission("steer-total-overflow", {
+          type: "turn.steer",
+          turnId: TURN_ID,
+          item: {
+            itemType: "user_message",
+            itemId: modelItemId("steer-total-overflow"),
+            threadId: THREAD_ID,
+            turnId: TURN_ID,
+            text: "好呀",
+          },
+        }),
+      ),
+    ).rejects.toThrow("Pending steer byte capacity is full");
+    await actor.stop();
+  });
+
+  it("keeps processing commands while a Turn task runs and commits interrupt completion", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const actor = createActor(journal);
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    let observedSignal: AbortSignal | undefined;
+    const runner = {
+      run: ({ signal }: { signal: AbortSignal }) => {
+        observedSignal = signal;
+        return new Promise<{ type: "cancelled" }>((resolve) => {
+          signal.addEventListener("abort", () => resolve({ type: "cancelled" }), { once: true });
+        });
+      },
+    };
+
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-1"), runner);
+    expect(actor.runtimeState).toBe("running");
+    await actor.submit(
+      submission("command-user-item", {
+        type: "turn.steer",
+        turnId: TURN_ID,
+        item: {
+          itemType: "user_message",
+          itemId: modelItemId("model-user-1"),
+          threadId: THREAD_ID,
+          turnId: TURN_ID,
+          text: "steer input",
+        },
+      }),
+    );
+
+    const interruptRequest = {
+      commandId: commandId("command-interrupt"),
+      turnId: TURN_ID,
+      reason: "user" as const,
+      correlationId: correlationId("correlation-interrupt"),
+    };
+    const interrupt = actor.interruptTurn(interruptRequest);
+    const duplicates = Array.from({ length: 100 }, () =>
+      actor.interruptTurn(structuredClone(interruptRequest)),
+    );
+    expect(duplicates.every((duplicate) => duplicate === interrupt)).toBe(true);
+    await interrupt;
+
+    expect(observedSignal?.aborted).toBe(true);
+    expect(actor.runtimeState).toBe("idle");
+    expect(actor.state()?.turns[0]).toMatchObject({
+      status: "interrupted",
+      interruptionReason: "user",
+    });
+    expect(journal.readAll().at(-1)).toMatchObject({
+      causationId: commandRef(commandId("command-interrupt")),
+      correlationId: correlationId("correlation-interrupt"),
+      payload: {
+        type: "turn.interrupted",
+        turnId: TURN_ID,
+        reason: "user",
+      },
+    });
+    await expect(actor.interruptTurn(structuredClone(interruptRequest))).resolves.toBeUndefined();
+    await expect(
+      actor.interruptTurn({ ...interruptRequest, reason: "shutdown" }),
+    ).rejects.toBeInstanceOf(CommandIdCollisionError);
+    await actor.stop();
+
+    const reloaded = createActor(journal, {
+      recordIds: new DeterministicIdSource("record", 7),
+    });
+    await reloaded.start();
+    await expect(reloaded.interruptTurn(structuredClone(interruptRequest))).resolves.toBeUndefined();
+    expect(journal.readAll()).toHaveLength(6);
+    await reloaded.stop();
+  });
+
+  it("fails an active SamplingStep atomically when the Turn task fails", async () => {
+    const actor = createActor();
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    await actor.submit(
+      submission("setup-step", {
+        type: "samplingStep.start",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        ordinal: 1,
+        consumedSteerItemIds: [],
+      }),
+    );
+
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
+      run: async () => ({
+        type: "failed",
+        failure: { code: "model_failed", message: "Model request failed" },
+      }),
+    });
+    await actor.waitForTurnTask();
+
+    expect(actor.state()?.turns[0]).toMatchObject({
+      status: "failed",
+      terminalFailure: { code: "model_failed", message: "Model request failed" },
+    });
+    expect(actor.state()?.samplingSteps[0]).toMatchObject({
+      status: "failed",
+      terminalFailure: { code: "model_failed", message: "Model request failed" },
+    });
+    expect(actor.runtimeState).toBe("idle");
+    await actor.stop();
+  });
+
+  it("marks an interrupted Turn recoverable when task cancellation is uncertain", async () => {
+    const actor = createActor();
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    const runner = {
+      run: ({ signal }: { signal: AbortSignal }) =>
+        new Promise<{ type: "uncertain"; failure: { code: string; message: string } }>((resolve) => {
+          signal.addEventListener(
+            "abort",
+            () =>
+              resolve({
+                type: "uncertain",
+                failure: { code: "uncertain", message: "Process termination was not confirmed" },
+              }),
+            { once: true },
+          );
+        }),
+    };
+
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-1"), runner);
+    await actor.interruptTurn({
+      commandId: commandId("command-interrupt"),
+      turnId: TURN_ID,
+      reason: "user",
+      correlationId: correlationId("correlation-interrupt"),
+    });
+
+    expect(actor.state()?.turns[0]).toMatchObject({
+      status: "recoverable",
+      terminalFailure: { code: "uncertain", message: "Process termination was not confirmed" },
+    });
+    expect(actor.runtimeState).toBe("idle");
+    await actor.stop();
+  });
+
+  it("commits a natural Turn task completion through the actor mailbox", async () => {
+    const actor = createActor();
+    await actor.start();
+    await prepareSamplingTurn(actor);
+
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-1"), {
+      run: async ({ startSamplingStep, completeSamplingStep }) => {
+        await startSamplingStep(STEP_ID, 1);
+        await completeSamplingStep(STEP_ID);
+        return { type: "completed" };
+      },
+    });
+    await actor.waitForTurnTask();
+
+    expect(actor.state()?.turns[0]?.status).toBe("completed");
+    expect(actor.runtimeState).toBe("idle");
+    await actor.stop();
+  });
+
+  it("keeps an accepted late steer pending instead of faulting on natural completion", async () => {
+    const actor = createActor();
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    const outcome = deferred<{ type: "completed" }>();
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
+      run: () => outcome.promise,
+    });
+    const steerId = modelItemId("steer-late");
+    await actor.submit(
+      submission("steer-late-command", {
+        type: "turn.steer",
+        turnId: TURN_ID,
+        item: {
+          itemType: "user_message",
+          itemId: steerId,
+          threadId: THREAD_ID,
+          turnId: TURN_ID,
+          text: "continue with this input",
+        },
+      }),
+    );
+
+    outcome.resolve({ type: "completed" });
+    await actor.waitForTurnTask();
+
+    expect(actor.runtimeState).toBe("idle");
+    expect(actor.state()?.thread.activeTurnId).toBe(TURN_ID);
+    expect(actor.state()?.pendingSteers.map(({ itemId }) => itemId)).toEqual([steerId]);
+    await actor.stop();
+  });
+
+  it("does not let an unprocessed interrupt overtake an earlier completion", async () => {
+    const journal = new FirstAppendBlockingJournal(5);
+    const actor = createActor(journal);
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    const outcome = deferred<{ type: "completed" }>();
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
+      run: () => outcome.promise,
+    });
+    const appending = actor.submit(
+      submission("command-user-item", {
+        type: "modelItem.append",
+        item: {
+          itemType: "user_message",
+          itemId: modelItemId("model-user-race"),
+          threadId: THREAD_ID,
+          turnId: TURN_ID,
+          text: "queued before completion",
+        },
+      }),
+    );
+    await journal.waitUntilBlocked();
+    outcome.resolve({ type: "completed" });
+    await Promise.resolve();
+    const interrupt = actor.interruptTurn({
+      commandId: commandId("command-interrupt-late"),
+      turnId: TURN_ID,
+      reason: "user",
+      correlationId: correlationId("correlation-interrupt"),
+    });
+
+    journal.releaseBlockedAppend();
+    await appending;
+    await actor.waitForTurnTask();
+    await expect(interrupt).rejects.toThrow(`Turn is not active: ${TURN_ID}`);
+    expect(actor.state()?.turns[0]?.status).toBe("completed");
+    expect(actor.runtimeState).toBe("idle");
+    await actor.stop();
+  });
+
+  it("rejects interrupt when task completion wins the terminal race", async () => {
+    const actor = createActor();
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    const outcome = deferred<{ type: "completed" }>();
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
+      run: () => outcome.promise,
+    });
+    const interrupt = actor.interruptTurn({
+      commandId: commandId("command-interrupt-race"),
+      turnId: TURN_ID,
+      reason: "user",
+      correlationId: correlationId("correlation-interrupt"),
+    });
+    await Promise.resolve();
+    outcome.resolve({ type: "completed" });
+
+    await expect(interrupt).rejects.toThrow("Turn reached completed before interrupt took effect");
+    await actor.waitForTurnTask();
+    expect(actor.state()?.turns[0]?.status).toBe("completed");
+    await expect(
+      actor.interruptTurn({
+        commandId: commandId("command-interrupt-race"),
+        turnId: TURN_ID,
+        reason: "user",
+        correlationId: correlationId("correlation-interrupt"),
+      }),
+    ).rejects.toThrow(`Turn is not active: ${TURN_ID}`);
+    await actor.stop();
+  });
+
+  it("rejects an interrupt command ID collision before cancelling the task", async () => {
+    const actor = createActor();
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    const outcome = deferred<{ type: "completed" }>();
+    let taskSignal: AbortSignal | undefined;
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
+      run: ({ signal }) => {
+        taskSignal = signal;
+        return outcome.promise;
+      },
+    });
+
+    await expect(
+      actor.interruptTurn({
+        commandId: commandId("setup-create"),
+        turnId: TURN_ID,
+        reason: "user",
+        correlationId: correlationId("correlation-task"),
+      }),
+    ).rejects.toBeInstanceOf(CommandIdCollisionError);
+    expect(taskSignal?.aborted).toBe(false);
+    expect(actor.runtimeState).toBe("running");
+
+    outcome.resolve({ type: "completed" });
+    await actor.waitForTurnTask();
+    expect(actor.runtimeState).toBe("idle");
+    await actor.stop();
+  });
+
+  it("reserves an accepted interrupt command ID until terminal commit", async () => {
+    const actor = createActor();
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    const cancelled = deferred<{ type: "cancelled" }>();
+    const interrupted = deferred<void>();
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
+      run: ({ signal }) => {
+        signal.addEventListener("abort", () => interrupted.resolve(), { once: true });
+        return cancelled.promise;
+      },
+    });
+    const request = {
+      commandId: commandId("command-reserved-interrupt"),
+      turnId: TURN_ID,
+      reason: "user" as const,
+      correlationId: correlationId("correlation-interrupt"),
+    };
+    const interrupt = actor.interruptTurn(request);
+    await interrupted.promise;
+
+    await expect(
+      actor.submit({
+        commandId: request.commandId,
+        causationId: null,
+        correlationId: correlationId("correlation-other"),
+        command: {
+          type: "modelItem.append",
+          item: {
+            itemType: "user_message",
+            itemId: modelItemId("model-collision"),
+            threadId: THREAD_ID,
+            turnId: TURN_ID,
+            text: "collision",
+          },
+        },
+      }),
+    ).rejects.toBeInstanceOf(CommandIdCollisionError);
+
+    cancelled.resolve({ type: "cancelled" });
+    await expect(interrupt).resolves.toBeUndefined();
+    expect(actor.runtimeState).toBe("idle");
+    await actor.stop();
+  });
+
+  it("rejects external terminal commands while a live task owns the Turn", async () => {
+    const actor = createActor();
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    const outcome = deferred<{ type: "completed" }>();
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
+      run: () => outcome.promise,
+    });
+
+    await expect(
+      actor.submit(submission("external-complete", { type: "turn.complete", turnId: TURN_ID })),
+    ).rejects.toThrow("live Turn task owns terminal state transitions");
+    outcome.resolve({ type: "completed" });
+    await actor.waitForTurnTask();
+
+    expect(actor.runtimeState).toBe("idle");
+    expect(actor.state()?.turns[0]?.status).toBe("completed");
+    await actor.stop();
+  });
+
+  it("interrupts the active Turn task before graceful shutdown", async () => {
+    const actor = createActor();
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-1"), {
+      run: ({ signal }) =>
+        new Promise<{ type: "cancelled" }>((resolve) => {
+          signal.addEventListener("abort", () => resolve({ type: "cancelled" }), { once: true });
+        }),
+    });
+
+    await actor.stop();
+
+    expect(actor.runtimeState).toBe("stopped");
+    expect(actor.state()?.turns[0]).toMatchObject({
+      status: "interrupted",
+      interruptionReason: "shutdown",
+    });
+  });
+
+  it("does not expose reducer state before journal commit", async () => {
+    const journal = new FirstAppendBlockingJournal(2);
+    const actor = createActor(journal);
+    await actor.start();
+    await actor.submit(
+      submission("command-create", { type: "thread.create", configRevision: "config-1" }),
+    );
+    const queueing = actor.submit(
+      submission("command-queue", { type: "turn.queue", turnId: TURN_ID }),
+    );
+    await journal.waitUntilBlocked();
+
+    expect(() => actor.state()).toThrow(ThreadActorBusyError);
+    expect(actor.runtimeState).toBe("idle");
+    expect(journal.readAll()).toHaveLength(1);
+
+    journal.releaseBlockedAppend();
+    await queueing;
+    expect(actor.state()?.thread.activeTurnId).toBe(TURN_ID);
+    expect(actor.runtimeState).toBe("idle");
+    await actor.stop();
+  });
+
+  it("reuses pending and completed command results without duplicate records", async () => {
+    const journal = new FirstAppendBlockingJournal();
+    const actor = createActor(journal);
+    await actor.start();
+    const command = submission("command-1", { type: "thread.create", configRevision: "config-1" });
+
+    const first = actor.submit(command);
+    const duplicatePending = actor.submit(structuredClone(command));
+    expect(duplicatePending).toBe(first);
+    await expect(
+      actor.submit(submission("command-1", { type: "thread.create", configRevision: "different" })),
+    ).rejects.toBeInstanceOf(CommandIdCollisionError);
+
+    journal.releaseBlockedAppend();
+    const firstResult = await first;
+    expect(await actor.submit(structuredClone(command))).toBe(firstResult);
+    expect(journal.readAll()).toHaveLength(1);
+    await actor.stop();
+  });
+
+  it("rejects invalid commands without faulting or consuming sequences", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const actor = createActor(journal);
+    await actor.start();
+    const invalid = submission("command-invalid", { type: "turn.queue", turnId: TURN_ID });
+
+    const firstError = await actor.submit(invalid).catch((error: unknown) => error);
+    const secondError = await actor.submit(structuredClone(invalid)).catch((error: unknown) => error);
+
+    expect(firstError).toBeInstanceOf(Error);
+    expect(secondError).toBeInstanceOf(Error);
+    expect(secondError).not.toBe(firstError);
+    expect(actor.runtimeState).toBe("idle");
+    expect(journal.readAll()).toEqual([]);
+    const created = await actor.submit(
+      submission("command-create", { type: "thread.create", configRevision: "config-1" }),
+    );
+    expect(created.recordSequence).toBe(1);
+    expect(created.activitySequence).toBe(1);
+    await actor.stop();
+  });
+
+  it("rejects overflow immediately without caching the command ID", async () => {
+    const journal = new FirstAppendBlockingJournal();
+    const actor = createActor(journal, { mailboxCapacity: 1 });
+    await actor.start();
+
+    const creating = actor.submit(
+      submission("command-create", { type: "thread.create", configRevision: "config-1" }),
+    );
+    const queueing = actor.submit(submission("command-queue", { type: "turn.queue", turnId: TURN_ID }));
+    const phase = submission("command-phase", {
+      type: "turn.changePhase",
+      turnId: TURN_ID,
+      from: "queued",
+      to: "preparing",
+    });
+    await expect(actor.submit(phase)).rejects.toBeInstanceOf(ThreadActorMailboxFullError);
+
+    journal.releaseBlockedAppend();
+    await creating;
+    await queueing;
+    await expect(actor.submit(phase)).resolves.toMatchObject({ recordSequence: 3 });
+    await actor.stop();
+  });
+
+  it("drains accepted commands on stop without archiving the Thread", async () => {
+    const journal = new FirstAppendBlockingJournal();
+    const actor = createActor(journal);
+    await actor.start();
+    const creating = actor.submit(
+      submission("command-create", { type: "thread.create", configRevision: "config-1" }),
+    );
+    const queueing = actor.submit(submission("command-queue", { type: "turn.queue", turnId: TURN_ID }));
+    const stopping = actor.stop();
+
+    await expect(
+      actor.submit(submission("command-late", { type: "thread.archive" })),
+    ).rejects.toBeInstanceOf(ThreadActorStoppedError);
+    journal.releaseBlockedAppend();
+    await Promise.all([creating, queueing, stopping]);
+
+    expect(actor.runtimeState).toBe("stopped");
+    expect(actor.state()?.thread.lifecycle).toBe("active");
+    expect(journal.readAll()).toHaveLength(2);
+  });
+
+  it("faults on append failure and rejects all accepted commands", async () => {
+    const actor = createActor(new FailingAppendJournal());
+    await actor.start();
+    const creating = actor.submit(
+      submission("command-create", { type: "thread.create", configRevision: "config-1" }),
+    );
+    const queueing = actor.submit(submission("command-queue", { type: "turn.queue", turnId: TURN_ID }));
+
+    await expect(creating).rejects.toBeInstanceOf(ThreadActorFaultedError);
+    await expect(queueing).rejects.toBeInstanceOf(ThreadActorFaultedError);
+    expect(actor.runtimeState).toBe("faulted");
+    expect(actor.faultCause).toEqual(new Error("append failed"));
+    await expect(
+      actor.submit(submission("command-late", { type: "thread.archive" })),
+    ).rejects.toBeInstanceOf(ThreadActorFaultedError);
+    await actor.stop();
+    expect(actor.runtimeState).toBe("faulted");
+  });
+
+  it("faults when the record ID source reuses an existing ID", async () => {
+    const duplicateIds = {
+      next: () => "record-1",
+    };
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const factory = createRecordFactory();
+    journal.append(factory.record({ type: "thread.created", configRevision: "config-1" }));
+    const reloaded = new ThreadActor({
+      threadId: THREAD_ID,
+      mailboxCapacity: 4,
+      completedResultCapacity: 4,
+      journal,
+      clock: new FakeClock("2026-01-01T00:00:00.000Z"),
+      recordIds: duplicateIds,
+      internalCommandIds: new DeterministicIdSource("internal-command", 1),
+    maxPendingSteerItems: 4,
+    maxPendingSteerBytes: 1024,
+    maxSteerItemBytes: 256,
+    });
+    await reloaded.start();
+
+    await expect(
+      reloaded.submit(submission("command-archive", { type: "thread.archive" })),
+    ).rejects.toBeInstanceOf(ThreadActorFaultedError);
+    expect(reloaded.runtimeState).toBe("faulted");
+  });
+
+  it("uses the durable journal to deduplicate commands after cache eviction and restart", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const create = submission("command-create", { type: "thread.create", configRevision: "config-1" });
+    const actor = createActor(journal, { completedResultCapacity: 1 });
+    await actor.start();
+    const original = await actor.submit(create);
+    await actor.submit(submission("command-archive", { type: "thread.archive" }));
+
+    await expect(
+      actor.submit(submission("command-create", { type: "thread.archive" })),
+    ).rejects.toBeInstanceOf(CommandIdCollisionError);
+    const retryFromAnotherRoute = {
+      ...structuredClone(create),
+      causationId: eventRef(eventId("event-retry")),
+    };
+    expect(await actor.submit(retryFromAnotherRoute)).toEqual({
+      ...original,
+      activitySequence: null,
+    });
+    expect(journal.readAll()).toHaveLength(2);
+    await actor.stop();
+
+    const reloaded = createActor(journal, {
+      completedResultCapacity: 1,
+      recordIds: new DeterministicIdSource("record", 3),
+    });
+    await reloaded.start();
+    expect(await reloaded.submit(structuredClone(create))).toEqual({
+      ...original,
+      activitySequence: null,
+    });
+    expect(journal.readAll()).toHaveLength(2);
+    await reloaded.stop();
+  });
+
+  it("continues activitySequence after loading durable history", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const first = createActor(journal);
+    await first.start();
+    await expect(
+      first.submit(submission("command-invalid", { type: "turn.queue", turnId: TURN_ID })),
+    ).rejects.toBeInstanceOf(Error);
+    await first.submit(
+      submission("command-create", { type: "thread.create", configRevision: "config-1" }),
+    );
+    await first.stop();
+
+    const reloaded = createActor(journal, {
+      recordIds: new DeterministicIdSource("record", 3),
+    });
+    await reloaded.start();
+    const queued = await reloaded.submit(
+      submission("command-queue", { type: "turn.queue", turnId: TURN_ID }),
+    );
+    expect(queued.activitySequence).toBe(2);
+    await reloaded.stop();
+  });
+
+  it("fails loading when the journal belongs to another Thread", async () => {
+    const otherThread = threadId("thread-other");
+    const factory = createRecordFactory({ thread: otherThread });
+    const journal = new InMemoryThreadJournal(otherThread, [
+      factory.record({ type: "thread.created", configRevision: "config-1" }),
+    ]);
+    const actor = createActor(journal);
+
+    await expect(actor.start()).rejects.toBeInstanceOf(ThreadActorFaultedError);
+    expect(actor.runtimeState).toBe("faulted");
+  });
+
+  it("recovers an uncertain append through durable command lookup", async () => {
+    const journal = new CommitThenFailJournal(THREAD_ID);
+    const create = submission("command-create", { type: "thread.create", configRevision: "config-1" });
+    const actor = createActor(journal);
+    await actor.start();
+
+    await expect(actor.submit(create)).rejects.toBeInstanceOf(ThreadActorFaultedError);
+    expect(actor.runtimeState).toBe("faulted");
+    expect(actor.state()).toBeNull();
+    expect(journal.readAll()).toHaveLength(1);
+
+    const reloaded = createActor(journal, {
+      recordIds: new DeterministicIdSource("record", 2),
+    });
+    await reloaded.start();
+    await expect(reloaded.submit(structuredClone(create))).resolves.toMatchObject({
+      recordSequence: 1,
+      activitySequence: null,
+    });
+    expect(journal.readAll()).toHaveLength(1);
+    await reloaded.stop();
+  });
+
+  it("settles a command handed directly to the mailbox consumer when abort races", async () => {
+    const actor = createActor();
+    await actor.start();
+
+    const creating = actor.submit(
+      submission("command-create", { type: "thread.create", configRevision: "config-1" }),
+    );
+    actor.abort(new Error("forced shutdown"));
+
+    await expect(creating).rejects.toBeInstanceOf(ThreadActorFaultedError);
+    expect(actor.runtimeState).toBe("faulted");
+  });
+
+  it("aborts a stuck journal load and settles start", async () => {
+    const actor = createActor(new HangingReadJournal());
+    const starting = actor.start();
+
+    actor.abort(new Error("forced shutdown"));
+
+    await expect(starting).rejects.toBeInstanceOf(ThreadActorFaultedError);
+    expect(actor.runtimeState).toBe("faulted");
+  });
+
+  it("aborts a stuck append and settles accepted commands", async () => {
+    const journal = new HangingAppendJournal(THREAD_ID);
+    const actor = createActor(journal);
+    await actor.start();
+    const creating = actor.submit(
+      submission("command-create", { type: "thread.create", configRevision: "config-1" }),
+    );
+    const queueing = actor.submit(
+      submission("command-queue", { type: "turn.queue", turnId: TURN_ID }),
+    );
+    await journal.waitUntilStarted();
+
+    actor.abort(new Error("forced shutdown"));
+
+    await expect(creating).rejects.toBeInstanceOf(ThreadActorFaultedError);
+    await expect(queueing).rejects.toBeInstanceOf(ThreadActorFaultedError);
+    expect(actor.runtimeState).toBe("faulted");
+    await actor.stop();
+  });
+
+  it("does not restart after a graceful stop", async () => {
+    const actor = createActor();
+    await actor.start();
+    await actor.stop();
+
+    await expect(actor.start()).rejects.toBeInstanceOf(ThreadActorStoppedError);
+  });
+
+  it("faults when existing journal history cannot be replayed", async () => {
+    const factory = createRecordFactory();
+    const invalid = factory.record({ type: "thread.created", configRevision: "config-1" });
+    const journal: ThreadJournal = {
+      readAll: () => [{ ...invalid, recordSequence: 2 }],
+      append: () => undefined,
+      findByRecordId: () => null,
+      findByCommandId: () => null,
+    };
+    const actor = createActor(journal);
+
+    await expect(actor.start()).rejects.toBeInstanceOf(ThreadActorFaultedError);
+    expect(actor.runtimeState).toBe("faulted");
+    await expect(actor.start()).rejects.toBeInstanceOf(ThreadActorFaultedError);
+  });
+
+  it("validates actor capacities", () => {
+    expect(() =>
+      new ThreadActor({
+        threadId: THREAD_ID,
+        mailboxCapacity: 1,
+        completedResultCapacity: 0,
+        journal: new InMemoryThreadJournal(THREAD_ID),
+        clock: new FakeClock("2026-01-01T00:00:00.000Z"),
+        recordIds: new DeterministicIdSource("record", 1),
+        internalCommandIds: new DeterministicIdSource("internal-command", 1),
+    maxPendingSteerItems: 4,
+    maxPendingSteerBytes: 1024,
+    maxSteerItemBytes: 256,
+      }),
+    ).toThrow("completed result capacity must be a positive safe integer");
+  });
+});

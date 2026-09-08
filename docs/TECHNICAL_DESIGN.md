@@ -199,9 +199,10 @@ Thread actor、ToolRouter、journal、OpenAI adapter 和 persistence worker 均�
 ```ts
 interface Thread {
   id: string;
-  status: "active" | "archived";
-  activeTurnId?: string;
+  lifecycle: "active" | "archived";
+  activeTurnId: string | null;
   createdAt: string;
+  archivedAt: string | null;
   configRevision: string;
   lastRecordSequence: number;
 }
@@ -223,6 +224,8 @@ interface Turn {
     | "recoverable";
 }
 ```
+
+`active`/`archived` 是可重放的持久生命周期；`loading`/`idle`/`running`/`stopped`/`faulted` 是独立的 actor runtime 状态，不进入 Thread reducer，也不会因 actor 停止或故障而自动改变持久生命周期。详见 ADR-0002。
 
 ### 6.2 Thread Actor
 
@@ -339,14 +342,19 @@ AgentItem 是 reducer 生成的当前投影，不直接作为事实源。
 ### 6.5 Envelope 与顺序
 
 ```ts
+type ActivityRef =
+  | { type: "command"; id: string }
+  | { type: "event"; id: string }
+  | { type: "record"; id: string };
+
 interface CommandEnvelope<C> {
   schemaVersion: 1;
   commandId: string;
   threadId: string;
   turnId?: string;
-  sequence: number;
+  activitySequence: number;
   issuedAt: string;
-  causationId?: string;
+  causationId: ActivityRef | null;
   correlationId: string;
   command: C;
 }
@@ -357,9 +365,9 @@ interface EventEnvelope<E> {
   threadId: string;
   turnId?: string;
   itemId?: string;
-  sequence: number;
+  activitySequence: number;
   occurredAt: string;
-  causationId: string;
+  causationId: ActivityRef;
   correlationId: string;
   event: E;
 }
@@ -370,11 +378,13 @@ interface DurableEnvelope<R> {
   recordSequence: number;
   threadId: string;
   recordedAt: string;
+  causationId: ActivityRef;
+  correlationId: string;
   payload: R;
 }
 ```
 
-Activity sequence 和 record sequence 分开：ephemeral delta 可以占 activity sequence，但 journal record sequence 必须连续。
+`activitySequence` 和 `recordSequence` 分开：ephemeral delta 可以占 activity sequence，但每个 Thread 的 journal record sequence 必须从 1 开始严格连续。Command、Event、Record 使用独立 branded ID；causation 指向直接原因，correlation 贯穿整条活动链。详见 ADR-0004。
 
 ## 7. Agent 模型—工具循环
 
