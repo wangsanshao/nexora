@@ -1,0 +1,589 @@
+import type { JsonObject, JsonValue, JsonValueLimits } from "./json-value.js";
+import { cloneJsonValue, deepFreeze } from "./json-value.js";
+import {
+  modelItemId,
+  samplingStepId,
+  type IsoTimestamp,
+  type ModelItemId,
+  type SamplingStepId,
+} from "./model.js";
+
+export interface ModelCapabilities {
+  readonly toolCalls: boolean;
+  readonly parallelToolCalls: boolean;
+  readonly reasoningSummaries: boolean;
+  readonly providerOpaqueState: boolean;
+  readonly structuredOutput: boolean;
+}
+
+export interface ResolvedToolRef {
+  readonly name: string;
+  readonly revision: string;
+}
+
+export interface CapturedToolSpec {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: JsonObject;
+}
+
+export interface CapturedContextFragment {
+  readonly key: string;
+  readonly role: "developer" | "system" | "user";
+  readonly priority: number;
+  readonly content: string;
+  readonly contentHash: string;
+}
+
+export interface StepSnapshot {
+  readonly id: SamplingStepId;
+  readonly capturedAt: IsoTimestamp;
+  readonly model: {
+    readonly provider: string;
+    readonly model: string;
+    readonly capabilities: ModelCapabilities;
+    readonly opaqueStateCompatibilityKey: string | null;
+    readonly parameters: JsonObject;
+    readonly outputSchema: JsonObject | null;
+  };
+  readonly tools: {
+    readonly catalogRevision: string;
+    readonly visibleSpecsHash: string;
+    readonly entries: readonly ResolvedToolRef[];
+    readonly visibleSpecs: readonly CapturedToolSpec[];
+  };
+  readonly environment: {
+    readonly cwd: string;
+    readonly workspaceRoots: readonly string[];
+    readonly platform: NodeJS.Platform;
+    readonly shell: string;
+    readonly gitHead: string | null;
+  };
+  readonly context: {
+    readonly windowId: string;
+    readonly itemIds: readonly ModelItemId[];
+    readonly consumedSteerItemIds: readonly ModelItemId[];
+    readonly fragments: readonly CapturedContextFragment[];
+    readonly estimatedTokens: number;
+    readonly compactionCheckpointId: string | null;
+  };
+  readonly configRevision: string;
+  readonly policyRevision: string;
+}
+
+export interface StepSnapshotLimits {
+  readonly maxTools: number;
+  readonly maxContextItems: number;
+  readonly maxContextFragments: number;
+  readonly maxFragmentBytes: number;
+  readonly maxTotalFragmentBytes: number;
+  readonly maxParametersBytes: number;
+  readonly maxToolSchemaBytes: number;
+  readonly maxTotalToolSchemaBytes: number;
+  readonly maxEstimatedTokens: number;
+  readonly jsonValue: JsonValueLimits;
+}
+
+const textEncoder = new TextEncoder();
+const validatedSnapshots = new WeakSet<object>();
+const credentialFieldNames = new Set([
+  "authorization",
+  "cookie",
+  "credential",
+  "secret",
+]);
+const credentialFieldSuffixes = [
+  "accesskeyid",
+  "accesstoken",
+  "authorization",
+  "apikey",
+  "apisecret",
+  "apitoken",
+  "authtoken",
+  "bearertoken",
+  "clientsecret",
+  "cookie",
+  "idtoken",
+  "oauthtoken",
+  "password",
+  "privatekey",
+  "refreshtoken",
+  "secretaccesskey",
+  "secretkey",
+  "sessiontoken",
+  "token",
+];
+const platformValues = new Set<NodeJS.Platform>([
+  "aix",
+  "android",
+  "cygwin",
+  "darwin",
+  "freebsd",
+  "haiku",
+  "linux",
+  "netbsd",
+  "openbsd",
+  "sunos",
+  "win32",
+]);
+
+export function parseStepSnapshot(input: unknown, limits: StepSnapshotLimits): StepSnapshot {
+  assertSnapshotLimits(limits);
+  const root = asObject(cloneJsonValue(input, limits.jsonValue), "StepSnapshot");
+  assertExactKeys(
+    root,
+    ["id", "capturedAt", "model", "tools", "environment", "context", "configRevision", "policyRevision"],
+    "StepSnapshot",
+  );
+
+  const model = parseModel(root.model);
+  assertNoCredentialKeys(model.parameters, "model.parameters");
+  if (model.outputSchema) {
+    assertNoCredentialKeys(model.outputSchema, "model.outputSchema", true);
+  }
+  assertSerializedBytes(model.parameters, limits.maxParametersBytes, "model parameters");
+  const tools = parseTools(root.tools, limits);
+  if (!model.capabilities.toolCalls && tools.entries.length > 0) {
+    throw new TypeError("StepSnapshot cannot expose tools when model tool calls are disabled");
+  }
+  const environment = parseEnvironment(root.environment);
+  const context = parseContext(root.context, limits);
+  const snapshot: StepSnapshot = {
+    id: samplingStepId(asNonEmptyString(root.id, "StepSnapshot.id")),
+    capturedAt: parseTimestamp(root.capturedAt),
+    model,
+    tools,
+    environment,
+    context,
+    configRevision: asNonEmptyString(root.configRevision, "StepSnapshot.configRevision"),
+    policyRevision: asNonEmptyString(root.policyRevision, "StepSnapshot.policyRevision"),
+  };
+  const validated = deepFreeze(snapshot);
+  validatedSnapshots.add(validated);
+  return validated;
+}
+
+export function isValidatedStepSnapshot(value: unknown): value is StepSnapshot {
+  return typeof value === "object" && value !== null && validatedSnapshots.has(value);
+}
+
+function parseModel(value: JsonValue | undefined): StepSnapshot["model"] {
+  const object = asObject(value, "StepSnapshot.model");
+  assertExactKeys(
+    object,
+    ["provider", "model", "capabilities", "opaqueStateCompatibilityKey", "parameters", "outputSchema"],
+    "StepSnapshot.model",
+  );
+  const capabilities = asObject(object.capabilities, "StepSnapshot.model.capabilities");
+  assertExactKeys(
+    capabilities,
+    ["toolCalls", "parallelToolCalls", "reasoningSummaries", "providerOpaqueState", "structuredOutput"],
+    "StepSnapshot.model.capabilities",
+  );
+  const parsedCapabilities: ModelCapabilities = {
+    toolCalls: asBoolean(capabilities.toolCalls, "capabilities.toolCalls"),
+    parallelToolCalls: asBoolean(
+      capabilities.parallelToolCalls,
+      "capabilities.parallelToolCalls",
+    ),
+    reasoningSummaries: asBoolean(
+      capabilities.reasoningSummaries,
+      "capabilities.reasoningSummaries",
+    ),
+    providerOpaqueState: asBoolean(
+      capabilities.providerOpaqueState,
+      "capabilities.providerOpaqueState",
+    ),
+    structuredOutput: asBoolean(
+      capabilities.structuredOutput,
+      "capabilities.structuredOutput",
+    ),
+  };
+  const opaqueStateCompatibilityKey = asNullableNonEmptyString(
+    object.opaqueStateCompatibilityKey,
+    "StepSnapshot.model.opaqueStateCompatibilityKey",
+  );
+  const outputSchema =
+    object.outputSchema === null
+      ? null
+      : asObject(object.outputSchema, "StepSnapshot.model.outputSchema");
+  if (parsedCapabilities.parallelToolCalls && !parsedCapabilities.toolCalls) {
+    throw new TypeError("parallel tool calls require tool call capability");
+  }
+  if (parsedCapabilities.providerOpaqueState !== (opaqueStateCompatibilityKey !== null)) {
+    throw new TypeError(
+      "provider opaque state capability and compatibility key must be enabled together",
+    );
+  }
+  if (outputSchema !== null && !parsedCapabilities.structuredOutput) {
+    throw new TypeError("model output schema requires structured output capability");
+  }
+  return {
+    provider: asNonEmptyString(object.provider, "StepSnapshot.model.provider"),
+    model: asNonEmptyString(object.model, "StepSnapshot.model.model"),
+    capabilities: parsedCapabilities,
+    opaqueStateCompatibilityKey,
+    parameters: asObject(object.parameters, "StepSnapshot.model.parameters"),
+    outputSchema,
+  };
+}
+
+function parseTools(value: JsonValue | undefined, limits: StepSnapshotLimits): StepSnapshot["tools"] {
+  const object = asObject(value, "StepSnapshot.tools");
+  assertExactKeys(
+    object,
+    ["catalogRevision", "visibleSpecsHash", "entries", "visibleSpecs"],
+    "StepSnapshot.tools",
+  );
+  const rawEntries = asArray(object.entries, "StepSnapshot.tools.entries");
+  const rawSpecs = asArray(object.visibleSpecs, "StepSnapshot.tools.visibleSpecs");
+  assertArrayLimit(rawEntries, limits.maxTools, "tool entries");
+  assertArrayLimit(rawSpecs, limits.maxTools, "visible tool specs");
+  if (rawEntries.length !== rawSpecs.length) {
+    throw new TypeError("tool entries and visible specs must have the same length");
+  }
+
+  const names = new Set<string>();
+  const entries = rawEntries.map((entry, index) => {
+    const item = asObject(entry, `tool entry ${index}`);
+    assertExactKeys(item, ["name", "revision"], `tool entry ${index}`);
+    const name = asNonEmptyString(item.name, `tool entry ${index} name`);
+    if (names.has(name)) {
+      throw new TypeError(`duplicate tool entry name: ${name}`);
+    }
+    names.add(name);
+    return { name, revision: asNonEmptyString(item.revision, `tool entry ${index} revision`) };
+  });
+
+  let totalSchemaBytes = 0;
+  const visibleSpecs = rawSpecs.map((spec, index) => {
+    const item = asObject(spec, `visible tool spec ${index}`);
+    assertExactKeys(item, ["name", "description", "inputSchema"], `visible tool spec ${index}`);
+    const name = asNonEmptyString(item.name, `visible tool spec ${index} name`);
+    if (name !== entries[index]?.name) {
+      throw new TypeError("tool entries and visible specs must use the same order and names");
+    }
+    const inputSchema = asObject(item.inputSchema, `visible tool spec ${name} schema`);
+    assertNoCredentialKeys(inputSchema, `visible tool spec ${name} schema`, true);
+    const schemaBytes = serializedBytes(inputSchema);
+    if (schemaBytes > limits.maxToolSchemaBytes) {
+      throw new RangeError(`visible tool spec ${name} exceeds schema byte limit`);
+    }
+    totalSchemaBytes += schemaBytes;
+    return {
+      name,
+      description: asString(item.description, `visible tool spec ${name} description`),
+      inputSchema,
+    };
+  });
+  if (totalSchemaBytes > limits.maxTotalToolSchemaBytes) {
+    throw new RangeError("visible tool specs exceed total schema byte limit");
+  }
+
+  return {
+    catalogRevision: asNonEmptyString(object.catalogRevision, "tool catalogRevision"),
+    visibleSpecsHash: asNonEmptyString(object.visibleSpecsHash, "tool visibleSpecsHash"),
+    entries,
+    visibleSpecs,
+  };
+}
+
+function parseEnvironment(value: JsonValue | undefined): StepSnapshot["environment"] {
+  const object = asObject(value, "StepSnapshot.environment");
+  assertExactKeys(
+    object,
+    ["cwd", "workspaceRoots", "platform", "shell", "gitHead"],
+    "StepSnapshot.environment",
+  );
+  const platform = asNonEmptyString(object.platform, "environment.platform") as NodeJS.Platform;
+  if (!platformValues.has(platform)) {
+    throw new TypeError(`Unsupported environment platform: ${platform}`);
+  }
+  return {
+    cwd: asNonEmptyString(object.cwd, "environment.cwd"),
+    workspaceRoots: asArray(object.workspaceRoots, "environment.workspaceRoots").map(
+      (root, index) => asNonEmptyString(root, `workspace root ${index}`),
+    ),
+    platform,
+    shell: asNonEmptyString(object.shell, "environment.shell"),
+    gitHead: asNullableString(object.gitHead, "environment.gitHead"),
+  };
+}
+
+function parseContext(value: JsonValue | undefined, limits: StepSnapshotLimits): StepSnapshot["context"] {
+  const object = asObject(value, "StepSnapshot.context");
+  assertExactKeys(
+    object,
+    ["windowId", "itemIds", "consumedSteerItemIds", "fragments", "estimatedTokens", "compactionCheckpointId"],
+    "StepSnapshot.context",
+  );
+  const itemIds = asArray(object.itemIds, "context.itemIds").map((id, index) =>
+    modelItemId(asNonEmptyString(id, `context item ID ${index}`)),
+  );
+  const consumedSteerItemIds = asArray(
+    object.consumedSteerItemIds,
+    "context.consumedSteerItemIds",
+  ).map((id, index) =>
+    modelItemId(asNonEmptyString(id, `consumed steer item ID ${index}`)),
+  );
+  assertArrayLimit(itemIds, limits.maxContextItems, "context item IDs");
+  assertArrayLimit(consumedSteerItemIds, limits.maxContextItems, "consumed steer item IDs");
+  assertUnique(itemIds, "context item ID");
+  assertUnique(consumedSteerItemIds, "consumed steer item ID");
+  const itemIdSet = new Set(itemIds);
+  if (consumedSteerItemIds.some((id) => !itemIdSet.has(id))) {
+    throw new TypeError("consumed steer item IDs must be included in context item IDs");
+  }
+
+  const rawFragments = asArray(object.fragments, "context.fragments");
+  assertArrayLimit(rawFragments, limits.maxContextFragments, "context fragments");
+  const fragmentKeys = new Set<string>();
+  let totalFragmentBytes = 0;
+  const fragments = rawFragments.map((fragment, index) => {
+    const item = asObject(fragment, `context fragment ${index}`);
+    assertExactKeys(
+      item,
+      ["key", "role", "priority", "content", "contentHash"],
+      `context fragment ${index}`,
+    );
+    const key = asNonEmptyString(item.key, `context fragment ${index} key`);
+    if (fragmentKeys.has(key)) {
+      throw new TypeError(`duplicate context fragment key: ${key}`);
+    }
+    fragmentKeys.add(key);
+    const rawRole = asNonEmptyString(item.role, `context fragment ${key} role`);
+    if (rawRole !== "developer" && rawRole !== "system" && rawRole !== "user") {
+      throw new TypeError(`Unsupported context fragment role: ${rawRole}`);
+    }
+    const role: CapturedContextFragment["role"] = rawRole;
+    const content = asString(item.content, `context fragment ${key} content`);
+    const contentBytes = textEncoder.encode(content).byteLength;
+    if (contentBytes > limits.maxFragmentBytes) {
+      throw new RangeError(`context fragment ${key} exceeds byte limit`);
+    }
+    totalFragmentBytes += contentBytes;
+    return {
+      key,
+      role,
+      priority: asSafeInteger(item.priority, `context fragment ${key} priority`),
+      content,
+      contentHash: asNonEmptyString(item.contentHash, `context fragment ${key} contentHash`),
+    };
+  });
+  if (totalFragmentBytes > limits.maxTotalFragmentBytes) {
+    throw new RangeError("context fragments exceed total byte limit");
+  }
+
+  const estimatedTokens = asNonNegativeSafeInteger(
+    object.estimatedTokens,
+    "estimatedTokens",
+  );
+  if (estimatedTokens > limits.maxEstimatedTokens) {
+    throw new RangeError(`estimatedTokens exceeds limit ${limits.maxEstimatedTokens}`);
+  }
+  return {
+    windowId: asNonEmptyString(object.windowId, "context.windowId"),
+    itemIds,
+    consumedSteerItemIds,
+    fragments,
+    estimatedTokens,
+    compactionCheckpointId: asNullableString(
+      object.compactionCheckpointId,
+      "context.compactionCheckpointId",
+    ),
+  };
+}
+
+function assertNoCredentialKeys(value: JsonValue, path: string, jsonSchema = false): void {
+  if (Array.isArray(value)) {
+    value.forEach((child, index) =>
+      assertNoCredentialKeys(child, `${path}[${index}]`, jsonSchema),
+    );
+    return;
+  }
+  if (!isJsonObject(value)) {
+    return;
+  }
+  for (const [key, child] of Object.entries(value)) {
+    if (jsonSchema && key === "required") {
+      assertNoCredentialPropertyNameList(child, `${path}.required`);
+    }
+    if (jsonSchema && key === "dependentRequired" && isJsonObject(child)) {
+      for (const [propertyName, dependencies] of Object.entries(child)) {
+        assertAllowedSchemaPropertyName(propertyName, `${path}.dependentRequired.${propertyName}`);
+        assertNoCredentialPropertyNameList(
+          dependencies,
+          `${path}.dependentRequired.${propertyName}`,
+        );
+      }
+    }
+    const normalizedKey = normalizeFieldName(key);
+    if (isCredentialFieldName(normalizedKey)) {
+      throw new TypeError(`${path} contains forbidden credential field ${key}`);
+    }
+    if (jsonSchema && (key === "properties" || key === "$defs") && isJsonObject(child)) {
+      for (const [propertyName, propertySchema] of Object.entries(child)) {
+        const propertyPath = `${path}.${key}.${propertyName}`;
+        assertAllowedSchemaPropertyName(propertyName, propertyPath);
+        assertNoCredentialKeys(propertySchema, propertyPath, true);
+      }
+      continue;
+    }
+    assertNoCredentialKeys(child, `${path}.${key}`, jsonSchema);
+  }
+}
+
+function assertNoCredentialPropertyNameList(value: JsonValue, path: string): void {
+  if (!Array.isArray(value)) {
+    return;
+  }
+  for (const [index, propertyName] of value.entries()) {
+    if (typeof propertyName !== "string") {
+      continue;
+    }
+    assertAllowedSchemaPropertyName(propertyName, `${path}[${index}]`);
+  }
+}
+
+function assertAllowedSchemaPropertyName(propertyName: string, path: string): void {
+  if (isCredentialFieldName(normalizeFieldName(propertyName))) {
+    throw new TypeError(`${path} declares a forbidden credential property`);
+  }
+}
+
+function normalizeFieldName(value: string): string {
+  return value.replaceAll(/[^a-zA-Z0-9]/g, "").toLowerCase();
+}
+
+function isCredentialFieldName(normalized: string): boolean {
+  return (
+    credentialFieldNames.has(normalized) ||
+    credentialFieldSuffixes.some((suffix) => normalized.endsWith(suffix))
+  );
+}
+
+function assertSnapshotLimits(limits: StepSnapshotLimits): void {
+  for (const [value, name] of [
+    [limits.maxTools, "maxTools"],
+    [limits.maxContextItems, "maxContextItems"],
+    [limits.maxContextFragments, "maxContextFragments"],
+    [limits.maxFragmentBytes, "maxFragmentBytes"],
+    [limits.maxTotalFragmentBytes, "maxTotalFragmentBytes"],
+    [limits.maxParametersBytes, "maxParametersBytes"],
+    [limits.maxToolSchemaBytes, "maxToolSchemaBytes"],
+    [limits.maxTotalToolSchemaBytes, "maxTotalToolSchemaBytes"],
+    [limits.maxEstimatedTokens, "maxEstimatedTokens"],
+  ] as const) {
+    if (!Number.isSafeInteger(value) || value <= 0) {
+      throw new RangeError(`${name} must be a positive safe integer`);
+    }
+  }
+}
+
+function asObject(value: JsonValue | undefined, path: string): JsonObject {
+  if (!isJsonObject(value)) {
+    throw new TypeError(`${path} must be a JSON object`);
+  }
+  return value;
+}
+
+function asArray(value: JsonValue | undefined, path: string): readonly JsonValue[] {
+  if (!Array.isArray(value)) {
+    throw new TypeError(`${path} must be a JSON array`);
+  }
+  return value;
+}
+
+function asString(value: JsonValue | undefined, path: string): string {
+  if (typeof value !== "string") {
+    throw new TypeError(`${path} must be a string`);
+  }
+  return value;
+}
+
+function asNonEmptyString(value: JsonValue | undefined, path: string): string {
+  const string = asString(value, path);
+  if (string.length === 0) {
+    throw new TypeError(`${path} must not be empty`);
+  }
+  return string;
+}
+
+function asNullableString(value: JsonValue | undefined, path: string): string | null {
+  return value === null ? null : asString(value, path);
+}
+
+function asNullableNonEmptyString(value: JsonValue | undefined, path: string): string | null {
+  return value === null ? null : asNonEmptyString(value, path);
+}
+
+function asBoolean(value: JsonValue | undefined, path: string): boolean {
+  if (typeof value !== "boolean") {
+    throw new TypeError(`${path} must be a boolean`);
+  }
+  return value;
+}
+
+function asSafeInteger(value: JsonValue | undefined, path: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+    throw new TypeError(`${path} must be a safe integer`);
+  }
+  return value;
+}
+
+function asNonNegativeSafeInteger(value: JsonValue | undefined, path: string): number {
+  const number = asSafeInteger(value, path);
+  if (number < 0) {
+    throw new RangeError(`${path} must be non-negative`);
+  }
+  return number;
+}
+
+function isJsonObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function assertExactKeys(value: JsonObject, expected: readonly string[], path: string): void {
+  const expectedKeys = new Set(expected);
+  for (const key of Object.keys(value)) {
+    if (!expectedKeys.has(key)) {
+      throw new TypeError(`${path} contains unknown field ${key}`);
+    }
+  }
+  for (const key of expected) {
+    if (!(key in value)) {
+      throw new TypeError(`${path} is missing field ${key}`);
+    }
+  }
+}
+
+function assertArrayLimit(value: readonly unknown[], limit: number, name: string): void {
+  if (value.length > limit) {
+    throw new RangeError(`${name} exceeds limit ${limit}`);
+  }
+}
+
+function assertUnique(values: readonly string[], name: string): void {
+  if (new Set(values).size !== values.length) {
+    throw new TypeError(`duplicate ${name}`);
+  }
+}
+
+function parseTimestamp(value: JsonValue | undefined): IsoTimestamp {
+  const timestamp = asString(value, "capturedAt");
+  const parsed = new Date(timestamp);
+  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString() !== timestamp) {
+    throw new TypeError("capturedAt must be a canonical ISO timestamp");
+  }
+  return timestamp;
+}
+
+function assertSerializedBytes(value: JsonObject, limit: number, name: string): void {
+  if (serializedBytes(value) > limit) {
+    throw new RangeError(`${name} exceeds byte limit ${limit}`);
+  }
+}
+
+function serializedBytes(value: JsonObject): number {
+  return textEncoder.encode(JSON.stringify(value)).byteLength;
+}

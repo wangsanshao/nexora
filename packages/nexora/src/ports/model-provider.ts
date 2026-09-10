@@ -1,0 +1,613 @@
+import type { JsonObject, JsonValue, JsonValueLimits } from "../domain/json-value.js";
+import { cloneJsonValue, deepFreeze } from "../domain/json-value.js";
+import {
+  modelItemId,
+  toolCallId,
+  type ModelItemId,
+  type ToolCallId,
+} from "../domain/model.js";
+import { isValidatedStepSnapshot } from "../domain/step-snapshot.js";
+import type { ModelCapabilities, StepSnapshot } from "../domain/step-snapshot.js";
+
+export interface ResolvedModel {
+  readonly provider: string;
+  readonly model: string;
+  readonly capabilities: ModelCapabilities;
+  readonly opaqueStateCompatibilityKey: string | null;
+}
+
+export function parseResolvedModel(input: unknown): ResolvedModel {
+  const object = asObject(input, "ResolvedModel");
+  assertExactKeys(
+    object,
+    ["provider", "model", "capabilities", "opaqueStateCompatibilityKey"],
+    "ResolvedModel",
+  );
+  const rawCapabilities = asObject(object.capabilities, "ResolvedModel.capabilities");
+  assertExactKeys(
+    rawCapabilities,
+    ["toolCalls", "parallelToolCalls", "reasoningSummaries", "providerOpaqueState", "structuredOutput"],
+    "ResolvedModel.capabilities",
+  );
+  const capabilities: ModelCapabilities = {
+    toolCalls: asBoolean(rawCapabilities.toolCalls, "ResolvedModel.capabilities.toolCalls"),
+    parallelToolCalls: asBoolean(
+      rawCapabilities.parallelToolCalls,
+      "ResolvedModel.capabilities.parallelToolCalls",
+    ),
+    reasoningSummaries: asBoolean(
+      rawCapabilities.reasoningSummaries,
+      "ResolvedModel.capabilities.reasoningSummaries",
+    ),
+    providerOpaqueState: asBoolean(
+      rawCapabilities.providerOpaqueState,
+      "ResolvedModel.capabilities.providerOpaqueState",
+    ),
+    structuredOutput: asBoolean(
+      rawCapabilities.structuredOutput,
+      "ResolvedModel.capabilities.structuredOutput",
+    ),
+  };
+  if (capabilities.parallelToolCalls && !capabilities.toolCalls) {
+    throw new TypeError("parallel tool calls require tool call capability");
+  }
+  const opaqueStateCompatibilityKey = asNullableString(
+    object.opaqueStateCompatibilityKey,
+    "ResolvedModel.opaqueStateCompatibilityKey",
+  );
+  if (capabilities.providerOpaqueState !== (opaqueStateCompatibilityKey !== null)) {
+    throw new TypeError(
+      "provider opaque state capability and compatibility key must be enabled together",
+    );
+  }
+  return deepFreeze({
+    provider: asNonEmptyString(object.provider, "ResolvedModel.provider"),
+    model: asNonEmptyString(object.model, "ResolvedModel.model"),
+    capabilities,
+    opaqueStateCompatibilityKey,
+  });
+}
+
+export type ModelInputItem =
+  | { readonly type: "user_message"; readonly itemId: ModelItemId; readonly text: string }
+  | { readonly type: "assistant_message"; readonly itemId: ModelItemId; readonly text: string }
+  | { readonly type: "reasoning_summary"; readonly itemId: ModelItemId; readonly text: string }
+  | {
+      readonly type: "tool_call";
+      readonly itemId: ModelItemId;
+      readonly callId: ToolCallId;
+      readonly callIndex: number;
+      readonly name: string;
+      readonly argumentsJson: string;
+    }
+  | {
+      readonly type: "tool_output";
+      readonly itemId: ModelItemId;
+      readonly callId: ToolCallId;
+      readonly status: "cancelled" | "denied" | "error" | "ok" | "uncertain" | "unknown_tool";
+      readonly output: JsonValue;
+    }
+  | {
+      readonly type: "provider_opaque_state";
+      readonly itemId: ModelItemId;
+      readonly providerItemId: string;
+      readonly provider: string;
+      readonly compatibilityKey: string;
+      readonly payloadVersion: number;
+      readonly payload: JsonValue;
+    };
+
+export interface ModelUsage {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly totalTokens: number;
+  readonly cachedInputTokens: number | null;
+}
+
+export interface ModelRequestLimits {
+  readonly maxInputItems: number;
+  readonly maxInputBytes: number;
+  readonly inputJson: JsonValueLimits;
+  readonly maxEvents: number;
+  readonly maxEventBytes: number;
+  readonly maxResponseBytes: number;
+  readonly maxTextBytes: number;
+  readonly maxReasoningSummaryBytes: number;
+  readonly maxToolCalls: number;
+  readonly maxToolArgumentsBytes: number;
+  readonly maxOpaqueStateItems: number;
+  readonly maxOpaqueStateBytes: number;
+  readonly maxTotalOpaqueStateBytes: number;
+}
+
+export interface ModelRequest {
+  readonly snapshot: StepSnapshot;
+  readonly input: readonly ModelInputItem[];
+  readonly limits: ModelRequestLimits;
+}
+
+export type ModelProviderFailure =
+  | { readonly kind: "aborted" }
+  | { readonly kind: "timeout"; readonly requestId: string | null }
+  | { readonly kind: "transport"; readonly retryable: boolean }
+  | {
+      readonly kind: "http";
+      readonly status: number;
+      readonly retryable: boolean;
+      readonly requestId: string | null;
+    }
+  | {
+      readonly kind: "stream_failed";
+      readonly providerCode: string | null;
+      readonly requestId: string | null;
+    }
+  | {
+      readonly kind: "incomplete";
+      readonly reason: string | null;
+      readonly requestId: string | null;
+    }
+  | {
+      readonly kind: "unexpected_eof";
+      readonly emittedItems: boolean;
+      readonly requestId: string | null;
+    }
+  | {
+      readonly kind: "protocol";
+      readonly code: string;
+      readonly requestId: string | null;
+    }
+  | {
+      readonly kind: "output_validation";
+      readonly code: string;
+      readonly requestId: string | null;
+    };
+
+export class ModelProviderError extends Error {
+  readonly failure: ModelProviderFailure;
+
+  constructor(message: string, failure: ModelProviderFailure) {
+    super(message);
+    this.name = "ModelProviderError";
+    this.failure = deepFreeze(structuredClone(failure) as ModelProviderFailure);
+  }
+}
+
+export type ModelStreamEvent =
+  | {
+      readonly type: "response.started";
+      readonly responseId: string;
+      readonly requestId: string | null;
+    }
+  | {
+      readonly type: "output_text.delta";
+      readonly providerItemId: string;
+      readonly delta: string;
+    }
+  | {
+      readonly type: "output_text.done";
+      readonly providerItemId: string;
+      readonly text: string;
+    }
+  | {
+      readonly type: "reasoning_summary.delta";
+      readonly providerItemId: string;
+      readonly delta: string;
+    }
+  | {
+      readonly type: "reasoning_summary.done";
+      readonly providerItemId: string;
+      readonly text: string;
+    }
+  | {
+      readonly type: "tool_call.started";
+      readonly providerItemId: string;
+      readonly providerCallId: string;
+      readonly providerOutputIndex: number;
+      readonly name: string;
+    }
+  | {
+      readonly type: "tool_call.arguments_delta";
+      readonly providerItemId: string;
+      readonly delta: string;
+    }
+  | {
+      readonly type: "tool_call.done";
+      readonly providerItemId: string;
+      readonly providerCallId: string;
+      readonly providerOutputIndex: number;
+      readonly name: string;
+      readonly argumentsJson: string;
+    }
+  | {
+      readonly type: "provider_opaque_state";
+      readonly providerItemId: string;
+      readonly provider: string;
+      readonly compatibilityKey: string;
+      readonly payloadVersion: number;
+      readonly payload: JsonValue;
+    }
+  | { readonly type: "usage"; readonly usage: ModelUsage }
+  | { readonly type: "response.completed"; readonly responseId: string }
+  | {
+      readonly type: "response.failed";
+      readonly responseId: string | null;
+      readonly failure: ModelProviderFailure;
+    };
+
+export interface ModelProvider {
+  readonly id: string;
+  resolveModel(requested: string): Promise<ResolvedModel>;
+  sample(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelStreamEvent>;
+  estimateTokens?(items: readonly ModelInputItem[]): Promise<number>;
+}
+
+export function createModelRequest(input: unknown): ModelRequest {
+  const root = asObject(input, "ModelRequest");
+  assertExactKeys(root, ["snapshot", "input", "limits"], "ModelRequest");
+  const snapshot = root.snapshot as unknown as StepSnapshot;
+  if (!isValidatedStepSnapshot(snapshot)) {
+    throw new TypeError("ModelRequest snapshot must be created by parseStepSnapshot");
+  }
+  const limits = parseRequestLimits(root.limits);
+  const rawInput = asDenseArray(root.input, "ModelRequest.input");
+  if (rawInput.length > limits.maxInputItems) {
+    throw new RangeError(`ModelRequest input exceeds item limit ${limits.maxInputItems}`);
+  }
+  if (limits.maxInputBytes < 2 || limits.inputJson.maxNodes < 1) {
+    throw new RangeError("ModelRequest input limits cannot encode an array");
+  }
+  const items: ModelInputItem[] = [];
+  let inputBytes = 2;
+  let inputNodes = 1;
+  let opaqueStateItems = 0;
+  let opaqueStateBytes = 0;
+  for (const [index, rawItem] of rawInput.entries()) {
+    const separatorBytes = index === 0 ? 0 : 1;
+    const remainingBytes = limits.maxInputBytes - inputBytes - separatorBytes;
+    const remainingNodes = limits.inputJson.maxNodes - inputNodes;
+    if (remainingBytes <= 0) {
+      throw new RangeError(`ModelRequest input exceeds byte limit ${limits.maxInputBytes}`);
+    }
+    if (remainingNodes <= 0) {
+      throw new RangeError(`ModelRequest input exceeds node limit ${limits.inputJson.maxNodes}`);
+    }
+    const item = parseModelInputItem(rawItem, index, limits, {
+      ...limits.inputJson,
+      maxNodes: remainingNodes,
+      maxTotalBytes: Math.min(limits.inputJson.maxTotalBytes, remainingBytes),
+    });
+    inputBytes += separatorBytes + serializedBytes(item);
+    inputNodes += countJsonNodes(item);
+    if (item.type === "provider_opaque_state") {
+      opaqueStateItems += 1;
+      opaqueStateBytes += serializedBytes(item);
+      if (opaqueStateItems > limits.maxOpaqueStateItems) {
+        throw new RangeError(
+          `ModelRequest opaque state exceeds item limit ${limits.maxOpaqueStateItems}`,
+        );
+      }
+      if (opaqueStateBytes > limits.maxTotalOpaqueStateBytes) {
+        throw new RangeError(
+          `ModelRequest opaque state exceeds total byte limit ${limits.maxTotalOpaqueStateBytes}`,
+        );
+      }
+    }
+    items.push(item);
+  }
+  const inputIds = items.map(({ itemId }) => itemId);
+  const snapshotIds = snapshot.context.itemIds;
+  if (
+    inputIds.length !== snapshotIds.length ||
+    inputIds.some((itemId, index) => itemId !== snapshotIds[index])
+  ) {
+    throw new TypeError("ModelRequest input must exactly match StepSnapshot context item IDs");
+  }
+  for (const item of items) {
+    if (item.type !== "provider_opaque_state") {
+      continue;
+    }
+    if (
+      !snapshot.model.capabilities.providerOpaqueState ||
+      item.provider !== snapshot.model.provider ||
+      item.compatibilityKey !== snapshot.model.opaqueStateCompatibilityKey
+    ) {
+      throw new TypeError("Provider opaque state is incompatible with the StepSnapshot model");
+    }
+  }
+  return deepFreeze({ snapshot, input: items, limits });
+}
+
+export function assertModelRequestLimits(limits: ModelRequestLimits): void {
+  parseRequestLimits(limits);
+}
+
+function parseModelInputItem(
+  value: unknown,
+  index: number,
+  limits: ModelRequestLimits,
+  jsonLimits: JsonValueLimits,
+): ModelInputItem {
+  const object = asObject(cloneJsonValue(value, jsonLimits), `ModelRequest.input[${index}]`);
+  const type = asString(object.type, `ModelRequest.input[${index}].type`);
+  const itemId = modelItemId(asNonEmptyString(object.itemId, `ModelRequest.input[${index}].itemId`));
+  switch (type) {
+    case "user_message":
+    case "assistant_message":
+    case "reasoning_summary":
+      assertExactKeys(object, ["type", "itemId", "text"], `ModelRequest.input[${index}]`);
+      return { type, itemId, text: asString(object.text, `ModelRequest.input[${index}].text`) };
+    case "tool_call": {
+      assertExactKeys(
+        object,
+        ["type", "itemId", "callId", "callIndex", "name", "argumentsJson"],
+        `ModelRequest.input[${index}]`,
+      );
+      const argumentsJson = asString(
+        object.argumentsJson,
+        `ModelRequest.input[${index}].argumentsJson`,
+      );
+      if (textEncoder.encode(argumentsJson).byteLength > limits.maxToolArgumentsBytes) {
+        throw new RangeError(
+          `ModelRequest.input[${index}] tool arguments exceed byte limit ${limits.maxToolArgumentsBytes}`,
+        );
+      }
+      return {
+        type,
+        itemId,
+        callId: toolCallId(
+          asNonEmptyString(object.callId, `ModelRequest.input[${index}].callId`),
+        ),
+        callIndex: asNonNegativeSafeInteger(
+          object.callIndex,
+          `ModelRequest.input[${index}].callIndex`,
+        ),
+        name: asNonEmptyString(object.name, `ModelRequest.input[${index}].name`),
+        argumentsJson,
+      };
+    }
+    case "tool_output": {
+      assertExactKeys(
+        object,
+        ["type", "itemId", "callId", "status", "output"],
+        `ModelRequest.input[${index}]`,
+      );
+      const status = parseToolOutputStatus(
+        object.status,
+        `ModelRequest.input[${index}].status`,
+      );
+      return {
+        type,
+        itemId,
+        callId: toolCallId(
+          asNonEmptyString(object.callId, `ModelRequest.input[${index}].callId`),
+        ),
+        status,
+        output: object.output!,
+      };
+    }
+    case "provider_opaque_state": {
+      assertExactKeys(
+        object,
+        [
+          "type",
+          "itemId",
+          "providerItemId",
+          "provider",
+          "compatibilityKey",
+          "payloadVersion",
+          "payload",
+        ],
+        `ModelRequest.input[${index}]`,
+      );
+      const item: Extract<ModelInputItem, { type: "provider_opaque_state" }> = {
+        type,
+        itemId,
+        providerItemId: asNonEmptyString(
+          object.providerItemId,
+          `ModelRequest.input[${index}].providerItemId`,
+        ),
+        provider: asNonEmptyString(object.provider, `ModelRequest.input[${index}].provider`),
+        compatibilityKey: asNonEmptyString(
+          object.compatibilityKey,
+          `ModelRequest.input[${index}].compatibilityKey`,
+        ),
+        payloadVersion: asPositiveSafeInteger(
+          object.payloadVersion,
+          `ModelRequest.input[${index}].payloadVersion`,
+        ),
+        payload: object.payload!,
+      };
+      if (serializedBytes(item) > limits.maxOpaqueStateBytes) {
+        throw new RangeError(
+          `ModelRequest.input[${index}] opaque state exceeds byte limit ${limits.maxOpaqueStateBytes}`,
+        );
+      }
+      return item;
+    }
+    default:
+      throw new TypeError(`Unsupported ModelRequest input type: ${type}`);
+  }
+}
+
+function parseRequestLimits(value: unknown): ModelRequestLimits {
+  const object = asObject(value, "ModelRequest.limits");
+  const names = [
+    "maxInputItems",
+    "maxInputBytes",
+    "inputJson",
+    "maxEvents",
+    "maxEventBytes",
+    "maxResponseBytes",
+    "maxTextBytes",
+    "maxReasoningSummaryBytes",
+    "maxToolCalls",
+    "maxToolArgumentsBytes",
+    "maxOpaqueStateItems",
+    "maxOpaqueStateBytes",
+    "maxTotalOpaqueStateBytes",
+  ] as const;
+  assertExactKeys(object, names, "ModelRequest.limits");
+  const inputJsonObject = asObject(object.inputJson, "ModelRequest.limits.inputJson");
+  assertExactKeys(
+    inputJsonObject,
+    ["maxDepth", "maxArrayItems", "maxObjectEntries", "maxStringBytes", "maxNodes", "maxTotalBytes"],
+    "ModelRequest.limits.inputJson",
+  );
+  const inputJson: JsonValueLimits = {
+    maxDepth: asPositiveSafeInteger(inputJsonObject.maxDepth, "inputJson.maxDepth"),
+    maxArrayItems: asPositiveSafeInteger(inputJsonObject.maxArrayItems, "inputJson.maxArrayItems"),
+    maxObjectEntries: asPositiveSafeInteger(
+      inputJsonObject.maxObjectEntries,
+      "inputJson.maxObjectEntries",
+    ),
+    maxStringBytes: asPositiveSafeInteger(
+      inputJsonObject.maxStringBytes,
+      "inputJson.maxStringBytes",
+    ),
+    maxNodes: asPositiveSafeInteger(inputJsonObject.maxNodes, "inputJson.maxNodes"),
+    maxTotalBytes: asPositiveSafeInteger(
+      inputJsonObject.maxTotalBytes,
+      "inputJson.maxTotalBytes",
+    ),
+  };
+  return {
+    maxInputItems: asPositiveSafeInteger(object.maxInputItems, "maxInputItems"),
+    maxInputBytes: asPositiveSafeInteger(object.maxInputBytes, "maxInputBytes"),
+    inputJson,
+    maxEvents: asPositiveSafeInteger(object.maxEvents, "maxEvents"),
+    maxEventBytes: asPositiveSafeInteger(object.maxEventBytes, "maxEventBytes"),
+    maxResponseBytes: asPositiveSafeInteger(object.maxResponseBytes, "maxResponseBytes"),
+    maxTextBytes: asPositiveSafeInteger(object.maxTextBytes, "maxTextBytes"),
+    maxReasoningSummaryBytes: asPositiveSafeInteger(
+      object.maxReasoningSummaryBytes,
+      "maxReasoningSummaryBytes",
+    ),
+    maxToolCalls: asPositiveSafeInteger(object.maxToolCalls, "maxToolCalls"),
+    maxToolArgumentsBytes: asPositiveSafeInteger(
+      object.maxToolArgumentsBytes,
+      "maxToolArgumentsBytes",
+    ),
+    maxOpaqueStateItems: asPositiveSafeInteger(
+      object.maxOpaqueStateItems,
+      "maxOpaqueStateItems",
+    ),
+    maxOpaqueStateBytes: asPositiveSafeInteger(
+      object.maxOpaqueStateBytes,
+      "maxOpaqueStateBytes",
+    ),
+    maxTotalOpaqueStateBytes: asPositiveSafeInteger(
+      object.maxTotalOpaqueStateBytes,
+      "maxTotalOpaqueStateBytes",
+    ),
+  };
+}
+
+function parseToolOutputStatus(
+  value: JsonValue | undefined,
+  path: string,
+): Extract<ModelInputItem, { type: "tool_output" }>["status"] {
+  const status = asString(value, path);
+  if (
+    status !== "cancelled" &&
+    status !== "denied" &&
+    status !== "error" &&
+    status !== "ok" &&
+    status !== "uncertain" &&
+    status !== "unknown_tool"
+  ) {
+    throw new TypeError(`Unsupported tool output status: ${status}`);
+  }
+  return status;
+}
+
+function asObject(value: unknown, path: string): JsonObject {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new TypeError(`${path} must be a JSON object`);
+  }
+  return value as JsonObject;
+}
+
+function asDenseArray(value: unknown, path: string): readonly unknown[] {
+  if (!Array.isArray(value)) {
+    throw new TypeError(`${path} must be an array`);
+  }
+  for (let index = 0; index < value.length; index += 1) {
+    if (!(index in value)) {
+      throw new TypeError(`${path}[${index}] must not be a sparse array slot`);
+    }
+  }
+  return value;
+}
+
+function asString(value: JsonValue | undefined, path: string): string {
+  if (typeof value !== "string") {
+    throw new TypeError(`${path} must be a string`);
+  }
+  return value;
+}
+
+function asBoolean(value: JsonValue | undefined, path: string): boolean {
+  if (typeof value !== "boolean") {
+    throw new TypeError(`${path} must be a boolean`);
+  }
+  return value;
+}
+
+function asNullableString(value: JsonValue | undefined, path: string): string | null {
+  return value === null ? null : asNonEmptyString(value, path);
+}
+
+function asNonEmptyString(value: JsonValue | undefined, path: string): string {
+  const string = asString(value, path);
+  if (string.length === 0) {
+    throw new TypeError(`${path} must not be empty`);
+  }
+  return string;
+}
+
+function asPositiveSafeInteger(value: JsonValue | undefined, path: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+    throw new RangeError(`${path} must be a positive safe integer`);
+  }
+  return value;
+}
+
+function asNonNegativeSafeInteger(value: JsonValue | undefined, path: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`${path} must be a non-negative safe integer`);
+  }
+  return value;
+}
+
+function assertExactKeys(value: JsonObject, expected: readonly string[], path: string): void {
+  const keys = new Set(expected);
+  for (const key of Object.keys(value)) {
+    if (!keys.has(key)) {
+      throw new TypeError(`${path} contains unknown field ${key}`);
+    }
+  }
+  for (const key of expected) {
+    if (!(key in value)) {
+      throw new TypeError(`${path} is missing field ${key}`);
+    }
+  }
+}
+
+function countJsonNodes(value: unknown): number {
+  if (Array.isArray(value)) {
+    return 1 + value.reduce((total, child) => total + countJsonNodes(child), 0);
+  }
+  if (typeof value === "object" && value !== null) {
+    return 1 + Object.values(value).reduce(
+      (total: number, child) => total + countJsonNodes(child),
+      0,
+    );
+  }
+  return 1;
+}
+
+const textEncoder = new TextEncoder();
+
+function serializedBytes(value: JsonValue | ModelInputItem): number {
+  return textEncoder.encode(JSON.stringify(value)).byteLength;
+}

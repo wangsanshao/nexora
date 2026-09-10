@@ -213,6 +213,8 @@ queued → preparing → sampling
 
 ## 阶段 2：最小端到端闭环验证
 
+> 当前实施状态：本提交已实现 `JsonValue`、`StepSnapshot`、`ModelRequest`、Provider-neutral event/error 与 scripted fake 的基础合同。Actor capture、Snapshot DurableRecord/replay、canonical hash producer/verification、response collector、OpenAI adapter、ToolRegistry/scheduler、canonical tool/opaque records、machine-readable public DTO projector 和 model-tool loop 均未实现；五个新增 ADR 保持 Proposed，阶段 2 未完成。
+
 ### 目标
 
 证明 `用户 → 模型 → 工具 → 模型 → 最终回答` 的完整架构可行。
@@ -223,11 +225,11 @@ queued → preparing → sampling
 
 ### 交付
 
-- OpenAI Responses 最小 adapter。
+- OpenAI Responses 最小 adapter，含 reasoning summary 与同 Provider continuation 所需 opaque state 的安全类型隔离。
 - Provider-neutral ModelRequest/ModelStreamEvent。
 - StepSnapshot。
 - ContextManager 基础实现。
-- ToolRegistry 与 ToolRouter snapshot。
+- ToolRegistry 与 ToolRouter snapshot，以及只承载无副作用 fake tools 的最小 deterministic scheduler。
 - Zod 工具输入校验。
 - 内存虚拟文件系统上的 fake `read_file` 工具。
 - 完全无真实文件、进程、网络副作用的 fake tool。
@@ -235,17 +237,23 @@ queued → preparing → sampling
 - 首次落盘前创建当前用户独享的 state 目录，设置 Windows ACL、拒绝路径 symlink，并对已知 credential 字段执行 canonical-storage redaction。
 - 开发预览提供 Thread 删除和最小 retention 行为。
 - 开发版 `nexora exec`。
-- public CoreEvent projection 草案。
+- 从 internal CoreEvent 显式投影的 machine-readable public DTO 草案；local plain exec 使用独立受众。
 
 ### 一致性要求
 
 ```text
 完整 response
-→ tool calls 写入并 flush
-→ fake executionStarted 写入并 flush
-→ 执行无副作用 fake tool
-→ fake output 写入并 flush
-→ 下一次 sampling
+→ tool-call facts 写入并获得阶段 2 process-flush acknowledgment
+→ 对每个 scheduler batch：
+   → 按 callIndex 提交本批 executionStarted 并获得 acknowledgment
+   → 执行本批无副作用 fake tools
+   → 按 callIndex 提交本批 terminal outputs 并获得 acknowledgment
+   → 再进入下一批
+→ 全部批次成功后才进入下一次 sampling
+
+观察到 cancellation 后不得启动任何新 handler。任意合法 durable prefix 中每个 accepted call 至多一个 terminal output；writer 健康且批次成功收敛时恰好一个。
+
+阶段 2 process flush 只验证有序写入与进程内 acknowledgment，不等于 ADR-0031 的 production durability barrier，也不得授权真实副作用。
 ```
 
 ### 测试
@@ -256,6 +264,7 @@ queued → preparing → sampling
 - 未知工具和无效参数产生匹配 output。
 - partial stream 不执行工具。
 - Provider abort。
+- tool-call facts 或 executionStarted acknowledgment 失败时无 handler 执行；terminal output acknowledgment 失败时不撤销已完成 handler，但停止未开始的 handler、无下一次 sampling、actor sticky fault，缺失 output 留给后续恢复。
 - OpenAI fixture contract tests 主要通过本地 fake SSE 执行。
 - 可选 live OpenAI smoke 必须显式提供凭据和数据出站确认，不作为普通测试默认路径。
 - 模型最终无工具时正常结束 Turn。
@@ -264,7 +273,7 @@ queued → preparing → sampling
 ### 退出条件
 
 - model→tool→model 的端到端闭环稳定通过。
-- 每个 tool call 有且只有一个 terminal output。
+- 任意合法前缀中每个 tool call 至多一个 terminal output；writer 健康且工具批次成功收敛时恰好一个。
 - Provider SDK 类型停留在 adapter。
 - 模型 response 未完成时不会执行工具。
 - 本阶段没有真实工具副作用；默认测试不访问真实文件、进程或外部系统。
@@ -295,7 +304,7 @@ queued → preparing → sampling
 3. `tool.executionStarted → barrier → execute → output → barrier` 协议。
 4. 缺失 output 的 uncertain recovery。
 5. 最小 artifact durable commit、单文件/全局容量保护和 orphan 启动扫描。
-6. secure state-directory creation、Windows ACL、路径 symlink 拒绝和已知凭据字段脱敏。
+6. 在阶段 2 已于敏感 session data 首次落盘前建立的 secure state-directory/Windows ACL/symlink/已知凭据字段前置条件上，补齐 production writer、artifact 与真实副作用路径的持续 enforcement。
 7. Policy、Approval、versioned canonical intent hash 和取消树。
 8. 完成上述测试后，才启用真实 file/process 工具。
 
@@ -305,13 +314,13 @@ queued → preparing → sampling
 - 最小 Thread exclusive lock/fencing 的运行时 enforcement；完整 stale repair UX 留到阶段 4。
 - `executionStarted`/terminal output 协议与 uncertain recovery 最小实现。
 - 最小 durable artifact store；严格遵守 artifact 先 durable、journal 后引用，并具备单 artifact 上限、全局紧急配额、磁盘余量保护和启动 orphan 扫描。
-- secure state/thread directory、Windows ACL、symlink 防护和已知 credential 字段脱敏。
+- 将阶段 2 的 secure state-directory 前置条件扩展到 production journal writer、artifact store 和所有真实副作用相关 session data；不重复宣称首次实现。
 - PolicyEngine。
 - ApprovalBroker 和 approval lifecycle。
 - versioned canonical intent protocol/hash，定义 key 顺序、UTF-8/Unicode、数字、Windows 路径/环境变量规范，绑定工具版本、参数、cwd/realpath、preimage、policy/backend revision。
 - Permission profile 与 approval mode。
 - `read_file`、`list_files`、`search_text`、`apply_patch`、`exec`。
-- parallel-safe/exclusive scheduler。
+- 将阶段 2 的最小 deterministic scheduler 升级为接入 policy、approval 和真实 backend 的 production parallel-safe/exclusive scheduler。
 - Execa process backend。
 - tool timeout、output cap。
 - workspace root、realpath、symlink/junction、hard-link alias、文件类型与 metadata 检查；workspace-only 的内容读取和修改默认拒绝 `nlink > 1`。
@@ -342,7 +351,7 @@ queued → preparing → sampling
 - 所有副作用统一经过 schema、policy、approval、backend、persistence。
 - 所有副作用发生前，intent 和 `executionStarted` 已通过文件级 durability barrier。
 - Thread exclusive lock/fencing 已在运行时强制执行，不能出现双 writer。
-- state 目录权限、ACL、symlink 防护和已知凭据脱敏在首次 production record 前生效。
+- 阶段 2 已建立的 state 目录权限、ACL、symlink 防护和已知凭据 guard 持续覆盖 production writer、artifact 与全部真实副作用相关 session data。
 - crash 后 uncertain 副作用不会自动重放。
 - approval wait、模型、工具和子进程均可被同一 Turn signal 取消。
 - 不存在绕过 ToolRouter 的文件或命令修改入口。
@@ -431,7 +440,7 @@ queued → preparing → sampling
 - JSONL 与 app-server 各自独立的 schema fixtures。
 - 稳定 exit code 候选。
 - stdout/stderr 隔离。
-- event backpressure、delta coalescing 和 resync。
+- event backpressure、delta coalescing，以及 terminal/durable event 拥塞时显式 fault/断开/resync；不承诺慢消费者、断连或进程崩溃下绝对无损。
 
 ### TUI 范围
 

@@ -1,6 +1,8 @@
 # Nexora 生产级 Coding Agent CLI 技术方案
 
-> 状态：规划阶段
+> 状态：规划阶段；阶段 2 尚未完成
+>
+> 当前实施状态：本提交已实现 `JsonValue`、`StepSnapshot`、`ModelRequest`、Provider-neutral event/error 与 scripted fake 的基础合同。Actor capture、Snapshot DurableRecord/replay、canonical hash producer/verification、response collector、OpenAI adapter、ToolRegistry/scheduler、canonical tool/opaque records、machine-readable public DTO projector 和 model-tool loop 均未实现。
 >
 > 本文档描述 Nexora 的目标架构和 1.0 技术边界。实现阶段和退出条件见 [ROADMAP.md](./ROADMAP.md)，关键架构决策见 [ADR_INDEX.md](./ADR_INDEX.md)。
 
@@ -49,7 +51,7 @@ Nexora 1.0 应具备：
 | 一致性 | 同一 Thread 的命令、状态和持久化记录由单 actor 定序 |
 | 持久性 | 在声明支持的故障模型内，durability barrier 成功后不得丢失已确认记录 |
 | 可恢复性 | 尾部半写 JSONL 可安全截断；中间损坏停止恢复并报告 |
-| 工具配对 | 每个已接受 tool call 最终有且仅有一个 terminal output |
+| 工具配对 | 任意合法 durable prefix 中每个已接受 tool call 至多一个 terminal output；writer 健康且批次成功收敛时恰好一个 |
 | 副作用安全 | 模型 response 未完整结束时不执行工具；call 未落盘时不执行副作用 |
 | 取消 | interrupt 贯穿模型、审批、工具、子进程、MCP 和 retry |
 | 有界资源 | 队列、工具输出、上下文 fragment、文件扫描和 MCP catalog 有硬上限 |
@@ -253,32 +255,41 @@ interface StepSnapshot {
     provider: string;
     model: string;
     capabilities: ModelCapabilities;
-    parameters: Readonly<Record<string, unknown>>;
+    opaqueStateCompatibilityKey: string | null;
+    parameters: JsonObject;
+    outputSchema: JsonObject | null;
   };
   tools: {
     catalogRevision: string;
     visibleSpecsHash: string;
     entries: readonly ResolvedToolRef[];
+    visibleSpecs: readonly CapturedToolSpec[];
   };
   environment: {
     cwd: string;
     workspaceRoots: readonly string[];
     platform: NodeJS.Platform;
     shell: string;
-    gitHead?: string;
+    gitHead: string | null;
   };
   context: {
     windowId: string;
     itemIds: readonly string[];
+    consumedSteerItemIds: readonly string[];
+    fragments: readonly CapturedContextFragment[];
     estimatedTokens: number;
-    compactionCheckpointId?: string;
+    compactionCheckpointId: string | null;
   };
   configRevision: string;
   policyRevision: string;
 }
 ```
 
-Snapshot 中不保存 API key、handler、AbortController、数据库连接或 MCP client 对象。
+`context.itemIds` 是按当前 provider 与 `opaqueStateCompatibilityKey` 过滤后真正进入 request 的有序、request-visible ModelItem IDs；未来 canonical history 仍保留不兼容 opaque item，但 actor capture 本次 context 时排除。`consumedSteerItemIds` 与 `fragments` 是数组，checkpoint 使用显式 nullable 字段；`ModelRequest.input` 必须与 `itemIds` 完全同序。
+
+Snapshot 中不保存 API key、handler、AbortController、数据库连接或 MCP client 对象。目标实现由 Thread actor 在 sampling 边界捕获 Snapshot，并作为 `samplingStep.started` DurableRecord 的一部分，与 pending steer 消费和 SamplingStep 创建原子提交；不再另写 `stepCaptured` 记录。当前只实现 JSON-safe shape、预算/不变量检查、已知 credential 字段 fail-closed guard、detached deep-freeze 和本进程 validated identity。该 identity 不证明来源、actor capture 或持久化，也不证明 `visibleSpecsHash`/fragment `contentHash` 与内容匹配；canonical hash producer/verification 仍未实现。已知 credential 字段 guard 不是任意 secret scanner；未来 credential reference 必须使用不能承载 secret value 的专用类型。
+
+ModelRequest 只能使用 Snapshot 内的 visible specs、captured fragments 和不可变 ModelItem 引用，不得重新读取最新配置、策略或 registry。Actor capture、Snapshot DurableRecord/replay 尚未实现。详见 ADR-0007。
 
 ### 6.4 四类数据
 
@@ -295,7 +306,9 @@ Provider-neutral 的模型 transcript：
 - `compaction_summary`
 - `context_fragment`
 
-Nexora 自己生成稳定 `itemId`，Provider 的 ID 另存为映射字段。Nexora 不请求、持久化或公开原始 chain-of-thought。`reasoning_summary` 只表示 Provider 明确允许展示的摘要；`provider_opaque_state` 是续接同一 Provider 所需的不可展示状态，应按敏感会话数据保护，可进入 journal 和 compaction checkpoint，但不能进入日志、公开 JSONL、TUI 或跨 Provider 请求。切换 Provider 时丢弃不兼容 opaque state，并通过能力降级事件说明。
+Nexora 自己生成稳定 `itemId`，Provider 的 ID 另存为映射字段。Nexora 不请求、持久化或公开原始 chain-of-thought。`reasoning_summary` 只表示 Provider 明确允许展示的摘要。
+
+当前 request/event 基础合同中的 `provider_opaque_state` envelope 明确包含 `providerItemId`、`provider`、`compatibilityKey`、`payloadVersion` 和 JSON-safe `payload`，并对单项、数量和总字节设置硬上限；`serializedBytes` 只用于验证，不持久化。Canonical opaque ModelItem、DurableRecord 与 replay 尚未实现。未来实现后，它作为敏感会话数据进入受保护存储，但不能进入日志、machine-readable public DTO、TUI 或跨 Provider request；切换 Provider 时 canonical item 保留到 Thread retention/delete，actor 捕获 request-visible context 时排除不兼容 item，并通过不含 payload 的能力降级事件说明。详见 ADR-0033。
 
 #### AgentItem
 
@@ -338,6 +351,8 @@ AgentItem 是 reducer 生成的当前投影，不直接作为事实源。
 - `turn.started/completed/failed/interrupted`
 - `approval.requested`
 - `diagnostic.warning`
+
+数据流必须分开：`DurableRecord → reducer → ThreadState/AgentItem`；`DurableRecord → 独立 CoreEvent projector`；`runtime delta → CoreEvent`；随后再由显式 audience projector 把 internal CoreEvent、ThreadState 或 AgentItem 投影为各 audience DTO。Reducer 不输出 CoreEvent；CoreEvent 始终是 internal 类型。开发版 machine-readable public DTO、未来稳定 public JSONL 以及日志/OTel 使用独立字段 allowlist；不得直接序列化 DurableRecord 或 internal CoreEvent。详见 ADR-0034。
 
 ### 6.5 Envelope 与顺序
 
@@ -410,17 +425,16 @@ interface DurableEnvelope<R> {
 
 ### 7.2 伪代码
 
-以下 `appendAndBarrier` 等方法表示向 Thread actor mailbox 提交内部 commit command 并等待 durability acknowledgment；它们不是 orchestration task 直接写 journal。`publishEphemeral` 同样只向 actor/event sequencer 投递有界内部 command，由 actor 分配 activity sequence。队列过载时可以合并或丢弃可重建 delta，但必须在 terminal Item 中提供完整内容；terminal/durable event 不可丢。actor 在 Turn task 运行期间持续处理 interrupt、steer、approval response 和内部 completion command。
+以下伪代码描述 1.0 的 production 目标：`appendAndBarrier` 等方法表示向 Thread actor mailbox 提交内部 commit command 并等待 ADR-0031 durability acknowledgment；它们不是 orchestration task 直接写 journal。阶段 2 使用明确命名的 process-flush acknowledgment 替代该 barrier，仅确认 writer 队列有序完成并对同进程后续读取可见，不承诺 `fsync`/`datasync`、process-crash recovery 或目录 durability，也不得授权真实副作用。`publishEphemeral` 同样只向 actor/event sequencer 投递有界内部 command，由 actor 分配 activity sequence。队列过载时可以合并或丢弃可重建 delta，但必须在 terminal Item 中提供完整内容；terminal/durable event 不得静默丢失，拥塞时必须显式 fault、断开并要求 resync，不能承诺慢消费者、断连或进程崩溃下绝对无损。actor 在 Turn task 运行期间持续处理 interrupt、steer、approval response 和内部 completion command。
 
 ```ts
 async function runTurn(runtime: TurnRuntime): Promise<void> {
   await runtime.appendAndBarrier(turnStarted(runtime.turn));
 
   while (!runtime.signal.aborted) {
-    const step = await runtime.captureStepSnapshot();
-    await runtime.appendAndBarrier(stepCaptured(step));
+    const step = await runtime.captureAndStartStep();
 
-    const prompt = await runtime.contextManager.build(step);
+    const prompt = await runtime.contextManager.buildFromSnapshot(step);
     const response = await runtime.model.collectCompletedResponse({
       prompt,
       step,
@@ -428,11 +442,7 @@ async function runTurn(runtime: TurnRuntime): Promise<void> {
       onDelta: runtime.publishEphemeral,
     });
 
-    if (!response.completed) {
-      await runtime.appendAndBarrier(stepFailed(step, response.error));
-      throw response.error;
-    }
-
+    // 成功 collector 只返回 CompletedModelResponse；failed/incomplete/EOF/abort 抛稳定错误。
     const normalized = runtime.normalizeResponse(response, step);
     await runtime.appendManyAndBarrier(normalized.modelItems);
 
@@ -447,8 +457,12 @@ async function runTurn(runtime: TurnRuntime): Promise<void> {
       runtime.signal,
     );
 
-    const outputs = await runtime.tools.executePlan(plan, step, runtime.signal);
-    await runtime.commitToolOutputsInModelCallOrder(outputs);
+    for (const batch of plan.batches) {
+      // 每批先提交 executionStarted 并获 acknowledgment，再执行；观察取消后不启动新 handler。
+      await runtime.commitExecutionStartedAndBarrier(batch.calls);
+      const outputs = await runtime.tools.executeBatch(batch, step, runtime.signal);
+      await runtime.commitToolOutputsInCallIndexOrderAndBarrier(outputs);
+    }
 
     if (await runtime.requiresMidTurnCompaction()) {
       await runtime.compactor.compactMidTurn(step, runtime.signal);
@@ -456,6 +470,8 @@ async function runTurn(runtime: TurnRuntime): Promise<void> {
   }
 }
 ```
+
+当前提交只定义 Provider-neutral events/failures 和 scripted fixture；`collectCompletedResponse`、completion gate、上述 scheduler 与整个 model-tool loop 均为目标接口，尚未实现。
 
 ### 7.3 工具一致性顺序
 
@@ -472,7 +488,7 @@ async function runTurn(runtime: TurnRuntime): Promise<void> {
 → 下一次模型请求
 ```
 
-首版不在模型 stream 仍未完成时执行工具。这比低延迟更重要，因为半截 stream 的重试可能重复执行命令或修改文件。
+首版不在模型 stream 仍未完成时执行工具。只有 response terminal-completed、所有 function-call item done、协议状态一致且 stream 合法结束后才形成可执行计划。这比低延迟更重要，因为半截 stream 的重试可能重复执行命令或修改文件。详见 ADR-0008。
 
 ### 7.4 不确定副作用
 
@@ -502,7 +518,7 @@ interface ModelProvider {
     signal: AbortSignal,
   ): AsyncIterable<ModelStreamEvent>;
 
-  estimateTokens?(items: readonly ModelItem[]): Promise<number>;
+  estimateTokens?(items: readonly ModelInputItem[]): Promise<number>;
 }
 ```
 
@@ -528,6 +544,8 @@ interface ModelProvider {
 - 已执行副作用。
 
 一旦工具副作用开始，不允许通过整体 Provider retry 导致重复执行。
+
+阶段 2 的目标范围是闭环必需子集：text、reasoning summary、tool call/output、parallel calls、completion gate、AbortSignal、request ID、基础 usage、fake SSE 错误合同和受保护 opaque state。当前仅有 Provider-neutral event/error 与 scripted fake 基础，collector/completion gate 和 OpenAI adapter 尚未实现。图片、完整 structured-output 产品面、cached-token/service-tier 适配和完善 retry budget 留阶段 6。
 
 ### 8.3 第二 Provider
 
@@ -569,11 +587,12 @@ interface ToolDefinition<I, O> {
 
 ### 9.3 并发
 
-- `parallel-safe` 工具可以同批并行。
-- `exclusive` 工具形成屏障，与其他工具互斥。
-- 实际完成顺序可以不同。
-- journal 可以记录真实完成顺序。
-- 下一次模型输入必须按原始 model call index 排序。
+- `parallel-safe` 连续调用可以同批并行；`exclusive` 调用独占一批并形成前后屏障。
+- 每批先按 `callIndex` 提交 `executionStarted` 并等待 acknowledgment，再执行本批。
+- 观察到 cancellation 后不得启动任何新 handler；已启动工作按 cancellation outcome 收敛。
+- 实际完成顺序可以不同，只进入非 canonical telemetry。
+- 本批收敛后按原始 `callIndex` 提交 terminal outputs 并等待 acknowledgment，成功后才进入下一批。
+- 下一次模型输入同样按原始 `callIndex` 排序。阶段 2 process-flush 不是 production durability。详见 ADR-0009。
 
 ### 9.4 Terminal output
 
@@ -587,7 +606,7 @@ type ToolOutputStatus =
   | "uncertain";
 ```
 
-未知工具、schema 校验失败、审批拒绝和取消也必须产生匹配 call ID 的 output，不能破坏 transcript。`cancelled` 只在系统确认目标工作已经停止时使用；对于子进程，必须确认主进程退出且所有受跟踪子进程已经终止。若 kill 超时、进程树不可枚举或无法确认副作用停止，则写入 `uncertain`，Turn 进入 recoverable/interrupted，不自动重试。
+任意合法 durable prefix 中每个 accepted call 至多一个 terminal output；writer 健康且批次成功收敛时恰好一个。未知工具、schema 校验失败、审批拒绝和取消也必须产生匹配 call ID 的 output，不能破坏 transcript。`cancelled` 只在系统确认目标工作已经停止时使用；对于子进程，必须确认主进程退出且所有受跟踪子进程已经终止。若 kill 超时、进程树不可枚举或无法确认副作用停止，则写入 `uncertain`，Turn 进入 recoverable/interrupted，不自动重试。
 
 ## 10. Context 与压缩
 
@@ -693,9 +712,11 @@ Canonical journal 和 artifact 为了恢复会话，会保存用户消息、模�
 
 - 状态目录创建为当前用户独享权限，并在 Windows 设置对应 ACL。
 - 拒绝状态目录和 Thread 路径经过不受信任 symlink。
-- 已知凭据字段强制脱敏；对自由文本 secret 仅承诺 best-effort 扫描，不作绝对保证。
+- 已知 credential 字段执行 fail-closed 拒绝/脱敏 guard；这不是任意 secret scanner，不对自由文本作通用 secret 识别承诺。未来 credential reference 必须使用不能承载 secret value 的专用类型。
 - 提供 retention、Thread 删除、artifact GC、导出和清理策略。
 - 公开 JSONL、日志、遥测和 doctor bundle 使用单独的脱敏投影。
+
+阶段 2 的 secure state-directory、Windows ACL、路径 symlink 拒绝和已知 credential 字段 guard 是任何敏感 session data 首次落盘前的前置条件。阶段 3 在该基础上扩展 production writer、artifact store 与真实副作用路径的 enforcement，不重复宣称首次实现这些目录保护。
 
 ### 11.2 SQLite 投影
 
@@ -870,8 +891,8 @@ turn/interrupted
 - initialize 协商 protocol major 和 capabilities。
 - 每条输入 runtime validation。
 - 单消息、单行和 pending request 有硬上限。
-- delta 可以合并，terminal event 不可丢。
-- sequence gap 后通过 `thread/read` 重同步。
+- delta 可以合并；terminal/durable event 不得静默丢弃，拥塞时显式 fault/断开并要求 resync。
+- sequence gap 后通过 `thread/read` 重同步；不承诺慢消费者、断连或进程崩溃下绝对无损。
 - 1.0 中 app-server 仍为 experimental，不纳入稳定兼容承诺；使用独立 `nexora/app-server/experimental` export path。首个稳定面是 CLI、exit code、AgentClient 和 `nexora/jsonl/v1`。只有后续 ADR 明确提升后，app-server 才进入稳定 v1。
 
 ## 13. 安全、审批与执行
@@ -1295,7 +1316,7 @@ TUI 中第一次 Ctrl+C interrupt 当前 Turn；短时间内第二次 Ctrl+C 请
 | SQLite/journal 漂移 | JSONL 先通过 durability barrier，再更新 watermark，并持续验证可重建 |
 | Journal 长期增长 | 分段、归档和 artifact 外置；不重写历史事实 |
 | Context 估算误差 | 保守 reserve、usage 校正、context exceeded fallback |
-| TUI 被 delta 压垮 | 有界队列、delta 合并、terminal event 不丢 |
+| TUI 被 delta 压垮 | 有界队列、delta 合并；terminal/durable 拥塞时显式 fault/断开/resync |
 | MCP 恶意 schema/output | Ajv、深度/大小/数量限制、timeout、approval |
 | 凭据泄漏 | 中央 redaction、默认不持久化、doctor 脱敏 |
 | Patch 部分成功 | 全量预检、preimage hash、rollback、partial 状态 |
