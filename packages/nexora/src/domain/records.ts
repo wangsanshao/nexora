@@ -11,6 +11,7 @@ import type {
   TurnId,
   TurnInterruptionReason,
 } from "./model.js";
+import type { StepSnapshot } from "./step-snapshot.js";
 
 export type ModelItemRecordData =
   | {
@@ -81,6 +82,7 @@ export type ThreadRecordPayload =
       readonly stepId: SamplingStepId;
       readonly ordinal: number;
       readonly consumedSteerItemIds: readonly ModelItemId[];
+      readonly snapshot: StepSnapshot;
     }
   | {
       readonly type: "samplingStep.completed";

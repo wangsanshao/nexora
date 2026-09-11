@@ -1,11 +1,14 @@
 import type { JsonObject, JsonValue, JsonValueLimits } from "./json-value.js";
 import { cloneJsonValue, deepFreeze } from "./json-value.js";
 import {
+  DomainRecordError,
   modelItemId,
   samplingStepId,
   type IsoTimestamp,
   type ModelItemId,
   type SamplingStepId,
+  type ThreadState,
+  type TurnId,
 } from "./model.js";
 
 export interface ModelCapabilities {
@@ -71,6 +74,12 @@ export interface StepSnapshot {
   readonly policyRevision: string;
 }
 
+declare const validatedStepSnapshotBrand: unique symbol;
+
+export type ValidatedStepSnapshot = StepSnapshot & {
+  readonly [validatedStepSnapshotBrand]: true;
+};
+
 export interface StepSnapshotLimits {
   readonly maxTools: number;
   readonly maxContextItems: number;
@@ -83,6 +92,27 @@ export interface StepSnapshotLimits {
   readonly maxEstimatedTokens: number;
   readonly jsonValue: JsonValueLimits;
 }
+
+// Storage schema v1 hard caps; changing them requires a new storage schema version.
+export const STORED_STEP_SNAPSHOT_LIMITS = deepFreeze({
+  maxTools: 256,
+  maxContextItems: 32_768,
+  maxContextFragments: 1_024,
+  maxFragmentBytes: 256 * 1_024,
+  maxTotalFragmentBytes: 8 * 1_024 * 1_024,
+  maxParametersBytes: 1 * 1_024 * 1_024,
+  maxToolSchemaBytes: 1 * 1_024 * 1_024,
+  maxTotalToolSchemaBytes: 16 * 1_024 * 1_024,
+  maxEstimatedTokens: 8_000_000,
+  jsonValue: {
+    maxDepth: 64,
+    maxArrayItems: 65_536,
+    maxObjectEntries: 65_536,
+    maxStringBytes: 1 * 1_024 * 1_024,
+    maxNodes: 1_000_000,
+    maxTotalBytes: 32 * 1_024 * 1_024,
+  },
+} as const satisfies StepSnapshotLimits);
 
 const textEncoder = new TextEncoder();
 const validatedSnapshots = new WeakSet<object>();
@@ -127,7 +157,10 @@ const platformValues = new Set<NodeJS.Platform>([
   "win32",
 ]);
 
-export function parseStepSnapshot(input: unknown, limits: StepSnapshotLimits): StepSnapshot {
+export function parseStepSnapshot(
+  input: unknown,
+  limits: StepSnapshotLimits,
+): ValidatedStepSnapshot {
   assertSnapshotLimits(limits);
   const root = asObject(cloneJsonValue(input, limits.jsonValue), "StepSnapshot");
   assertExactKeys(
@@ -158,13 +191,127 @@ export function parseStepSnapshot(input: unknown, limits: StepSnapshotLimits): S
     configRevision: asNonEmptyString(root.configRevision, "StepSnapshot.configRevision"),
     policyRevision: asNonEmptyString(root.policyRevision, "StepSnapshot.policyRevision"),
   };
-  const validated = deepFreeze(snapshot);
+  const validated = deepFreeze(snapshot) as ValidatedStepSnapshot;
   validatedSnapshots.add(validated);
   return validated;
 }
 
-export function isValidatedStepSnapshot(value: unknown): value is StepSnapshot {
+export function parseStoredStepSnapshot(input: unknown): ValidatedStepSnapshot {
+  return parseStepSnapshot(input, STORED_STEP_SNAPSHOT_LIMITS);
+}
+
+export function assertStepSnapshotLimitsFitStorage(limits: StepSnapshotLimits): void {
+  assertSnapshotLimits(limits);
+  for (const name of [
+    "maxTools",
+    "maxContextItems",
+    "maxContextFragments",
+    "maxFragmentBytes",
+    "maxTotalFragmentBytes",
+    "maxParametersBytes",
+    "maxToolSchemaBytes",
+    "maxTotalToolSchemaBytes",
+    "maxEstimatedTokens",
+  ] as const) {
+    if (limits[name] > STORED_STEP_SNAPSHOT_LIMITS[name]) {
+      throw new RangeError(`${name} exceeds the storage schema v1 limit`);
+    }
+  }
+  for (const name of [
+    "maxDepth",
+    "maxArrayItems",
+    "maxObjectEntries",
+    "maxStringBytes",
+    "maxNodes",
+    "maxTotalBytes",
+  ] as const) {
+    if (limits.jsonValue[name] > STORED_STEP_SNAPSHOT_LIMITS.jsonValue[name]) {
+      throw new RangeError(`jsonValue.${name} exceeds the storage schema v1 limit`);
+    }
+  }
+  if (
+    limits.maxTools > limits.jsonValue.maxArrayItems ||
+    limits.maxContextItems > limits.jsonValue.maxArrayItems ||
+    limits.maxContextFragments > limits.jsonValue.maxArrayItems
+  ) {
+    throw new RangeError("Snapshot collection limits must fit the JSON array item limit");
+  }
+  if (limits.maxFragmentBytes > limits.jsonValue.maxStringBytes) {
+    throw new RangeError("maxFragmentBytes must fit the JSON string byte limit");
+  }
+  for (const name of [
+    "maxTotalFragmentBytes",
+    "maxParametersBytes",
+    "maxToolSchemaBytes",
+    "maxTotalToolSchemaBytes",
+  ] as const) {
+    if (limits[name] > limits.jsonValue.maxTotalBytes) {
+      throw new RangeError(`${name} must fit the JSON total byte limit`);
+    }
+  }
+}
+
+export function isValidatedStepSnapshot(value: unknown): value is ValidatedStepSnapshot {
   return typeof value === "object" && value !== null && validatedSnapshots.has(value);
+}
+
+export function assertStepSnapshotMatchesThreadState(
+  snapshot: StepSnapshot,
+  state: ThreadState,
+  targetTurnId: TurnId,
+): void {
+  const contextIds = snapshot.context.itemIds;
+  if (new Set(contextIds).size !== contextIds.length) {
+    throw new DomainRecordError("StepSnapshot context item IDs must be unique");
+  }
+
+  const modelItemIndexes = new Map<ModelItemId, number>();
+  for (const [index, item] of state.modelItems.entries()) {
+    if (modelItemIndexes.has(item.id)) {
+      throw new DomainRecordError(`ThreadState contains duplicate ModelItem ID: ${item.id}`);
+    }
+    modelItemIndexes.set(item.id, index);
+  }
+
+  let previousIndex = -1;
+  for (const id of contextIds) {
+    const index = modelItemIndexes.get(id);
+    if (index === undefined) {
+      throw new DomainRecordError(`StepSnapshot context references unknown ModelItem ID: ${id}`);
+    }
+    if (index <= previousIndex) {
+      throw new DomainRecordError(
+        "StepSnapshot context item IDs must preserve ThreadState ModelItem order",
+      );
+    }
+    previousIndex = index;
+  }
+
+  const consumedIds = snapshot.context.consumedSteerItemIds;
+  if (new Set(consumedIds).size !== consumedIds.length) {
+    throw new DomainRecordError("StepSnapshot consumed steer item IDs must be unique");
+  }
+  const contextIdSet = new Set(contextIds);
+  if (consumedIds.some((id) => !contextIdSet.has(id))) {
+    throw new DomainRecordError(
+      "StepSnapshot consumed steer item IDs must be included in context item IDs",
+    );
+  }
+
+  for (const pendingSteer of state.pendingSteers) {
+    if (pendingSteer.turnId !== targetTurnId) {
+      throw new DomainRecordError("Pending steer input must belong to the target Turn");
+    }
+  }
+  const pendingIds = state.pendingSteers.map(({ itemId }) => itemId);
+  if (
+    consumedIds.length !== pendingIds.length ||
+    consumedIds.some((id, index) => id !== pendingIds[index])
+  ) {
+    throw new DomainRecordError(
+      "StepSnapshot must consume all pending steer input in FIFO order",
+    );
+  }
 }
 
 function parseModel(value: JsonValue | undefined): StepSnapshot["model"] {
@@ -473,6 +620,12 @@ function assertSnapshotLimits(limits: StepSnapshotLimits): void {
     [limits.maxToolSchemaBytes, "maxToolSchemaBytes"],
     [limits.maxTotalToolSchemaBytes, "maxTotalToolSchemaBytes"],
     [limits.maxEstimatedTokens, "maxEstimatedTokens"],
+    [limits.jsonValue.maxDepth, "jsonValue.maxDepth"],
+    [limits.jsonValue.maxArrayItems, "jsonValue.maxArrayItems"],
+    [limits.jsonValue.maxObjectEntries, "jsonValue.maxObjectEntries"],
+    [limits.jsonValue.maxStringBytes, "jsonValue.maxStringBytes"],
+    [limits.jsonValue.maxNodes, "jsonValue.maxNodes"],
+    [limits.jsonValue.maxTotalBytes, "jsonValue.maxTotalBytes"],
   ] as const) {
     if (!Number.isSafeInteger(value) || value <= 0) {
       throw new RangeError(`${name} must be a positive safe integer`);

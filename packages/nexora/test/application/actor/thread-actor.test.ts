@@ -9,10 +9,16 @@ import {
   ThreadActor,
   ThreadActorBusyError,
   ThreadActorFaultedError,
+  ThreadActorInternalCommandError,
   ThreadActorLoadingError,
   ThreadActorMailboxFullError,
   ThreadActorStoppedError,
 } from "../../../src/application/actor/thread-actor.js";
+import {
+  StepSnapshotCaptureError,
+  type StepSnapshotMaterialSource,
+  type StepSnapshotMaterialSourceRequest,
+} from "../../../src/application/actor/step-snapshot-capture.js";
 import type {
   ThreadCommand,
   ThreadCommandSubmission,
@@ -32,12 +38,59 @@ import {
   type RecordId,
 } from "../../../src/domain/model.js";
 import type { ThreadRecord } from "../../../src/domain/records.js";
+import type { Clock } from "../../../src/ports/clock.js";
+import {
+  isValidatedStepSnapshot,
+  STORED_STEP_SNAPSHOT_LIMITS,
+  type StepSnapshotLimits,
+  type ValidatedStepSnapshot,
+} from "../../../src/domain/step-snapshot.js";
 import type { ThreadJournal } from "../../../src/ports/thread-journal.js";
+import { createStepSnapshotInput } from "../../fixtures/step-snapshot-fixture.js";
 import { createRecordFactory } from "../../domain/record-fixture.js";
 
 const THREAD_ID = threadId("thread-1");
 const TURN_ID = turnId("turn-1");
 const STEP_ID = samplingStepId("step-1");
+const NEXT_STEP_ID = samplingStepId("step-2");
+
+const deterministicMaterialSource: StepSnapshotMaterialSource = ({ state }) => ({
+  model: {
+    provider: "test-provider",
+    model: "test-model",
+    capabilities: {
+      toolCalls: false,
+      parallelToolCalls: false,
+      reasoningSummaries: false,
+      providerOpaqueState: false,
+      structuredOutput: false,
+    },
+    opaqueStateCompatibilityKey: null,
+    parameters: {},
+    outputSchema: null,
+  },
+  tools: {
+    catalogRevision: "tools-1",
+    visibleSpecsHash: "tools-hash-1",
+    entries: [],
+    visibleSpecs: [],
+  },
+  environment: {
+    cwd: "/workspace",
+    workspaceRoots: ["/workspace"],
+    platform: "linux",
+    shell: "/bin/sh",
+    gitHead: null,
+  },
+  context: {
+    windowId: "window-1",
+    itemIds: state.modelItems.map(({ id }) => id),
+    fragments: [],
+    estimatedTokens: 0,
+    compactionCheckpointId: null,
+  },
+  policyRevision: "policy-1",
+});
 
 function submission(id: string, command: ThreadCommand): ThreadCommandSubmission {
   return {
@@ -54,6 +107,9 @@ function createActor(
     mailboxCapacity?: number;
     completedResultCapacity?: number;
     recordIds?: DeterministicIdSource;
+    clock?: Clock;
+    stepSnapshotMaterialSource?: StepSnapshotMaterialSource;
+    stepSnapshotLimits?: StepSnapshotLimits;
     maxPendingSteerItems?: number;
     maxPendingSteerBytes?: number;
     maxSteerItemBytes?: number;
@@ -64,9 +120,11 @@ function createActor(
     mailboxCapacity: options.mailboxCapacity ?? 16,
     completedResultCapacity: options.completedResultCapacity ?? 16,
     journal,
-    clock: new FakeClock("2026-01-01T00:00:00.000Z"),
+    clock: options.clock ?? new FakeClock("2026-01-01T00:00:00.000Z"),
     recordIds: options.recordIds ?? new DeterministicIdSource("record", 1),
     internalCommandIds: new DeterministicIdSource("internal-command", 1),
+    stepSnapshotMaterialSource: options.stepSnapshotMaterialSource ?? deterministicMaterialSource,
+    stepSnapshotLimits: options.stepSnapshotLimits ?? STORED_STEP_SNAPSHOT_LIMITS,
     maxPendingSteerItems: options.maxPendingSteerItems ?? 4,
     maxPendingSteerBytes: options.maxPendingSteerBytes ?? 1024,
     maxSteerItemBytes: options.maxSteerItemBytes ?? 256,
@@ -175,12 +233,40 @@ class FailingAppendJournal implements ThreadJournal {
   }
 }
 
-class CommitThenFailJournal extends InMemoryThreadJournal {
+class FailBeforeCommitJournal extends InMemoryThreadJournal {
+  readonly #failedAppendNumber: number;
+  #appendCount = 0;
   #failed = false;
+
+  constructor(failedAppendNumber: number) {
+    super(THREAD_ID);
+    this.#failedAppendNumber = failedAppendNumber;
+  }
+
+  override append(record: ThreadRecord, signal?: AbortSignal): void {
+    this.#appendCount += 1;
+    if (!this.#failed && this.#appendCount === this.#failedAppendNumber) {
+      this.#failed = true;
+      throw new Error("append failed before commit");
+    }
+    super.append(record, signal);
+  }
+}
+
+class CommitThenFailJournal extends InMemoryThreadJournal {
+  readonly #failedAppendNumber: number;
+  #appendCount = 0;
+  #failed = false;
+
+  constructor(thread: typeof THREAD_ID, failedAppendNumber = 1) {
+    super(thread);
+    this.#failedAppendNumber = failedAppendNumber;
+  }
 
   override append(record: ThreadRecord, signal?: AbortSignal): void {
     super.append(record, signal);
-    if (!this.#failed) {
+    this.#appendCount += 1;
+    if (!this.#failed && this.#appendCount === this.#failedAppendNumber) {
       this.#failed = true;
       throw new Error("commit outcome unknown");
     }
@@ -260,26 +346,65 @@ describe("ThreadActor", () => {
       submission("command-2", { type: "turn.queue", turnId: TURN_ID }),
       submission("command-3", { type: "turn.changePhase", turnId: TURN_ID, from: "queued", to: "preparing" }),
       submission("command-4", { type: "turn.changePhase", turnId: TURN_ID, from: "preparing", to: "sampling" }),
-      submission("command-5", { type: "samplingStep.start", turnId: TURN_ID, stepId: STEP_ID, ordinal: 1, consumedSteerItemIds: [] }),
-      submission("command-6", { type: "samplingStep.complete", turnId: TURN_ID, stepId: STEP_ID }),
-      submission("command-7", { type: "turn.complete", turnId: TURN_ID }),
-      submission("command-8", { type: "thread.archive" }),
+      submission("command-5", { type: "turn.complete", turnId: TURN_ID }),
+      submission("command-6", { type: "thread.archive" }),
     ];
 
     const results = await Promise.all(commands.map((command) => actor.submit(command)));
     const records = journal.readAll();
 
-    expect(results.map(({ recordSequence }) => recordSequence)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
-    expect(results.map(({ activitySequence }) => activitySequence)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
-    expect(records.map(({ recordSequence }) => recordSequence)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(results.map(({ recordSequence }) => recordSequence)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(results.map(({ activitySequence }) => activitySequence)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(records.map(({ recordSequence }) => recordSequence)).toEqual([1, 2, 3, 4, 5, 6]);
     expect(records.map(({ causationId }) => causationId)).toEqual(
       commands.map(({ commandId }) => commandRef(commandId)),
     );
     expect(records.map(({ correlationId }) => correlationId)).toEqual(
-      Array.from({ length: 8 }, () => correlationId("correlation-1")),
+      Array.from({ length: 6 }, () => correlationId("correlation-1")),
     );
     expect(actor.runtimeState).toBe("idle");
     expect(actor.state()?.thread.lifecycle).toBe("archived");
+    await actor.stop();
+  });
+
+  it("loads persisted SamplingStep snapshots", async () => {
+    const factory = createRecordFactory();
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    journal.append(factory.record({ type: "thread.created", configRevision: "config-1" }));
+    journal.append(factory.record({ type: "turn.queued", turnId: TURN_ID }));
+    journal.append(
+      factory.record({
+        type: "turn.phaseChanged",
+        turnId: TURN_ID,
+        from: "queued",
+        to: "preparing",
+      }),
+    );
+    journal.append(
+      factory.record({
+        type: "turn.phaseChanged",
+        turnId: TURN_ID,
+        from: "preparing",
+        to: "sampling",
+      }),
+    );
+    journal.append(
+      factory.record({
+        type: "samplingStep.started",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        ordinal: 1,
+        consumedSteerItemIds: [],
+        snapshot: createStepSnapshotInput({ stepId: STEP_ID }),
+      }),
+    );
+    const actor = createActor(journal, {
+      recordIds: new DeterministicIdSource("record", 6),
+    });
+
+    await expect(actor.start()).resolves.toBeUndefined();
+    expect(actor.runtimeState).toBe("idle");
+    expect(isValidatedStepSnapshot(actor.state()?.samplingSteps[0]?.snapshot)).toBe(true);
     await actor.stop();
   });
 
@@ -320,16 +445,16 @@ describe("ThreadActor", () => {
     ).rejects.toThrow("Pending steer item capacity is full");
     expect(actor.state()?.pendingSteers.map(({ itemId }) => itemId)).toEqual(steerIds);
 
-    await actor.submit(
-      submission("sampling-with-steer", {
-        type: "samplingStep.start",
-        turnId: TURN_ID,
-        stepId: STEP_ID,
-        ordinal: 1,
-        consumedSteerItemIds: steerIds,
-      }),
-    );
+    let snapshot: ValidatedStepSnapshot | undefined;
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
+      run: async ({ startSamplingStep }) => {
+        snapshot = await startSamplingStep(STEP_ID, 1);
+        return { type: "failed", failure: { code: "done", message: "fixture complete" } };
+      },
+    });
+    await actor.waitForTurnTask();
 
+    expect(snapshot?.context.consumedSteerItemIds).toEqual(steerIds);
     expect(actor.state()?.pendingSteers).toEqual([]);
     expect(actor.state()?.samplingSteps[0]?.consumedSteerItemIds).toEqual(steerIds);
     await actor.stop();
@@ -340,11 +465,11 @@ describe("ThreadActor", () => {
     await actor.start();
     await prepareSamplingTurn(actor);
     const capture = deferred<void>();
-    let consumed: readonly ReturnType<typeof modelItemId>[] = [];
+    let snapshot: ValidatedStepSnapshot | undefined;
     await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
       run: async ({ startSamplingStep }) => {
         await capture.promise;
-        consumed = await startSamplingStep(STEP_ID, 1);
+        snapshot = await startSamplingStep(STEP_ID, 1);
         return { type: "failed", failure: { code: "done", message: "fixture complete" } };
       },
     });
@@ -366,8 +491,500 @@ describe("ThreadActor", () => {
     capture.resolve();
     await actor.waitForTurnTask();
 
-    expect(consumed).toEqual([steerId]);
+    expect(snapshot).toMatchObject({
+      id: STEP_ID,
+      context: { consumedSteerItemIds: [steerId] },
+    });
     expect(actor.state()?.samplingSteps[0]?.consumedSteerItemIds).toEqual([steerId]);
+    expect(actor.state()?.pendingSteers).toEqual([]);
+    await actor.stop();
+  });
+
+  it("gives the material source a detached frozen authority request", async () => {
+    let sourceCalls = 0;
+    let observedRequest: StepSnapshotMaterialSourceRequest | undefined;
+    const actor = createActor(undefined, {
+      stepSnapshotMaterialSource: (request) => {
+        sourceCalls += 1;
+        observedRequest = request;
+        return deterministicMaterialSource(request);
+      },
+    });
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
+      run: async ({ startSamplingStep }) => {
+        await startSamplingStep(STEP_ID, 1);
+        return { type: "failed", failure: { code: "done", message: "fixture complete" } };
+      },
+    });
+    await actor.waitForTurnTask();
+
+    expect(sourceCalls).toBe(1);
+    expect(observedRequest).toMatchObject({
+      turnId: TURN_ID,
+      stepId: STEP_ID,
+      ordinal: 1,
+      capturedAt: "2026-01-01T00:00:00.000Z",
+      state: {
+        thread: {
+          id: THREAD_ID,
+          activeTurnId: TURN_ID,
+          configRevision: "config-1",
+        },
+      },
+    });
+    expect(Object.isFrozen(observedRequest)).toBe(true);
+    expect(Object.isFrozen(observedRequest?.state)).toBe(true);
+    expect(Object.isFrozen(observedRequest?.state.thread)).toBe(true);
+    expect(() => {
+      const thread = observedRequest?.state.thread as unknown as { configRevision: string };
+      thread.configRevision = "mutated";
+    }).toThrow(TypeError);
+    expect(actor.state()?.thread.configRevision).toBe("config-1");
+    await actor.stop();
+  });
+
+  it.each(["throws", "returns an invalid Date"] as const)(
+    "faults and settles capture when the Clock %s",
+    async (mode) => {
+      const journal = new InMemoryThreadJournal(THREAD_ID);
+      const clockFailure = new Error("clock unavailable");
+      let clockCalls = 0;
+      const clock: Clock = {
+        now: () => {
+          clockCalls += 1;
+          if (clockCalls <= 8) {
+            return new Date("2026-01-01T00:00:00.000Z");
+          }
+          if (mode === "throws") {
+            throw clockFailure;
+          }
+          return new Date(Number.NaN);
+        },
+      };
+      const actor = createActor(journal, { clock });
+      await actor.start();
+      await prepareSamplingTurn(actor);
+      const captureRejected = deferred<unknown>();
+      await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
+        run: async ({ startSamplingStep }) => {
+          try {
+            await startSamplingStep(STEP_ID, 1);
+          } catch (error) {
+            captureRejected.resolve(error);
+            throw error;
+          }
+          return { type: "completed" };
+        },
+      });
+
+      const captureError = await captureRejected.promise;
+      await actor.waitForTurnTask();
+
+      expect(captureError).toBeInstanceOf(ThreadActorFaultedError);
+      expect((captureError as ThreadActorFaultedError).cause).toBe(actor.faultCause);
+      expect(actor.runtimeState).toBe("faulted");
+      if (mode === "throws") {
+        expect(actor.faultCause).toBe(clockFailure);
+      } else {
+        expect(actor.faultCause).toBeInstanceOf(RangeError);
+      }
+      expect(journal.readAll().some(({ payload }) => payload.type === "samplingStep.started")).toBe(false);
+      await expect(actor.stop()).resolves.toBeUndefined();
+    },
+  );
+
+  it("keeps pending steer and permits a later capture after the material source throws", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const sourceFailure = new Error("material unavailable");
+    let sourceCalls = 0;
+    const actor = createActor(journal, {
+      stepSnapshotMaterialSource: (request) => {
+        sourceCalls += 1;
+        if (sourceCalls === 1) {
+          throw sourceFailure;
+        }
+        return deterministicMaterialSource(request);
+      },
+    });
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    const steerId = modelItemId("steer-after-source-failure");
+    await actor.submit(
+      submission("steer-after-source-failure-command", {
+        type: "turn.steer",
+        turnId: TURN_ID,
+        item: {
+          itemType: "user_message",
+          itemId: steerId,
+          threadId: THREAD_ID,
+          turnId: TURN_ID,
+          text: "retain across source failure",
+        },
+      }),
+    );
+    let captureError: unknown;
+    let failureHadNoStartedRecord = false;
+    let pendingBeforeRetry: readonly (typeof steerId)[] = [];
+    let successfulSnapshot: ValidatedStepSnapshot | undefined;
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
+      run: async ({ startSamplingStep }) => {
+        try {
+          await startSamplingStep(STEP_ID, 1);
+        } catch (error) {
+          captureError = error;
+        }
+        failureHadNoStartedRecord = journal
+          .readAll()
+          .every(({ payload }) => payload.type !== "samplingStep.started");
+        pendingBeforeRetry = actor.state()?.pendingSteers.map(({ itemId }) => itemId) ?? [];
+        successfulSnapshot = await startSamplingStep(STEP_ID, 1);
+        return { type: "failed", failure: { code: "done", message: "fixture complete" } };
+      },
+    });
+    await actor.waitForTurnTask();
+
+    expect(captureError).toBeInstanceOf(StepSnapshotCaptureError);
+    expect((captureError as StepSnapshotCaptureError).cause).toBe(sourceFailure);
+    expect(failureHadNoStartedRecord).toBe(true);
+    expect(pendingBeforeRetry).toEqual([steerId]);
+    expect(successfulSnapshot?.context.consumedSteerItemIds).toEqual([steerId]);
+    expect(
+      journal.readAll().filter(({ payload }) => payload.type === "samplingStep.started"),
+    ).toHaveLength(1);
+    expect(actor.runtimeState).toBe("idle");
+    await actor.stop();
+  });
+
+  it("keeps pending steer and permits a later capture after snapshot limits reject material", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    let sourceCalls = 0;
+    const actor = createActor(journal, {
+      stepSnapshotMaterialSource: (request) => {
+        sourceCalls += 1;
+        const material = deterministicMaterialSource(request);
+        return sourceCalls === 1
+          ? {
+              ...material,
+              model: {
+                ...material.model,
+                parameters: { note: "too large" },
+              },
+            }
+          : material;
+      },
+      stepSnapshotLimits: {
+        ...STORED_STEP_SNAPSHOT_LIMITS,
+        maxParametersBytes: 4,
+      },
+    });
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    const steerId = modelItemId("steer-after-limits-failure");
+    await actor.submit(
+      submission("steer-after-limits-failure-command", {
+        type: "turn.steer",
+        turnId: TURN_ID,
+        item: {
+          itemType: "user_message",
+          itemId: steerId,
+          threadId: THREAD_ID,
+          turnId: TURN_ID,
+          text: "retain across limits failure",
+        },
+      }),
+    );
+    let captureError: unknown;
+    let failureHadNoStartedRecord = false;
+    let pendingBeforeRetry: readonly (typeof steerId)[] = [];
+    let successfulSnapshot: ValidatedStepSnapshot | undefined;
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
+      run: async ({ startSamplingStep }) => {
+        try {
+          await startSamplingStep(STEP_ID, 1);
+        } catch (error) {
+          captureError = error;
+        }
+        failureHadNoStartedRecord = journal
+          .readAll()
+          .every(({ payload }) => payload.type !== "samplingStep.started");
+        pendingBeforeRetry = actor.state()?.pendingSteers.map(({ itemId }) => itemId) ?? [];
+        successfulSnapshot = await startSamplingStep(STEP_ID, 1);
+        return { type: "failed", failure: { code: "done", message: "fixture complete" } };
+      },
+    });
+    await actor.waitForTurnTask();
+
+    expect(captureError).toBeInstanceOf(RangeError);
+    expect(failureHadNoStartedRecord).toBe(true);
+    expect(pendingBeforeRetry).toEqual([steerId]);
+    expect(successfulSnapshot?.context.consumedSteerItemIds).toEqual([steerId]);
+    expect(
+      journal.readAll().filter(({ payload }) => payload.type === "samplingStep.started"),
+    ).toHaveLength(1);
+    expect(actor.runtimeState).toBe("idle");
+    await actor.stop();
+  });
+
+  it("rejects external SamplingStep lifecycle commands without reserving command IDs", async () => {
+    const actor = createActor();
+    await actor.start();
+    const startCommand = {
+      type: "samplingStep.start",
+      turnId: TURN_ID,
+      stepId: STEP_ID,
+      ordinal: 1,
+      consumedSteerItemIds: [],
+    } as unknown as ThreadCommand;
+
+    await expect(actor.submit(submission("reusable-command", startCommand))).rejects.toBeInstanceOf(
+      ThreadActorInternalCommandError,
+    );
+    await expect(
+      actor.submit(
+        submission("reusable-command", {
+          type: "samplingStep.complete",
+          turnId: TURN_ID,
+          stepId: STEP_ID,
+        }),
+      ),
+    ).rejects.toBeInstanceOf(ThreadActorInternalCommandError);
+    await expect(
+      actor.submit(
+        submission("reusable-command", {
+          type: "samplingStep.fail",
+          turnId: TURN_ID,
+          stepId: STEP_ID,
+          failure: { code: "failed", message: "failed" },
+        }),
+      ),
+    ).rejects.toBeInstanceOf(ThreadActorInternalCommandError);
+
+    await expect(
+      actor.submit(
+        submission("reusable-command", { type: "thread.create", configRevision: "config-1" }),
+      ),
+    ).resolves.toMatchObject({ recordSequence: 1 });
+    expect(actor.runtimeState).toBe("idle");
+    await actor.stop();
+  });
+
+  it("does not resolve capture until the SamplingStep record append is acknowledged", async () => {
+    const journal = new FirstAppendBlockingJournal(5);
+    const actor = createActor(journal);
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    let captureSettled = false;
+    let snapshot: ValidatedStepSnapshot | undefined;
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
+      run: async ({ startSamplingStep }) => {
+        const capture = startSamplingStep(STEP_ID, 1);
+        void capture.then(
+          () => {
+            captureSettled = true;
+          },
+          () => {
+            captureSettled = true;
+          },
+        );
+        snapshot = await capture;
+        return { type: "failed", failure: { code: "done", message: "fixture complete" } };
+      },
+    });
+    await journal.waitUntilBlocked();
+    await Promise.resolve();
+
+    expect(captureSettled).toBe(false);
+    expect(snapshot).toBeUndefined();
+    expect(journal.readAll()).toHaveLength(4);
+    expect(() => actor.state()).toThrow(ThreadActorBusyError);
+
+    journal.releaseBlockedAppend();
+    await actor.waitForTurnTask();
+    const startedRecord = journal
+      .readAll()
+      .find(({ payload }) => payload.type === "samplingStep.started");
+    if (startedRecord?.payload.type !== "samplingStep.started") {
+      throw new Error("Expected the acknowledged SamplingStep record");
+    }
+    expect(snapshot).toEqual(startedRecord.payload.snapshot);
+    expect(actor.state()?.samplingSteps[0]?.snapshot).toEqual(snapshot);
+    await actor.stop();
+  });
+
+  it("preserves pending steer when the SamplingStep append fails before commit", async () => {
+    const journal = new FailBeforeCommitJournal(6);
+    const actor = createActor(journal);
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    const steerId = modelItemId("steer-before-failed-append");
+    await actor.submit(
+      submission("steer-before-failed-append-command", {
+        type: "turn.steer",
+        turnId: TURN_ID,
+        item: {
+          itemType: "user_message",
+          itemId: steerId,
+          threadId: THREAD_ID,
+          turnId: TURN_ID,
+          text: "keep pending",
+        },
+      }),
+    );
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
+      run: async ({ startSamplingStep }) => {
+        await startSamplingStep(STEP_ID, 1);
+        return { type: "completed" };
+      },
+    });
+    await actor.waitForTurnTask();
+
+    expect(actor.runtimeState).toBe("faulted");
+    expect(actor.faultCause).toEqual(new Error("append failed before commit"));
+    await expect(
+      actor.submit(submission("after-step-append-failure", { type: "thread.archive" })),
+    ).rejects.toBeInstanceOf(ThreadActorFaultedError);
+    expect(actor.runtimeState).toBe("faulted");
+    expect(journal.readAll()).toHaveLength(5);
+    expect(journal.readAll().at(-1)?.payload.type).toBe("turn.steerQueued");
+
+    const reloaded = createActor(journal, {
+      recordIds: new DeterministicIdSource("record", 6),
+    });
+    await reloaded.start();
+    expect(reloaded.state()?.samplingSteps).toEqual([]);
+    expect(reloaded.state()?.pendingSteers.map(({ itemId }) => itemId)).toEqual([steerId]);
+    await reloaded.stop();
+  });
+
+  it("replays a committed SamplingStep after its append reports an unknown outcome", async () => {
+    const journal = new CommitThenFailJournal(THREAD_ID, 6);
+    const actor = createActor(journal);
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    const steerId = modelItemId("steer-before-uncertain-append");
+    await actor.submit(
+      submission("steer-before-uncertain-append-command", {
+        type: "turn.steer",
+        turnId: TURN_ID,
+        item: {
+          itemType: "user_message",
+          itemId: steerId,
+          threadId: THREAD_ID,
+          turnId: TURN_ID,
+          text: "consume durably",
+        },
+      }),
+    );
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
+      run: async ({ startSamplingStep }) => {
+        await startSamplingStep(STEP_ID, 1);
+        return { type: "completed" };
+      },
+    });
+    await actor.waitForTurnTask();
+
+    expect(actor.runtimeState).toBe("faulted");
+    expect(actor.faultCause).toEqual(new Error("commit outcome unknown"));
+    await expect(
+      actor.submit(submission("after-uncertain-step-append", { type: "thread.archive" })),
+    ).rejects.toBeInstanceOf(ThreadActorFaultedError);
+    expect(actor.runtimeState).toBe("faulted");
+    expect(journal.readAll()).toHaveLength(6);
+    expect(journal.readAll().at(-1)).toMatchObject({
+      payload: {
+        type: "samplingStep.started",
+        stepId: STEP_ID,
+        consumedSteerItemIds: [steerId],
+        snapshot: {
+          id: STEP_ID,
+          context: { consumedSteerItemIds: [steerId] },
+        },
+      },
+    });
+
+    const reloaded = createActor(journal, {
+      recordIds: new DeterministicIdSource("record", 7),
+    });
+    await reloaded.start();
+    expect(reloaded.state()?.samplingSteps[0]).toMatchObject({
+      id: STEP_ID,
+      status: "active",
+      consumedSteerItemIds: [steerId],
+      snapshot: {
+        id: STEP_ID,
+        context: { consumedSteerItemIds: [steerId] },
+      },
+    });
+    expect(reloaded.state()?.pendingSteers).toEqual([]);
+    expect(isValidatedStepSnapshot(reloaded.state()?.samplingSteps[0]?.snapshot)).toBe(true);
+    await reloaded.stop();
+  });
+
+  it("leaves steer accepted after the capture boundary for the next SamplingStep", async () => {
+    const journal = new FirstAppendBlockingJournal(6);
+    const actor = createActor(journal);
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    const capturedSteerId = modelItemId("steer-captured");
+    await actor.submit(
+      submission("steer-captured-command", {
+        type: "turn.steer",
+        turnId: TURN_ID,
+        item: {
+          itemType: "user_message",
+          itemId: capturedSteerId,
+          threadId: THREAD_ID,
+          turnId: TURN_ID,
+          text: "capture now",
+        },
+      }),
+    );
+    const continueTask = deferred<void>();
+    const firstCaptureCompleted = deferred<ValidatedStepSnapshot>();
+    let secondSnapshot: ValidatedStepSnapshot | undefined;
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
+      run: async ({ startSamplingStep, completeSamplingStep }) => {
+        const firstSnapshot = await startSamplingStep(STEP_ID, 1);
+        firstCaptureCompleted.resolve(firstSnapshot);
+        await continueTask.promise;
+        await completeSamplingStep(STEP_ID);
+        secondSnapshot = await startSamplingStep(NEXT_STEP_ID, 2);
+        return { type: "failed", failure: { code: "done", message: "fixture complete" } };
+      },
+    });
+    await journal.waitUntilBlocked();
+
+    const lateSteerId = modelItemId("steer-late-boundary");
+    const lateSteer = actor.submit(
+      submission("steer-late-boundary-command", {
+        type: "turn.steer",
+        turnId: TURN_ID,
+        item: {
+          itemType: "user_message",
+          itemId: lateSteerId,
+          threadId: THREAD_ID,
+          turnId: TURN_ID,
+          text: "capture next",
+        },
+      }),
+    );
+    journal.releaseBlockedAppend();
+    const firstSnapshot = await firstCaptureCompleted.promise;
+    await lateSteer;
+
+    expect(firstSnapshot.context.consumedSteerItemIds).toEqual([capturedSteerId]);
+    expect(actor.state()?.samplingSteps[0]?.consumedSteerItemIds).toEqual([capturedSteerId]);
+    expect(actor.state()?.pendingSteers.map(({ itemId }) => itemId)).toEqual([lateSteerId]);
+
+    continueTask.resolve();
+    await actor.waitForTurnTask();
+    expect(secondSnapshot).toMatchObject({
+      id: NEXT_STEP_ID,
+      context: { consumedSteerItemIds: [lateSteerId] },
+    });
+    expect(actor.state()?.samplingSteps[1]?.consumedSteerItemIds).toEqual([lateSteerId]);
     expect(actor.state()?.pendingSteers).toEqual([]);
     await actor.stop();
   });
@@ -506,21 +1123,14 @@ describe("ThreadActor", () => {
     const actor = createActor();
     await actor.start();
     await prepareSamplingTurn(actor);
-    await actor.submit(
-      submission("setup-step", {
-        type: "samplingStep.start",
-        turnId: TURN_ID,
-        stepId: STEP_ID,
-        ordinal: 1,
-        consumedSteerItemIds: [],
-      }),
-    );
-
     await actor.startTurnTask(TURN_ID, correlationId("correlation-task"), {
-      run: async () => ({
-        type: "failed",
-        failure: { code: "model_failed", message: "Model request failed" },
-      }),
+      run: async ({ startSamplingStep }) => {
+        await startSamplingStep(STEP_ID, 1);
+        return {
+          type: "failed",
+          failure: { code: "model_failed", message: "Model request failed" },
+        };
+      },
     });
     await actor.waitForTurnTask();
 
@@ -952,9 +1562,11 @@ describe("ThreadActor", () => {
       clock: new FakeClock("2026-01-01T00:00:00.000Z"),
       recordIds: duplicateIds,
       internalCommandIds: new DeterministicIdSource("internal-command", 1),
-    maxPendingSteerItems: 4,
-    maxPendingSteerBytes: 1024,
-    maxSteerItemBytes: 256,
+      stepSnapshotMaterialSource: deterministicMaterialSource,
+      stepSnapshotLimits: STORED_STEP_SNAPSHOT_LIMITS,
+      maxPendingSteerItems: 4,
+      maxPendingSteerBytes: 1024,
+      maxSteerItemBytes: 256,
     });
     await reloaded.start();
 
@@ -1134,10 +1746,64 @@ describe("ThreadActor", () => {
         clock: new FakeClock("2026-01-01T00:00:00.000Z"),
         recordIds: new DeterministicIdSource("record", 1),
         internalCommandIds: new DeterministicIdSource("internal-command", 1),
-    maxPendingSteerItems: 4,
-    maxPendingSteerBytes: 1024,
-    maxSteerItemBytes: 256,
+        stepSnapshotMaterialSource: deterministicMaterialSource,
+        stepSnapshotLimits: STORED_STEP_SNAPSHOT_LIMITS,
+        maxPendingSteerItems: 4,
+        maxPendingSteerBytes: 1024,
+        maxSteerItemBytes: 256,
       }),
     ).toThrow("completed result capacity must be a positive safe integer");
+    expect(() =>
+      createActor(undefined, {
+        maxPendingSteerItems: 5,
+        stepSnapshotLimits: { ...STORED_STEP_SNAPSHOT_LIMITS, maxContextItems: 4 },
+      }),
+    ).toThrow("maxPendingSteerItems must fit the StepSnapshot context and JSON array limits");
+    expect(() =>
+      createActor(undefined, {
+        stepSnapshotLimits: {
+          ...STORED_STEP_SNAPSHOT_LIMITS,
+          maxContextItems: STORED_STEP_SNAPSHOT_LIMITS.maxContextItems + 1,
+        },
+      }),
+    ).toThrow("maxContextItems exceeds the storage schema v1 limit");
+    expect(() =>
+      createActor(undefined, {
+        stepSnapshotLimits: {
+          ...STORED_STEP_SNAPSHOT_LIMITS,
+          jsonValue: { ...STORED_STEP_SNAPSHOT_LIMITS.jsonValue, maxDepth: 0 },
+        },
+      }),
+    ).toThrow("jsonValue.maxDepth must be a positive safe integer");
+    expect(() =>
+      createActor(undefined, {
+        stepSnapshotLimits: {
+          ...STORED_STEP_SNAPSHOT_LIMITS,
+          jsonValue: {
+            ...STORED_STEP_SNAPSHOT_LIMITS.jsonValue,
+            maxTotalBytes: STORED_STEP_SNAPSHOT_LIMITS.jsonValue.maxTotalBytes + 1,
+          },
+        },
+      }),
+    ).toThrow("jsonValue.maxTotalBytes exceeds the storage schema v1 limit");
+  });
+
+  it("owns the StepSnapshot limit configuration", async () => {
+    const stepSnapshotLimits = structuredClone(STORED_STEP_SNAPSHOT_LIMITS);
+    const actor = createActor(undefined, { stepSnapshotLimits });
+    (stepSnapshotLimits as { maxContextItems: number }).maxContextItems = 0;
+
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-owned-limits"), {
+      run: async ({ startSamplingStep }) => {
+        await startSamplingStep(STEP_ID, 1);
+        return { type: "failed", failure: { code: "done", message: "fixture complete" } };
+      },
+    });
+    await actor.waitForTurnTask();
+
+    expect(actor.state()?.samplingSteps).toHaveLength(1);
+    await actor.stop();
   });
 });

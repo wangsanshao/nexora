@@ -11,11 +11,14 @@ import {
 } from "../../src/domain/model.js";
 import { replayThread, ThreadRecordReducer } from "../../src/domain/reducer.js";
 import type { ThreadRecord } from "../../src/domain/records.js";
+import { isValidatedStepSnapshot } from "../../src/domain/step-snapshot.js";
+import { createStepSnapshotInput } from "../fixtures/step-snapshot-fixture.js";
 import { createRecordFactory } from "./record-fixture.js";
 
 interface TraceSpec {
   readonly completed: boolean;
   readonly includeItems: boolean;
+  readonly includeSteer?: boolean;
   readonly route: "approval" | "compaction" | "direct" | "tools";
   readonly stepCount: number;
 }
@@ -23,6 +26,7 @@ interface TraceSpec {
 const traceSpecArbitrary = fc.record({
   completed: fc.boolean(),
   includeItems: fc.boolean(),
+  includeSteer: fc.boolean(),
   route: fc.constantFrom<TraceSpec["route"]>("direct", "tools", "approval", "compaction"),
   stepCount: fc.integer({ min: 1, max: 3 }),
 });
@@ -34,12 +38,48 @@ describe("Thread replay", () => {
       { completed: false, includeItems: false, route: "approval", stepCount: 1 },
       { completed: true, includeItems: true, route: "compaction", stepCount: 3 },
     ]);
-    expect(replayThread(records)).toEqual(replayThread(structuredClone(records)));
+    const expected = replayThread(records);
+    const structuredCloneReplay = replayThread(structuredClone(records));
+    const jsonReplay = replayThread(JSON.parse(JSON.stringify(records)) as ThreadRecord[]);
+    expect(structuredCloneReplay).toEqual(expected);
+    expect(jsonReplay).toEqual(expected);
+    for (const step of [...structuredCloneReplay.samplingSteps, ...jsonReplay.samplingSteps]) {
+      if (!isValidatedStepSnapshot(step.snapshot)) {
+        throw new Error("Expected a validated StepSnapshot");
+      }
+      expect(Object.isFrozen(step.snapshot)).toBe(true);
+      expect(Object.isFrozen(step.snapshot.context)).toBe(true);
+      expect(Object.isFrozen(step.snapshot.model.parameters)).toBe(true);
+    }
 
     const incremental = new ThreadRecordReducer();
     records.forEach((record) => incremental.apply(record));
     incremental.assertValid();
-    expect(incremental.state()).toEqual(replayThread(records));
+    expect(incremental.state()).toEqual(expected);
+  });
+
+  it("rejects SamplingStep records without snapshots", () => {
+    const records = buildTrace([
+      {
+        completed: true,
+        includeItems: false,
+        includeSteer: true,
+        route: "direct",
+        stepCount: 1,
+      },
+    ]);
+    const stepIndex = records.findIndex(({ payload }) => payload.type === "samplingStep.started");
+    const stepRecord = records[stepIndex]!;
+    if (stepRecord.payload.type !== "samplingStep.started") {
+      throw new Error("Expected a SamplingStep start record");
+    }
+    const { snapshot: _snapshot, ...invalidPayload } = stepRecord.payload;
+    records[stepIndex] = {
+      ...stepRecord,
+      payload: invalidPayload,
+    } as unknown as ThreadRecord;
+
+    expect(() => replayThread(records)).toThrow(TypeError);
   });
 
   it.each([
@@ -90,9 +130,10 @@ describe("Thread replay", () => {
   it("keeps every generated legal record prefix valid", () => {
     fc.assert(
       fc.property(fc.array(traceSpecArbitrary, { maxLength: 6 }), (specs) => {
-        const records = buildTrace(specs);
-        for (let length = 1; length <= records.length; length += 1) {
-          expect(checkThreadInvariants(replayThread(records.slice(0, length)))).toEqual([]);
+        const reducer = new ThreadRecordReducer();
+        for (const record of buildTrace(specs)) {
+          reducer.apply(record);
+          expect(checkThreadInvariants(reducer.state())).toEqual([]);
         }
       }),
       { numRuns: 100, seed: 20_260_105 },
@@ -134,6 +175,105 @@ describe("Thread replay", () => {
       }),
       { numRuns: 100, seed: 20_260_103 },
     );
+  });
+
+  it("rejects invalid StepSnapshot IDs, consumed IDs, context IDs, and future references", () => {
+    const records = buildTrace([
+      {
+        completed: true,
+        includeItems: true,
+        includeSteer: true,
+        route: "direct",
+        stepCount: 1,
+      },
+    ]);
+    const stepIndex = records.findIndex(({ payload }) => payload.type === "samplingStep.started");
+    const stepRecord = records[stepIndex]!;
+    if (stepRecord.payload.type !== "samplingStep.started") {
+      throw new Error("Expected a SamplingStep start record");
+    }
+    const stepPayload = stepRecord.payload;
+    if (!stepPayload.snapshot) {
+      throw new Error("Expected a stored StepSnapshot");
+    }
+    const storedSnapshot = stepPayload.snapshot;
+    const replaceSnapshot = (snapshot: typeof storedSnapshot): ThreadRecord[] => {
+      const changed = [...records];
+      changed[stepIndex] = {
+        ...stepRecord,
+        payload: { ...stepPayload, snapshot },
+      };
+      return changed;
+    };
+
+    expect(() =>
+      replayThread(
+        replaceSnapshot({
+          ...storedSnapshot,
+          id: samplingStepId("wrong-step"),
+        }),
+      ),
+    ).toThrow("SamplingStep ID must match its StepSnapshot ID");
+
+    expect(() =>
+      replayThread(
+        replaceSnapshot({
+          ...storedSnapshot,
+          context: {
+            ...storedSnapshot.context,
+            consumedSteerItemIds: [],
+          },
+        }),
+      ),
+    ).toThrow("SamplingStep consumed steer item IDs must match its StepSnapshot");
+
+    expect(() =>
+      replayThread(
+        replaceSnapshot({
+          ...storedSnapshot,
+          configRevision: "stale-config",
+        }),
+      ),
+    ).toThrow("StepSnapshot configRevision must match the current Thread revision");
+
+    const unknownItemId = modelItemId("unknown-context-item");
+    expect(() =>
+      replayThread(
+        replaceSnapshot({
+          ...storedSnapshot,
+          context: {
+            ...storedSnapshot.context,
+            itemIds: [...storedSnapshot.context.itemIds, unknownItemId],
+          },
+        }),
+      ),
+    ).toThrow(`StepSnapshot context references unknown ModelItem ID: ${unknownItemId}`);
+
+    const futureItemRecord = records
+      .slice(stepIndex + 1)
+      .find(
+        ({ payload }) =>
+          payload.type === "modelItem.appended" &&
+          payload.item.itemType === "assistant_message",
+      );
+    if (
+      !futureItemRecord ||
+      futureItemRecord.payload.type !== "modelItem.appended"
+    ) {
+      throw new Error("Expected a future ModelItem record");
+    }
+    const futureItemId = futureItemRecord.payload.item.itemId;
+    expect(() =>
+      replayThread(
+        replaceSnapshot({
+          ...storedSnapshot,
+          context: {
+            ...storedSnapshot.context,
+            itemIds: [...storedSnapshot.context.itemIds, futureItemId],
+          },
+        }),
+      ),
+    ).toThrow(`StepSnapshot context references unknown ModelItem ID: ${futureItemId}`);
   });
 
   it("rejects generated Item ownership and projection corruption", () => {
@@ -196,6 +336,7 @@ function buildTrace(specs: readonly TraceSpec[]): ThreadRecord[] {
   const records: ThreadRecord[] = [
     factory.record({ type: "thread.created", configRevision: "config-1" }),
   ];
+  const contextItemIds = [] as ReturnType<typeof modelItemId>[];
 
   specs.forEach((spec, index) => {
     const currentTurnId = turnId(`turn-${index + 1}`);
@@ -241,17 +382,42 @@ function buildTrace(specs: readonly TraceSpec[]): ThreadRecord[] {
           },
         }),
       );
+      contextItemIds.push(userModelId);
     }
 
     for (let ordinal = 1; ordinal <= spec.stepCount; ordinal += 1) {
       const currentStepId = samplingStepId(`turn-${index + 1}-step-${ordinal}`);
+      const consumedSteerItemIds = [] as ReturnType<typeof modelItemId>[];
+      if (spec.includeSteer) {
+        const steerItemId = modelItemId(`turn-${index + 1}-step-${ordinal}-steer`);
+        records.push(
+          factory.record({
+            type: "turn.steerQueued",
+            turnId: currentTurnId,
+            item: {
+              itemType: "user_message",
+              itemId: steerItemId,
+              threadId: factory.threadId,
+              turnId: currentTurnId,
+              text: `steer-${index + 1}-${ordinal}`,
+            },
+          }),
+        );
+        contextItemIds.push(steerItemId);
+        consumedSteerItemIds.push(steerItemId);
+      }
       records.push(
         factory.record({
           type: "samplingStep.started",
           turnId: currentTurnId,
           stepId: currentStepId,
           ordinal,
-          consumedSteerItemIds: [],
+          consumedSteerItemIds,
+          snapshot: createStepSnapshotInput({
+            stepId: currentStepId,
+            itemIds: contextItemIds,
+            consumedSteerItemIds,
+          }),
         }),
       );
       if (spec.includeItems) {
@@ -281,6 +447,7 @@ function buildTrace(specs: readonly TraceSpec[]): ThreadRecord[] {
             },
           }),
         );
+        contextItemIds.push(assistantModelId);
       }
       records.push(
         factory.record({

@@ -6,6 +6,7 @@ import {
   type SamplingStep,
   type ThreadState,
 } from "./model.js";
+import { isValidatedStepSnapshot } from "./step-snapshot.js";
 
 export interface InvariantViolation {
   readonly code: string;
@@ -83,6 +84,15 @@ export function checkThreadInvariants(state: ThreadState): readonly InvariantVio
     add("thread.archivedHasActiveTurn", "Archived Thread must not have an active Turn");
   }
 
+  const modelItemsById = new Map<string, ModelItem>();
+  const modelItemIndexesById = new Map<string, number>();
+  state.modelItems.forEach((item, index) => {
+    modelItemsById.set(item.id, item);
+    if (!modelItemIndexesById.has(item.id)) {
+      modelItemIndexesById.set(item.id, index);
+    }
+  });
+
   const stepIds = new Set<string>();
   const stepById = new Map(state.samplingSteps.map((step) => [step.id, step]));
   const stepsByTurn = new Map<string, SamplingStep[]>();
@@ -108,6 +118,63 @@ export function checkThreadInvariants(state: ThreadState): readonly InvariantVio
       step.startedRecordSequence > state.thread.lastRecordSequence
     ) {
       add("step.invalidStartedSequence", `SamplingStep ${step.id} has an invalid start sequence`);
+    }
+    if (!isValidatedStepSnapshot(step.snapshot)) {
+      add("step.invalidSnapshot", `SamplingStep ${step.id} must contain a validated StepSnapshot`);
+    } else {
+      if (step.snapshot.id !== step.id) {
+        add("step.snapshotIdMismatch", `SamplingStep ${step.id} has a mismatched StepSnapshot ID`);
+      }
+      if (!sameIds(step.snapshot.context.consumedSteerItemIds, step.consumedSteerItemIds)) {
+        add(
+          "step.snapshotConsumedSteerMismatch",
+          `SamplingStep ${step.id} consumed steer IDs do not match its StepSnapshot`,
+        );
+      }
+      let previousContextIndex = -1;
+      let previousContextSequence = -1;
+      for (const itemId of step.snapshot.context.itemIds) {
+        const item = modelItemsById.get(itemId);
+        const itemIndex = modelItemIndexesById.get(itemId);
+        if (!item || itemIndex === undefined) {
+          add(
+            "step.snapshotMissingContextItem",
+            `SamplingStep ${step.id} StepSnapshot references missing ModelItem ${itemId}`,
+          );
+          continue;
+        }
+        if (item.appendedRecordSequence >= step.startedRecordSequence) {
+          add(
+            "step.snapshotFutureContextItem",
+            `SamplingStep ${step.id} StepSnapshot references ModelItem ${itemId} before it existed`,
+          );
+        }
+        if (
+          itemIndex <= previousContextIndex ||
+          item.appendedRecordSequence <= previousContextSequence
+        ) {
+          add(
+            "step.snapshotContextOrder",
+            `SamplingStep ${step.id} StepSnapshot context does not preserve ModelItem append order`,
+          );
+        }
+        previousContextIndex = itemIndex;
+        previousContextSequence = item.appendedRecordSequence;
+      }
+    }
+    for (const itemId of step.consumedSteerItemIds) {
+      const item = modelItemsById.get(itemId);
+      if (!item || item.type !== "user_message" || item.turnId !== step.turnId) {
+        add(
+          "step.invalidConsumedSteer",
+          `SamplingStep ${step.id} consumed steer ${itemId} is not user input for its Turn`,
+        );
+      } else if (item.appendedRecordSequence >= step.startedRecordSequence) {
+        add(
+          "step.futureConsumedSteer",
+          `SamplingStep ${step.id} consumed steer ${itemId} before it was enqueued`,
+        );
+      }
     }
     if (
       step.terminalRecordSequence !== null &&
@@ -145,12 +212,12 @@ export function checkThreadInvariants(state: ThreadState): readonly InvariantVio
     }
   }
 
-  const modelItemsById = new Map<string, ModelItem>();
+  const seenModelItemIds = new Set<string>();
   for (const item of state.modelItems) {
-    if (modelItemsById.has(item.id)) {
+    if (seenModelItemIds.has(item.id)) {
       add("modelItem.duplicateId", `Duplicate ModelItem ID: ${item.id}`);
     }
-    modelItemsById.set(item.id, item);
+    seenModelItemIds.add(item.id);
     const turn = state.turns.find((candidate) => candidate.id === item.turnId);
     if (!turn || item.threadId !== state.thread.id) {
       add("modelItem.invalidTurn", `ModelItem ${item.id} has an invalid Thread or Turn`);
@@ -228,6 +295,10 @@ export function assertThreadInvariants(state: ThreadState): void {
       `Thread invariant violation: ${violations.map(({ code }) => code).join(", ")}`,
     );
   }
+}
+
+function sameIds(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((id, index) => id === right[index]);
 }
 
 function matchesAgentItem(source: ModelItem, item: AgentItem): boolean {

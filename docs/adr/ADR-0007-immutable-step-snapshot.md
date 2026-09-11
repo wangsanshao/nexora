@@ -6,28 +6,30 @@ Proposed
 
 ## 实施状态
 
-本提交已实现 `JsonValue`、`StepSnapshot`/`parseStepSnapshot`、`ModelRequest`、Provider-neutral event/error 与 scripted fake 的基础合同。尚未实现 actor capture、Snapshot DurableRecord/replay、canonical hash producer/verification、response collector、OpenAI adapter、ToolRegistry/scheduler、canonical tool/opaque records、machine-readable public DTO projector 和 model-tool loop；本 ADR 保持 Proposed，阶段 2 未完成。
+`StepSnapshot` capture functional core 已接入 Thread actor：完整 Snapshot、SamplingStep 创建与 pending steer 消费由同一条 `samplingStep.started` DurableRecord 原子提交，append acknowledgment 后才返回；replay 会重新验证并恢复 validated/frozen identity。canonical hash producer/verification、正式 provider compatibility filtering/ContextManager/ToolRegistry 与 production persistence 尚未实现，因此本 ADR 保持 Proposed，阶段 2 未完成。
 
 ## 背景
 
 一次 SamplingStep 从捕获输入到模型响应完成之间会跨越多个 `await`。在此期间，用户可能提交 steer，工具 registry、配置、策略或工作区状态也可能变化。如果 Agent loop 在请求构造、响应解释和工具执行时反复读取“最新状态”，同一次模型请求就会同时依赖多个时间点，无法确定性重放，也无法说明模型实际看到了什么。
 
-阶段 2 的目标是在 actor mailbox 中让 `samplingStep.started`、pending steer 消费与完整 StepSnapshot 捕获形成同一原子边界；当前只实现了快照值对象和解析/验证基础，actor capture 与持久化仍未实现。
+阶段 2 已在 actor mailbox 中让 `samplingStep.started`、pending steer 消费与完整 StepSnapshot 捕获形成同一原子边界。当前实现覆盖内存 journal/replay 语义，但不等于 production JSONL persistence 或 durability barrier 已完成。
 
 ## 决策
 
 ### Snapshot 由 Thread actor 在 SamplingStep 边界捕获
 
-后台 Turn task 只能提交捕获请求。Thread actor 在串行 mailbox 中：
+后台 Turn task 只能提交 Step ID/ordinal。Thread actor 在串行 mailbox 中：
 
 1. 校验目标 Turn 和 task token；
-2. 读取当前 pending steer 与确定的 transcript 前缀；
-3. 解析本 Step 使用的 model、tool snapshot、环境、配置和策略 revision；
-4. 创建 StepSnapshot；
-5. 用同一条 `samplingStep.started` DurableRecord 原子保存 Snapshot、consumed steer 和 Step 创建事实；不得另写 `stepCaptured` 记录；
-6. 该 Record 获得 actor acknowledgment 后，返回 detached、只读快照给 Turn task。
+2. 在单一定序点读取一次 detached/frozen ThreadState view 和 `Clock`；
+3. 同步调用注入的 `MaterialSource`，取得 model、tools、environment、context 与 policy 的非权威纯材料；
+4. 由 actor/state 权威注入 Step ID、捕获时间、`configRevision` 与 consumed steer，组装最终 StepSnapshot；
+5. 用同一条 `samplingStep.started` DurableRecord 原子保存完整 Snapshot、consumed steer 和 Step 创建事实；不得另写 `stepCaptured` 记录；
+6. 等待 append acknowledgment，成功后才返回 detached、deep-frozen Snapshot 给 Turn task。
 
-后台 task 不得通过多次 `actor.state()` 调用自行拼接 Snapshot。
+`MaterialSource` 必须同步、无 I/O、无 `await`，不能返回最终 Snapshot，也不能决定 `configRevision` 或 consumed steer。它提供的 `visibleSpecsHash`/`contentHash` 现阶段只透传，不表示内容已通过 canonical hash 校验。该 source 是正式 ContextManager/ToolRegistry 之前的过渡边界，不得声称为二者的正式实现。
+
+后台 task 不得通过多次 `actor.state()` 调用自行拼接 Snapshot；外部 sampling lifecycle command 也不能绕过该入口，Thread actor 与 supervisor 均会拒绝它们。
 
 ### Snapshot 是 JSON-safe 值对象
 
@@ -75,7 +77,7 @@ interface StepSnapshot {
 
 ModelRequest 构造只能使用 Snapshot 内的 visible specs、captured fragments，以及由 `itemIds` 引用的不可变 canonical ModelItem；不得再次读取“最新”的配置、策略、项目指令或 registry。
 
-`id`、`capturedAt`、环境值和所有 revision 未来由 actor 的显式 capture input/dependency 提供。确定性比较针对这些输入完全相同的完整 Snapshot；测试也可单独比较排除身份与时间的 canonical capture body。Actor capture 当前尚未实现。
+`id`、`capturedAt`、`configRevision` 与 consumed steer 已由 actor/state 权威提供；环境和 policy 等非权威材料来自同步 `MaterialSource`。确定性比较针对这些输入完全相同的完整 Snapshot；测试也可单独比较排除身份与时间的 canonical capture body。
 
 Snapshot 不保存：
 
@@ -98,6 +100,14 @@ Snapshot 捕获后：
 - 下一次 sampling 重新捕获新的 Snapshot。
 
 可持久化 Snapshot 的目标是保存本 Step 实际发送给模型的有界 `visibleSpecs`、`entries`、revision 和 hash，使 registry revision 被淘汰后仍可审计模型所见 Schema。只有 runtime handler snapshot 留在应用层，不进入 DurableRecord；两者未来通过 `catalogRevision + visibleSpecsHash` 配对。当前只解析并保留 `visibleSpecsHash`/fragment `contentHash` 字符串；canonical hashing producer 和 hash/content verification 尚未实现，不能据此宣称 hash 已与内容绑定。
+
+### Replay 必须重新建立 validated/frozen identity
+
+Journal 的 raw clone 只保证存储隔离，不保证对象已经通过领域验证。Reducer 在恢复 `samplingStep.started` 时必须调用 `parseStoredStepSnapshot`，重新验证并冻结 Snapshot，同时校验 Step ID、consumed steer、config revision、context refs 与顺序。`ThreadState` 和 `ProjectionStore` 的 clone 同样必须 rehydrate validated/frozen identity；不能信任反序列化对象或只在原进程有效的 `WeakSet` 标记。CoreEvent 不投影完整 Snapshot。
+
+### Runtime limits 与 storage schema ceiling 分离
+
+Runtime capture limits 控制当前进程创建新 Snapshot 时的预算，并必须在 Actor 构造时验证为 storage schema v1 ceiling 的自洽子集；Actor 持有其 detached/frozen 副本，调用方后续修改配置不能改变捕获边界。storage schema v1 ceiling 是稳定的 decode hard cap，replay 必须按 schema 常量验证，不能读取当前 runtime 配置来决定历史 record 是否可解码。若要以 breaking 方式收紧已发布 v1 的可接受范围，必须引入新的 storage schema 或显式 migration，不能静默改变 v1 reader。
 
 ### 阶段 2 不实现 Compaction
 
@@ -127,19 +137,21 @@ ContextSnapshot 必须有 item、UTF-8 byte 和保守 token estimate 的硬上�
 
 ## 验证
 
-当前 `parseStepSnapshot` 和 validated identity 只证明：值已在本进程内通过 JSON-safe 结构、预算、字段与交叉不变量、已知 credential 字段 guard，并被 detached/deep-frozen；`WeakSet` identity 只标记这个已验证对象。它们不证明输入来源可信，不证明 Snapshot 由 actor 捕获或已持久化，也不证明 `visibleSpecsHash`/`contentHash` 与内容匹配。
+### 已验证
 
-阶段 2 接受本 ADR 前还必须验证：
+1. Turn task 只提交 Step ID/ordinal；pending steer 消费、完整 Snapshot 与 SamplingStep 创建在同一 actor 定序点和同一条 `samplingStep.started` Record 中完成，append acknowledgment 后才返回；
+2. 同步 `MaterialSource` 只提供无 I/O/await 的非权威纯材料，actor/state 权威注入 ID、时间、config revision 和 consumed steer；
+3. Snapshot 是 detached/deep-frozen 的 JSON-safe 值，不含 credential、handler、client、signal、Promise 或连接对象，捕获后修改 source 对象、registry、config、environment 或 transcript 不改变旧 Snapshot；
+4. actor 与 supervisor 拒绝外部 sampling lifecycle command，后台 task 不能绕过捕获入口；
+5. reducer 通过 `parseStoredStepSnapshot` 在 replay 时重新建立 validated/frozen identity，并校验 Step ID、consumed steer、config revision、context refs 与顺序；`ThreadState` 和 `ProjectionStore` clone 后会 rehydrate；
+6. Journal raw clone 不被当作 validated Snapshot，CoreEvent 不泄漏完整 Snapshot；
+7. runtime capture limits 与稳定的 storage schema v1 decode hard cap 已分离，历史 record 的解码不依赖当前 runtime 配置。
 
-1. pending steer 消费与 Snapshot/Step 创建在同一 actor 定序点完成；
-2. 相同 actor state、显式 capture input（包括 ID、时钟和环境）得到完全相同 Snapshot；canonical capture body 不依赖对象身份或读取时机；
-3. Snapshot 返回后修改 registry、config、environment 或 transcript 不改变旧 Snapshot；
-4. canonical hash producer/verification 能证明 `visibleSpecsHash` 与 `contentHash` 对应实际内容；
-5. Snapshot 不含 credential、handler、client、signal、Promise 或连接对象；
-6. registry refresh、steer 和配置更新只影响下一 Step；
-7. provider compatibility filtering 在 actor capture 时完成，`ModelRequest.input` 与 request-visible `itemIds` 完全同序；
-8. item、byte 和 token estimate 超限时不发起 Provider 请求；
-9. replay 能恢复每个 SamplingStep 对应的 Snapshot。
+### 接受本 ADR 前剩余
+
+1. 实现 canonical hash producer/verification，证明 `visibleSpecsHash` 与 `contentHash` 对应实际内容，而不是只透传字符串；
+2. 由正式 ContextManager/ToolRegistry 完成 provider compatibility filtering，并验证 `ModelRequest.input` 与 request-visible `itemIds` 完全同序；
+3. 在 production persistence 中验证 Snapshot record、replay、schema migration 与 durability contract，而不只依赖当前内存 journal 语义。
 
 ## 复审条件
 

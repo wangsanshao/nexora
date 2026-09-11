@@ -7,7 +7,10 @@ import {
   type ToolCallId,
 } from "../domain/model.js";
 import { isValidatedStepSnapshot } from "../domain/step-snapshot.js";
-import type { ModelCapabilities, StepSnapshot } from "../domain/step-snapshot.js";
+import type {
+  ModelCapabilities,
+  ValidatedStepSnapshot,
+} from "../domain/step-snapshot.js";
 
 export interface ResolvedModel {
   readonly provider: string;
@@ -121,7 +124,7 @@ export interface ModelRequestLimits {
 }
 
 export interface ModelRequest {
-  readonly snapshot: StepSnapshot;
+  readonly snapshot: ValidatedStepSnapshot;
   readonly input: readonly ModelInputItem[];
   readonly limits: ModelRequestLimits;
 }
@@ -244,7 +247,7 @@ export interface ModelProvider {
 export function createModelRequest(input: unknown): ModelRequest {
   const root = asObject(input, "ModelRequest");
   assertExactKeys(root, ["snapshot", "input", "limits"], "ModelRequest");
-  const snapshot = root.snapshot as unknown as StepSnapshot;
+  const snapshot = root.snapshot;
   if (!isValidatedStepSnapshot(snapshot)) {
     throw new TypeError("ModelRequest snapshot must be created by parseStepSnapshot");
   }

@@ -1,9 +1,11 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 
 import { InMemoryProjectionStore } from "../../src/adapters/persistence/in-memory-projection-store.js";
-import { turnId } from "../../src/domain/model.js";
+import { modelItemId, samplingStepId, turnId } from "../../src/domain/model.js";
+import { isValidatedStepSnapshot } from "../../src/domain/step-snapshot.js";
 import type { ProjectionStore } from "../../src/ports/projection-store.js";
 import { createRecordFactory, FIXTURE_THREAD_ID } from "../domain/record-fixture.js";
+import { createStepSnapshotInput } from "../fixtures/step-snapshot-fixture.js";
 
 describe("ProjectionStore port", () => {
   it("applies confirmed contiguous batches and advances the watermark atomically", () => {
@@ -43,6 +45,166 @@ describe("ProjectionStore port", () => {
       "Projection batch must contain records from one Thread",
     );
     expect(store.getWatermark(FIXTURE_THREAD_ID)).toBe(1);
+  });
+
+  it("returns validated, frozen, and deeply detached StepSnapshots", () => {
+    const store = new InMemoryProjectionStore();
+    const factory = createRecordFactory();
+    const currentTurnId = turnId("turn-snapshot");
+    const currentStepId = samplingStepId("step-snapshot");
+    const userItemId = modelItemId("user-snapshot");
+    const records = [
+      factory.record({ type: "thread.created", configRevision: "config-1" }),
+      factory.record({ type: "turn.queued", turnId: currentTurnId }),
+      factory.record({
+        type: "modelItem.appended",
+        item: {
+          itemType: "user_message",
+          itemId: userItemId,
+          threadId: FIXTURE_THREAD_ID,
+          turnId: currentTurnId,
+          text: "before",
+        },
+      }),
+      factory.record({
+        type: "turn.phaseChanged",
+        turnId: currentTurnId,
+        from: "queued",
+        to: "preparing",
+      }),
+      factory.record({
+        type: "turn.phaseChanged",
+        turnId: currentTurnId,
+        from: "preparing",
+        to: "sampling",
+      }),
+      factory.record({
+        type: "samplingStep.started",
+        turnId: currentTurnId,
+        stepId: currentStepId,
+        ordinal: 1,
+        consumedSteerItemIds: [],
+        snapshot: createStepSnapshotInput({
+          stepId: currentStepId,
+          itemIds: [userItemId],
+          parameters: { nested: { value: "private" } },
+        }),
+      }),
+    ];
+    store.applyConfirmed(records, records.length);
+
+    const first = store.readThread(FIXTURE_THREAD_ID)!;
+    const second = store.readThread(FIXTURE_THREAD_ID)!;
+    const firstSnapshot = first.state.samplingSteps[0]!.snapshot;
+    const secondSnapshot = second.state.samplingSteps[0]!.snapshot;
+    if (!firstSnapshot || !secondSnapshot) {
+      throw new Error("Expected stored StepSnapshots");
+    }
+    expect(first).toEqual(second);
+    expect(first).not.toBe(second);
+    expect(first.state).not.toBe(second.state);
+    expect(firstSnapshot).not.toBe(secondSnapshot);
+    expect(firstSnapshot.model.parameters).not.toBe(secondSnapshot.model.parameters);
+    expect(firstSnapshot.tools.visibleSpecs).not.toBe(secondSnapshot.tools.visibleSpecs);
+    expect(firstSnapshot.tools.visibleSpecs[0]?.inputSchema).not.toBe(
+      secondSnapshot.tools.visibleSpecs[0]?.inputSchema,
+    );
+    expect(firstSnapshot.environment.workspaceRoots).not.toBe(
+      secondSnapshot.environment.workspaceRoots,
+    );
+    expect(firstSnapshot.context.fragments).not.toBe(secondSnapshot.context.fragments);
+    expect(isValidatedStepSnapshot(firstSnapshot)).toBe(true);
+    expect(isValidatedStepSnapshot(secondSnapshot)).toBe(true);
+    expect(Object.isFrozen(firstSnapshot)).toBe(true);
+    expect(Object.isFrozen(firstSnapshot.model.parameters)).toBe(true);
+    expect(Object.isFrozen(firstSnapshot.tools.visibleSpecs)).toBe(true);
+    expect(Object.isFrozen(firstSnapshot.tools.visibleSpecs[0]?.inputSchema)).toBe(true);
+    expect(Object.isFrozen(firstSnapshot.environment.workspaceRoots)).toBe(true);
+    expect(Object.isFrozen(firstSnapshot.context.fragments)).toBe(true);
+    expect(Object.isFrozen(firstSnapshot.context.fragments[0])).toBe(true);
+
+    (first.state.modelItems[0] as { text: string }).text = "mutated";
+    expect(store.readThread(FIXTURE_THREAD_ID)?.state.modelItems[0]?.text).toBe("before");
+  });
+
+  it("does not advance the watermark when a stored StepSnapshot is invalid", () => {
+    const store = new InMemoryProjectionStore();
+    const factory = createRecordFactory();
+    const currentTurnId = turnId("turn-invalid-snapshot");
+    const currentStepId = samplingStepId("step-invalid-snapshot");
+    const prefix = [
+      factory.record({ type: "thread.created", configRevision: "config-1" }),
+      factory.record({ type: "turn.queued", turnId: currentTurnId }),
+      factory.record({
+        type: "turn.phaseChanged",
+        turnId: currentTurnId,
+        from: "queued",
+        to: "preparing",
+      }),
+      factory.record({
+        type: "turn.phaseChanged",
+        turnId: currentTurnId,
+        from: "preparing",
+        to: "sampling",
+      }),
+    ];
+    store.applyConfirmed(prefix, prefix.length);
+    const invalidStep = factory.record({
+      type: "samplingStep.started",
+      turnId: currentTurnId,
+      stepId: currentStepId,
+      ordinal: 1,
+      consumedSteerItemIds: [],
+      snapshot: {
+        ...createStepSnapshotInput({ stepId: currentStepId }),
+        capturedAt: "not-a-timestamp",
+      },
+    });
+
+    expect(() => store.applyConfirmed([invalidStep], invalidStep.recordSequence)).toThrow(
+      "capturedAt must be a canonical ISO timestamp",
+    );
+    expect(store.getWatermark(FIXTURE_THREAD_ID)).toBe(prefix.length);
+    expect(store.readThread(FIXTURE_THREAD_ID)?.state.samplingSteps).toEqual([]);
+  });
+
+  it("does not advance the watermark when a batch contains an invalid StepSnapshot", () => {
+    const store = new InMemoryProjectionStore();
+    const factory = createRecordFactory();
+    const currentTurnId = turnId("turn-invalid-snapshot");
+    const currentStepId = samplingStepId("step-invalid-snapshot");
+    const prefix = [
+      factory.record({ type: "thread.created", configRevision: "config-1" }),
+      factory.record({ type: "turn.queued", turnId: currentTurnId }),
+      factory.record({
+        type: "turn.phaseChanged",
+        turnId: currentTurnId,
+        from: "queued",
+        to: "preparing",
+      }),
+      factory.record({
+        type: "turn.phaseChanged",
+        turnId: currentTurnId,
+        from: "preparing",
+        to: "sampling",
+      }),
+    ];
+    store.applyConfirmed(prefix, prefix.length);
+    const before = store.readThread(FIXTURE_THREAD_ID);
+    const invalid = factory.record({
+      type: "samplingStep.started",
+      turnId: currentTurnId,
+      stepId: currentStepId,
+      ordinal: 1,
+      consumedSteerItemIds: [],
+      snapshot: createStepSnapshotInput({ stepId: samplingStepId("different-step") }),
+    });
+
+    expect(() => store.applyConfirmed([invalid], invalid.recordSequence)).toThrow(
+      "SamplingStep ID must match its StepSnapshot ID",
+    );
+    expect(store.getWatermark(FIXTURE_THREAD_ID)).toBe(prefix.length);
+    expect(store.readThread(FIXTURE_THREAD_ID)).toEqual(before);
   });
 
   it("returns detached snapshots", () => {

@@ -17,6 +17,7 @@ import {
 } from "../../src/domain/model.js";
 import { replayThread } from "../../src/domain/reducer.js";
 import type { ThreadRecord, ThreadRecordPayload } from "../../src/domain/records.js";
+import { createStepSnapshotInput } from "../fixtures/step-snapshot-fixture.js";
 import { createRecordFactory } from "./record-fixture.js";
 
 const TURN_ID = turnId("turn-1");
@@ -28,6 +29,7 @@ const USER_AGENT_ITEM_ID = agentItemId("agent-user-1");
 describe("CoreEvent projection", () => {
   it("projects every current DurableRecord payload into an independent CoreEvent", () => {
     const factory = createRecordFactory();
+    const sensitiveSnapshotSentinel = "SENSITIVE-SNAPSHOT-SENTINEL";
     const payloads: readonly ThreadRecordPayload[] = [
       { type: "thread.created", configRevision: "config-1" },
       { type: "thread.archived" },
@@ -58,7 +60,21 @@ describe("CoreEvent projection", () => {
         turnId: turnId("turn-recovery"),
         recoveredFromTurnId: TURN_ID,
       },
-      { type: "samplingStep.started", turnId: TURN_ID, stepId: STEP_ID, ordinal: 1, consumedSteerItemIds: [] },
+      {
+        type: "samplingStep.started",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        ordinal: 1,
+        consumedSteerItemIds: [],
+        snapshot: createStepSnapshotInput({
+          stepId: STEP_ID,
+          parameters: { privateSentinel: sensitiveSnapshotSentinel },
+          toolInputSchema: { privateSentinel: sensitiveSnapshotSentinel },
+          cwd: `/workspace/${sensitiveSnapshotSentinel}`,
+          fragmentContent: sensitiveSnapshotSentinel,
+          policyRevision: sensitiveSnapshotSentinel,
+        }),
+      },
       { type: "samplingStep.completed", turnId: TURN_ID, stepId: STEP_ID },
       {
         type: "samplingStep.failed",
@@ -128,6 +144,16 @@ describe("CoreEvent projection", () => {
         correlationId: record.correlationId,
       });
     });
+
+    expect(events[10]!.event).toEqual({
+      durability: "durable",
+      type: "samplingStep.started",
+      turnId: TURN_ID,
+      stepId: STEP_ID,
+      ordinal: 1,
+      consumedSteerItemIds: [],
+    });
+    expect(JSON.stringify(events[10]!.event)).not.toContain(sensitiveSnapshotSentinel);
 
     const userModelEvent = events[13]!.event;
     const assistantModelEvent = events[14]!.event;

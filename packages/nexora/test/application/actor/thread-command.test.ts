@@ -1,8 +1,10 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 
 import {
+  isSamplingStepLifecycleCommand,
   threadCommandToRecordPayload,
   threadCommandTurnId,
+  type SamplingStepLifecycleCommand,
   type ThreadCommand,
 } from "../../../src/application/actor/thread-command.js";
 import {
@@ -13,11 +15,16 @@ import {
   turnId,
 } from "../../../src/domain/model.js";
 import type { ThreadRecordPayload } from "../../../src/domain/records.js";
+import {
+  createStepSnapshotInput,
+  createValidatedStepSnapshot,
+} from "../../fixtures/step-snapshot-fixture.js";
 
 const THREAD_ID = threadId("thread-1");
 const TURN_ID = turnId("turn-1");
 const STEP_ID = samplingStepId("step-1");
 const MODEL_ITEM_ID = modelItemId("model-item-1");
+const STEP_SNAPSHOT = createValidatedStepSnapshot();
 
 describe("ThreadCommand", () => {
   it("maps every current command to an independent DurableRecord payload", () => {
@@ -51,7 +58,14 @@ describe("ThreadCommand", () => {
         turnId: turnId("turn-recovery"),
         recoveredFromTurnId: TURN_ID,
       },
-      { type: "samplingStep.start", turnId: TURN_ID, stepId: STEP_ID, ordinal: 1, consumedSteerItemIds: [] },
+      {
+        type: "samplingStep.start",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        ordinal: 1,
+        consumedSteerItemIds: [],
+        snapshot: STEP_SNAPSHOT,
+      },
       { type: "samplingStep.complete", turnId: TURN_ID, stepId: STEP_ID },
       {
         type: "samplingStep.fail",
@@ -113,7 +127,14 @@ describe("ThreadCommand", () => {
         turnId: "turn-recovery",
         recoveredFromTurnId: TURN_ID,
       },
-      { type: "samplingStep.started", turnId: TURN_ID, stepId: STEP_ID, ordinal: 1, consumedSteerItemIds: [] },
+      {
+        type: "samplingStep.started",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        ordinal: 1,
+        consumedSteerItemIds: [],
+        snapshot: createStepSnapshotInput(),
+      },
       { type: "samplingStep.completed", turnId: TURN_ID, stepId: STEP_ID },
       {
         type: "samplingStep.failed",
@@ -177,6 +198,78 @@ describe("ThreadCommand", () => {
     (command.failure as { message: string }).message = "after";
 
     expect(payload.failure).toEqual({ code: "failed", message: "before" });
+  });
+
+  it("maps a complete snapshot to a deeply detached durable value while retaining redundant fields", () => {
+    const steerId = modelItemId("steer-1");
+    const snapshot = createValidatedStepSnapshot({
+      itemIds: [steerId],
+      consumedSteerItemIds: [steerId],
+    });
+    const command: ThreadCommand = {
+      type: "samplingStep.start",
+      turnId: TURN_ID,
+      stepId: STEP_ID,
+      ordinal: 2,
+      consumedSteerItemIds: [steerId],
+      snapshot,
+    };
+
+    const payload = threadCommandToRecordPayload(command);
+    if (payload.type !== "samplingStep.started" || !payload.snapshot) {
+      throw new Error("Expected sampling step start conversion with a snapshot");
+    }
+    const storedSnapshot = payload.snapshot;
+
+    expect(payload).toEqual({
+      type: "samplingStep.started",
+      turnId: TURN_ID,
+      stepId: STEP_ID,
+      ordinal: 2,
+      consumedSteerItemIds: [steerId],
+      snapshot: createStepSnapshotInput({
+        itemIds: [steerId],
+        consumedSteerItemIds: [steerId],
+      }),
+    });
+    expect(payload.consumedSteerItemIds).not.toBe(command.consumedSteerItemIds);
+    expect(storedSnapshot).not.toBe(snapshot);
+    expect(storedSnapshot.model).not.toBe(snapshot.model);
+    expect(storedSnapshot.model.parameters).not.toBe(snapshot.model.parameters);
+    expect(storedSnapshot.tools.visibleSpecs).not.toBe(snapshot.tools.visibleSpecs);
+    expect(storedSnapshot.tools.visibleSpecs[0]?.inputSchema).not.toBe(
+      snapshot.tools.visibleSpecs[0]?.inputSchema,
+    );
+    expect(storedSnapshot.context.fragments).not.toBe(snapshot.context.fragments);
+    expect(storedSnapshot.context.fragments[0]).not.toBe(snapshot.context.fragments[0]);
+    expect(storedSnapshot.environment.workspaceRoots).not.toBe(
+      snapshot.environment.workspaceRoots,
+    );
+  });
+
+  it("identifies only sampling lifecycle commands", () => {
+    const lifecycleCommands: readonly SamplingStepLifecycleCommand[] = [
+      {
+        type: "samplingStep.start",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        ordinal: 1,
+        consumedSteerItemIds: [],
+        snapshot: STEP_SNAPSHOT,
+      },
+      { type: "samplingStep.complete", turnId: TURN_ID, stepId: STEP_ID },
+      {
+        type: "samplingStep.fail",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        failure: { code: "failed", message: "failed" },
+      },
+    ];
+
+    expect(lifecycleCommands.every(isSamplingStepLifecycleCommand)).toBe(true);
+    expect(isSamplingStepLifecycleCommand({ type: "turn.complete", turnId: TURN_ID })).toBe(
+      false,
+    );
   });
 
   it("keeps Command and DurableRecord payloads as distinct unions", () => {

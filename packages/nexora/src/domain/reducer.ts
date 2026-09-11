@@ -18,6 +18,10 @@ import type {
   ThreadRecord,
   ThreadRecordPayload,
 } from "./records.js";
+import {
+  assertStepSnapshotMatchesThreadState,
+  parseStoredStepSnapshot,
+} from "./step-snapshot.js";
 
 const turnTransitions: Readonly<Record<ActiveTurnStatus, readonly ActiveTurnStatus[]>> = {
   queued: ["preparing"],
@@ -63,7 +67,7 @@ export class ThreadRecordReducer {
     if (!this.#state) {
       throw new DomainRecordError("No Thread records have been applied");
     }
-    return structuredClone(this.#state) as ThreadState;
+    return cloneThreadState(this.#state);
   }
 
   assertValid(): void {
@@ -380,8 +384,22 @@ export class ThreadRecordReducer {
     recordedAt: string,
     recordSequence: number,
   ): void {
+    const snapshot = parseStoredStepSnapshot(payload.snapshot);
     const state = this.#requireState();
     const turn = this.#requireActiveTurn(payload.turnId);
+    if (payload.stepId !== snapshot.id) {
+      throw new DomainRecordError("SamplingStep ID must match its StepSnapshot ID");
+    }
+    if (!sameIds(payload.consumedSteerItemIds, snapshot.context.consumedSteerItemIds)) {
+      throw new DomainRecordError(
+        "SamplingStep consumed steer item IDs must match its StepSnapshot",
+      );
+    }
+    if (snapshot.configRevision !== state.thread.configRevision) {
+      throw new DomainRecordError(
+        "StepSnapshot configRevision must match the current Thread revision",
+      );
+    }
     if (turn.status !== "sampling") {
       throw new DomainRecordError("SamplingStep can only start while Turn is sampling");
     }
@@ -396,17 +414,38 @@ export class ThreadRecordReducer {
       );
     }
     const pendingIds = state.pendingSteers.map(({ itemId }) => itemId);
-    if (
-      payload.consumedSteerItemIds.length !== pendingIds.length ||
-      payload.consumedSteerItemIds.some((id, index) => id !== pendingIds[index])
-    ) {
+    if (!sameIds(payload.consumedSteerItemIds, pendingIds)) {
       throw new DomainRecordError("SamplingStep must consume all pending steer input in FIFO order");
+    }
+    assertStepSnapshotMatchesThreadState(snapshot, state, turn.id);
+    const modelItemsById = new Map(state.modelItems.map((item) => [item.id, item]));
+    for (const itemId of snapshot.context.itemIds) {
+      const item = modelItemsById.get(itemId);
+      if (!item || item.appendedRecordSequence >= recordSequence) {
+        throw new DomainRecordError(
+          "StepSnapshot context can only reference ModelItems appended before its record",
+        );
+      }
+    }
+    for (const itemId of snapshot.context.consumedSteerItemIds) {
+      const item = modelItemsById.get(itemId);
+      if (
+        !item ||
+        item.type !== "user_message" ||
+        item.turnId !== turn.id ||
+        item.appendedRecordSequence >= recordSequence
+      ) {
+        throw new DomainRecordError(
+          "StepSnapshot consumed steer input must reference prior user input for its Turn",
+        );
+      }
     }
     const step: SamplingStep = {
       id: payload.stepId,
       threadId: state.thread.id,
       turnId: turn.id,
       ordinal: payload.ordinal,
+      snapshot,
       consumedSteerItemIds: [...payload.consumedSteerItemIds],
       status: "active",
       startedAt: recordedAt,
@@ -555,6 +594,17 @@ export class ThreadRecordReducer {
   }
 }
 
+export function cloneThreadState(state: ThreadState): ThreadState {
+  const cloned = structuredClone(state) as ThreadState;
+  return {
+    ...cloned,
+    samplingSteps: cloned.samplingSteps.map((step) => ({
+      ...step,
+      snapshot: parseStoredStepSnapshot(step.snapshot),
+    })),
+  };
+}
+
 /** Pure replay entry point: it never mutates input records and returns a detached state snapshot. */
 export function replayThread(records: readonly ThreadRecord[]): ThreadState {
   if (records.length === 0) {
@@ -608,6 +658,10 @@ function agentItemMatchesSource(source: ModelItem, item: AgentItem): boolean {
     (source.type === "assistant_message" && item.type === "agentMessage") ||
     (source.type === "reasoning_summary" && item.type === "reasoningSummary");
   return typeMatches && source.text === item.text;
+}
+
+function sameIds(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((id, index) => id === right[index]);
 }
 
 function assertFailure(failure: { readonly code: string; readonly message: string }): void {

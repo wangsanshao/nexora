@@ -2,7 +2,11 @@ import { DeterministicIdSource, FakeClock } from "@nexora-codeworks/testkit";
 import { describe, expect, it } from "vitest";
 
 import { InMemoryThreadJournal } from "../../../src/adapters/persistence/in-memory-thread-journal.js";
-import { ThreadActor } from "../../../src/application/actor/thread-actor.js";
+import type { StepSnapshotMaterialSource } from "../../../src/application/actor/step-snapshot-capture.js";
+import {
+  ThreadActor,
+  ThreadActorInternalCommandError,
+} from "../../../src/application/actor/thread-actor.js";
 import type { ThreadCommand } from "../../../src/application/actor/thread-command.js";
 import {
   ThreadSupervisor,
@@ -13,10 +17,50 @@ import {
 import {
   commandId,
   correlationId,
+  samplingStepId,
   threadId,
   turnId,
   type ThreadId,
 } from "../../../src/domain/model.js";
+import { STORED_STEP_SNAPSHOT_LIMITS } from "../../../src/domain/step-snapshot.js";
+
+const deterministicMaterialSource: StepSnapshotMaterialSource = ({ state }) => ({
+  model: {
+    provider: "test-provider",
+    model: "test-model",
+    capabilities: {
+      toolCalls: false,
+      parallelToolCalls: false,
+      reasoningSummaries: false,
+      providerOpaqueState: false,
+      structuredOutput: false,
+    },
+    opaqueStateCompatibilityKey: null,
+    parameters: {},
+    outputSchema: null,
+  },
+  tools: {
+    catalogRevision: "tools-1",
+    visibleSpecsHash: "tools-hash-1",
+    entries: [],
+    visibleSpecs: [],
+  },
+  environment: {
+    cwd: "/workspace",
+    workspaceRoots: ["/workspace"],
+    platform: "linux",
+    shell: "/bin/sh",
+    gitHead: null,
+  },
+  context: {
+    windowId: "window-1",
+    itemIds: state.modelItems.map(({ id }) => id),
+    fragments: [],
+    estimatedTokens: 0,
+    compactionCheckpointId: null,
+  },
+  policyRevision: "policy-1",
+});
 
 const FIRST_THREAD_ID = threadId("thread-1");
 const SECOND_THREAD_ID = threadId("thread-2");
@@ -47,6 +91,8 @@ function createHarness(maxLoadedThreads = 2): {
         clock: new FakeClock("2026-01-01T00:00:00.000Z"),
         recordIds: new DeterministicIdSource(`${id}-record-generation-${generation}`, 1),
         internalCommandIds: new DeterministicIdSource(`${id}-internal-generation-${generation}`, 1),
+        stepSnapshotMaterialSource: deterministicMaterialSource,
+        stepSnapshotLimits: STORED_STEP_SNAPSHOT_LIMITS,
         maxPendingSteerItems: 4,
         maxPendingSteerBytes: 1024,
         maxSteerItemBytes: 256,
@@ -88,6 +134,26 @@ describe("ThreadSupervisor", () => {
       ThreadSupervisorCapacityError,
     );
     expect(supervisor.get(FIRST_THREAD_ID)).not.toBeNull();
+    await supervisor.stop();
+  });
+
+  it("rejects internal-only commands before loading a Thread", async () => {
+    const { supervisor, creationCounts } = createHarness(1);
+
+    await expect(
+      supervisor.submit(
+        FIRST_THREAD_ID,
+        submission("internal-step", {
+          type: "samplingStep.complete",
+          turnId: TURN_ID,
+          stepId: samplingStepId("step-1"),
+        }),
+      ),
+    ).rejects.toBeInstanceOf(ThreadActorInternalCommandError);
+
+    expect(supervisor.loadedThreadCount).toBe(0);
+    expect(creationCounts.get(FIRST_THREAD_ID)).toBeUndefined();
+    await expect(supervisor.load(SECOND_THREAD_ID)).resolves.toBeInstanceOf(ThreadActor);
     await supervisor.stop();
   });
 
@@ -166,6 +232,8 @@ describe("ThreadSupervisor", () => {
           clock: new FakeClock("2026-01-01T00:00:00.000Z"),
           recordIds: new DeterministicIdSource(`${id}-record`, 1),
           internalCommandIds: new DeterministicIdSource(`${id}-internal`, 1),
+          stepSnapshotMaterialSource: deterministicMaterialSource,
+          stepSnapshotLimits: STORED_STEP_SNAPSHOT_LIMITS,
           maxPendingSteerItems: 4,
           maxPendingSteerBytes: 1024,
           maxSteerItemBytes: 256,

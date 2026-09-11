@@ -2,7 +2,7 @@
 
 > 状态：规划阶段；阶段 2 尚未完成
 >
-> 当前实施状态：本提交已实现 `JsonValue`、`StepSnapshot`、`ModelRequest`、Provider-neutral event/error 与 scripted fake 的基础合同。Actor capture、Snapshot DurableRecord/replay、canonical hash producer/verification、response collector、OpenAI adapter、ToolRegistry/scheduler、canonical tool/opaque records、machine-readable public DTO projector 和 model-tool loop 均未实现。
+> 当前实施状态：`StepSnapshot` capture functional core、actor 原子 `samplingStep.started` DurableRecord 与 replay revalidation 已实现。当前同步 `MaterialSource` 只是正式 ContextManager/ToolRegistry 之前的纯材料过渡边界；canonical hash producer/verification、正式 ContextManager/ToolRegistry、response collector/OpenAI adapter、canonical tool/opaque records、scheduler、machine-readable public DTO projector、model-tool loop 和 production JSONL 尚未实现。
 >
 > 本文档描述 Nexora 的目标架构和 1.0 技术边界。实现阶段和退出条件见 [ROADMAP.md](./ROADMAP.md)，关键架构决策见 [ADR_INDEX.md](./ADR_INDEX.md)。
 
@@ -239,9 +239,11 @@ interface Turn {
 - 一个 event hub。
 - 一个 journal writer handle。
 
-所有 Thread 状态写入由 actor 串行执行。actor 收到 `turn.start` 后启动一个受监督的 Turn orchestration task，然后立即继续消费 mailbox，因此 interrupt、steer 和 approval response 不会被长时间模型或工具调用阻塞。orchestration task 不得直接修改 Thread 状态或写 journal；它只能向 mailbox 提交内部 completion/commit command 并等待 actor acknowledgment。模型流、工具和持久化 worker 的完成结果也必须重新投递给 actor，由 actor 定序和提交。
+所有 Thread 状态写入由 actor 串行执行。actor 收到 `turn.start` 后启动一个受监督的 Turn orchestration task，然后立即继续消费 mailbox，因此 interrupt、steer 和 approval response 不会被长时间模型或工具调用阻塞。orchestration task 不得直接修改 Thread 状态或写 journal；开始下一次 sampling 时，Turn task 只向 mailbox 提交 Step ID/ordinal，并等待 actor 返回已提交的 Snapshot。模型流、工具和持久化 worker 的完成结果也必须重新投递给 actor，由 actor 定序和提交。外部调用者不能伪造 sampling lifecycle command；actor 和 supervisor 都会拒绝这类命令。
 
-只有 actor 拥有可变 Thread/Turn state、record sequence 和对 journal 的提交权；后台 task 只持有不可变 StepSnapshot、AbortSignal 和 ports。Node.js 是单线程并不代表没有竞态；每个 `await` 都会允许其他任务进入，因此不能让 `runTurn()` 阻塞 actor loop，也不能让后台 Promise 绕过 actor 单写者原则。
+只有 actor 拥有可变 Thread/Turn state、record sequence 和对 journal 的提交权。捕获时，actor 在单一 mailbox 定序点读取一次 detached/frozen state view 和 `Clock`，再同步调用注入的 `MaterialSource`。该 source 必须是无 I/O、无 `await` 的纯材料函数，只能提供非权威的 model、tools、environment、context 与 policy 材料；它不能提供最终 `StepSnapshot`、`configRevision` 或 consumed steer。ID、时间、配置 revision、consumed steer 及其顺序由 actor/state 权威注入，source 提供的 hash 现阶段只透传，不代表已完成 canonical hash 计算或校验。`MaterialSource` 是正式 ContextManager/ToolRegistry 落地前的过渡边界，不得将其描述为二者的正式实现。
+
+后台 task 只持有不可变 StepSnapshot、AbortSignal 和 ports。Node.js 是单线程并不代表没有竞态；每个 `await` 都会允许其他任务进入，因此不能让 `runTurn()` 阻塞 actor loop，也不能让后台 Promise 绕过 actor 单写者原则。
 
 ### 6.3 StepSnapshot
 
@@ -285,11 +287,15 @@ interface StepSnapshot {
 }
 ```
 
-`context.itemIds` 是按当前 provider 与 `opaqueStateCompatibilityKey` 过滤后真正进入 request 的有序、request-visible ModelItem IDs；未来 canonical history 仍保留不兼容 opaque item，但 actor capture 本次 context 时排除。`consumedSteerItemIds` 与 `fragments` 是数组，checkpoint 使用显式 nullable 字段；`ModelRequest.input` 必须与 `itemIds` 完全同序。
+`context.itemIds` 是本次 request-visible 的有序 ModelItem IDs；正式的 provider/`opaqueStateCompatibilityKey` compatibility filtering 仍由后续 ContextManager/ToolRegistry 实现。未来 canonical history 仍保留不兼容 opaque item，但捕获本次 context 时必须排除。`consumedSteerItemIds` 与 `fragments` 是数组，checkpoint 使用显式 nullable 字段；`ModelRequest.input` 必须与 `itemIds` 完全同序。
 
-Snapshot 中不保存 API key、handler、AbortController、数据库连接或 MCP client 对象。目标实现由 Thread actor 在 sampling 边界捕获 Snapshot，并作为 `samplingStep.started` DurableRecord 的一部分，与 pending steer 消费和 SamplingStep 创建原子提交；不再另写 `stepCaptured` 记录。当前只实现 JSON-safe shape、预算/不变量检查、已知 credential 字段 fail-closed guard、detached deep-freeze 和本进程 validated identity。该 identity 不证明来源、actor capture 或持久化，也不证明 `visibleSpecsHash`/fragment `contentHash` 与内容匹配；canonical hash producer/verification 仍未实现。已知 credential 字段 guard 不是任意 secret scanner；未来 credential reference 必须使用不能承载 secret value 的专用类型。
+Snapshot 中不保存 API key、handler、AbortController、数据库连接或 MCP client 对象。Thread actor 已在 sampling 边界捕获 Snapshot：它从同步 `MaterialSource` 获得非权威纯材料，注入 actor/state 权威字段，并用同一条 `samplingStep.started` DurableRecord 原子保存完整 Snapshot、SamplingStep 创建事实和 consumed steer；不另写 `stepCaptured` 记录。只有 append acknowledgment 成功后，actor 才向 Turn task 返回 detached、deep-frozen Snapshot。捕获失败或 append 失败都不会暴露一个已开始但未提交的 Step。
 
-ModelRequest 只能使用 Snapshot 内的 visible specs、captured fragments 和不可变 ModelItem 引用，不得重新读取最新配置、策略或 registry。Actor capture、Snapshot DurableRecord/replay 尚未实现。详见 ADR-0007。
+Snapshot 的 runtime capture limits 用于当前进程的捕获预算；storage schema v1 ceiling 则是稳定的 decode hard cap，replay 不得从当前 runtime 配置推导它。若要以 breaking 方式收紧已发布 v1 可接受范围，必须通过新的 storage schema 或显式 migration，而不能让相同持久化记录随本次运行配置不同而忽然无法解码。
+
+Journal 的 raw clone 只保证存储隔离，不携带 validated identity。Reducer 对 `samplingStep.started` 调用 `parseStoredStepSnapshot`，重新验证并冻结 Snapshot，同时校验 Step ID、consumed steer、config revision、context refs 与顺序；`ThreadState` 和 `ProjectionStore` 的 clone 也会 rehydrate validated/frozen identity。因此 replay 恢复的是重新验证后的领域值，而不是信任反序列化对象或进程内 `WeakSet` 标记。CoreEvent 投影不包含完整 Snapshot。
+
+ModelRequest 只能使用 Snapshot 内的 visible specs、captured fragments 和不可变 ModelItem 引用，不得重新读取最新配置、策略或 registry。当前 source 提供的 `visibleSpecsHash`/fragment `contentHash` 只透传；canonical hash producer/verification 尚未实现。已知 credential 字段 guard 不是任意 secret scanner；未来 credential reference 必须使用不能承载 secret value 的专用类型。详见 ADR-0007。
 
 ### 6.4 四类数据
 
@@ -408,8 +414,13 @@ interface DurableEnvelope<R> {
 ```text
 用户输入
 → Thread actor 接受 Turn
-→ 捕获 StepSnapshot
-→ ContextManager 构建有界 prompt
+→ Turn task 只提交 Step ID/ordinal
+→ actor 在 mailbox 定序点一次读取 detached/frozen state 与 Clock
+→ 同步 MaterialSource 返回无 I/O/await 的非权威纯材料
+→ actor 注入权威 ID/时间/config/consumed steer
+→ samplingStep.started 同一 Record 原子提交完整 Snapshot、Step 与 consumed steer
+→ append acknowledgment 后向 Turn task 返回 Snapshot
+→ 后续正式 ContextManager 从 Snapshot 构建有界 prompt
 → Provider 流式返回 response
 → 对外发布临时 delta
 → response 完整完成后 normalize/validate
@@ -425,7 +436,7 @@ interface DurableEnvelope<R> {
 
 ### 7.2 伪代码
 
-以下伪代码描述 1.0 的 production 目标：`appendAndBarrier` 等方法表示向 Thread actor mailbox 提交内部 commit command 并等待 ADR-0031 durability acknowledgment；它们不是 orchestration task 直接写 journal。阶段 2 使用明确命名的 process-flush acknowledgment 替代该 barrier，仅确认 writer 队列有序完成并对同进程后续读取可见，不承诺 `fsync`/`datasync`、process-crash recovery 或目录 durability，也不得授权真实副作用。`publishEphemeral` 同样只向 actor/event sequencer 投递有界内部 command，由 actor 分配 activity sequence。队列过载时可以合并或丢弃可重建 delta，但必须在 terminal Item 中提供完整内容；terminal/durable event 不得静默丢失，拥塞时必须显式 fault、断开并要求 resync，不能承诺慢消费者、断连或进程崩溃下绝对无损。actor 在 Turn task 运行期间持续处理 interrupt、steer、approval response 和内部 completion command。
+以下伪代码描述 1.0 的 production 目标。`captureAndStartStep` 的 functional core 已实现为 actor mailbox 请求：Turn task 只提供 Step ID/ordinal，actor 同步捕获并原子 append `samplingStep.started`，获得 acknowledgment 后才返回 Snapshot；这里的 `MaterialSource` 不是正式 ContextManager/ToolRegistry。`appendAndBarrier` 等其余方法表示向 Thread actor mailbox 提交内部 commit command 并等待 ADR-0031 durability acknowledgment；它们不是 orchestration task 直接写 journal。阶段 2 使用明确命名的 process-flush acknowledgment 替代该 barrier，仅确认 writer 队列有序完成并对同进程后续读取可见，不承诺 `fsync`/`datasync`、process-crash recovery 或目录 durability，也不得授权真实副作用。`publishEphemeral` 同样只向 actor/event sequencer 投递有界内部 command，由 actor 分配 activity sequence。队列过载时可以合并或丢弃可重建 delta，但必须在 terminal Item 中提供完整内容；terminal/durable event 不得静默丢失，拥塞时必须显式 fault、断开并要求 resync，不能承诺慢消费者、断连或进程崩溃下绝对无损。actor 在 Turn task 运行期间持续处理 interrupt、steer、approval response 和内部 completion command。
 
 ```ts
 async function runTurn(runtime: TurnRuntime): Promise<void> {
@@ -471,7 +482,7 @@ async function runTurn(runtime: TurnRuntime): Promise<void> {
 }
 ```
 
-当前提交只定义 Provider-neutral events/failures 和 scripted fixture；`collectCompletedResponse`、completion gate、上述 scheduler 与整个 model-tool loop 均为目标接口，尚未实现。
+除已实现的 `captureAndStartStep` functional core 外，`collectCompletedResponse`、completion gate、上述 scheduler 与整个 model-tool loop 均为目标接口，尚未实现；Provider 侧当前仍只有 neutral events/failures 和 scripted fixture。
 
 ### 7.3 工具一致性顺序
 

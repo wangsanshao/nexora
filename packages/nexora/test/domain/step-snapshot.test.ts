@@ -1,11 +1,21 @@
 import { describe, expect, it } from "vitest";
 
-import { modelItemId, samplingStepId } from "../../src/domain/model.js";
 import {
+  modelItemId,
+  samplingStepId,
+  threadId,
+  turnId,
+  type ThreadState,
+} from "../../src/domain/model.js";
+import {
+  STORED_STEP_SNAPSHOT_LIMITS,
+  assertStepSnapshotMatchesThreadState,
   isValidatedStepSnapshot,
   parseStepSnapshot,
+  parseStoredStepSnapshot,
   type StepSnapshot,
   type StepSnapshotLimits,
+  type ValidatedStepSnapshot,
 } from "../../src/domain/step-snapshot.js";
 
 const limits: StepSnapshotLimits = {
@@ -27,6 +37,9 @@ const limits: StepSnapshotLimits = {
     maxTotalBytes: 4_096,
   },
 };
+
+const THREAD_ID = threadId("thread-1");
+const TARGET_TURN_ID = turnId("turn-1");
 
 function snapshotFixture(): StepSnapshot {
   return {
@@ -91,10 +104,87 @@ function snapshotFixture(): StepSnapshot {
   };
 }
 
+function snapshotWithContext(
+  itemIds: readonly string[],
+  consumedSteerItemIds: readonly string[],
+): StepSnapshot {
+  const snapshot = snapshotFixture();
+  return {
+    ...snapshot,
+    context: {
+      ...snapshot.context,
+      itemIds: itemIds.map(modelItemId),
+      consumedSteerItemIds: consumedSteerItemIds.map(modelItemId),
+    },
+  };
+}
+
+function threadStateFixture(): ThreadState {
+  return {
+    thread: {
+      id: THREAD_ID,
+      lifecycle: "active",
+      activeTurnId: TARGET_TURN_ID,
+      createdAt: "2026-09-01T00:00:00.000Z",
+      archivedAt: null,
+      configRevision: "config-1",
+      lastRecordSequence: 4,
+    },
+    turns: [
+      {
+        id: TARGET_TURN_ID,
+        threadId: THREAD_ID,
+        status: "sampling",
+        createdAt: "2026-09-01T00:00:01.000Z",
+        updatedAt: "2026-09-01T00:00:04.000Z",
+        recoveredFromTurnId: null,
+        interruptionReason: null,
+        terminalFailure: null,
+      },
+    ],
+    samplingSteps: [],
+    modelItems: [
+      {
+        type: "user_message",
+        id: modelItemId("item-1"),
+        threadId: THREAD_ID,
+        turnId: TARGET_TURN_ID,
+        appendedRecordSequence: 2,
+        text: "first",
+      },
+      {
+        type: "user_message",
+        id: modelItemId("omitted-item"),
+        threadId: THREAD_ID,
+        turnId: TARGET_TURN_ID,
+        appendedRecordSequence: 3,
+        text: "omitted",
+      },
+      {
+        type: "user_message",
+        id: modelItemId("steer-1"),
+        threadId: THREAD_ID,
+        turnId: TARGET_TURN_ID,
+        appendedRecordSequence: 4,
+        text: "steer",
+      },
+    ],
+    agentItems: [],
+    pendingSteers: [
+      {
+        itemId: modelItemId("steer-1"),
+        turnId: TARGET_TURN_ID,
+        enqueuedRecordSequence: 4,
+      },
+    ],
+  };
+}
+
 describe("StepSnapshot", () => {
-  it("creates a detached and deeply frozen snapshot", () => {
+  it("creates a branded, detached, and deeply frozen snapshot", () => {
     const input = snapshotFixture();
-    const snapshot = parseStepSnapshot(input, limits);
+    expect(isValidatedStepSnapshot(input)).toBe(false);
+    const snapshot: ValidatedStepSnapshot = parseStepSnapshot(input, limits);
     (input.model.parameters as { temperature: number }).temperature = 1;
     (input.tools.visibleSpecs[0]!.inputSchema.properties as { path: { type: string } }).path.type =
       "number";
@@ -113,7 +203,106 @@ describe("StepSnapshot", () => {
     expect(isValidatedStepSnapshot(decoded)).toBe(false);
     const reparsed = parseStepSnapshot(decoded, limits);
     expect(reparsed).toEqual(snapshot);
+    expect(reparsed).not.toBe(snapshot);
     expect(isValidatedStepSnapshot(reparsed)).toBe(true);
+  });
+
+  it("uses a finite storage ceiling independent from smaller runtime limits", () => {
+    expect(Object.isFrozen(STORED_STEP_SNAPSHOT_LIMITS)).toBe(true);
+    expect(STORED_STEP_SNAPSHOT_LIMITS.maxContextItems).toBeGreaterThan(limits.maxContextItems);
+    expect(STORED_STEP_SNAPSHOT_LIMITS.maxContextItems).toBeLessThan(Number.MAX_SAFE_INTEGER);
+
+    const runtimeOverflow = snapshotWithContext(
+      Array.from({ length: limits.maxContextItems + 1 }, (_, index) => `item-${index}`),
+      [],
+    );
+    expect(() => parseStepSnapshot(runtimeOverflow, limits)).toThrow(
+      `context item IDs exceeds limit ${limits.maxContextItems}`,
+    );
+    expect(parseStoredStepSnapshot(runtimeOverflow).context.itemIds).toHaveLength(
+      limits.maxContextItems + 1,
+    );
+
+    const storageOverflow = snapshotWithContext(
+      Array.from(
+        { length: STORED_STEP_SNAPSHOT_LIMITS.maxContextItems + 1 },
+        (_, index) => `stored-item-${index}`,
+      ),
+      [],
+    );
+    expect(() => parseStoredStepSnapshot(storageOverflow)).toThrow(
+      `context item IDs exceeds limit ${STORED_STEP_SNAPSHOT_LIMITS.maxContextItems}`,
+    );
+  });
+
+  it("accepts an ordered context subsequence and matching pending steer FIFO", () => {
+    const snapshot = parseStepSnapshot(snapshotFixture(), limits);
+    expect(() =>
+      assertStepSnapshotMatchesThreadState(snapshot, threadStateFixture(), TARGET_TURN_ID),
+    ).not.toThrow();
+  });
+
+  it("rejects unknown, duplicate, and out-of-order historical context identities", () => {
+    const unknown = snapshotWithContext(["unknown-item"], []);
+    expect(() =>
+      assertStepSnapshotMatchesThreadState(
+        parseStepSnapshot(unknown, limits),
+        threadStateFixture(),
+        TARGET_TURN_ID,
+      ),
+    ).toThrow("StepSnapshot context references unknown ModelItem ID: unknown-item");
+
+    const duplicate = snapshotWithContext(["item-1", "steer-1", "item-1"], ["steer-1"]);
+    expect(() =>
+      assertStepSnapshotMatchesThreadState(duplicate, threadStateFixture(), TARGET_TURN_ID),
+    ).toThrow("StepSnapshot context item IDs must be unique");
+
+    const outOfOrder = snapshotWithContext(["steer-1", "item-1"], ["steer-1"]);
+    expect(() =>
+      assertStepSnapshotMatchesThreadState(
+        parseStepSnapshot(outOfOrder, limits),
+        threadStateFixture(),
+        TARGET_TURN_ID,
+      ),
+    ).toThrow("StepSnapshot context item IDs must preserve ThreadState ModelItem order");
+  });
+
+  it("rejects pending steer FIFO and target Turn mismatches", () => {
+    const snapshot = parseStepSnapshot(snapshotFixture(), limits);
+    const pendingMismatch: ThreadState = {
+      ...threadStateFixture(),
+      pendingSteers: [
+        {
+          itemId: modelItemId("item-1"),
+          turnId: TARGET_TURN_ID,
+          enqueuedRecordSequence: 2,
+        },
+      ],
+    };
+    expect(() =>
+      assertStepSnapshotMatchesThreadState(snapshot, pendingMismatch, TARGET_TURN_ID),
+    ).toThrow("StepSnapshot must consume all pending steer input in FIFO order");
+
+    const state = threadStateFixture();
+    const targetMismatch: ThreadState = {
+      ...state,
+      pendingSteers: [
+        {
+          ...state.pendingSteers[0]!,
+          turnId: turnId("turn-2"),
+        },
+      ],
+    };
+    expect(() =>
+      assertStepSnapshotMatchesThreadState(snapshot, targetMismatch, TARGET_TURN_ID),
+    ).toThrow("Pending steer input must belong to the target Turn");
+  });
+
+  it("rejects malformed historical consumed steer identities outside context", () => {
+    const snapshot = snapshotWithContext(["item-1"], ["steer-1"]);
+    expect(() =>
+      assertStepSnapshotMatchesThreadState(snapshot, threadStateFixture(), TARGET_TURN_ID),
+    ).toThrow("StepSnapshot consumed steer item IDs must be included in context item IDs");
   });
 
   it("rejects credential-like model parameters at any JSON depth", () => {

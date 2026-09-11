@@ -213,7 +213,7 @@ queued → preparing → sampling
 
 ## 阶段 2：最小端到端闭环验证
 
-> 当前实施状态：本提交已实现 `JsonValue`、`StepSnapshot`、`ModelRequest`、Provider-neutral event/error 与 scripted fake 的基础合同。Actor capture、Snapshot DurableRecord/replay、canonical hash producer/verification、response collector、OpenAI adapter、ToolRegistry/scheduler、canonical tool/opaque records、machine-readable public DTO projector 和 model-tool loop 均未实现；五个新增 ADR 保持 Proposed，阶段 2 未完成。
+> 当前实施状态：`StepSnapshot` capture functional core 已接入 Thread actor：Turn task 只提交 Step ID/ordinal，actor 在 mailbox 定序点通过同步 `MaterialSource` 捕获纯材料并注入权威 ID、时间、配置 revision 与 consumed steer；完整 Snapshot、SamplingStep 创建和 steer 消费由同一条 `samplingStep.started` DurableRecord 原子提交，append acknowledgment 后才返回。Replay 会重新解析并验证持久化 Snapshot，恢复 validated/frozen identity；外部 sampling lifecycle command 已由 actor 与 supervisor 拒绝。尚未实现 canonical hash producer/verification、正式 ContextManager/ToolRegistry、response collector/OpenAI adapter、canonical tool/opaque records、scheduler、machine-readable public DTO projector、model-tool loop 和 production JSONL，阶段 2 仍未完成。
 
 ### 目标
 

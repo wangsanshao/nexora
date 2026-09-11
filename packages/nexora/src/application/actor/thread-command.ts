@@ -12,6 +12,10 @@ import type {
   TurnInterruptionReason,
 } from "../../domain/model.js";
 import type { ThreadRecordPayload } from "../../domain/records.js";
+import {
+  parseStoredStepSnapshot,
+  type ValidatedStepSnapshot,
+} from "../../domain/step-snapshot.js";
 
 export type ModelItemCommandData =
   | {
@@ -74,6 +78,7 @@ export type ThreadCommand =
       readonly stepId: SamplingStepId;
       readonly ordinal: number;
       readonly consumedSteerItemIds: readonly ModelItemId[];
+      readonly snapshot: ValidatedStepSnapshot;
     }
   | { readonly type: "samplingStep.complete"; readonly turnId: TurnId; readonly stepId: SamplingStepId }
   | {
@@ -84,6 +89,21 @@ export type ThreadCommand =
     }
   | { readonly type: "modelItem.append"; readonly item: ModelItemCommandData }
   | { readonly type: "agentItem.append"; readonly item: AgentItemCommandData };
+
+export type SamplingStepLifecycleCommand = Extract<
+  ThreadCommand,
+  { readonly type: "samplingStep.start" | "samplingStep.complete" | "samplingStep.fail" }
+>;
+
+export function isSamplingStepLifecycleCommand(
+  command: ThreadCommand,
+): command is SamplingStepLifecycleCommand {
+  return (
+    command.type === "samplingStep.start" ||
+    command.type === "samplingStep.complete" ||
+    command.type === "samplingStep.fail"
+  );
+}
 
 export interface ThreadCommandSubmission {
   readonly commandId: CommandId;
@@ -172,6 +192,7 @@ export function threadCommandToRecordPayload(command: ThreadCommand): ThreadReco
         stepId: command.stepId,
         ordinal: command.ordinal,
         consumedSteerItemIds: [...command.consumedSteerItemIds],
+        snapshot: parseStoredStepSnapshot(command.snapshot),
       };
     case "samplingStep.complete":
       return {

@@ -1,9 +1,5 @@
-import type {
-  DomainFailure,
-  ModelItemId,
-  SamplingStepId,
-  TurnId,
-} from "../../domain/model.js";
+import type { DomainFailure, SamplingStepId, TurnId } from "../../domain/model.js";
+import type { ValidatedStepSnapshot } from "../../domain/step-snapshot.js";
 
 export interface TurnTaskContext {
   readonly turnId: TurnId;
@@ -11,7 +7,7 @@ export interface TurnTaskContext {
   startSamplingStep(
     stepId: SamplingStepId,
     ordinal: number,
-  ): Promise<readonly ModelItemId[]>;
+  ): Promise<ValidatedStepSnapshot>;
   completeSamplingStep(stepId: SamplingStepId): Promise<void>;
   failSamplingStep(stepId: SamplingStepId, failure: DomainFailure): Promise<void>;
 }

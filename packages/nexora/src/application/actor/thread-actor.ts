@@ -9,7 +9,6 @@ import {
   type CommandId,
   type CorrelationId,
   type DomainFailure,
-  type ModelItemId,
   type RecordId,
   type SamplingStepId,
   type ThreadId,
@@ -17,14 +16,25 @@ import {
   type TurnId,
   type TurnInterruptionReason,
 } from "../../domain/model.js";
+import { deepFreeze } from "../../domain/json-value.js";
 import { ThreadRecordReducer } from "../../domain/reducer.js";
 import type { ThreadRecord } from "../../domain/records.js";
+import { assertStepSnapshotLimitsFitStorage } from "../../domain/step-snapshot.js";
+import type { StepSnapshotLimits, ValidatedStepSnapshot } from "../../domain/step-snapshot.js";
 import type { Clock } from "../../ports/clock.js";
 import type { IdSource } from "../../ports/id-source.js";
 import type { ThreadJournal } from "../../ports/thread-journal.js";
 import { BoundedMailbox, MAILBOX_CLOSED } from "./bounded-mailbox.js";
 import { CancellationScope } from "./cancellation-scope.js";
 import {
+  captureStepSnapshot,
+  StepSnapshotCaptureError,
+  type StepSnapshotMaterial,
+  type StepSnapshotMaterialSource,
+  type StepSnapshotMaterialSourceRequest,
+} from "./step-snapshot-capture.js";
+import {
+  isSamplingStepLifecycleCommand,
   threadCommandToRecordPayload,
   threadCommandTurnId,
   type ThreadCommand,
@@ -57,6 +67,8 @@ export interface ThreadActorOptions {
   readonly clock: Clock;
   readonly recordIds: IdSource;
   readonly internalCommandIds: IdSource;
+  readonly stepSnapshotMaterialSource: StepSnapshotMaterialSource;
+  readonly stepSnapshotLimits: StepSnapshotLimits;
   readonly maxPendingSteerItems: number;
   readonly maxPendingSteerBytes: number;
   readonly maxSteerItemBytes: number;
@@ -97,6 +109,13 @@ export class ThreadActorBusyError extends Error {
   }
 }
 
+export class ThreadActorInternalCommandError extends DomainRecordError {
+  constructor(commandType: string) {
+    super(`ThreadActor command is internal-only: ${commandType}`);
+    this.name = "ThreadActorInternalCommandError";
+  }
+}
+
 export class CommandIdCollisionError extends Error {
   constructor(id: CommandId) {
     super(`Command ID was reused with a different submission: ${id}`);
@@ -133,7 +152,7 @@ interface CaptureSamplingStepMessage {
   readonly stepId: SamplingStepId;
   readonly ordinal: number;
   readonly correlationId: CorrelationId;
-  readonly resolve: (consumedSteerItemIds: readonly ModelItemId[]) => void;
+  readonly resolve: (snapshot: ValidatedStepSnapshot) => void;
   readonly reject: (reason: unknown) => void;
 }
 
@@ -257,6 +276,8 @@ export class ThreadActor {
   readonly #clock: Clock;
   readonly #recordIds: IdSource;
   readonly #internalCommandIds: IdSource;
+  readonly #stepSnapshotMaterialSource: StepSnapshotMaterialSource;
+  readonly #stepSnapshotLimits: StepSnapshotLimits;
   readonly #mailbox: BoundedMailbox<ActorMessage>;
   readonly #completedResultCapacity: number;
   readonly #maxPendingSteerItems: number;
@@ -293,11 +314,24 @@ export class ThreadActor {
         throw new RangeError(`${name} must be a positive safe integer`);
       }
     }
+    assertStepSnapshotLimitsFitStorage(options.stepSnapshotLimits);
+    if (
+      options.maxPendingSteerItems > options.stepSnapshotLimits.maxContextItems ||
+      options.maxPendingSteerItems > options.stepSnapshotLimits.jsonValue.maxArrayItems
+    ) {
+      throw new RangeError(
+        "maxPendingSteerItems must fit the StepSnapshot context and JSON array limits",
+      );
+    }
     this.#threadId = options.threadId;
     this.#journal = options.journal;
     this.#clock = options.clock;
     this.#recordIds = options.recordIds;
     this.#internalCommandIds = options.internalCommandIds;
+    this.#stepSnapshotMaterialSource = options.stepSnapshotMaterialSource;
+    this.#stepSnapshotLimits = deepFreeze(
+      structuredClone(options.stepSnapshotLimits) as StepSnapshotLimits,
+    );
     this.#mailbox = new BoundedMailbox(options.mailboxCapacity);
     this.#completedResultCapacity = options.completedResultCapacity;
     this.#maxPendingSteerItems = options.maxPendingSteerItems;
@@ -339,6 +373,9 @@ export class ThreadActor {
   }
 
   submit(submission: ThreadCommandSubmission): Promise<CommittedCommandResult> {
+    if (isSamplingStepLifecycleCommand(submission.command)) {
+      return Promise.reject(new ThreadActorInternalCommandError(submission.command.type));
+    }
     const ownedSubmission = structuredClone(submission) as ThreadCommandSubmission;
     if (this.#pendingInterrupt?.request.commandId === ownedSubmission.commandId) {
       return Promise.reject(new CommandIdCollisionError(ownedSubmission.commandId));
@@ -655,10 +692,10 @@ export class ThreadActor {
     task: ActiveTurnTask,
     stepId: SamplingStepId,
     ordinal: number,
-  ): Promise<readonly ModelItemId[]> {
-    let resolveCapture!: (ids: readonly ModelItemId[]) => void;
+  ): Promise<ValidatedStepSnapshot> {
+    let resolveCapture!: (snapshot: ValidatedStepSnapshot) => void;
     let rejectCapture!: (reason: unknown) => void;
-    const promise = new Promise<readonly ModelItemId[]>((resolve, reject) => {
+    const promise = new Promise<ValidatedStepSnapshot>((resolve, reject) => {
       resolveCapture = resolve;
       rejectCapture = reject;
     });
@@ -687,7 +724,42 @@ export class ThreadActor {
       message.reject(new DomainRecordError("SamplingStep capture belongs to a stale Turn task"));
       return;
     }
-    const consumedSteerItemIds = this.#reducer?.state().pendingSteers.map(({ itemId }) => itemId) ?? [];
+    let request: StepSnapshotMaterialSourceRequest;
+    try {
+      const currentState = this.#reducer?.state();
+      if (!currentState) {
+        message.reject(new DomainRecordError("SamplingStep capture requires Thread state"));
+        return;
+      }
+      const state = deepFreeze(currentState);
+      request = deepFreeze({
+        state,
+        turnId: message.turnId,
+        stepId: message.stepId,
+        ordinal: message.ordinal,
+        capturedAt: this.#clock.now().toISOString(),
+      } satisfies StepSnapshotMaterialSourceRequest);
+    } catch (error) {
+      message.reject(this.#enterFault(error));
+      return;
+    }
+
+    let material: StepSnapshotMaterial;
+    try {
+      material = this.#stepSnapshotMaterialSource(request);
+    } catch (error) {
+      message.reject(new StepSnapshotCaptureError(error));
+      return;
+    }
+
+    let snapshot: ValidatedStepSnapshot;
+    try {
+      snapshot = captureStepSnapshot(request, material, this.#stepSnapshotLimits);
+    } catch (error) {
+      message.reject(error);
+      return;
+    }
+
     try {
       await this.#commitInternalCommand(
         {
@@ -695,11 +767,12 @@ export class ThreadActor {
           turnId: message.turnId,
           stepId: message.stepId,
           ordinal: message.ordinal,
-          consumedSteerItemIds,
+          consumedSteerItemIds: snapshot.context.consumedSteerItemIds,
+          snapshot,
         },
         message.correlationId,
       );
-      message.resolve(consumedSteerItemIds);
+      message.resolve(snapshot);
     } catch (error) {
       message.reject(error);
     }
@@ -939,6 +1012,10 @@ export class ThreadActor {
 
   async #processCommand(queued: QueuedCommand): Promise<void> {
     const submission = queued.submission;
+    if (queued.source === "external" && isSamplingStepLifecycleCommand(submission.command)) {
+      this.#completeRejected(queued, new ThreadActorInternalCommandError(submission.command.type));
+      return;
+    }
     if (
       queued.source === "external" &&
       this.#activeTurnTask &&

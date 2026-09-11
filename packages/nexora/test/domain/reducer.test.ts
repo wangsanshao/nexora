@@ -7,8 +7,12 @@ import {
   turnId,
   type ActiveTurnStatus,
 } from "../../src/domain/model.js";
-import { replayThread } from "../../src/domain/reducer.js";
+import { replayThread, ThreadRecordReducer } from "../../src/domain/reducer.js";
 import type { ThreadRecord } from "../../src/domain/records.js";
+import {
+  createStepSnapshotInput,
+  createValidatedStepSnapshot,
+} from "../fixtures/step-snapshot-fixture.js";
 import { createRecordFactory, FIXTURE_THREAD_ID } from "./record-fixture.js";
 
 const TURN_ID = turnId("turn-1");
@@ -56,7 +60,14 @@ function buildHappyPath(): ThreadRecord[] {
       from: "preparing",
       to: "sampling",
     }),
-    factory.record({ type: "samplingStep.started", turnId: TURN_ID, stepId: STEP_ID, ordinal: 1, consumedSteerItemIds: [] }),
+    factory.record({
+      type: "samplingStep.started",
+      turnId: TURN_ID,
+      stepId: STEP_ID,
+      ordinal: 1,
+      consumedSteerItemIds: [],
+      snapshot: createStepSnapshotInput({ stepId: STEP_ID, itemIds: [USER_MODEL_ITEM_ID] }),
+    }),
     factory.record({ type: "modelItem.appended", item: assistantModelItem }),
     factory.record({
       type: "agentItem.appended",
@@ -105,6 +116,10 @@ describe("Thread reducer", () => {
           threadId: FIXTURE_THREAD_ID,
           turnId: TURN_ID,
           ordinal: 1,
+          snapshot: createValidatedStepSnapshot({
+            stepId: STEP_ID,
+            itemIds: [USER_MODEL_ITEM_ID],
+          }),
           consumedSteerItemIds: [],
           status: "completed",
           startedAt: "2026-01-01T00:00:06.000Z",
@@ -193,7 +208,14 @@ describe("Thread reducer", () => {
   it("rejects a terminal Turn while a SamplingStep is active", () => {
     const { factory, records } = buildHistoryToStatus("sampling");
     records.push(
-      factory.record({ type: "samplingStep.started", turnId: TURN_ID, stepId: STEP_ID, ordinal: 1, consumedSteerItemIds: [] }),
+      factory.record({
+        type: "samplingStep.started",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        ordinal: 1,
+        consumedSteerItemIds: [],
+        snapshot: createStepSnapshotInput({ stepId: STEP_ID }),
+      }),
       factory.record({ type: "turn.completed", turnId: TURN_ID }),
     );
     expect(() => replayThread(records)).toThrow(
@@ -244,7 +266,14 @@ describe("Thread reducer", () => {
   it("rejects a ModelItem appended after its SamplingStep completed", () => {
     const { factory, records } = buildHistoryToStatus("sampling");
     records.push(
-      factory.record({ type: "samplingStep.started", turnId: TURN_ID, stepId: STEP_ID, ordinal: 1, consumedSteerItemIds: [] }),
+      factory.record({
+        type: "samplingStep.started",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        ordinal: 1,
+        consumedSteerItemIds: [],
+        snapshot: createStepSnapshotInput({ stepId: STEP_ID }),
+      }),
       factory.record({ type: "samplingStep.completed", turnId: TURN_ID, stepId: STEP_ID }),
       factory.record({
         type: "modelItem.appended",
@@ -291,6 +320,7 @@ describe("Thread reducer", () => {
           stepId: STEP_ID,
           ordinal: 1,
           consumedSteerItemIds: [],
+          snapshot: createStepSnapshotInput({ stepId: STEP_ID }),
         }),
       ]),
     ).toThrow("SamplingStep must consume all pending steer input in FIFO order");
@@ -328,11 +358,85 @@ describe("Thread reducer", () => {
         stepId: STEP_ID,
         ordinal: 1,
         consumedSteerItemIds: [steerItemId],
+        snapshot: createStepSnapshotInput({
+          stepId: STEP_ID,
+          itemIds: [steerItemId],
+          consumedSteerItemIds: [steerItemId],
+        }),
       }),
     ];
     const consumed = replayThread(consumedRecords);
     expect(consumed.pendingSteers).toEqual([]);
     expect(consumed.samplingSteps[0]?.consumedSteerItemIds).toEqual([steerItemId]);
+  });
+
+  it("does not mutate reducer state or indexes when StepSnapshot validation fails", () => {
+    const steerItemId = modelItemId("steer-mutation-safety");
+    const factory = createRecordFactory();
+    const reducer = new ThreadRecordReducer();
+    const prefix = [
+      factory.record({ type: "thread.created", configRevision: "config-1" }),
+      factory.record({ type: "turn.queued", turnId: TURN_ID }),
+      factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "queued", to: "preparing" }),
+      factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "preparing", to: "sampling" }),
+      factory.record({
+        type: "turn.steerQueued",
+        turnId: TURN_ID,
+        item: {
+          itemType: "user_message",
+          itemId: steerItemId,
+          threadId: FIXTURE_THREAD_ID,
+          turnId: TURN_ID,
+          text: "Preserve pending input",
+        },
+      }),
+    ];
+    prefix.forEach((record) => reducer.apply(record));
+    const before = reducer.state();
+    const candidate = factory.record({
+      type: "samplingStep.started",
+      turnId: TURN_ID,
+      stepId: STEP_ID,
+      ordinal: 1,
+      consumedSteerItemIds: [steerItemId],
+      snapshot: createStepSnapshotInput({
+        stepId: STEP_ID,
+        itemIds: [steerItemId],
+        consumedSteerItemIds: [steerItemId],
+      }),
+    });
+    if (candidate.payload.type !== "samplingStep.started") {
+      throw new Error("Expected a SamplingStep start record");
+    }
+    const malformed = {
+      ...candidate,
+      payload: {
+        ...candidate.payload,
+        snapshot: { ...candidate.payload.snapshot, unexpected: "sensitive" },
+      },
+    } as ThreadRecord;
+    expect(() => reducer.apply(malformed)).toThrow(/unknown field unexpected/);
+    expect(reducer.state()).toEqual(before);
+
+    const mismatched = {
+      ...candidate,
+      payload: {
+        ...candidate.payload,
+        snapshot: createStepSnapshotInput({
+          stepId: samplingStepId("wrong-step"),
+          itemIds: [steerItemId],
+          consumedSteerItemIds: [steerItemId],
+        }),
+      },
+    };
+    expect(() => reducer.apply(mismatched)).toThrow("SamplingStep ID must match its StepSnapshot ID");
+    expect(reducer.state()).toEqual(before);
+
+    reducer.apply(candidate);
+    expect(reducer.state()).toMatchObject({
+      samplingSteps: [{ id: STEP_ID }],
+      pendingSteers: [],
+    });
   });
 
   it("rejects natural completion while durable steer input is pending", () => {
@@ -358,7 +462,14 @@ describe("Thread reducer", () => {
   it("fails an active Turn and its active SamplingStep atomically", () => {
     const { factory, records } = buildHistoryToStatus("sampling");
     records.push(
-      factory.record({ type: "samplingStep.started", turnId: TURN_ID, stepId: STEP_ID, ordinal: 1, consumedSteerItemIds: [] }),
+      factory.record({
+        type: "samplingStep.started",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        ordinal: 1,
+        consumedSteerItemIds: [],
+        snapshot: createStepSnapshotInput({ stepId: STEP_ID }),
+      }),
       factory.record({
         type: "turn.failed",
         turnId: TURN_ID,
@@ -381,7 +492,14 @@ describe("Thread reducer", () => {
   it("interrupts an active Turn and its active SamplingStep atomically", () => {
     const { factory, records } = buildHistoryToStatus("sampling");
     records.push(
-      factory.record({ type: "samplingStep.started", turnId: TURN_ID, stepId: STEP_ID, ordinal: 1, consumedSteerItemIds: [] }),
+      factory.record({
+        type: "samplingStep.started",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        ordinal: 1,
+        consumedSteerItemIds: [],
+        snapshot: createStepSnapshotInput({ stepId: STEP_ID }),
+      }),
       factory.record({ type: "turn.interrupted", turnId: TURN_ID, reason: "user" }),
     );
 
@@ -404,6 +522,7 @@ describe("Thread reducer", () => {
         threadId: FIXTURE_THREAD_ID,
         turnId: TURN_ID,
         ordinal: 1,
+        snapshot: createValidatedStepSnapshot({ stepId: STEP_ID }),
         consumedSteerItemIds: [],
         status: "interrupted",
         startedAt: "2026-01-01T00:00:04.000Z",

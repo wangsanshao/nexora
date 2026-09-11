@@ -1,4 +1,4 @@
-import { replayThread } from "../../domain/reducer.js";
+import { cloneThreadState, replayThread } from "../../domain/reducer.js";
 import type { ThreadId } from "../../domain/model.js";
 import type { ThreadRecord } from "../../domain/records.js";
 import type {
@@ -53,12 +53,12 @@ export class InMemoryProjectionStore implements ProjectionStore {
     };
     this.#entries.set(threadId, {
       records: structuredClone(allRecords) as ThreadRecord[],
-      snapshot: structuredClone(snapshot) as ThreadProjectionSnapshot,
+      snapshot: { ...snapshot, state: cloneThreadState(snapshot.state) },
     });
   }
 
   readThread(threadId: ThreadId): ThreadProjectionSnapshot | null {
     const snapshot = this.#entries.get(threadId)?.snapshot;
-    return snapshot ? (structuredClone(snapshot) as ThreadProjectionSnapshot) : null;
+    return snapshot ? { ...snapshot, state: cloneThreadState(snapshot.state) } : null;
   }
 }

@@ -1,6 +1,13 @@
 import type { ThreadId } from "../../domain/model.js";
-import type { CommittedCommandResult, ThreadActor } from "./thread-actor.js";
-import type { ThreadCommandSubmission } from "./thread-command.js";
+import {
+  ThreadActorInternalCommandError,
+  type CommittedCommandResult,
+  type ThreadActor,
+} from "./thread-actor.js";
+import {
+  isSamplingStepLifecycleCommand,
+  type ThreadCommandSubmission,
+} from "./thread-command.js";
 
 export type ThreadSupervisorRuntimeState = "running" | "stopping" | "stopped" | "faulted";
 
@@ -84,6 +91,9 @@ export class ThreadSupervisor {
     threadId: ThreadId,
     submission: ThreadCommandSubmission,
   ): Promise<CommittedCommandResult> {
+    if (isSamplingStepLifecycleCommand(submission.command)) {
+      throw new ThreadActorInternalCommandError(submission.command.type);
+    }
     const actor = await this.load(threadId);
     return actor.submit(submission);
   }

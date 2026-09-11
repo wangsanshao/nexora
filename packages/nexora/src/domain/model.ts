@@ -1,3 +1,5 @@
+import type { ValidatedStepSnapshot } from "./step-snapshot.js";
+
 declare const idBrand: unique symbol;
 
 export type BrandedId<Name extends string> = string & { readonly [idBrand]: Name };
@@ -60,6 +62,7 @@ export interface SamplingStep {
   readonly threadId: ThreadId;
   readonly turnId: TurnId;
   readonly ordinal: number;
+  readonly snapshot: ValidatedStepSnapshot;
   readonly consumedSteerItemIds: readonly ModelItemId[];
   readonly status: SamplingStepStatus;
   readonly startedAt: IsoTimestamp;
