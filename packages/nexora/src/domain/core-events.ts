@@ -10,6 +10,7 @@ import type {
   ModelItemId,
   SamplingStepId,
   ThreadId,
+  ToolCallId,
   TurnId,
   TurnInterruptionReason,
 } from "./model.js";
@@ -83,6 +84,17 @@ export type DurableCoreEventPayload =
     }
   | {
       readonly durability: "durable";
+      readonly type: "toolExecution.started";
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+      readonly callId: ToolCallId;
+      readonly callIndex: number;
+      readonly name: string;
+      readonly toolRevision: string;
+      readonly argumentsHash: string;
+    }
+  | {
+      readonly durability: "durable";
       readonly type: "modelItem.appended";
       readonly item:
         | {
@@ -91,10 +103,30 @@ export type DurableCoreEventPayload =
             readonly turnId: TurnId;
           }
         | {
-            readonly itemType: "assistant_message" | "reasoning_summary";
+            readonly itemType: "assistant_message" | "reasoning_summary" | "provider_opaque_state";
             readonly itemId: ModelItemId;
             readonly turnId: TurnId;
             readonly stepId: SamplingStepId;
+          }
+        | {
+            readonly itemType: "tool_call";
+            readonly itemId: ModelItemId;
+            readonly turnId: TurnId;
+            readonly stepId: SamplingStepId;
+            readonly callId: ToolCallId;
+            readonly callIndex: number;
+            readonly name: string;
+            readonly argumentsHash: string;
+          }
+        | {
+            readonly itemType: "tool_output";
+            readonly itemId: ModelItemId;
+            readonly turnId: TurnId;
+            readonly stepId: SamplingStepId;
+            readonly callId: ToolCallId;
+            readonly callIndex: number;
+            readonly status: "cancelled" | "denied" | "error" | "ok" | "uncertain" | "unknown_tool";
+            readonly outputHash: string;
           };
     }
   | {
@@ -278,38 +310,81 @@ export function projectThreadRecordToCoreEvent(
           failure: { ...payload.failure },
         },
       };
-    case "modelItem.appended":
-      if (payload.item.itemType === "user_message") {
+    case "toolExecution.started":
+      return {
+        ...base,
+        turnId: payload.turnId,
+        itemId: null,
+        event: {
+          durability: "durable",
+          type: payload.type,
+          turnId: payload.turnId,
+          stepId: payload.stepId,
+          callId: payload.callId,
+          callIndex: payload.callIndex,
+          name: payload.name,
+          toolRevision: payload.toolRevision,
+          argumentsHash: payload.argumentsHash,
+        },
+      };
+    case "modelItem.appended": {
+      const item = payload.item;
+      if (item.itemType === "user_message") {
         return {
           ...base,
-          turnId: payload.item.turnId,
-          itemId: payload.item.itemId,
+          turnId: item.turnId,
+          itemId: item.itemId,
           event: {
             durability: "durable",
             type: payload.type,
             item: {
-              itemType: payload.item.itemType,
-              itemId: payload.item.itemId,
-              turnId: payload.item.turnId,
+              itemType: item.itemType,
+              itemId: item.itemId,
+              turnId: item.turnId,
             },
           },
         };
       }
+      const redactedItem =
+        item.itemType === "tool_call"
+          ? {
+              itemType: item.itemType,
+              itemId: item.itemId,
+              turnId: item.turnId,
+              stepId: item.stepId,
+              callId: item.callId,
+              callIndex: item.callIndex,
+              name: item.name,
+              argumentsHash: item.argumentsHash,
+            }
+          : item.itemType === "tool_output"
+            ? {
+                itemType: item.itemType,
+                itemId: item.itemId,
+                turnId: item.turnId,
+                stepId: item.stepId,
+                callId: item.callId,
+                callIndex: item.callIndex,
+                status: item.status,
+                outputHash: item.outputHash,
+              }
+            : {
+                itemType: item.itemType,
+                itemId: item.itemId,
+                turnId: item.turnId,
+                stepId: item.stepId,
+              };
       return {
         ...base,
-        turnId: payload.item.turnId,
-        itemId: payload.item.itemId,
+        turnId: item.turnId,
+        itemId: item.itemId,
         event: {
           durability: "durable",
           type: payload.type,
-          item: {
-            itemType: payload.item.itemType,
-            itemId: payload.item.itemId,
-            turnId: payload.item.turnId,
-            stepId: payload.item.stepId,
-          },
+          item: redactedItem,
         },
       };
+    }
     case "agentItem.appended":
       return {
         ...base,

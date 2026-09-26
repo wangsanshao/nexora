@@ -4,6 +4,7 @@ import {
   agentItemId,
   modelItemId,
   samplingStepId,
+  toolCallId,
   turnId,
   type ActiveTurnStatus,
 } from "../../src/domain/model.js";
@@ -149,6 +150,7 @@ describe("Thread reducer", () => {
         },
       ],
       pendingSteers: [],
+      toolExecutions: [],
       agentItems: [
         {
           type: "userMessage",
@@ -241,7 +243,7 @@ describe("Thread reducer", () => {
     });
     const state = replayThread([...records, itemRecord]);
     (itemRecord.payload as { item: { text: string } }).item.text = "after";
-    expect(state.modelItems[0]?.text).toBe("before");
+    expect(state.modelItems[0]).toMatchObject({ type: "user_message", text: "before" });
   });
 
   it("copies failure values instead of retaining record references", () => {
@@ -288,6 +290,110 @@ describe("Thread reducer", () => {
       }),
     );
     expect(() => replayThread(records)).toThrow("Terminal SamplingStep cannot accept ModelItems");
+  });
+
+  it("persists tool calls, execution starts, and tool outputs with one terminal output per call", () => {
+    const callId = toolCallId("call-1");
+    const toolCallItemId = modelItemId("tool-call-1");
+    const { factory, records } = buildHistoryToStatus("sampling");
+    records.push(
+      factory.record({
+        type: "samplingStep.started",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        ordinal: 1,
+        consumedSteerItemIds: [],
+        snapshot: createStepSnapshotInput({ stepId: STEP_ID }),
+      }),
+      factory.record({
+        type: "modelItem.appended",
+        item: {
+          itemType: "tool_call",
+          itemId: toolCallItemId,
+          threadId: FIXTURE_THREAD_ID,
+          turnId: TURN_ID,
+          stepId: STEP_ID,
+          callId,
+          callIndex: 0,
+          name: "read_file",
+          argumentsJson: '{"path":"a.txt"}',
+          argumentsHash: "sha256:args",
+          providerItemId: "provider-item-1",
+          providerCallId: "provider-call-1",
+          providerOutputIndex: 3,
+        },
+      }),
+      factory.record({ type: "samplingStep.completed", turnId: TURN_ID, stepId: STEP_ID }),
+      factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "sampling", to: "executingTools" }),
+      factory.record({
+        type: "toolExecution.started",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        callId,
+        callIndex: 0,
+        name: "read_file",
+        toolRevision: "tool-1",
+        argumentsHash: "sha256:args",
+      }),
+      factory.record({
+        type: "modelItem.appended",
+        item: {
+          itemType: "tool_output",
+          itemId: modelItemId("tool-output-1"),
+          threadId: FIXTURE_THREAD_ID,
+          turnId: TURN_ID,
+          stepId: STEP_ID,
+          callId,
+          callIndex: 0,
+          status: "ok",
+          output: { content: "hello" },
+          outputHash: "sha256:output",
+        },
+      }),
+      factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "executingTools", to: "sampling" }),
+    );
+
+    const state = replayThread(records);
+    expect(state.modelItems.map(({ type }) => type)).toContain("tool_call");
+    expect(state.modelItems.map(({ type }) => type)).toContain("tool_output");
+    expect(state.toolExecutions).toHaveLength(1);
+  });
+
+  it("rejects advancing after a tool call without terminal output", () => {
+    const { factory, records } = buildHistoryToStatus("sampling");
+    records.push(
+      factory.record({
+        type: "samplingStep.started",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        ordinal: 1,
+        consumedSteerItemIds: [],
+        snapshot: createStepSnapshotInput({ stepId: STEP_ID }),
+      }),
+      factory.record({
+        type: "modelItem.appended",
+        item: {
+          itemType: "tool_call",
+          itemId: modelItemId("tool-call-1"),
+          threadId: FIXTURE_THREAD_ID,
+          turnId: TURN_ID,
+          stepId: STEP_ID,
+          callId: toolCallId("call-1"),
+          callIndex: 0,
+          name: "read_file",
+          argumentsJson: '{}',
+          argumentsHash: "sha256:args",
+          providerItemId: "provider-item-1",
+          providerCallId: "provider-call-1",
+          providerOutputIndex: 0,
+        },
+      }),
+      factory.record({ type: "samplingStep.completed", turnId: TURN_ID, stepId: STEP_ID }),
+      factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "sampling", to: "executingTools" }),
+      factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "executingTools", to: "sampling" }),
+    );
+
+    expect(() => replayThread(records)).toThrow("Turn has unresolved tool calls");
   });
 
   it("queues durable steer input and consumes it atomically at the next SamplingStep", () => {

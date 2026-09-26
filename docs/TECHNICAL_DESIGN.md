@@ -1,8 +1,8 @@
 # Nexora 生产级 Coding Agent CLI 技术方案
 
-> 状态：规划阶段；阶段 2 尚未完成
+> 状态：规划阶段；阶段 2 最小闭环已完成
 >
-> 当前实施状态：`StepSnapshot` capture functional core、actor 原子 `samplingStep.started` DurableRecord 与 replay revalidation 已实现。当前同步 `MaterialSource` 只是正式 ContextManager/ToolRegistry 之前的纯材料过渡边界；canonical hash producer/verification、正式 ContextManager/ToolRegistry、response collector/OpenAI adapter、canonical tool/opaque records、scheduler、machine-readable public DTO projector、model-tool loop 和 production JSONL 尚未实现。
+> 当前实施状态：`StepSnapshot` actor 原子 capture/replay revalidation、canonical hash producer/verification、Provider-neutral request/event、bounded response collector/completion gate、canonical tool/opaque records、ContextManager、ToolRegistry/ToolRouter snapshot、Zod 工具输入校验、无副作用 fake `read_file`、deterministic scheduler、Actor/TurnTask model-tool loop、OpenAI Responses fixture adapter、最小 JSONL journal/state directory、machine-readable public draft DTO 与开发版 `nexora exec --fake` 均已实现。阶段 2 仍不是 Alpha；真实文件/进程/网络副作用、production durability barrier、完整 recovery 与稳定 public JSONL 留后续阶段。
 >
 > 本文档描述 Nexora 的目标架构和 1.0 技术边界。实现阶段和退出条件见 [ROADMAP.md](./ROADMAP.md)，关键架构决策见 [ADR_INDEX.md](./ADR_INDEX.md)。
 
@@ -295,7 +295,7 @@ Snapshot 的 runtime capture limits 用于当前进程的捕获预算；storage 
 
 Journal 的 raw clone 只保证存储隔离，不携带 validated identity。Reducer 对 `samplingStep.started` 调用 `parseStoredStepSnapshot`，重新验证并冻结 Snapshot，同时校验 Step ID、consumed steer、config revision、context refs 与顺序；`ThreadState` 和 `ProjectionStore` 的 clone 也会 rehydrate validated/frozen identity。因此 replay 恢复的是重新验证后的领域值，而不是信任反序列化对象或进程内 `WeakSet` 标记。CoreEvent 投影不包含完整 Snapshot。
 
-ModelRequest 只能使用 Snapshot 内的 visible specs、captured fragments 和不可变 ModelItem 引用，不得重新读取最新配置、策略或 registry。当前 source 提供的 `visibleSpecsHash`/fragment `contentHash` 只透传；canonical hash producer/verification 尚未实现。已知 credential 字段 guard 不是任意 secret scanner；未来 credential reference 必须使用不能承载 secret value 的专用类型。详见 ADR-0007。
+ModelRequest 只能使用 Snapshot 内的 visible specs、captured fragments 和不可变 ModelItem 引用，不得重新读取最新配置、策略或 registry。`visibleSpecsHash` 与 fragment `contentHash` 由 canonical hash producer 生成并在 Snapshot parse/replay 时验证。已知 credential 字段 guard 不是任意 secret scanner；未来 credential reference 必须使用不能承载 secret value 的专用类型。详见 ADR-0007。
 
 ### 6.4 四类数据
 
@@ -314,7 +314,7 @@ Provider-neutral 的模型 transcript：
 
 Nexora 自己生成稳定 `itemId`，Provider 的 ID 另存为映射字段。Nexora 不请求、持久化或公开原始 chain-of-thought。`reasoning_summary` 只表示 Provider 明确允许展示的摘要。
 
-当前 request/event 基础合同中的 `provider_opaque_state` envelope 明确包含 `providerItemId`、`provider`、`compatibilityKey`、`payloadVersion` 和 JSON-safe `payload`，并对单项、数量和总字节设置硬上限；`serializedBytes` 只用于验证，不持久化。Canonical opaque ModelItem、DurableRecord 与 replay 尚未实现。未来实现后，它作为敏感会话数据进入受保护存储，但不能进入日志、machine-readable public DTO、TUI 或跨 Provider request；切换 Provider 时 canonical item 保留到 Thread retention/delete，actor 捕获 request-visible context 时排除不兼容 item，并通过不含 payload 的能力降级事件说明。详见 ADR-0033。
+当前 request/event 基础合同中的 `provider_opaque_state` envelope 明确包含 `providerItemId`、`provider`、`compatibilityKey`、`payloadVersion` 和 JSON-safe `payload`。Bounded response collector 使用 `ModelRequestLimits.outputJson` 对 payload 的深度、数组项数、对象字段数、字符串 UTF-8 字节、节点数和总序列化字节执行严格校验，再复制并冻结；同时以按 `maxEventBytes` 提前终止的 walker 精确计算完整 opaque event envelope 的 JSON UTF-8 字节，并施加单项、数量和累计字节硬上限，不构造完整 event JSON 字符串或同等大小 byte array。`outputJson` 当前只约束 opaque payload，不代表未来完整 structured-output 产品面。Canonical opaque ModelItem、DurableRecord 与 replay 已实现；它作为敏感会话数据进入受保护存储，但不能进入日志、machine-readable public DTO、TUI 或跨 Provider request；切换 Provider 时 canonical item 保留到 Thread retention/delete，ContextManager 对不兼容 opaque item fail closed，后续 context selection 可在 request-visible context 中排除它并通过不含 payload 的能力降级事件说明。详见 ADR-0033。
 
 #### AgentItem
 
@@ -436,7 +436,7 @@ interface DurableEnvelope<R> {
 
 ### 7.2 伪代码
 
-以下伪代码描述 1.0 的 production 目标。`captureAndStartStep` 的 functional core 已实现为 actor mailbox 请求：Turn task 只提供 Step ID/ordinal，actor 同步捕获并原子 append `samplingStep.started`，获得 acknowledgment 后才返回 Snapshot；这里的 `MaterialSource` 不是正式 ContextManager/ToolRegistry。`appendAndBarrier` 等其余方法表示向 Thread actor mailbox 提交内部 commit command 并等待 ADR-0031 durability acknowledgment；它们不是 orchestration task 直接写 journal。阶段 2 使用明确命名的 process-flush acknowledgment 替代该 barrier，仅确认 writer 队列有序完成并对同进程后续读取可见，不承诺 `fsync`/`datasync`、process-crash recovery 或目录 durability，也不得授权真实副作用。`publishEphemeral` 同样只向 actor/event sequencer 投递有界内部 command，由 actor 分配 activity sequence。队列过载时可以合并或丢弃可重建 delta，但必须在 terminal Item 中提供完整内容；terminal/durable event 不得静默丢失，拥塞时必须显式 fault、断开并要求 resync，不能承诺慢消费者、断连或进程崩溃下绝对无损。actor 在 Turn task 运行期间持续处理 interrupt、steer、approval response 和内部 completion command。
+以下伪代码描述 1.0 的 production 目标。`captureAndStartStep` 的 functional core 已实现为 actor mailbox 请求：Turn task 只提供 Step ID/ordinal，actor 同步捕获并原子 append `samplingStep.started`，获得 acknowledgment 后才返回 Snapshot。底层 `collectCompletedModelResponse` 已实现为严格、runtime-neutral 的 event parser/completion gate，并已通过 `AgentTurnRunner` 接入 Actor/TurnTask 的 fake-only model-tool loop；其 deep-frozen `CompletedModelResponse` 仍是 noncanonical 中间值，必须先经 normalizer 形成 canonical facts，再由 scheduler 在 `toolExecution.started` acknowledgment 后执行无副作用 fake tool。`appendAndBarrier` 等其余方法表示向 Thread actor mailbox 提交内部 commit command 并等待 ADR-0031 durability acknowledgment；它们不是 orchestration task 直接写 journal。阶段 2 使用明确命名的 process-flush acknowledgment 替代该 barrier，仅确认 writer 队列有序完成并对同进程后续读取可见，不承诺 `fsync`/`datasync`、process-crash recovery 或目录 durability，也不得授权真实副作用。`publishEphemeral` 同样只向 actor/event sequencer 投递有界内部 command，由 actor 分配 activity sequence。队列过载时可以合并或丢弃可重建 delta，但必须在 terminal Item 中提供完整内容；terminal/durable event 不得静默丢失，拥塞时必须显式 fault、断开并要求 resync，不能承诺慢消费者、断连或进程崩溃下绝对无损。actor 在 Turn task 运行期间持续处理 interrupt、steer、approval response 和内部 completion command。
 
 ```ts
 async function runTurn(runtime: TurnRuntime): Promise<void> {
@@ -453,7 +453,7 @@ async function runTurn(runtime: TurnRuntime): Promise<void> {
       onDelta: runtime.publishEphemeral,
     });
 
-    // 成功 collector 只返回 CompletedModelResponse；failed/incomplete/EOF/abort 抛稳定错误。
+    // 成功 collector 只返回 deep-frozen、noncanonical CompletedModelResponse；它不授权工具。
     const normalized = runtime.normalizeResponse(response, step);
     await runtime.appendManyAndBarrier(normalized.modelItems);
 
@@ -482,7 +482,7 @@ async function runTurn(runtime: TurnRuntime): Promise<void> {
 }
 ```
 
-除已实现的 `captureAndStartStep` functional core 外，`collectCompletedResponse`、completion gate、上述 scheduler 与整个 model-tool loop 均为目标接口，尚未实现；Provider 侧当前仍只有 neutral events/failures 和 scripted fixture。
+`captureAndStartStep` functional core 与底层 Provider-neutral `collectCompletedModelResponse({ provider, request, signal, onDelta? })` 已实现；`AgentTurnRunner` 已将 collector 接入 Actor/TurnTask fake-only loop。Collector 已完成严格 runtime-neutral event 解析、有界 accumulation、completion/protocol validation、稳定错误分类和取消清理：只有 `response.completed`、全部 tool call `done` 且 stream 合法 EOF 才成功；text/reasoning 可以 delta-only 收口，tool call 不可以；usage 可缺失并以 `null` 返回。返回值是 deep-frozen、noncanonical `CompletedModelResponse`，随后由 normalizer 写入 canonical model/tool/opaque facts，再由 deterministic scheduler 在 `toolExecution.started` acknowledgement 后执行无副作用 fake tools。OpenAI fixture adapter 已覆盖最小 Responses 映射；真实副作用工具、production durability barrier 与稳定 public JSONL 仍待后续阶段。
 
 ### 7.3 工具一致性顺序
 
@@ -535,6 +535,8 @@ interface ModelProvider {
 
 核心统一消息、工具调用、stream event 和错误分类；Provider-specific 能力通过 `ModelCapabilities` 和显式 extension 保存，不强行压成最低公共能力。
 
+`ModelRequestLimits` 同时限制输入与响应收集。Collector 的 `maxEvents` 统计所有已经 materialize 的 Provider-neutral events，`maxEventBytes` 限制单个 neutral event JSON 的 UTF-8 字节，`maxResponseBytes` 累计所有 neutral event JSON 的 UTF-8 传输字节，因此 delta 与 done 都计入。语义预算另行累计 text、reasoning 与 tool arguments；匹配的 done 内容不重复计算已经累计并对账的 delta 内容。Opaque 预算限制 item 数量、单个完整 neutral event envelope 与累计完整 envelope 字节，并通过独立 `outputJson` 限制 payload 的深度、数组项、对象字段、字符串 UTF-8 字节、节点和总序列化字节。以上 collector 限制位于 application 层，只能保护已经 materialize 的 neutral events；未来 adapter 还必须在分配或 materialize OpenAI raw frame/raw event 前执行 transport-level 硬上限。
+
 ### 8.2 OpenAI 首发范围
 
 - Responses API。
@@ -544,7 +546,7 @@ interface ModelProvider {
 - structured output。
 - token usage、cached tokens、request ID。
 - timeout、AbortSignal、429/5xx/transport retry。
-- 未知 event 的兼容处理。
+- OpenAI adapter 对未知 raw SDK event 执行版本兼容策略；一旦映射到封闭的 Provider-neutral `ModelStreamEvent`，collector 对未知 variant fail closed。
 
 重试必须区分：
 
@@ -556,7 +558,7 @@ interface ModelProvider {
 
 一旦工具副作用开始，不允许通过整体 Provider retry 导致重复执行。
 
-阶段 2 的目标范围是闭环必需子集：text、reasoning summary、tool call/output、parallel calls、completion gate、AbortSignal、request ID、基础 usage、fake SSE 错误合同和受保护 opaque state。当前仅有 Provider-neutral event/error 与 scripted fake 基础，collector/completion gate 和 OpenAI adapter 尚未实现。图片、完整 structured-output 产品面、cached-token/service-tier 适配和完善 retry budget 留阶段 6。
+阶段 2 的目标范围是闭环必需子集：text、reasoning summary、tool call/output、parallel calls、completion gate、AbortSignal、request ID、基础 usage、fake SSE 错误合同和受保护 opaque state。当前 Provider-neutral event/error、scripted fake、bounded collector/completion gate、OpenAI fixture adapter、response normalizer、Actor/TurnTask 接入、canonical response records、ToolRegistry/scheduler、executable fake-tool gate 与整个 fake-only model-tool loop 已实现。图片、完整 structured-output 产品面、cached-token/service-tier 适配、真实网络 adapter hardening 和完善 retry budget 留阶段 6。
 
 ### 8.3 第二 Provider
 
@@ -1175,6 +1177,8 @@ processAbort
             ├── mcpAbort
             └── retrySleepAbort
 ```
+
+Model cleanup 是可信 port 契约下的 best effort：collector 会 abort Provider 子 scope 并发起一次不阻塞主错误的 `iterator.return()`，但只对 abort listener no-throw、abort 后有界 cooperative teardown 的 `ModelProvider` 实现作保证。Node `EventTarget` 异步上抛的 listener 异常无法由 collector 局部 `try/catch` 隔离；每个 adapter 的 contract tests 必须覆盖 no-throw listener 与 bounded teardown，不宣称防御任意恶意 Provider。
 
 退出顺序：
 

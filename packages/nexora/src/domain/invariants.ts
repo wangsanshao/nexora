@@ -86,6 +86,8 @@ export function checkThreadInvariants(state: ThreadState): readonly InvariantVio
 
   const modelItemsById = new Map<string, ModelItem>();
   const modelItemIndexesById = new Map<string, number>();
+  const toolCallsById = new Map<string, Extract<ModelItem, { readonly type: "tool_call" }>>();
+  const toolOutputsByCallId = new Map<string, Extract<ModelItem, { readonly type: "tool_output" }>>();
   state.modelItems.forEach((item, index) => {
     modelItemsById.set(item.id, item);
     if (!modelItemIndexesById.has(item.id)) {
@@ -236,11 +238,70 @@ export function checkThreadInvariants(state: ThreadState): readonly InvariantVio
       } else if (item.appendedRecordSequence <= step.startedRecordSequence) {
         add("modelItem.beforeStep", `ModelItem ${item.id} was appended before its Step started`);
       } else if (
+        item.type !== "tool_output" &&
         step.terminalRecordSequence !== null &&
         item.appendedRecordSequence >= step.terminalRecordSequence
       ) {
         add("modelItem.afterTerminalStep", `ModelItem ${item.id} was appended after Step terminal`);
+      } else if (item.type === "tool_output" && step.status === "active") {
+        add("toolOutput.activeStep", `Tool output ${item.id} cannot be appended before Step terminal`);
       }
+      if (item.type === "tool_call") {
+        if (toolCallsById.has(item.callId)) {
+          add("toolCall.duplicateCallId", `Duplicate ToolCall ID: ${item.callId}`);
+        }
+        toolCallsById.set(item.callId, item);
+      }
+      if (item.type === "tool_output") {
+        if (toolOutputsByCallId.has(item.callId)) {
+          add("toolOutput.duplicateCallId", `Duplicate Tool output for call ID: ${item.callId}`);
+        }
+        toolOutputsByCallId.set(item.callId, item);
+      }
+    }
+  }
+
+  for (const output of toolOutputsByCallId.values()) {
+    const call = toolCallsById.get(output.callId);
+    if (!call) {
+      add("toolOutput.missingCall", `Tool output ${output.id} references a missing ToolCall`);
+    } else if (call.stepId !== output.stepId || call.turnId !== output.turnId) {
+      add("toolOutput.callMismatch", `Tool output ${output.id} does not match its ToolCall`);
+    } else if (call.callIndex !== output.callIndex) {
+      add("toolOutput.callIndexMismatch", `Tool output ${output.id} callIndex does not match its ToolCall`);
+    }
+  }
+
+  const toolExecutionsByCallId = new Set<string>();
+  for (const execution of state.toolExecutions) {
+    if (toolExecutionsByCallId.has(execution.callId)) {
+      add("toolExecution.duplicateCallId", `Duplicate Tool execution for call ID: ${execution.callId}`);
+    }
+    toolExecutionsByCallId.add(execution.callId);
+    const call = toolCallsById.get(execution.callId);
+    if (!call) {
+      add("toolExecution.missingCall", `Tool execution references a missing ToolCall ${execution.callId}`);
+    } else if (
+      call.turnId !== execution.turnId ||
+      call.stepId !== execution.stepId ||
+      call.callIndex !== execution.callIndex ||
+      call.name !== execution.name ||
+      call.argumentsHash !== execution.argumentsHash
+    ) {
+      add("toolExecution.callMismatch", `Tool execution ${execution.callId} does not match its ToolCall`);
+    }
+  }
+
+  for (const call of toolCallsById.values()) {
+    const turn = state.turns.find((candidate) => candidate.id === call.turnId);
+    if (turn && isTerminalTurnStatus(turn.status) && !toolOutputsByCallId.has(call.callId)) {
+      add("toolCall.unresolvedTerminal", `Terminal Turn ${turn.id} has unresolved ToolCall ${call.callId}`);
+    }
+    const laterStep = state.samplingSteps.find(
+      (step) => step.turnId === call.turnId && step.ordinal > (stepById.get(call.stepId)?.ordinal ?? 0),
+    );
+    if (laterStep && !toolOutputsByCallId.has(call.callId)) {
+      add("toolCall.unresolvedBeforeNextStep", `ToolCall ${call.callId} is unresolved before later sampling`);
     }
   }
 

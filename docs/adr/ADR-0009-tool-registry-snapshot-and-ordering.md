@@ -2,11 +2,11 @@
 
 ## 状态
 
-Proposed
+Accepted
 
 ## 实施状态
 
-本提交已实现 `JsonValue`、`StepSnapshot`、`ModelRequest`、Provider-neutral event/error 与 scripted fake 的基础合同。尚未实现 actor capture、Snapshot DurableRecord/replay、canonical hash producer/verification、collector、OpenAI adapter、ToolRegistry/scheduler、canonical tool/opaque records、machine-readable public DTO projector 和 model-tool loop；本 ADR 保持 Proposed，阶段 2 未完成。
+当前已实现 `JsonValue`、`StepSnapshot`、actor 原子 capture 与 replay revalidation、canonical hash producer/verification、`ModelRequest`、Provider-neutral event/error、scripted fake、bounded response collector/completion gate、OpenAI fixture adapter、response normalizer、ToolRegistry/scheduler、collector 的 Actor/TurnTask/loop 接入、canonical tool/opaque records、machine-readable public draft DTO projector 和 fake-only model-tool loop；本 ADR 在阶段 2 验证范围内 Accepted。
 
 ## 背景
 
@@ -44,7 +44,7 @@ ToolRouter 本身依赖抽象 `ToolInputContract`，不直接依赖 `ZodType`。
 - 按稳定规则排序的 `entries`（resolved tool refs）；
 - 本 Step 实际发送给模型的 bounded `visibleSpecs`。
 
-Runtime ToolRouter snapshot 另持有 handler，不进入 StepSnapshot。Registry refresh 只影响未来 Step；已经发出的模型请求必须使用捕获时的 runtime snapshot 解释 tool calls。当前 parser 只验证结构、预算、entries/specs 名称与顺序等不变量，不证明 `visibleSpecsHash` 与内容匹配；canonical hashing producer/verification 和 ToolRegistry/handler snapshot 均未实现。
+Runtime ToolRouter snapshot 另持有 handler，不进入 StepSnapshot。Registry refresh 只影响未来 Step；已经发出的模型请求必须使用捕获时的 runtime snapshot 解释 tool calls。Parser 会验证结构、预算、entries/specs 名称与顺序等不变量，并用 canonical hash 验证 `visibleSpecsHash` 与内容匹配；ToolRegistry/handler snapshot 已实现。
 
 ### 每个 Tool Call 必须有唯一 Terminal Output
 
@@ -59,23 +59,22 @@ unknown_tool
 uncertain
 ```
 
-阶段 2 中：
+Collector 会对 tool arguments 做 JSON 语法校验；malformed JSON 在形成 accepted call 前直接 fail closed，不进入 normalizer 或 ToolRouter，也不产生伪造的 matching tool output。阶段 2 中，只有已通过 collector、arguments 为合法 JSON 的 accepted call 才进入 ToolRouter；其中：
 
 - unknown tool；
-- malformed JSON；
-- Zod validation failure；
+- JSON 合法但 schema validation failure；
 - handler throw；
 - cancellation；
 
 都必须产生与原 call ID 配对的 terminal output，不能留下孤立 call。
 
-Invalid arguments 使用 `error` status 加稳定结构化 error code，阶段 2 不增加额外 wire status。
+合法 JSON 但 schema invalid 的 arguments 使用 `error` status 加稳定结构化 error code，阶段 2 不增加额外 wire status。
 
 Terminal output 合同按合法 durable prefix 表述：任意 accepted call 在任意合法前缀中至多一个 terminal output；writer 健康且批次成功收敛时恰好一个。Writer/process-flush 失败是例外：actor 必须进入 sticky fault，工具批次不算结束，不得执行尚未开始的 handler，也不得进入下一次 sampling。此时 journal 可能暂时存在没有 terminal output 的 call；只能由后续安全恢复流程检查并补写 `uncertain` 或相应终态，不能在失效 writer 上伪造“恰好一个 output”。阶段 2 process-flush 只验证进程内有序 acknowledgment，不是 production durability。
 
 ### 并发执行，按 Call Index Canonical Commit
 
-Provider adapter 完成整个响应的规范化后，按完整响应中的 canonical output 顺序筛选 tool calls，并由 Nexora 分配稠密、从 0 开始的 `callIndex`。OpenAI adapter 先校验 `output_index` 唯一且一致，再按该顺序规范化；`callIndex` 绝不能按首个 delta/item 到达顺序分配。Provider-specific output index 可另存为映射元数据。
+Collector 完成严格解析、合法 JSON 与 completion gate 后只返回 noncanonical `CompletedModelResponse`。后续 response normalizer 按完整响应中的已校验 `outputIndex` 顺序筛选 tool calls，然后才由 Nexora 分配稠密、从 0 开始的 canonical `callIndex`。OpenAI adapter 负责把 raw `output_index` 映射为 neutral `outputIndex`；collector 校验其唯一性和生命周期一致性。`callIndex` 绝不能由 adapter 或 collector 提前分配，也不能按首个 delta/item 到达顺序分配。Provider-specific output index 可另存为映射元数据。
 
 `callIndex` 进入 canonical tool-call fact；terminal output 通过稳定 ToolCallId 引用 call，并可冗余保存 index 用于校验。
 
@@ -90,7 +89,7 @@ Provider adapter 完成整个响应的规范化后，按完整响应中的 canon
 - handler 的真实完成顺序只用于非 canonical telemetry；
 - 下一轮 ModelRequest 同样按 call index 加入 tool outputs。
 
-因此 canonical record 和 prompt 不依赖 Promise 调度顺序。该 scheduler 当前尚未实现。
+因此 canonical record 和 prompt 不依赖 Promise 调度顺序。该 scheduler 已在阶段 2 fake-only 工具范围内实现。
 
 ### 阶段 2 只注册无真实副作用工具
 
@@ -129,7 +128,7 @@ Provider adapter 完成整个响应的规范化后，按完整响应中的 canon
 1. registry refresh 不改变旧 snapshot 的 spec 或 handler；
 2. model-visible spec 不含 handler、credential 或 backend object；
 3. 相同 spec 集合生成稳定 revision/hash，不依赖注册顺序；
-4. unknown tool、invalid JSON、schema failure、handler throw 和 cancellation 各产生唯一 matching output；
+4. malformed tool JSON 由 collector fail closed 且不形成 accepted call；unknown tool、合法 JSON 的 schema failure、handler throw 和 cancellation 各产生唯一 matching output；
 5. duplicate output、output without call 和 duplicate call ID 被 reducer/invariant 拒绝；
 6. parallel handlers 反序完成时，journal 和下一轮 request 仍按 call index；
 7. exclusive call 与其他 handler 不重叠；

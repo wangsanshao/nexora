@@ -1,3 +1,4 @@
+import { assertHashMatchesCanonicalJson, assertHashMatchesText } from "./canonical-hash.js";
 import type { JsonObject, JsonValue, JsonValueLimits } from "./json-value.js";
 import { cloneJsonValue, deepFreeze } from "./json-value.js";
 import {
@@ -427,9 +428,16 @@ function parseTools(value: JsonValue | undefined, limits: StepSnapshotLimits): S
     throw new RangeError("visible tool specs exceed total schema byte limit");
   }
 
+  const visibleSpecsHash = asNonEmptyString(object.visibleSpecsHash, "tool visibleSpecsHash");
+  assertHashMatchesCanonicalJson(
+    visibleSpecsHash,
+    visibleSpecs,
+    "StepSnapshot.tools.visibleSpecsHash",
+  );
+
   return {
     catalogRevision: asNonEmptyString(object.catalogRevision, "tool catalogRevision"),
-    visibleSpecsHash: asNonEmptyString(object.visibleSpecsHash, "tool visibleSpecsHash"),
+    visibleSpecsHash,
     entries,
     visibleSpecs,
   };
@@ -509,12 +517,14 @@ function parseContext(value: JsonValue | undefined, limits: StepSnapshotLimits):
       throw new RangeError(`context fragment ${key} exceeds byte limit`);
     }
     totalFragmentBytes += contentBytes;
+    const contentHash = asNonEmptyString(item.contentHash, `context fragment ${key} contentHash`);
+    assertHashMatchesText(contentHash, content, `StepSnapshot.context.fragments.${key}.contentHash`);
     return {
       key,
       role,
       priority: asSafeInteger(item.priority, `context fragment ${key} priority`),
       content,
-      contentHash: asNonEmptyString(item.contentHash, `context fragment ${key} contentHash`),
+      contentHash,
     };
   });
   if (totalFragmentBytes > limits.maxTotalFragmentBytes) {

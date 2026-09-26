@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { hashCanonicalJson, hashText } from "../../src/domain/canonical-hash.js";
 import {
   modelItemId,
   samplingStepId,
@@ -42,6 +43,18 @@ const THREAD_ID = threadId("thread-1");
 const TARGET_TURN_ID = turnId("turn-1");
 
 function snapshotFixture(): StepSnapshot {
+  const visibleSpecs = [
+    {
+      name: "read_file",
+      description: "Read a file from the in-memory workspace",
+      inputSchema: {
+        type: "object",
+        properties: { path: { type: "string" } },
+        required: ["path"],
+        additionalProperties: false,
+      },
+    },
+  ];
   return {
     id: samplingStepId("step-1"),
     capturedAt: "2026-09-01T00:00:00.000Z",
@@ -61,20 +74,9 @@ function snapshotFixture(): StepSnapshot {
     },
     tools: {
       catalogRevision: "catalog-1",
-      visibleSpecsHash: "sha256:tools",
+      visibleSpecsHash: hashCanonicalJson(visibleSpecs),
       entries: [{ name: "read_file", revision: "tool-1" }],
-      visibleSpecs: [
-        {
-          name: "read_file",
-          description: "Read a file from the in-memory workspace",
-          inputSchema: {
-            type: "object",
-            properties: { path: { type: "string" } },
-            required: ["path"],
-            additionalProperties: false,
-          },
-        },
-      ],
+      visibleSpecs,
     },
     environment: {
       cwd: "/workspace",
@@ -93,7 +95,7 @@ function snapshotFixture(): StepSnapshot {
           role: "developer",
           priority: 100,
           content: "Keep changes focused.",
-          contentHash: "sha256:fragment",
+          contentHash: hashText("Keep changes focused."),
         },
       ],
       estimatedTokens: 42,
@@ -177,6 +179,7 @@ function threadStateFixture(): ThreadState {
         enqueuedRecordSequence: 4,
       },
     ],
+    toolExecutions: [],
   };
 }
 
@@ -303,6 +306,49 @@ describe("StepSnapshot", () => {
     expect(() =>
       assertStepSnapshotMatchesThreadState(snapshot, threadStateFixture(), TARGET_TURN_ID),
     ).toThrow("StepSnapshot consumed steer item IDs must be included in context item IDs");
+  });
+
+  it("verifies canonical tool spec and fragment content hashes", () => {
+    const snapshot = snapshotFixture();
+    expect(parseStepSnapshot(snapshot, limits).tools.visibleSpecsHash).toBe(
+      hashCanonicalJson(
+        snapshot.tools.visibleSpecs as unknown as Parameters<typeof hashCanonicalJson>[0],
+      ),
+    );
+
+    expect(() =>
+      parseStepSnapshot(
+        {
+          ...snapshot,
+          tools: { ...snapshot.tools, visibleSpecsHash: "sha256:wrong" },
+        },
+        limits,
+      ),
+    ).toThrow("StepSnapshot.tools.visibleSpecsHash must match canonical content hash");
+
+    expect(() =>
+      parseStepSnapshot(
+        {
+          ...snapshot,
+          context: {
+            ...snapshot.context,
+            fragments: [
+              { ...snapshot.context.fragments[0]!, contentHash: "sha256:wrong" },
+            ],
+          },
+        },
+        limits,
+      ),
+    ).toThrow("StepSnapshot.context.fragments.developer.instructions.contentHash must match content hash");
+  });
+
+  it("hashes canonical JSON object keys stably while preserving array order", () => {
+    expect(hashCanonicalJson({ b: 1, a: ["x", "y"] })).toBe(
+      hashCanonicalJson({ a: ["x", "y"], b: 1 }),
+    );
+    expect(hashCanonicalJson({ a: ["x", "y"] })).not.toBe(
+      hashCanonicalJson({ a: ["y", "x"] }),
+    );
   });
 
   it("rejects credential-like model parameters at any JSON depth", () => {
@@ -591,7 +637,7 @@ describe("StepSnapshot", () => {
       role: "system",
       priority: 90,
       content: "Also focused.",
-      contentHash: "sha256:fragment-2",
+      contentHash: hashText("Also focused."),
     });
     expect(() =>
       parseStepSnapshot(fragmentAggregateOverflow, { ...limits, maxTotalFragmentBytes: 25 }),

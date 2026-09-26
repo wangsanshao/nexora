@@ -1,0 +1,341 @@
+import { DeterministicIdSource, FakeClock } from "@nexora-codeworks/testkit";
+import { describe, expect, it } from "vitest";
+
+import { OpenAiResponsesModelProvider } from "../../../src/adapters/model/openai-responses-model-provider.js";
+import { InMemoryThreadJournal } from "../../../src/adapters/persistence/in-memory-thread-journal.js";
+import { AgentTurnRunner } from "../../../src/application/agent/agent-turn-runner.js";
+import { ContextManager } from "../../../src/application/agent/context-manager.js";
+import { createFakeReadFileTool } from "../../../src/application/tools/fake-tools.js";
+import { ToolRegistry } from "../../../src/application/tools/tool-registry.js";
+import type { StepSnapshotMaterialSource } from "../../../src/application/actor/step-snapshot-capture.js";
+import { ThreadActor } from "../../../src/application/actor/thread-actor.js";
+import type { ThreadCommand, ThreadCommandSubmission } from "../../../src/application/actor/thread-command.js";
+import { hashCanonicalJson } from "../../../src/domain/canonical-hash.js";
+import {
+  commandId,
+  correlationId,
+  modelItemId,
+  threadId,
+  turnId,
+  type ThreadId,
+} from "../../../src/domain/model.js";
+import { STORED_STEP_SNAPSHOT_LIMITS } from "../../../src/domain/step-snapshot.js";
+import type { ModelProvider, ModelRequest, ModelRequestLimits, ModelStreamEvent, ResolvedModel } from "../../../src/ports/model-provider.js";
+
+const THREAD_ID = threadId("thread-1");
+const TURN_ID = turnId("turn-1");
+const CORRELATION_ID = correlationId("correlation-1");
+
+const requestLimits: ModelRequestLimits = {
+  maxInputItems: 32,
+  maxInputBytes: 16_384,
+  inputJson: {
+    maxDepth: 12,
+    maxArrayItems: 64,
+    maxObjectEntries: 64,
+    maxStringBytes: 4_096,
+    maxNodes: 512,
+    maxTotalBytes: 8_192,
+  },
+  outputJson: {
+    maxDepth: 8,
+    maxArrayItems: 32,
+    maxObjectEntries: 32,
+    maxStringBytes: 1_024,
+    maxNodes: 256,
+    maxTotalBytes: 4_096,
+  },
+  maxEvents: 100,
+  maxEventBytes: 4_096,
+  maxResponseBytes: 16_384,
+  maxTextBytes: 4_096,
+  maxReasoningSummaryBytes: 2_048,
+  maxToolCalls: 8,
+  maxToolArgumentsBytes: 2_048,
+  maxOpaqueStateItems: 4,
+  maxOpaqueStateBytes: 4_096,
+  maxTotalOpaqueStateBytes: 8_192,
+};
+
+function resolvedModel(): ResolvedModel {
+  return {
+    provider: "scripted",
+    model: "scripted-model",
+    capabilities: {
+      toolCalls: true,
+      parallelToolCalls: true,
+      reasoningSummaries: true,
+      providerOpaqueState: false,
+      structuredOutput: false,
+    },
+    opaqueStateCompatibilityKey: null,
+  };
+}
+
+function createActor(threadIdValue: ThreadId, materialSource: StepSnapshotMaterialSource): ThreadActor {
+  return new ThreadActor({
+    threadId: threadIdValue,
+    mailboxCapacity: 64,
+    completedResultCapacity: 64,
+    journal: new InMemoryThreadJournal(threadIdValue),
+    clock: new FakeClock("2026-01-01T00:00:00.000Z"),
+    recordIds: new DeterministicIdSource("record", 1),
+    internalCommandIds: new DeterministicIdSource("internal-command", 1),
+    stepSnapshotMaterialSource: materialSource,
+    stepSnapshotLimits: STORED_STEP_SNAPSHOT_LIMITS,
+    maxPendingSteerItems: 8,
+    maxPendingSteerBytes: 4_096,
+    maxSteerItemBytes: 2_048,
+  });
+}
+
+function submission(id: string, command: ThreadCommand): ThreadCommandSubmission {
+  return { commandId: commandId(id), causationId: null, correlationId: CORRELATION_ID, command };
+}
+
+function providerFromResponses(responses: readonly (readonly ModelStreamEvent[])[], seenRequests: ModelRequest[]): ModelProvider {
+  let index = 0;
+  return {
+    id: "scripted",
+    async resolveModel() {
+      return resolvedModel();
+    },
+    sample(request) {
+      seenRequests.push(request);
+      const events = responses[index++] ?? [];
+      return {
+        async *[Symbol.asyncIterator]() {
+          for (const event of events) {
+            yield event;
+          }
+        },
+      };
+    },
+  };
+}
+
+async function prepareTurn(actor: ThreadActor): Promise<void> {
+  await actor.submit(submission("create", { type: "thread.create", configRevision: "config-1" }));
+  await actor.submit(submission("queue", { type: "turn.queue", turnId: TURN_ID }));
+  await actor.submit(
+    submission("steer", {
+      type: "turn.steer",
+      turnId: TURN_ID,
+      item: {
+        itemType: "user_message",
+        itemId: modelItemId("user-1"),
+        threadId: THREAD_ID,
+        turnId: TURN_ID,
+        text: "Read a.txt",
+      },
+    }),
+  );
+  await actor.submit(submission("prepare", { type: "turn.changePhase", turnId: TURN_ID, from: "queued", to: "preparing" }));
+  await actor.submit(submission("sampling", { type: "turn.changePhase", turnId: TURN_ID, from: "preparing", to: "sampling" }));
+}
+
+describe("AgentTurnRunner", () => {
+  it("runs a fake model-tool-model loop through ThreadActor", async () => {
+    const registry = new ToolRegistry();
+    registry.register(createFakeReadFileTool({ files: { "a.txt": "hello" } }));
+    const router = registry.snapshot();
+    const materialSource: StepSnapshotMaterialSource = ({ state, stepId }) => ({
+      model: {
+        provider: "scripted",
+        model: "scripted-model",
+        capabilities: resolvedModel().capabilities,
+        opaqueStateCompatibilityKey: null,
+        parameters: {},
+        outputSchema: null,
+      },
+      tools: {
+        catalogRevision: router.catalogRevision,
+        visibleSpecsHash: router.visibleSpecsHash,
+        entries: router.entries,
+        visibleSpecs: router.visibleSpecs,
+      },
+      environment: {
+        cwd: "/workspace",
+        workspaceRoots: ["/workspace"],
+        platform: "darwin",
+        shell: "/bin/zsh",
+        gitHead: null,
+      },
+      context: {
+        windowId: `window-${stepId}`,
+        itemIds: state.modelItems.map(({ id }) => id),
+        fragments: [],
+        estimatedTokens: 0,
+        compactionCheckpointId: null,
+      },
+      policyRevision: "policy-1",
+    });
+    const actor = createActor(THREAD_ID, materialSource);
+    const seenRequests: ModelRequest[] = [];
+    const provider = providerFromResponses(
+      [
+        [
+          { type: "response.started", responseId: "response-1", requestId: "request-1" },
+          {
+            type: "tool_call.started",
+            providerItemId: "provider-tool-1",
+            providerCallId: "provider-call-1",
+            providerOutputIndex: 0,
+            name: "read_file",
+          },
+          { type: "tool_call.done", providerItemId: "provider-tool-1", providerCallId: "provider-call-1", providerOutputIndex: 0, name: "read_file", argumentsJson: '{"path":"a.txt"}' },
+          { type: "response.completed", responseId: "response-1" },
+        ],
+        [
+          { type: "response.started", responseId: "response-2", requestId: "request-2" },
+          { type: "output_text.done", providerItemId: "text-1", text: "hello" },
+          { type: "response.completed", responseId: "response-2" },
+        ],
+      ],
+      seenRequests,
+    );
+
+    await actor.start();
+    await prepareTurn(actor);
+    await actor.startTurnTask(
+      TURN_ID,
+      CORRELATION_ID,
+      new AgentTurnRunner({
+        threadId: THREAD_ID,
+        actor,
+        provider,
+        contextManager: new ContextManager({ limits: requestLimits }),
+        toolRouter: router,
+        ids: {
+          samplingStepIds: new DeterministicIdSource("step", 1),
+          commandIds: new DeterministicIdSource("command", 100),
+          modelItemIds: new DeterministicIdSource("model", 100),
+          agentItemIds: new DeterministicIdSource("agent", 100),
+          toolCallIds: new DeterministicIdSource("call", 100),
+        },
+        correlationId: CORRELATION_ID,
+        maxSamplingSteps: 4,
+      }),
+    );
+    await actor.waitForTurnTask();
+
+    const state = actor.state();
+    expect(state?.turns[0]?.status).toBe("completed");
+    expect(state?.samplingSteps).toHaveLength(2);
+    expect(state?.modelItems.map(({ type }) => type)).toEqual([
+      "user_message",
+      "tool_call",
+      "tool_output",
+      "assistant_message",
+    ]);
+    expect(state?.toolExecutions).toHaveLength(1);
+    expect(seenRequests[1]?.input.map(({ type }) => type)).toEqual(["user_message", "tool_call", "tool_output"]);
+    expect(hashCanonicalJson({ content: "hello" })).toBe(
+      state?.modelItems.find((item) => item.type === "tool_output")?.outputHash,
+    );
+    await actor.stop();
+  });
+
+  it("runs the model-tool-model loop with the OpenAI Responses fixture adapter", async () => {
+    const registry = new ToolRegistry();
+    registry.register(createFakeReadFileTool({ files: { "a.txt": "hello from openai" } }));
+    const router = registry.snapshot();
+    const materialSource: StepSnapshotMaterialSource = ({ state, stepId }) => ({
+      model: {
+        provider: "openai",
+        model: "gpt-test",
+        capabilities: resolvedModel().capabilities,
+        opaqueStateCompatibilityKey: null,
+        parameters: {},
+        outputSchema: null,
+      },
+      tools: {
+        catalogRevision: router.catalogRevision,
+        visibleSpecsHash: router.visibleSpecsHash,
+        entries: router.entries,
+        visibleSpecs: router.visibleSpecs,
+      },
+      environment: {
+        cwd: "/workspace",
+        workspaceRoots: ["/workspace"],
+        platform: "darwin",
+        shell: "/bin/zsh",
+        gitHead: null,
+      },
+      context: {
+        windowId: `window-${stepId}`,
+        itemIds: state.modelItems.map(({ id }) => id),
+        fragments: [],
+        estimatedTokens: 0,
+        compactionCheckpointId: null,
+      },
+      policyRevision: "policy-1",
+    });
+    const actor = createActor(THREAD_ID, materialSource);
+    let requestCount = 0;
+    const provider = new OpenAiResponsesModelProvider({
+      model: "gpt-test",
+      capabilities: { providerOpaqueState: false },
+      client: {
+        async *stream() {
+          requestCount += 1;
+          if (requestCount === 1) {
+            yield { type: "response.created", response_id: "response-1", request_id: "request-1" };
+            yield {
+              type: "response.tool_call.started",
+              item_id: "provider-tool-1",
+              call_id: "provider-call-1",
+              output_index: 0,
+              name: "read_file",
+            };
+            yield {
+              type: "response.function_call_arguments.done",
+              item_id: "provider-tool-1",
+              call_id: "provider-call-1",
+              output_index: 0,
+              name: "read_file",
+              arguments: '{"path":"a.txt"}',
+            };
+            yield { type: "response.completed", response_id: "response-1" };
+            return;
+          }
+          yield { type: "response.created", response_id: "response-2", request_id: "request-2" };
+          yield { type: "response.output_text.done", item_id: "text-1", text: "final from openai" };
+          yield { type: "response.completed", response_id: "response-2" };
+        },
+      },
+    });
+
+    await actor.start();
+    await prepareTurn(actor);
+    await actor.startTurnTask(
+      TURN_ID,
+      CORRELATION_ID,
+      new AgentTurnRunner({
+        threadId: THREAD_ID,
+        actor,
+        provider,
+        contextManager: new ContextManager({ limits: requestLimits }),
+        toolRouter: router,
+        ids: {
+          samplingStepIds: new DeterministicIdSource("openai-step", 1),
+          commandIds: new DeterministicIdSource("openai-command", 100),
+          modelItemIds: new DeterministicIdSource("openai-model", 100),
+          agentItemIds: new DeterministicIdSource("openai-agent", 100),
+          toolCallIds: new DeterministicIdSource("openai-call", 100),
+        },
+        correlationId: CORRELATION_ID,
+        maxSamplingSteps: 4,
+      }),
+    );
+    await actor.waitForTurnTask();
+
+    const state = actor.state();
+    expect(state?.turns[0]?.status).toBe("completed");
+    expect(state?.toolExecutions).toHaveLength(1);
+    expect(state?.agentItems.findLast((item) => item.type === "agentMessage")?.text).toBe(
+      "final from openai",
+    );
+    await actor.stop();
+  });
+});

@@ -85,6 +85,7 @@ function createThreadState(options: ThreadStateOptions = {}): ThreadState {
       turnId: options.pendingSteerTurnId ?? TURN_ID,
       enqueuedRecordSequence: index + 2,
     })),
+    toolExecutions: [],
   };
 }
 
@@ -113,8 +114,6 @@ describe("captureStepSnapshot", () => {
     });
     const material = createCaptureMaterial({
       itemIds: [firstItemId, firstSteerId, secondSteerId],
-      visibleSpecsHash: "source-visible-specs-hash",
-      fragmentContentHash: "source-fragment-hash",
     });
     const untrustedMaterial = material as unknown as Record<string, unknown>;
     untrustedMaterial["id"] = samplingStepId("source-step");
@@ -135,11 +134,11 @@ describe("captureStepSnapshot", () => {
       capturedAt: CAPTURED_AT,
       configRevision: "config-authoritative",
       policyRevision: "policy-1",
-      tools: { visibleSpecsHash: "source-visible-specs-hash" },
+      tools: { visibleSpecsHash: material.tools.visibleSpecsHash },
       context: {
         itemIds: [firstItemId, firstSteerId, secondSteerId],
         consumedSteerItemIds: [firstSteerId, secondSteerId],
-        fragments: [{ contentHash: "source-fragment-hash" }],
+        fragments: [{ contentHash: material.context.fragments[0]?.contentHash }],
       },
     });
     expect(isValidatedStepSnapshot(snapshot)).toBe(true);
@@ -157,10 +156,11 @@ describe("captureStepSnapshot", () => {
     expect(Object.isFrozen(snapshot.context.fragments[0])).toBe(true);
     expect(Object.isFrozen(snapshot.environment.workspaceRoots)).toBe(true);
 
+    const originalFragmentHash = material.context.fragments[0]?.contentHash;
     (material.model.parameters as { temperature: number }).temperature = 2;
     (material.context.fragments[0] as { contentHash: string }).contentHash = "changed";
     expect(snapshot.model.parameters).toEqual({ temperature: 0 });
-    expect(snapshot.context.fragments[0]?.contentHash).toBe("source-fragment-hash");
+    expect(snapshot.context.fragments[0]?.contentHash).toBe(originalFragmentHash);
   });
 
   it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(

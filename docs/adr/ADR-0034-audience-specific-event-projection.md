@@ -2,11 +2,11 @@
 
 ## 状态
 
-Proposed
+Accepted
 
 ## 实施状态
 
-本提交已实现 `JsonValue`、`StepSnapshot`、`ModelRequest`、Provider-neutral event/error 与 scripted fake 的基础合同。尚未实现 actor capture、Snapshot DurableRecord/replay、canonical hash producer/verification、collector、OpenAI adapter、ToolRegistry/scheduler、canonical tool/opaque records、machine-readable public DTO projector 和 model-tool loop；本 ADR 保持 Proposed，阶段 2 未完成。
+当前已实现 `JsonValue`、`StepSnapshot`、actor 原子 capture 与 replay revalidation、canonical hash producer/verification、`ModelRequest`、Provider-neutral event/error、scripted fake、bounded response collector、OpenAI fixture adapter、ToolRegistry/scheduler、canonical tool/opaque records、machine-readable public draft DTO projector 和 fake-only model-tool loop；本 ADR 在阶段 2 验证范围内 Accepted。
 
 ## 背景
 

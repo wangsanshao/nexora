@@ -2,11 +2,11 @@
 
 ## 状态
 
-Proposed
+Accepted
 
 ## 实施状态
 
-本提交已实现 `JsonValue`、`StepSnapshot`、`ModelRequest`、Provider-neutral event/error 与 scripted fake 的基础合同，包括 request/event 层的受限 opaque envelope。尚未实现 actor capture、Snapshot DurableRecord/replay、canonical hash producer/verification、collector、OpenAI adapter、ToolRegistry/scheduler、canonical tool/opaque ModelItem 与 replay、machine-readable public DTO projector 和 model-tool loop；本 ADR 保持 Proposed，阶段 2 未完成。
+当前已实现 `JsonValue`、`StepSnapshot`、actor 原子 capture 与 replay revalidation、canonical hash producer/verification、`ModelRequest`、Provider-neutral event/error、scripted fake、bounded response collector 对 opaque state 的严格校验、ownership copy 与冻结、OpenAI fixture adapter、ToolRegistry/scheduler、canonical tool/opaque ModelItem 与 replay、machine-readable public draft DTO projector 和 fake-only model-tool loop；本 ADR 在阶段 2 验证范围内 Accepted。
 
 ## 背景
 
@@ -35,7 +35,7 @@ Nexora 不请求、保存或公开原始 chain-of-thought。
 - `payloadVersion`；
 - JSON-safe `payload`。
 
-单项字节、item 数量和总字节都受 `ModelRequestLimits` 硬上限约束；`serializedBytes` 只在验证时计算，不作为 envelope 字段持久化。它不与 reasoning summary 共享字段，不允许通过字符串转换隐式展示。Canonical opaque `ModelItem`、DurableRecord 与 replay 尚未实现。
+限制分为两层：`ModelRequestLimits.outputJson` 约束 payload 的深度、数组项数、对象字段数、字符串 UTF-8 字节、节点数和总序列化字节；`maxOpaqueStateBytes`、`maxOpaqueStateItems` 与 `maxTotalOpaqueStateBytes` 分别约束完整 opaque event envelope 的单项字节、数量和累计字节。Collector 在复制前拒绝 accessor、symbol、cycle、稀疏或带额外属性的 array、不支持的 prototype 与非有限数值，再返回 owned/frozen payload。`serializedBytes` 只在验证时计算，不作为 envelope 字段持久化。它不与 reasoning summary 共享字段，不允许通过字符串转换隐式展示。Canonical opaque `ModelItem`、DurableRecord 与 replay 已实现。
 
 ### Opaque State 只在兼容 Provider 续接中使用
 
@@ -46,7 +46,7 @@ ContextManager 仅在以下条件都满足时把 opaque state 发送给 Provider
 - item 属于当前 Thread 的选定 context window；
 - 未超过单项、数量和总字节上限。
 
-切换 Provider 或不兼容 model 时，未来的 canonical opaque item 继续保留到 Thread retention/delete，不能因一次 Provider 切换而删除或改写；actor 捕获 request-visible context 时排除该 item，因此 `StepSnapshot.context.itemIds` 和 `ModelRequest.input` 都不包含它，并产生不含 payload 的能力降级诊断。该 canonical capture/replay 路径当前尚未实现。
+切换 Provider 或不兼容 model 时，canonical opaque item 继续保留到 Thread retention/delete，不能因一次 Provider 切换而删除或改写；ContextManager 在构建 request 时 fail closed 拒绝不兼容 opaque state，未来的 context selection 可在捕获 request-visible context 时排除该 item，并产生不含 payload 的能力降级诊断。
 
 ### Opaque State 是敏感 canonical 会话数据
 
@@ -100,7 +100,7 @@ ContextManager 仅在以下条件都满足时把 opaque state 发送给 Provider
 3. 相同兼容 Provider replay 后 payload 保持原样并可续接；不兼容 Provider request 中不包含 opaque payload，但 canonical item 仍存在；
 4. machine-readable public DTO、exec output、日志和诊断 fixture 不包含 opaque payload；
 5. Thread delete 同时删除 opaque state；
-6. 单项、数量和总字节超限时 fail closed；
+6. Response collector 已验证 opaque payload 结构/字节和 event envelope 单项、数量、累计字节超限时 fail closed；request/canonical/replay 边界已通过阶段 2 端到端验证；
 7. Snapshot 不包含 API key 或 Provider SDK client；
 8. fixture 不包含真实 key、raw live response 或真实敏感内容；
 9. OpenAI SDK 类型不进入 ModelItem/Record envelope。

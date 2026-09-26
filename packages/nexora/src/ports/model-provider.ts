@@ -111,6 +111,7 @@ export interface ModelRequestLimits {
   readonly maxInputItems: number;
   readonly maxInputBytes: number;
   readonly inputJson: JsonValueLimits;
+  readonly outputJson: JsonValueLimits;
   readonly maxEvents: number;
   readonly maxEventBytes: number;
   readonly maxResponseBytes: number;
@@ -240,6 +241,10 @@ export type ModelStreamEvent =
 export interface ModelProvider {
   readonly id: string;
   resolveModel(requested: string): Promise<ResolvedModel>;
+  /**
+   * Any abort listener an implementation attaches to `signal` must not throw, and teardown after
+   * abort must be bounded and cooperative. Adapter contract tests must verify both guarantees.
+   */
   sample(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelStreamEvent>;
   estimateTokens?(items: readonly ModelInputItem[]): Promise<number>;
 }
@@ -438,6 +443,7 @@ function parseRequestLimits(value: unknown): ModelRequestLimits {
     "maxInputItems",
     "maxInputBytes",
     "inputJson",
+    "outputJson",
     "maxEvents",
     "maxEventBytes",
     "maxResponseBytes",
@@ -450,33 +456,11 @@ function parseRequestLimits(value: unknown): ModelRequestLimits {
     "maxTotalOpaqueStateBytes",
   ] as const;
   assertExactKeys(object, names, "ModelRequest.limits");
-  const inputJsonObject = asObject(object.inputJson, "ModelRequest.limits.inputJson");
-  assertExactKeys(
-    inputJsonObject,
-    ["maxDepth", "maxArrayItems", "maxObjectEntries", "maxStringBytes", "maxNodes", "maxTotalBytes"],
-    "ModelRequest.limits.inputJson",
-  );
-  const inputJson: JsonValueLimits = {
-    maxDepth: asPositiveSafeInteger(inputJsonObject.maxDepth, "inputJson.maxDepth"),
-    maxArrayItems: asPositiveSafeInteger(inputJsonObject.maxArrayItems, "inputJson.maxArrayItems"),
-    maxObjectEntries: asPositiveSafeInteger(
-      inputJsonObject.maxObjectEntries,
-      "inputJson.maxObjectEntries",
-    ),
-    maxStringBytes: asPositiveSafeInteger(
-      inputJsonObject.maxStringBytes,
-      "inputJson.maxStringBytes",
-    ),
-    maxNodes: asPositiveSafeInteger(inputJsonObject.maxNodes, "inputJson.maxNodes"),
-    maxTotalBytes: asPositiveSafeInteger(
-      inputJsonObject.maxTotalBytes,
-      "inputJson.maxTotalBytes",
-    ),
-  };
   return {
     maxInputItems: asPositiveSafeInteger(object.maxInputItems, "maxInputItems"),
     maxInputBytes: asPositiveSafeInteger(object.maxInputBytes, "maxInputBytes"),
-    inputJson,
+    inputJson: parseJsonValueLimits(object.inputJson, "ModelRequest.limits.inputJson"),
+    outputJson: parseJsonValueLimits(object.outputJson, "ModelRequest.limits.outputJson"),
     maxEvents: asPositiveSafeInteger(object.maxEvents, "maxEvents"),
     maxEventBytes: asPositiveSafeInteger(object.maxEventBytes, "maxEventBytes"),
     maxResponseBytes: asPositiveSafeInteger(object.maxResponseBytes, "maxResponseBytes"),
@@ -502,6 +486,30 @@ function parseRequestLimits(value: unknown): ModelRequestLimits {
       object.maxTotalOpaqueStateBytes,
       "maxTotalOpaqueStateBytes",
     ),
+  };
+}
+
+function parseJsonValueLimits(value: unknown, path: string): JsonValueLimits {
+  const object = asObject(value, path);
+  assertExactKeys(
+    object,
+    [
+      "maxDepth",
+      "maxArrayItems",
+      "maxObjectEntries",
+      "maxStringBytes",
+      "maxNodes",
+      "maxTotalBytes",
+    ],
+    path,
+  );
+  return {
+    maxDepth: asPositiveSafeInteger(object.maxDepth, `${path}.maxDepth`),
+    maxArrayItems: asPositiveSafeInteger(object.maxArrayItems, `${path}.maxArrayItems`),
+    maxObjectEntries: asPositiveSafeInteger(object.maxObjectEntries, `${path}.maxObjectEntries`),
+    maxStringBytes: asPositiveSafeInteger(object.maxStringBytes, `${path}.maxStringBytes`),
+    maxNodes: asPositiveSafeInteger(object.maxNodes, `${path}.maxNodes`),
+    maxTotalBytes: asPositiveSafeInteger(object.maxTotalBytes, `${path}.maxTotalBytes`),
   };
 }
 

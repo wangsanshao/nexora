@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { hashCanonicalJson } from "../../src/domain/canonical-hash.js";
 import { modelItemId, samplingStepId } from "../../src/domain/model.js";
 import { parseStepSnapshot } from "../../src/domain/step-snapshot.js";
 import {
@@ -28,6 +29,9 @@ function requestFixture(model: ResolvedModel = resolvedModel): ModelRequest {
   const input = [
     { type: "user_message" as const, itemId: modelItemId("user-item"), text: "你好" },
   ];
+  const visibleSpecs = [
+    { name: "read_file", description: "Read a file", inputSchema: { type: "object" } },
+  ];
   return {
     snapshot: parseStepSnapshot(
       {
@@ -40,11 +44,9 @@ function requestFixture(model: ResolvedModel = resolvedModel): ModelRequest {
         },
         tools: {
           catalogRevision: "catalog-1",
-          visibleSpecsHash: "sha256:tools",
+          visibleSpecsHash: hashCanonicalJson(visibleSpecs),
           entries: [{ name: "read_file", revision: "tool-1" }],
-          visibleSpecs: [
-            { name: "read_file", description: "Read a file", inputSchema: { type: "object" } },
-          ],
+          visibleSpecs,
         },
         environment: {
           cwd: "/workspace",
@@ -95,6 +97,14 @@ function requestFixture(model: ResolvedModel = resolvedModel): ModelRequest {
         maxStringBytes: 2_048,
         maxNodes: 256,
         maxTotalBytes: 4_096,
+      },
+      outputJson: {
+        maxDepth: 6,
+        maxArrayItems: 16,
+        maxObjectEntries: 16,
+        maxStringBytes: 512,
+        maxNodes: 128,
+        maxTotalBytes: 2_048,
       },
       maxEvents: 100,
       maxEventBytes: 1024,

@@ -20,9 +20,9 @@
 | [ADR-0004](./adr/ADR-0004-identities-causation-and-sequences.md) | Command/Event/Record 标识和顺序 | Accepted | 1 | 独立 ID 与直接 causation/贯穿 correlation；activitySequence 与连续 recordSequence 分离 |
 | [ADR-0005](./adr/ADR-0005-jsonl-source-and-sqlite-projection.md) | 分段 JSONL 事实源与 SQLite 投影 | Accepted | 0/4 | JSONL canonical、SQLite 可重建；production segments/rebuild 属阶段 4 |
 | [ADR-0006](./adr/ADR-0006-openai-first-provider-port.md) | OpenAI-first Provider Port | Accepted | 0/2 | 六格 fake SSE 通过；第二 Provider 在 1.0 后验证抽象 |
-| [ADR-0007](./adr/ADR-0007-immutable-step-snapshot.md) | 不可变 StepSnapshot | Proposed | 2 | 基础 shape/parser 已实现；actor capture、DurableRecord/replay 与 canonical hash 仍待实现 |
-| [ADR-0008](./adr/ADR-0008-complete-response-before-tools.md) | 完整 response 后执行工具 | Proposed | 2 | 细化 Accepted ADR-0006；event/error 基础已实现，collector/completion gate 仍待实现 |
-| [ADR-0009](./adr/ADR-0009-tool-registry-snapshot-and-ordering.md) | Tool registry/spec 分离与并发顺序 | Proposed | 2/3 | snapshot shape 已定义；ToolRegistry、batch scheduler 与 hash producer/verification 仍待实现 |
+| [ADR-0007](./adr/ADR-0007-immutable-step-snapshot.md) | 不可变 StepSnapshot | Accepted | 2 | shape/parser、actor 原子 capture、DurableRecord/replay revalidation 与 canonical hash verification 已实现 |
+| [ADR-0008](./adr/ADR-0008-complete-response-before-tools.md) | 完整 response 后执行工具 | Accepted | 2 | bounded collector、normalizer、Actor/TurnTask loop 与 fake executable tool gate 已实现 |
+| [ADR-0009](./adr/ADR-0009-tool-registry-snapshot-and-ordering.md) | Tool registry/spec 分离与并发顺序 | Accepted | 2/3 | ToolRegistry snapshot、visible spec hash、Zod input contract 与 deterministic fake scheduler 已实现 |
 | ADR-0010 | 不确定副作用恢复 | 已确定 | 3/4 | executionStarted 后崩溃不自动重试，恢复为 uncertain |
 | [ADR-0011](./adr/ADR-0011-node-only-sandbox-boundary.md) | Node-only sandbox 边界 | Accepted | 0/3 | 首版只承诺逻辑约束和审批，不宣称 OS sandbox |
 | [ADR-0012](./adr/ADR-0012-abort-controller-cancellation-tree.md) | AbortController 取消树 | Accepted | 1/3 | 父子取消作用域；Turn task 回投 mailbox；interrupt、graceful stop 与 actor abort 分离 |
@@ -46,15 +46,15 @@
 | ADR-0030 | Artifact Store | 已确定 | 3/4 | 大输出外置；先 durable 再写 journal 引用，并实现引用追踪/GC/配额 |
 | [ADR-0031](./adr/ADR-0031-durability-contract.md) | Durability Contract 与故障模型 | Accepted | 0/3/4 | 六格 process-crash contract 通过；OS-crash/断电无支持组合，阶段 3 证据前全部真实副作用 fail closed |
 | [ADR-0032](./adr/ADR-0032-session-data-privacy.md) | Session Data Privacy | Accepted | 0/4 | journal/artifact 保存恢复内容；日志/遥测/公开协议单独脱敏，状态目录受保护 |
-| [ADR-0033](./adr/ADR-0033-provider-reasoning-and-opaque-state.md) | Provider Reasoning 与 Opaque State | Proposed | 2/6 | request/event opaque envelope 已定义；canonical opaque ModelItem/replay 仍待实现 |
-| [ADR-0034](./adr/ADR-0034-audience-specific-event-projection.md) | Audience-specific Event Projection | Proposed | 2/5 | reducer、CoreEvent projector 与 audience DTO projector 分离；machine-readable public DTO projector 仍待实现 |
+| [ADR-0033](./adr/ADR-0033-provider-reasoning-and-opaque-state.md) | Provider Reasoning 与 Opaque State | Accepted | 2/6 | response opaque payload 的 `outputJson` 校验、bounded collection、canonical opaque ModelItem/replay 已实现 |
+| [ADR-0034](./adr/ADR-0034-audience-specific-event-projection.md) | Audience-specific Event Projection | Accepted | 2/5 | reducer、CoreEvent projector 与 machine-readable public draft DTO projector 已分离实现 |
 | ADR-0035 | Canonical Intent Protocol | 已确定 | 3 | 版本化 canonical bytes、跨平台路径/环境规范和 SHA-256，approval 绑定该 hash |
 | ADR-0036 | Process Cancellation Outcome | 已确定 | 3 | 仅确认进程树停止时标 cancelled；无法确认时标 uncertain 且不重试 |
 | [ADR-0037](./adr/ADR-0037-token-estimation.md) | Token Estimate 与 Exact Usage 分离 | Accepted | 0/4 | 请求前 estimate 与 Provider exact usage 分离；未知 encoding 的 byte heuristic 不宣称绝对上界 |
 
 ## 阶段 2 当前实施状态
 
-本提交已实现 `JsonValue`、`StepSnapshot`、`ModelRequest`、Provider-neutral event/error 与 scripted fake 的基础合同。Actor capture、Snapshot DurableRecord/replay、canonical hash producer/verification、response collector、OpenAI adapter、ToolRegistry/scheduler、canonical tool/opaque records、machine-readable public DTO projector 和 model-tool loop 均未实现。ADR-0007、0008、0009、0033、0034 因此保持 Proposed，不表示阶段 2 已完成。
+当前已实现 `JsonValue`、`StepSnapshot`、actor 原子 capture 与 Snapshot DurableRecord/replay revalidation、canonical hash producer/verification、`ModelRequest`、Provider-neutral event/error、scripted fake、bounded response collector/completion validation、OpenAI fixture adapter、ContextManager、ToolRegistry/scheduler、collector 的 actor/loop 接入、canonical tool/opaque records、machine-readable public draft DTO projector 和 fake-only model-tool loop。ADR-0007、0008、0009、0033、0034 已满足阶段 2 验证门槛并标记 Accepted；阶段 2 仍不是 Alpha。
 
 ## ADR 编写模板
 

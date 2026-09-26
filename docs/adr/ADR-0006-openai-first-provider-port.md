@@ -19,7 +19,7 @@ Nexora 首发需要完整支持 OpenAI Responses，同时保持核心领域模�
 - 首版只在每个 function call 收到 `response.output_item.done` 且整个响应收到 `response.completed` 后形成可执行 tool calls；delta 仅用于展示和 pending accumulation。
 - Partial stream、abort、429、5xx 与协议错误必须分类；`response.completed/failed/incomplete/error` 是不可逆 terminal 边界，任何后续事件均 fail closed；retry policy 不得重复工具副作用。
 - 可展示 reasoning summary 与敏感 Provider opaque state 分离。Opaque state 只用于同 Provider continuation，服从 ADR-0032 retention/delete，默认不进入公开协议、日志或诊断包。
-- Unknown event 按版本兼容策略计数并忽略，除非它破坏完成性或安全不变量。
+- OpenAI adapter 对 unknown raw SDK event 按版本兼容策略计数并忽略，除非它破坏完成性或安全不变量；adapter 输出的 Provider-neutral `ModelStreamEvent` 是封闭协议，unknown variant 由 core collector fail closed。
 - 默认测试全部使用 loopback fake SSE；live smoke 必须显式 opt-in、凭据与数据出站确认。
 
 ## 替代方案

@@ -1,3 +1,4 @@
+import { hashCanonicalJson, hashText } from "../../src/domain/canonical-hash.js";
 import type { JsonObject } from "../../src/domain/json-value.js";
 import type { IsoTimestamp, ModelItemId, SamplingStepId } from "../../src/domain/model.js";
 import { samplingStepId } from "../../src/domain/model.js";
@@ -74,6 +75,20 @@ export function createValidatedStepSnapshot(
 export function createCaptureMaterial(
   options: StepSnapshotFixtureOptions = {},
 ): StepSnapshotMaterial {
+  const inputSchema = options.toolInputSchema ?? {
+    type: "object",
+    properties: { path: { type: "string" } },
+    required: ["path"],
+    additionalProperties: false,
+  };
+  const visibleSpecs = [
+    {
+      name: "read_file",
+      description: "Read a workspace file",
+      inputSchema,
+    },
+  ];
+  const fragmentContent = options.fragmentContent ?? "Keep changes focused.";
   return {
     model: {
       provider: "scripted",
@@ -91,20 +106,9 @@ export function createCaptureMaterial(
     },
     tools: {
       catalogRevision: "catalog-1",
-      visibleSpecsHash: options.visibleSpecsHash ?? "sha256:tools-from-source",
+      visibleSpecsHash: options.visibleSpecsHash ?? hashCanonicalJson(visibleSpecs),
       entries: [{ name: "read_file", revision: "tool-1" }],
-      visibleSpecs: [
-        {
-          name: "read_file",
-          description: "Read a workspace file",
-          inputSchema: options.toolInputSchema ?? {
-            type: "object",
-            properties: { path: { type: "string" } },
-            required: ["path"],
-            additionalProperties: false,
-          },
-        },
-      ],
+      visibleSpecs,
     },
     environment: {
       cwd: options.cwd ?? "/workspace",
@@ -121,8 +125,8 @@ export function createCaptureMaterial(
           key: "developer.instructions",
           role: "developer",
           priority: 100,
-          content: options.fragmentContent ?? "Keep changes focused.",
-          contentHash: options.fragmentContentHash ?? "sha256:fragment-from-source",
+          content: fragmentContent,
+          contentHash: options.fragmentContentHash ?? hashText(fragmentContent),
         },
       ],
       estimatedTokens: 42,

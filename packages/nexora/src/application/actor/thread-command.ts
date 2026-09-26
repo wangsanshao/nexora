@@ -1,3 +1,4 @@
+import type { JsonValue } from "../../domain/json-value.js";
 import type {
   ActiveTurnStatus,
   ActivityRef,
@@ -8,6 +9,7 @@ import type {
   ModelItemId,
   SamplingStepId,
   ThreadId,
+  ToolCallId,
   TurnId,
   TurnInterruptionReason,
 } from "../../domain/model.js";
@@ -32,6 +34,45 @@ export type ModelItemCommandData =
       readonly turnId: TurnId;
       readonly stepId: SamplingStepId;
       readonly text: string;
+    }
+  | {
+      readonly itemType: "tool_call";
+      readonly itemId: ModelItemId;
+      readonly threadId: ThreadId;
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+      readonly callId: ToolCallId;
+      readonly callIndex: number;
+      readonly name: string;
+      readonly argumentsJson: string;
+      readonly argumentsHash: string;
+      readonly providerItemId: string;
+      readonly providerCallId: string;
+      readonly providerOutputIndex: number;
+    }
+  | {
+      readonly itemType: "tool_output";
+      readonly itemId: ModelItemId;
+      readonly threadId: ThreadId;
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+      readonly callId: ToolCallId;
+      readonly callIndex: number;
+      readonly status: "cancelled" | "denied" | "error" | "ok" | "uncertain" | "unknown_tool";
+      readonly output: JsonValue;
+      readonly outputHash: string;
+    }
+  | {
+      readonly itemType: "provider_opaque_state";
+      readonly itemId: ModelItemId;
+      readonly threadId: ThreadId;
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+      readonly providerItemId: string;
+      readonly provider: string;
+      readonly compatibilityKey: string;
+      readonly payloadVersion: number;
+      readonly payload: JsonValue;
     };
 
 export interface AgentItemCommandData {
@@ -87,6 +128,16 @@ export type ThreadCommand =
       readonly stepId: SamplingStepId;
       readonly failure: DomainFailure;
     }
+  | {
+      readonly type: "toolExecution.start";
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+      readonly callId: ToolCallId;
+      readonly callIndex: number;
+      readonly name: string;
+      readonly toolRevision: string;
+      readonly argumentsHash: string;
+    }
   | { readonly type: "modelItem.append"; readonly item: ModelItemCommandData }
   | { readonly type: "agentItem.append"; readonly item: AgentItemCommandData };
 
@@ -128,11 +179,16 @@ export function threadCommandTurnId(command: ThreadCommand): TurnId | null {
     case "samplingStep.start":
     case "samplingStep.complete":
     case "samplingStep.fail":
+    case "toolExecution.start":
       return command.turnId;
     case "modelItem.append":
     case "agentItem.append":
       return command.item.turnId;
   }
+}
+
+function cloneModelItemCommandData(item: ModelItemCommandData): ModelItemCommandData {
+  return structuredClone(item) as ModelItemCommandData;
 }
 
 export function threadCommandToRecordPayload(command: ThreadCommand): ThreadRecordPayload {
@@ -207,30 +263,19 @@ export function threadCommandToRecordPayload(command: ThreadCommand): ThreadReco
         stepId: command.stepId,
         failure: { ...command.failure },
       };
-    case "modelItem.append":
-      if (command.item.itemType === "user_message") {
-        return {
-          type: "modelItem.appended",
-          item: {
-            itemType: command.item.itemType,
-            itemId: command.item.itemId,
-            threadId: command.item.threadId,
-            turnId: command.item.turnId,
-            text: command.item.text,
-          },
-        };
-      }
+    case "toolExecution.start":
       return {
-        type: "modelItem.appended",
-        item: {
-          itemType: command.item.itemType,
-          itemId: command.item.itemId,
-          threadId: command.item.threadId,
-          turnId: command.item.turnId,
-          stepId: command.item.stepId,
-          text: command.item.text,
-        },
+        type: "toolExecution.started",
+        turnId: command.turnId,
+        stepId: command.stepId,
+        callId: command.callId,
+        callIndex: command.callIndex,
+        name: command.name,
+        toolRevision: command.toolRevision,
+        argumentsHash: command.argumentsHash,
       };
+    case "modelItem.append":
+      return { type: "modelItem.appended", item: cloneModelItemCommandData(command.item) };
     case "agentItem.append":
       return {
         type: "agentItem.appended",

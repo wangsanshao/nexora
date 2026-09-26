@@ -9,6 +9,7 @@ import {
   type SamplingStep,
   type SamplingStepId,
   type ThreadState,
+  type ToolExecution,
   type Turn,
   type TurnId,
 } from "./model.js";
@@ -39,6 +40,7 @@ interface MutableThreadState {
   modelItems: ModelItem[];
   agentItems: AgentItem[];
   pendingSteers: ThreadState["pendingSteers"][number][];
+  toolExecutions: ToolExecution[];
 }
 
 /**
@@ -51,6 +53,9 @@ export class ThreadRecordReducer {
   readonly #stepIndexes = new Map<string, number>();
   readonly #modelItems = new Map<string, ModelItem>();
   readonly #agentItemIds = new Set<string>();
+  readonly #toolCalls = new Map<string, Extract<ModelItem, { readonly type: "tool_call" }>>();
+  readonly #toolOutputsByCallId = new Set<string>();
+  readonly #toolExecutionsByCallId = new Set<string>();
   readonly #stepCountByTurn = new Map<string, number>();
   readonly #activeStepByTurn = new Map<string, SamplingStepId>();
   #state: MutableThreadState | undefined;
@@ -122,6 +127,7 @@ export class ThreadRecordReducer {
       modelItems: [],
       agentItems: [],
       pendingSteers: [],
+      toolExecutions: [],
     };
   }
 
@@ -195,6 +201,9 @@ export class ThreadRecordReducer {
           record.recordedAt,
           record.recordSequence,
         );
+        return;
+      case "toolExecution.started":
+        this.#startToolExecution(payload, record.recordedAt, record.recordSequence);
         return;
       case "modelItem.appended":
         this.#appendModelItem(projectModelItem(payload.item, record.recordSequence));
@@ -274,6 +283,9 @@ export class ThreadRecordReducer {
     if (turn.status === "sampling" && this.#activeStepByTurn.has(turn.id)) {
       throw new DomainRecordError("Turn cannot leave sampling while a SamplingStep is active");
     }
+    if (payload.from === "executingTools" && payload.to === "sampling") {
+      this.#assertNoUnresolvedToolCalls(turn.id);
+    }
     this.#replaceTurn({ ...turn, status: payload.to, updatedAt: recordedAt });
   }
 
@@ -283,6 +295,7 @@ export class ThreadRecordReducer {
       throw new DomainRecordError("Turn can only complete from sampling");
     }
     this.#assertNoActiveStep(id);
+    this.#assertNoUnresolvedToolCalls(id);
     if (this.#requireState().pendingSteers.length > 0) {
       throw new DomainRecordError("Turn cannot complete with pending steer input");
     }
@@ -507,12 +520,82 @@ export class ThreadRecordReducer {
       if (step.turnId !== turn.id) {
         throw new DomainRecordError("ModelItem SamplingStep belongs to another Turn");
       }
-      if (step.status !== "active") {
-        throw new DomainRecordError("Terminal SamplingStep cannot accept ModelItems");
+      if (item.type === "tool_output") {
+        if (turn.status !== "executingTools") {
+          throw new DomainRecordError("Tool outputs can only be appended while Turn is executing tools");
+        }
+        const call = this.#toolCalls.get(item.callId);
+        if (!call || call.turnId !== turn.id || call.stepId !== item.stepId) {
+          throw new DomainRecordError("Tool output must reference an accepted tool call");
+        }
+        if (call.callIndex !== item.callIndex) {
+          throw new DomainRecordError("Tool output callIndex must match its tool call");
+        }
+        if (this.#toolOutputsByCallId.has(item.callId)) {
+          throw new DomainRecordError(`Duplicate Tool output for call ID: ${item.callId}`);
+        }
+        this.#toolOutputsByCallId.add(item.callId);
+      } else {
+        if (step.status !== "active") {
+          throw new DomainRecordError("Terminal SamplingStep cannot accept ModelItems");
+        }
+        if (turn.status !== "sampling") {
+          throw new DomainRecordError("Sampling ModelItems require an active SamplingStep");
+        }
+        if (item.type === "tool_call") {
+          assertNonNegativeSafeInteger(item.callIndex, "tool callIndex");
+          assertNonNegativeSafeInteger(item.providerOutputIndex, "provider output index");
+          if (this.#toolCalls.has(item.callId)) {
+            throw new DomainRecordError(`Duplicate ToolCall ID: ${item.callId}`);
+          }
+          this.#toolCalls.set(item.callId, item);
+        }
       }
     }
     this.#modelItems.set(item.id, item);
     state.modelItems.push(item);
+  }
+
+  #startToolExecution(
+    payload: Extract<ThreadRecordPayload, { readonly type: "toolExecution.started" }>,
+    recordedAt: string,
+    recordSequence: number,
+  ): void {
+    const state = this.#requireState();
+    const turn = this.#requireActiveTurn(payload.turnId);
+    if (turn.status !== "executingTools") {
+      throw new DomainRecordError("Tool execution can only start while Turn is executing tools");
+    }
+    const step = this.#requireStep(payload.stepId);
+    if (step.turnId !== turn.id || step.status !== "completed") {
+      throw new DomainRecordError("Tool execution must reference a completed SamplingStep");
+    }
+    const call = this.#toolCalls.get(payload.callId);
+    if (!call || call.stepId !== payload.stepId || call.turnId !== turn.id) {
+      throw new DomainRecordError("Tool execution must reference an accepted tool call");
+    }
+    if (call.callIndex !== payload.callIndex || call.name !== payload.name) {
+      throw new DomainRecordError("Tool execution must match its tool call");
+    }
+    if (call.argumentsHash !== payload.argumentsHash) {
+      throw new DomainRecordError("Tool execution argumentsHash must match its tool call");
+    }
+    if (this.#toolExecutionsByCallId.has(payload.callId)) {
+      throw new DomainRecordError(`Duplicate Tool execution for call ID: ${payload.callId}`);
+    }
+    this.#toolExecutionsByCallId.add(payload.callId);
+    state.toolExecutions.push({
+      threadId: state.thread.id,
+      turnId: turn.id,
+      stepId: payload.stepId,
+      callId: payload.callId,
+      callIndex: payload.callIndex,
+      name: payload.name,
+      toolRevision: payload.toolRevision,
+      argumentsHash: payload.argumentsHash,
+      startedAt: recordedAt,
+      startedRecordSequence: recordSequence,
+    });
   }
 
   #appendAgentItem(item: AgentItem): void {
@@ -558,6 +641,14 @@ export class ThreadRecordReducer {
   #assertNoActiveStep(turnId: TurnId): void {
     if (this.#activeStepByTurn.has(turnId)) {
       throw new DomainRecordError("Turn cannot become terminal while a SamplingStep is active");
+    }
+  }
+
+  #assertNoUnresolvedToolCalls(turnId: TurnId): void {
+    for (const call of this.#toolCalls.values()) {
+      if (call.turnId === turnId && !this.#toolOutputsByCallId.has(call.callId)) {
+        throw new DomainRecordError("Turn has unresolved tool calls");
+      }
     }
   }
 
@@ -619,25 +710,73 @@ export function replayThread(records: readonly ThreadRecord[]): ThreadState {
 }
 
 function projectModelItem(item: ModelItemRecordData, recordSequence: number): ModelItem {
-  if (item.itemType === "user_message") {
-    return {
-      type: item.itemType,
-      id: item.itemId,
-      threadId: item.threadId,
-      turnId: item.turnId,
-      appendedRecordSequence: recordSequence,
-      text: item.text,
-    };
+  switch (item.itemType) {
+    case "user_message":
+      return {
+        type: item.itemType,
+        id: item.itemId,
+        threadId: item.threadId,
+        turnId: item.turnId,
+        appendedRecordSequence: recordSequence,
+        text: item.text,
+      };
+    case "assistant_message":
+    case "reasoning_summary":
+      return {
+        type: item.itemType,
+        id: item.itemId,
+        threadId: item.threadId,
+        turnId: item.turnId,
+        stepId: item.stepId,
+        appendedRecordSequence: recordSequence,
+        text: item.text,
+      };
+    case "tool_call":
+      return {
+        type: item.itemType,
+        id: item.itemId,
+        threadId: item.threadId,
+        turnId: item.turnId,
+        stepId: item.stepId,
+        appendedRecordSequence: recordSequence,
+        callId: item.callId,
+        callIndex: item.callIndex,
+        name: item.name,
+        argumentsJson: item.argumentsJson,
+        argumentsHash: item.argumentsHash,
+        providerItemId: item.providerItemId,
+        providerCallId: item.providerCallId,
+        providerOutputIndex: item.providerOutputIndex,
+      };
+    case "tool_output":
+      return {
+        type: item.itemType,
+        id: item.itemId,
+        threadId: item.threadId,
+        turnId: item.turnId,
+        stepId: item.stepId,
+        appendedRecordSequence: recordSequence,
+        callId: item.callId,
+        callIndex: item.callIndex,
+        status: item.status,
+        output: structuredClone(item.output),
+        outputHash: item.outputHash,
+      };
+    case "provider_opaque_state":
+      return {
+        type: item.itemType,
+        id: item.itemId,
+        threadId: item.threadId,
+        turnId: item.turnId,
+        stepId: item.stepId,
+        appendedRecordSequence: recordSequence,
+        providerItemId: item.providerItemId,
+        provider: item.provider,
+        compatibilityKey: item.compatibilityKey,
+        payloadVersion: item.payloadVersion,
+        payload: structuredClone(item.payload),
+      };
   }
-  return {
-    type: item.itemType,
-    id: item.itemId,
-    threadId: item.threadId,
-    turnId: item.turnId,
-    stepId: item.stepId,
-    appendedRecordSequence: recordSequence,
-    text: item.text,
-  };
 }
 
 function projectAgentItem(item: AgentItemRecordData, recordSequence: number): AgentItem {
@@ -667,5 +806,11 @@ function sameIds(left: readonly string[], right: readonly string[]): boolean {
 function assertFailure(failure: { readonly code: string; readonly message: string }): void {
   if (failure.code.length === 0 || failure.message.length === 0) {
     throw new DomainRecordError("DomainFailure code and message must not be empty");
+  }
+}
+
+function assertNonNegativeSafeInteger(value: number, name: string): void {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new DomainRecordError(`${name} must be a non-negative safe integer`);
   }
 }

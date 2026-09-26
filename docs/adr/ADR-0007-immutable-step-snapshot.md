@@ -2,11 +2,11 @@
 
 ## 状态
 
-Proposed
+Accepted
 
 ## 实施状态
 
-`StepSnapshot` capture functional core 已接入 Thread actor：完整 Snapshot、SamplingStep 创建与 pending steer 消费由同一条 `samplingStep.started` DurableRecord 原子提交，append acknowledgment 后才返回；replay 会重新验证并恢复 validated/frozen identity。canonical hash producer/verification、正式 provider compatibility filtering/ContextManager/ToolRegistry 与 production persistence 尚未实现，因此本 ADR 保持 Proposed，阶段 2 未完成。
+`StepSnapshot` capture functional core 已接入 Thread actor：完整 Snapshot、SamplingStep 创建与 pending steer 消费由同一条 `samplingStep.started` DurableRecord 原子提交，append acknowledgment 后才返回；replay 会重新验证并恢复 validated/frozen identity。`visibleSpecsHash` 与 fragment `contentHash` 的 canonical producer/verification、基础 ContextManager/ToolRegistry 与最小 JSONL persistence 已实现；本 ADR 在阶段 2 验证范围内 Accepted。
 
 ## 背景
 
@@ -27,7 +27,7 @@ Proposed
 5. 用同一条 `samplingStep.started` DurableRecord 原子保存完整 Snapshot、consumed steer 和 Step 创建事实；不得另写 `stepCaptured` 记录；
 6. 等待 append acknowledgment，成功后才返回 detached、deep-frozen Snapshot 给 Turn task。
 
-`MaterialSource` 必须同步、无 I/O、无 `await`，不能返回最终 Snapshot，也不能决定 `configRevision` 或 consumed steer。它提供的 `visibleSpecsHash`/`contentHash` 现阶段只透传，不表示内容已通过 canonical hash 校验。该 source 是正式 ContextManager/ToolRegistry 之前的过渡边界，不得声称为二者的正式实现。
+`MaterialSource` 必须同步、无 I/O、无 `await`，不能返回最终 Snapshot，也不能决定 `configRevision` 或 consumed steer。它提供的 `visibleSpecsHash`/`contentHash` 必须匹配 canonical hash，parse/replay 会 fail closed。
 
 后台 task 不得通过多次 `actor.state()` 调用自行拼接 Snapshot；外部 sampling lifecycle command 也不能绕过该入口，Thread actor 与 supervisor 均会拒绝它们。
 
@@ -99,7 +99,7 @@ Snapshot 捕获后：
 - 当前 response 的 tool calls 必须使用 Snapshot 对应的 runtime ToolRouter snapshot 解释；
 - 下一次 sampling 重新捕获新的 Snapshot。
 
-可持久化 Snapshot 的目标是保存本 Step 实际发送给模型的有界 `visibleSpecs`、`entries`、revision 和 hash，使 registry revision 被淘汰后仍可审计模型所见 Schema。只有 runtime handler snapshot 留在应用层，不进入 DurableRecord；两者未来通过 `catalogRevision + visibleSpecsHash` 配对。当前只解析并保留 `visibleSpecsHash`/fragment `contentHash` 字符串；canonical hashing producer 和 hash/content verification 尚未实现，不能据此宣称 hash 已与内容绑定。
+可持久化 Snapshot 的目标是保存本 Step 实际发送给模型的有界 `visibleSpecs`、`entries`、revision 和 hash，使 registry revision 被淘汰后仍可审计模型所见 Schema。只有 runtime handler snapshot 留在应用层，不进入 DurableRecord；两者通过 `catalogRevision + visibleSpecsHash` 配对。当前已实现 canonical hashing producer 和 hash/content verification，`visibleSpecsHash`/fragment `contentHash` 与内容不匹配会 fail closed。
 
 ### Replay 必须重新建立 validated/frozen identity
 
@@ -147,11 +147,11 @@ ContextSnapshot 必须有 item、UTF-8 byte 和保守 token estimate 的硬上�
 6. Journal raw clone 不被当作 validated Snapshot，CoreEvent 不泄漏完整 Snapshot；
 7. runtime capture limits 与稳定的 storage schema v1 decode hard cap 已分离，历史 record 的解码不依赖当前 runtime 配置。
 
-### 接受本 ADR 前剩余
+### 阶段 2 验证结果
 
-1. 实现 canonical hash producer/verification，证明 `visibleSpecsHash` 与 `contentHash` 对应实际内容，而不是只透传字符串；
-2. 由正式 ContextManager/ToolRegistry 完成 provider compatibility filtering，并验证 `ModelRequest.input` 与 request-visible `itemIds` 完全同序；
-3. 在 production persistence 中验证 Snapshot record、replay、schema migration 与 durability contract，而不只依赖当前内存 journal 语义。
+1. canonical hash producer/verification 已实现，`visibleSpecsHash` 与 `contentHash` 必须对应实际内容，否则 parse/replay fail closed；
+2. 基础 ContextManager/ToolRegistry 已完成 request 构造与 provider compatibility 校验，并验证 `ModelRequest.input` 与 request-visible `itemIds` 完全同序；
+3. Snapshot record、replay 与最小 JSONL journal 已通过阶段 2 验证；production durability barrier、schema migration 与完整 persistence hardening 留阶段 3/4。
 
 ## 复审条件
 

@@ -1,4 +1,5 @@
 import type { DurableEnvelope } from "./envelopes.js";
+import type { JsonValue } from "./json-value.js";
 import type {
   ActiveTurnStatus,
   AgentItem,
@@ -8,6 +9,7 @@ import type {
   ModelItemId,
   SamplingStepId,
   ThreadId,
+  ToolCallId,
   TurnId,
   TurnInterruptionReason,
 } from "./model.js";
@@ -28,6 +30,45 @@ export type ModelItemRecordData =
       readonly turnId: TurnId;
       readonly stepId: SamplingStepId;
       readonly text: string;
+    }
+  | {
+      readonly itemType: "tool_call";
+      readonly itemId: ModelItemId;
+      readonly threadId: ThreadId;
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+      readonly callId: ToolCallId;
+      readonly callIndex: number;
+      readonly name: string;
+      readonly argumentsJson: string;
+      readonly argumentsHash: string;
+      readonly providerItemId: string;
+      readonly providerCallId: string;
+      readonly providerOutputIndex: number;
+    }
+  | {
+      readonly itemType: "tool_output";
+      readonly itemId: ModelItemId;
+      readonly threadId: ThreadId;
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+      readonly callId: ToolCallId;
+      readonly callIndex: number;
+      readonly status: "cancelled" | "denied" | "error" | "ok" | "uncertain" | "unknown_tool";
+      readonly output: JsonValue;
+      readonly outputHash: string;
+    }
+  | {
+      readonly itemType: "provider_opaque_state";
+      readonly itemId: ModelItemId;
+      readonly threadId: ThreadId;
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+      readonly providerItemId: string;
+      readonly provider: string;
+      readonly compatibilityKey: string;
+      readonly payloadVersion: number;
+      readonly payload: JsonValue;
     };
 
 export type AgentItemRecordData = {
@@ -95,29 +136,84 @@ export type ThreadRecordPayload =
       readonly stepId: SamplingStepId;
       readonly failure: DomainFailure;
     }
+  | {
+      readonly type: "toolExecution.started";
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+      readonly callId: ToolCallId;
+      readonly callIndex: number;
+      readonly name: string;
+      readonly toolRevision: string;
+      readonly argumentsHash: string;
+    }
   | { readonly type: "modelItem.appended"; readonly item: ModelItemRecordData }
   | { readonly type: "agentItem.appended"; readonly item: AgentItemRecordData };
 
 export type ThreadRecord = DurableEnvelope<ThreadRecordPayload>;
 
 export function toModelItemRecordData(item: ModelItem): ModelItemRecordData {
-  if (item.type === "user_message") {
-    return {
-      itemType: item.type,
-      itemId: item.id,
-      threadId: item.threadId,
-      turnId: item.turnId,
-      text: item.text,
-    };
+  switch (item.type) {
+    case "user_message":
+      return {
+        itemType: item.type,
+        itemId: item.id,
+        threadId: item.threadId,
+        turnId: item.turnId,
+        text: item.text,
+      };
+    case "assistant_message":
+    case "reasoning_summary":
+      return {
+        itemType: item.type,
+        itemId: item.id,
+        threadId: item.threadId,
+        turnId: item.turnId,
+        stepId: item.stepId,
+        text: item.text,
+      };
+    case "tool_call":
+      return {
+        itemType: item.type,
+        itemId: item.id,
+        threadId: item.threadId,
+        turnId: item.turnId,
+        stepId: item.stepId,
+        callId: item.callId,
+        callIndex: item.callIndex,
+        name: item.name,
+        argumentsJson: item.argumentsJson,
+        argumentsHash: item.argumentsHash,
+        providerItemId: item.providerItemId,
+        providerCallId: item.providerCallId,
+        providerOutputIndex: item.providerOutputIndex,
+      };
+    case "tool_output":
+      return {
+        itemType: item.type,
+        itemId: item.id,
+        threadId: item.threadId,
+        turnId: item.turnId,
+        stepId: item.stepId,
+        callId: item.callId,
+        callIndex: item.callIndex,
+        status: item.status,
+        output: item.output,
+        outputHash: item.outputHash,
+      };
+    case "provider_opaque_state":
+      return {
+        itemType: item.type,
+        itemId: item.id,
+        threadId: item.threadId,
+        turnId: item.turnId,
+        stepId: item.stepId,
+        providerItemId: item.providerItemId,
+        provider: item.provider,
+        compatibilityKey: item.compatibilityKey,
+        payloadVersion: item.payloadVersion,
+        payload: item.payload,
+      };
   }
-  return {
-    itemType: item.type,
-    itemId: item.id,
-    threadId: item.threadId,
-    turnId: item.turnId,
-    stepId: item.stepId,
-    text: item.text,
-  };
 }
 
 export function toAgentItemRecordData(item: AgentItem): AgentItemRecordData {

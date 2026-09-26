@@ -213,7 +213,7 @@ queued → preparing → sampling
 
 ## 阶段 2：最小端到端闭环验证
 
-> 当前实施状态：`StepSnapshot` capture functional core 已接入 Thread actor：Turn task 只提交 Step ID/ordinal，actor 在 mailbox 定序点通过同步 `MaterialSource` 捕获纯材料并注入权威 ID、时间、配置 revision 与 consumed steer；完整 Snapshot、SamplingStep 创建和 steer 消费由同一条 `samplingStep.started` DurableRecord 原子提交，append acknowledgment 后才返回。Replay 会重新解析并验证持久化 Snapshot，恢复 validated/frozen identity；外部 sampling lifecycle command 已由 actor 与 supervisor 拒绝。尚未实现 canonical hash producer/verification、正式 ContextManager/ToolRegistry、response collector/OpenAI adapter、canonical tool/opaque records、scheduler、machine-readable public DTO projector、model-tool loop 和 production JSONL，阶段 2 仍未完成。
+> 当前实施状态：阶段 2 最小端到端闭环已完成：`StepSnapshot` actor 原子 capture/replay revalidation、canonical hash producer/verification、Provider-neutral request/event、bounded response collector/completion gate、canonical tool/opaque records、ContextManager、ToolRegistry/ToolRouter snapshot、Zod 工具输入校验、无副作用 fake `read_file`、deterministic scheduler、Actor/TurnTask model-tool loop、OpenAI Responses fixture adapter、最小 JSONL journal/state directory、machine-readable public draft DTO 与开发版 `nexora exec --fake` 均已实现。阶段 2 仍只是验证里程碑，不是 Alpha；真实文件/进程/网络副作用、production durability barrier、完整 recovery 与稳定 public JSONL 留后续阶段。
 
 ### 目标
 
@@ -226,7 +226,7 @@ queued → preparing → sampling
 ### 交付
 
 - OpenAI Responses 最小 adapter，含 reasoning summary 与同 Provider continuation 所需 opaque state 的安全类型隔离。
-- Provider-neutral ModelRequest/ModelStreamEvent。
+- 已实现 Provider-neutral `ModelRequest`/`ModelStreamEvent`、严格 `ModelRequestLimits`（含 `outputJson`），以及 bounded `CompletedModelResponse` collector/completion gate：严格 runtime-neutral event parsing、completion/protocol validation、稳定 `ModelProviderError` 分类、AbortSignal 转发与非阻塞 best-effort iterator cleanup；其 deep-frozen 结果仍是 noncanonical 中间值，不授权工具执行。
 - StepSnapshot。
 - ContextManager 基础实现。
 - ToolRegistry 与 ToolRouter snapshot，以及只承载无副作用 fake tools 的最小 deterministic scheduler。
@@ -258,10 +258,11 @@ queued → preparing → sampling
 
 ### 测试
 
+- Collector 已覆盖 started/completed 顺序与 ID 一致性、strict event parsing、delta/done reconciliation、capability gate、未完成 call/EOF、可缺失 usage、malformed tool JSON、`outputJson`、各响应预算边界、abort 转发与非阻塞 best-effort iterator cleanup；OpenAI fixture adapter、normalizer、records、registry/scheduler、public DTO 与端到端 fake-only loop 已补充测试。
 - 单次和多次 sampling。
 - 单 tool 和 parallel tool call。
 - 并发执行、按 call index 提交结果。
-- 未知工具和无效参数产生匹配 output。
+- 未知工具和合法 JSON 但 schema invalid 的参数产生匹配 output；malformed JSON 由 collector fail closed，不形成 accepted call。
 - partial stream 不执行工具。
 - Provider abort。
 - tool-call facts 或 executionStarted acknowledgment 失败时无 handler 执行；terminal output acknowledgment 失败时不撤销已完成 handler，但停止未开始的 handler、无下一次 sampling、actor sticky fault，缺失 output 留给后续恢复。

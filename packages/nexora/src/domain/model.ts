@@ -1,3 +1,4 @@
+import type { JsonValue } from "./json-value.js";
 import type { ValidatedStepSnapshot } from "./step-snapshot.js";
 
 declare const idBrand: unique symbol;
@@ -98,6 +99,48 @@ export type ModelItem =
       readonly stepId: SamplingStepId;
       readonly appendedRecordSequence: number;
       readonly text: string;
+    }
+  | {
+      readonly type: "tool_call";
+      readonly id: ModelItemId;
+      readonly threadId: ThreadId;
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+      readonly appendedRecordSequence: number;
+      readonly callId: ToolCallId;
+      readonly callIndex: number;
+      readonly name: string;
+      readonly argumentsJson: string;
+      readonly argumentsHash: string;
+      readonly providerItemId: string;
+      readonly providerCallId: string;
+      readonly providerOutputIndex: number;
+    }
+  | {
+      readonly type: "tool_output";
+      readonly id: ModelItemId;
+      readonly threadId: ThreadId;
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+      readonly appendedRecordSequence: number;
+      readonly callId: ToolCallId;
+      readonly callIndex: number;
+      readonly status: "cancelled" | "denied" | "error" | "ok" | "uncertain" | "unknown_tool";
+      readonly output: JsonValue;
+      readonly outputHash: string;
+    }
+  | {
+      readonly type: "provider_opaque_state";
+      readonly id: ModelItemId;
+      readonly threadId: ThreadId;
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+      readonly appendedRecordSequence: number;
+      readonly providerItemId: string;
+      readonly provider: string;
+      readonly compatibilityKey: string;
+      readonly payloadVersion: number;
+      readonly payload: JsonValue;
     };
 
 export type AgentItem =
@@ -135,6 +178,19 @@ export interface PendingSteer {
   readonly enqueuedRecordSequence: number;
 }
 
+export interface ToolExecution {
+  readonly threadId: ThreadId;
+  readonly turnId: TurnId;
+  readonly stepId: SamplingStepId;
+  readonly callId: ToolCallId;
+  readonly callIndex: number;
+  readonly name: string;
+  readonly toolRevision: string;
+  readonly argumentsHash: string;
+  readonly startedAt: IsoTimestamp;
+  readonly startedRecordSequence: number;
+}
+
 export interface ThreadState {
   readonly thread: Thread;
   readonly turns: readonly Turn[];
@@ -142,6 +198,7 @@ export interface ThreadState {
   readonly modelItems: readonly ModelItem[];
   readonly agentItems: readonly AgentItem[];
   readonly pendingSteers: readonly PendingSteer[];
+  readonly toolExecutions: readonly ToolExecution[];
 }
 
 export class DomainRecordError extends Error {

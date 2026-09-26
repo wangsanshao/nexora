@@ -24,6 +24,7 @@ import type {
   ThreadCommandSubmission,
 } from "../../../src/application/actor/thread-command.js";
 import { InMemoryThreadJournal } from "../../../src/adapters/persistence/in-memory-thread-journal.js";
+import { hashCanonicalJson } from "../../../src/domain/canonical-hash.js";
 import {
   commandId,
   commandRef,
@@ -71,7 +72,7 @@ const deterministicMaterialSource: StepSnapshotMaterialSource = ({ state }) => (
   },
   tools: {
     catalogRevision: "tools-1",
-    visibleSpecsHash: "tools-hash-1",
+    visibleSpecsHash: hashCanonicalJson([]),
     entries: [],
     visibleSpecs: [],
   },

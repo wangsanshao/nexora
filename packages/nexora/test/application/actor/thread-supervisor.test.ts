@@ -2,6 +2,7 @@ import { DeterministicIdSource, FakeClock } from "@nexora-codeworks/testkit";
 import { describe, expect, it } from "vitest";
 
 import { InMemoryThreadJournal } from "../../../src/adapters/persistence/in-memory-thread-journal.js";
+import { hashCanonicalJson } from "../../../src/domain/canonical-hash.js";
 import type { StepSnapshotMaterialSource } from "../../../src/application/actor/step-snapshot-capture.js";
 import {
   ThreadActor,
@@ -41,7 +42,7 @@ const deterministicMaterialSource: StepSnapshotMaterialSource = ({ state }) => (
   },
   tools: {
     catalogRevision: "tools-1",
-    visibleSpecsHash: "tools-hash-1",
+    visibleSpecsHash: hashCanonicalJson([]),
     entries: [],
     visibleSpecs: [],
   },

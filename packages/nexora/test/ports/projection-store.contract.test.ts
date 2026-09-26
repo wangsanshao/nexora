@@ -124,7 +124,10 @@ describe("ProjectionStore port", () => {
     expect(Object.isFrozen(firstSnapshot.context.fragments[0])).toBe(true);
 
     (first.state.modelItems[0] as { text: string }).text = "mutated";
-    expect(store.readThread(FIXTURE_THREAD_ID)?.state.modelItems[0]?.text).toBe("before");
+    expect(store.readThread(FIXTURE_THREAD_ID)?.state.modelItems[0]).toMatchObject({
+      type: "user_message",
+      text: "before",
+    });
   });
 
   it("does not advance the watermark when a stored StepSnapshot is invalid", () => {

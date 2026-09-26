@@ -2,11 +2,11 @@
 
 ## 状态
 
-Proposed
+Accepted
 
 ## 实施状态
 
-本提交已实现 `JsonValue`、`StepSnapshot`、`ModelRequest`、Provider-neutral event/error 与 scripted fake 的基础合同；当前只定义了 stream events、稳定 failure 分类和 scripted fixture。response collector/completion gate、OpenAI adapter、actor/model-tool loop、ToolRegistry/scheduler、canonical tool/opaque records、Snapshot DurableRecord/replay、hash producer/verification 与 machine-readable public DTO projector 均未实现；本 ADR 保持 Proposed，阶段 2 未完成。
+当前已实现 `JsonValue`、`StepSnapshot`、actor 原子 capture 与 replay revalidation、canonical hash producer/verification、`ModelRequest`、Provider-neutral event/error、scripted fake、bounded response collector/completion gate、OpenAI fixture adapter、response normalizer、collector 的 Actor/TurnTask fake-only model-tool loop 接入、模型事实持久化、ToolRegistry/scheduler、fake tool execution、canonical tool/opaque records 和 machine-readable public draft DTO projector；本 ADR 在阶段 2 验证范围内 Accepted。
 
 ## 背景
 
@@ -30,21 +30,25 @@ text、reasoning 和 function arguments delta 只能用于：
 - 有界 ephemeral display event；
 - 协议一致性校验。
 
-Delta 不能创建 executable tool plan，也不能授权工具 handler。
+Delta 不能创建 executable tool plan，也不能授权工具 handler。Collector 只有在 event 完成严格解析、ownership copy、字节预算、capability 和状态机校验后才按顺序 `await onDelta`；父级取消可以打断阻塞 callback。Callback 自身失败时，collector abort Provider 子 scope，发起一次 best-effort `iterator.return()` 但不等待不合作的 cleanup，并原样抛出 callback error。Text/reasoning 的 delta-only item 可在 `response.completed` 时收口，tool call 则必须显式收到 `tool_call.done`。
 
-### 可执行响应必须满足全部完成条件
+### Collector 成功必须满足全部完成条件
 
-只有同时满足以下条件时，collector 才返回 `CompletedModelResponse`：
+只有同时满足以下条件时，collector 才返回 noncanonical `CompletedModelResponse`：
 
 1. response terminal 状态是成功的 `completed`；
-2. 每个 function call 都已经收到 item-level done；
+2. 每个 function call 都已经收到 `tool_call.done`；
 3. done item 的最终 arguments 可解析，并与已累计 delta 完成 reconciliation；
-4. item ID、call ID、call index 和生命周期没有重复或冲突；
+4. item ID、call ID、`outputIndex` 和生命周期没有重复或冲突；
 5. terminal 后没有任何额外事件；
 6. stream 合法结束；
 7. 所有 event、item、delta 和累计 response 均未超过硬上限。
 
-成功 collector 的合同是只返回 `CompletedModelResponse`，不返回带 `completed` 布尔值的结果；failed、incomplete、unexpected EOF、abort 以及下列协议错误都抛出带稳定 `ModelProviderFailure` 的 `ModelProviderError`，统一 fail closed 且不执行工具：
+`response.started` 必须唯一且先于普通输出事件；唯一例外是尚无 response ID 时可直接收到 `response.failed(responseId: null)`，此时保留已解析的稳定 Provider failure。后续 response ID 必须与 started response ID 一致；started 与 failure 同时提供非空 request ID 时也必须一致。Neutral event 使用 exact-key 封闭解析，unknown variant fail closed。Usage 可以缺失；缺失时成功结果的 `usage` 为 `null`，出现时只能出现一次且 token 总数必须一致。成功只发生在 `response.completed`、所有 tool call 已收到 `tool_call.done` 且 stream 合法 EOF 之后；text/reasoning item 可以仅靠 delta 在该成功边界收口，tool call 不可以。成功 terminal 后 collector 仍继续读取并要求合法 EOF，因此会拒绝 terminal 后 event。
+
+硬上限由 `ModelRequestLimits` 显式给出：`maxEvents` 统计所有已经 materialize 的 Provider-neutral events；`maxEventBytes` 限制单个 neutral event 的 JSON UTF-8 字节，该精确计数使用可按上限提前终止的 walker，不构造完整 event JSON 字符串或同等大小 byte array；`maxResponseBytes` 累计所有 neutral event JSON 的 UTF-8 传输字节，因此同一内容的 delta 与 done 都计入。另按语义内容累计 text/reasoning/tool：匹配的 text/reasoning done 不重复计算已经累计的 delta 内容，tool arguments 的 done 也不重复计算已对账的 delta 内容；同时限制 tool-call 数量与每个 call 的 arguments 字节。Opaque 同时按完整 neutral event envelope 施加单项、数量和累计预算，并用 `outputJson` 限制 payload 的深度、数组项、对象字段、字符串 UTF-8 字节、节点和总序列化字节。Collector 的这些限制只作用于 application 已经 materialize 的 neutral events；未来 OpenAI adapter 仍必须在分配或 materialize 原始 frame/raw event 前施加独立硬上限，不能把 collector 当作 raw transport 的内存保护。
+
+成功 collector 的合同是只返回 owned、deep-frozen、noncanonical 的 `CompletedModelResponse`，不返回带 `completed` 布尔值的结果，也不授权工具执行；failed、incomplete、unexpected EOF、abort 以及下列协议错误都抛出带稳定 `ModelProviderFailure` 的 `ModelProviderError`，统一 fail closed 且不执行工具：
 
 - response completed 但 call item 未 done；
 - duplicate item/call ID；
@@ -52,7 +56,7 @@ Delta 不能创建 executable tool plan，也不能授权工具 handler。
 - terminal 后继续收到事件；
 - malformed arguments 或协议字段冲突。
 
-当前提交只定义了这些 event/failure 类型及 scripted fixture；collector 和 completion gate 尚未实现。
+上述 bounded collector/completion gate 已实现并由 contract 测试覆盖；response 到 canonical facts/executable plan 的转换、Actor/TurnTask fake-only model-tool loop 集成、持久化提交及 fake tool-handler gate 也已实现。父级 abort 或 collector 失败会 abort Provider 子 scope，并发起一次 best-effort `iterator.return()`；collector 不等待不合作的 cleanup 阻塞主错误，cleanup 失败也不得覆盖主错误。该 best-effort cleanup 只对符合 `ModelProvider` port 契约的可信实现作保证：Provider 注册在 `signal` 上的 abort listener 必须 no-throw，并在 abort 后执行有界 cooperative teardown；Node `EventTarget` 对 listener 异常的异步上抛无法由 collector 的局部 `try/catch` 隔离。每个 adapter 的 contract tests 必须覆盖这两项约束；这里不声称 collector 能防御任意恶意 Provider，也不声称已经确认 Provider、transport 或 iterator 资源释放。
 
 ### 工具执行前必须先提交模型事实
 
@@ -95,7 +99,7 @@ OpenAI SDK 自动 retry 默认关闭。Provider 请求一旦产生任何 delta/i
 
 ## 验证
 
-阶段 2 接受本 ADR 前必须验证：
+Collector 层已经覆盖严格解析、状态机、reconciliation、所有响应预算边界、稳定失败、取消与 cleanup。阶段 2 已将这些保证接入 actor/model-tool loop，并验证 handler 与持久化顺序：
 
 1. 单 text response 可以完成 Turn；
 2. 单个和 parallel function calls 只有在所有 item done 且 response completed 后可执行；

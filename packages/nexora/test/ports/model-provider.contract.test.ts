@@ -1,5 +1,6 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 
+import { hashCanonicalJson } from "../../src/domain/canonical-hash.js";
 import { modelItemId, samplingStepId, toolCallId } from "../../src/domain/model.js";
 import { parseStepSnapshot, type StepSnapshotLimits } from "../../src/domain/step-snapshot.js";
 import {
@@ -57,6 +58,13 @@ function requestFixture(
   ],
 ): ModelRequest {
   const stepId = samplingStepId("step-1");
+  const visibleSpecs = [
+    {
+      name: "read_file",
+      description: "Read a file",
+      inputSchema: { type: "object" },
+    },
+  ];
   return {
     snapshot: parseStepSnapshot(
       {
@@ -72,15 +80,9 @@ function requestFixture(
         },
         tools: {
           catalogRevision: "catalog-1",
-          visibleSpecsHash: "sha256:tools",
+          visibleSpecsHash: hashCanonicalJson(visibleSpecs),
           entries: [{ name: "read_file", revision: "tool-1" }],
-          visibleSpecs: [
-            {
-              name: "read_file",
-              description: "Read a file",
-              inputSchema: { type: "object" },
-            },
-          ],
+          visibleSpecs,
         },
         environment: {
           cwd: "/workspace",
@@ -113,6 +115,14 @@ function requestFixture(
         maxStringBytes: 2_048,
         maxNodes: 256,
         maxTotalBytes: 4_096,
+      },
+      outputJson: {
+        maxDepth: 6,
+        maxArrayItems: 16,
+        maxObjectEntries: 16,
+        maxStringBytes: 512,
+        maxNodes: 128,
+        maxTotalBytes: 2_048,
       },
       maxEvents: 100,
       maxEventBytes: 1024,
@@ -206,6 +216,55 @@ describe("ModelProvider contract", () => {
     expect(() => createModelRequest({ ...request, snapshot: forged })).toThrow(
       "ModelRequest snapshot must be created by parseStepSnapshot",
     );
+  });
+
+  it("requires strict output JSON limits", () => {
+    const request = requestFixture();
+    const missingOutputJson = { ...request.limits };
+    Reflect.deleteProperty(missingOutputJson, "outputJson");
+
+    expect(() => createModelRequest({ ...request, limits: missingOutputJson })).toThrow(
+      "ModelRequest.limits is missing field outputJson",
+    );
+    expect(() =>
+      createModelRequest({
+        ...request,
+        limits: {
+          ...request.limits,
+          outputJson: { ...request.limits.outputJson, unexpected: 1 },
+        },
+      }),
+    ).toThrow("ModelRequest.limits.outputJson contains unknown field unexpected");
+  });
+
+  it.each([
+    ["maxDepth", 0],
+    ["maxArrayItems", 1.5],
+    ["maxNodes", Number.MAX_SAFE_INTEGER + 1],
+  ] as const)("rejects invalid output JSON %s limits", (field, value) => {
+    const request = requestFixture();
+
+    expect(() =>
+      createModelRequest({
+        ...request,
+        limits: {
+          ...request.limits,
+          outputJson: { ...request.limits.outputJson, [field]: value },
+        },
+      }),
+    ).toThrow(`ModelRequest.limits.outputJson.${field} must be a positive safe integer`);
+  });
+
+  it("owns and freezes request limits recursively", () => {
+    const source = requestFixture();
+    const request = createModelRequest(source);
+
+    expect(request.limits).not.toBe(source.limits);
+    expect(request.limits.inputJson).not.toBe(source.limits.inputJson);
+    expect(request.limits.outputJson).not.toBe(source.limits.outputJson);
+    expect(Object.isFrozen(request.limits)).toBe(true);
+    expect(Object.isFrozen(request.limits.inputJson)).toBe(true);
+    expect(Object.isFrozen(request.limits.outputJson)).toBe(true);
   });
 
   it("rejects malformed input variants and sparse request arrays", () => {
