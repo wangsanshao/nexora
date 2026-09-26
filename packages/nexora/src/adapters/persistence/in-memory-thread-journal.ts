@@ -1,12 +1,18 @@
 import type { CommandId, RecordId, ThreadId } from "../../domain/model.js";
 import type { ThreadRecord } from "../../domain/records.js";
-import type { ThreadJournal } from "../../ports/thread-journal.js";
+import type {
+  JournalAppendAck,
+  JournalBarrierAck,
+  JournalBarrierRequest,
+  ThreadJournal,
+} from "../../ports/thread-journal.js";
 
 export class InMemoryThreadJournal implements ThreadJournal {
   readonly #threadId: ThreadId;
   readonly #records: ThreadRecord[] = [];
   readonly #recordsById = new Map<RecordId, ThreadRecord>();
   readonly #recordsByCommandId = new Map<CommandId, ThreadRecord>();
+  #highestDurableRecordSequence = 0;
 
   constructor(threadId: ThreadId, records: readonly ThreadRecord[] = []) {
     this.#threadId = threadId;
@@ -15,7 +21,7 @@ export class InMemoryThreadJournal implements ThreadJournal {
     }
   }
 
-  append(record: ThreadRecord, signal?: AbortSignal): void {
+  append(record: ThreadRecord, signal?: AbortSignal): JournalAppendAck | PromiseLike<JournalAppendAck> {
     signal?.throwIfAborted();
     const snapshot = structuredClone(record) as ThreadRecord;
     if (snapshot.threadId !== this.#threadId) {
@@ -42,6 +48,23 @@ export class InMemoryThreadJournal implements ThreadJournal {
     if (snapshot.causationId.type === "command") {
       this.#recordsByCommandId.set(snapshot.causationId.id, snapshot);
     }
+    return { recordSequence: snapshot.recordSequence };
+  }
+
+  barrier(request: JournalBarrierRequest, signal?: AbortSignal): JournalBarrierAck | PromiseLike<JournalBarrierAck> {
+    signal?.throwIfAborted();
+    if (
+      !Number.isSafeInteger(request.throughRecordSequence) ||
+      request.throughRecordSequence < 0 ||
+      request.throughRecordSequence > this.#records.length
+    ) {
+      throw new Error("Cannot barrier beyond appended records");
+    }
+    this.#highestDurableRecordSequence = Math.max(
+      this.#highestDurableRecordSequence,
+      request.throughRecordSequence,
+    );
+    return { highestDurableRecordSequence: this.#highestDurableRecordSequence };
   }
 
   readAll(signal?: AbortSignal): readonly ThreadRecord[] {

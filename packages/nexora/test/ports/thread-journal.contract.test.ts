@@ -13,7 +13,10 @@ describe("ThreadJournal port", () => {
     const factory = createRecordFactory();
     const record = factory.record({ type: "thread.created", configRevision: "config-1" });
 
-    await journal.append(record);
+    expect(await journal.append(record)).toEqual({ recordSequence: 1 });
+    expect(await journal.barrier({ throughRecordSequence: 1 })).toEqual({
+      highestDurableRecordSequence: 1,
+    });
 
     expect(await journal.readAll()).toEqual([record]);
     expect(await journal.findByRecordId(record.recordId)).toEqual(record);
@@ -43,7 +46,9 @@ describe("ThreadJournal port", () => {
     });
 
     await journal.append(created);
+    await journal.barrier({ throughRecordSequence: created.recordSequence });
     await journal.append(started);
+    await journal.barrier({ throughRecordSequence: started.recordSequence });
     (snapshot.model.parameters.nested as { value: string }).value = "mutated source";
     (snapshot.tools.entries[0] as { revision: string }).revision = "mutated source";
     (snapshot.environment.workspaceRoots as string[])[0] = "/mutated-source";
@@ -101,7 +106,9 @@ describe("ThreadJournal port", () => {
     const factory = createRecordFactory();
     const first = factory.record({ type: "thread.created", configRevision: "config-1" });
     journal.append(first);
+    journal.barrier({ throughRecordSequence: first.recordSequence });
 
+    expect(() => journal.barrier({ throughRecordSequence: 2 })).toThrow(/Cannot barrier beyond appended records/);
     expect(() => journal.append({ ...first, recordSequence: 2 })).toThrow(/Duplicate recordId/);
     expect(() =>
       journal.append({

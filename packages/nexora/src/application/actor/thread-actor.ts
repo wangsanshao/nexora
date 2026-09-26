@@ -1124,11 +1124,25 @@ export class ThreadActor {
     }
 
     try {
-      await awaitWithAbort(
+      const appendAck = await awaitWithAbort(
         this.#journal.append(record, this.#operationAbort.signal),
         this.#operationAbort.signal,
       );
+      if (appendAck.recordSequence !== record.recordSequence) {
+        throw new Error("Journal append acknowledged the wrong record sequence");
+      }
+      const barrierAck = await awaitWithAbort(
+        this.#journal.barrier(
+          { throughRecordSequence: record.recordSequence },
+          this.#operationAbort.signal,
+        ),
+        this.#operationAbort.signal,
+      );
+      if (barrierAck.highestDurableRecordSequence < record.recordSequence) {
+        throw new Error("Journal barrier did not cover the appended record");
+      }
     } catch (error) {
+      this.#commitInProgress = false;
       this.#reducer = null;
       this.#enterFault(error);
       return;

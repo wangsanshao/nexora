@@ -225,7 +225,8 @@ describe("ThreadSupervisor", () => {
             id === FIRST_THREAD_ID
               ? {
                   readAll: () => Promise.reject(new Error("load failed")),
-                  append: () => undefined,
+                  append: () => ({ recordSequence: 1 }),
+                  barrier: () => ({ highestDurableRecordSequence: 1 }),
                   findByRecordId: () => null,
                   findByCommandId: () => null,
                 }

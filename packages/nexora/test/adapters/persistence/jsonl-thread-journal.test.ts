@@ -21,11 +21,53 @@ describe("JsonlThreadJournal", () => {
     const file = path.join(dir, "thread.jsonl");
     const factory = createRecordFactory();
     const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, file);
-    journal.append(factory.record({ type: "thread.created", configRevision: "config-1" }));
-    journal.append(factory.record({ type: "turn.queued", turnId: "turn-1" as never }));
+    const created = factory.record({ type: "thread.created", configRevision: "config-1" });
+    const queued = factory.record({ type: "turn.queued", turnId: "turn-1" as never });
+    expect(journal.append(created)).toEqual({ recordSequence: 1 });
+    expect(journal.barrier({ throughRecordSequence: 1 })).toEqual({ highestDurableRecordSequence: 1 });
+    expect(journal.append(queued)).toEqual({ recordSequence: 2 });
+    expect(journal.barrier({ throughRecordSequence: 2 })).toEqual({ highestDurableRecordSequence: 2 });
 
     expect(readFileSync(file, "utf8").trim().split("\n")).toHaveLength(2);
     expect(new JsonlThreadJournal(FIXTURE_THREAD_ID, file).readAll()).toHaveLength(2);
+  });
+
+  it("rejects duplicate command IDs and keeps existing records", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "nexora-jsonl-"));
+    const file = path.join(dir, "thread.jsonl");
+    const factory = createRecordFactory();
+    const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, file);
+    const first = factory.record({ type: "thread.created", configRevision: "config-1" });
+    journal.append(first);
+
+    expect(() =>
+      journal.append({
+        ...factory.record({ type: "thread.archived" }),
+        causationId: first.causationId,
+      }),
+    ).toThrow(/Duplicate commandId/);
+    expect(journal.readAll()).toEqual([first]);
+  });
+
+  it("turns invalid barrier requests into sticky terminal failures", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "nexora-jsonl-"));
+    const file = path.join(dir, "thread.jsonl");
+    const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, file);
+
+    expect(() => journal.barrier({ throughRecordSequence: 1 })).toThrow(
+      "JSONL journal barrier exceeds appended records",
+    );
+    expect(() => journal.readAll()).toThrow("JSONL journal barrier exceeds appended records");
+  });
+
+  it("fails closed on corrupted journal contents", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "nexora-jsonl-"));
+    const file = path.join(dir, "thread.jsonl");
+    writeFileSync(file, '{"not":"a valid thread record"}\nnot-json\n');
+
+    expect(() => new JsonlThreadJournal(FIXTURE_THREAD_ID, file)).toThrow(
+      "JSONL journal failed to load",
+    );
   });
 
   it("redacts known credential fields before writing", () => {

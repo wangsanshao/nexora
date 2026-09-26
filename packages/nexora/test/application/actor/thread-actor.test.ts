@@ -196,13 +196,21 @@ class FirstAppendBlockingJournal implements ThreadJournal {
     );
   }
 
-  async append(record: ThreadRecord): Promise<void> {
+  async append(record: ThreadRecord): Promise<{ readonly recordSequence: number }> {
     this.#appendCount += 1;
     if (this.#appendCount === this.#blockedAppendNumber) {
       this.#blockStarted.resolve();
       await this.#blockedAppend.promise;
     }
     this.#records.push(structuredClone(record));
+    return { recordSequence: record.recordSequence };
+  }
+
+  barrier({ throughRecordSequence }: { readonly throughRecordSequence: number }): { readonly highestDurableRecordSequence: number } {
+    if (throughRecordSequence > this.#records.length) {
+      throw new Error("barrier beyond append");
+    }
+    return { highestDurableRecordSequence: throughRecordSequence };
   }
 
   releaseBlockedAppend(): void {
@@ -211,6 +219,31 @@ class FirstAppendBlockingJournal implements ThreadJournal {
 
   waitUntilBlocked(): Promise<void> {
     return this.#blockStarted.promise;
+  }
+}
+
+class BlockingBarrierJournal extends InMemoryThreadJournal {
+  readonly #blockStarted = deferred<void>();
+  readonly #blockedBarrier = deferred<void>();
+
+  override async barrier(request: { readonly throughRecordSequence: number }): Promise<{ readonly highestDurableRecordSequence: number }> {
+    this.#blockStarted.resolve();
+    await this.#blockedBarrier.promise;
+    return super.barrier(request) as { readonly highestDurableRecordSequence: number };
+  }
+
+  releaseBlockedBarrier(): void {
+    this.#blockedBarrier.resolve();
+  }
+
+  waitUntilBarrierBlocked(): Promise<void> {
+    return this.#blockStarted.promise;
+  }
+}
+
+class FailingBarrierJournal extends InMemoryThreadJournal {
+  override barrier(): { readonly highestDurableRecordSequence: number } {
+    throw new Error("barrier failed");
   }
 }
 
@@ -229,8 +262,12 @@ class FailingAppendJournal implements ThreadJournal {
     return null;
   }
 
-  append(): Promise<void> {
+  append(): Promise<{ readonly recordSequence: number }> {
     return Promise.reject(new Error("append failed"));
+  }
+
+  barrier(): { readonly highestDurableRecordSequence: number } {
+    return { highestDurableRecordSequence: 0 };
   }
 }
 
@@ -244,13 +281,13 @@ class FailBeforeCommitJournal extends InMemoryThreadJournal {
     this.#failedAppendNumber = failedAppendNumber;
   }
 
-  override append(record: ThreadRecord, signal?: AbortSignal): void {
+  override append(record: ThreadRecord, signal?: AbortSignal): { readonly recordSequence: number } {
     this.#appendCount += 1;
     if (!this.#failed && this.#appendCount === this.#failedAppendNumber) {
       this.#failed = true;
       throw new Error("append failed before commit");
     }
-    super.append(record, signal);
+    return super.append(record, signal) as { readonly recordSequence: number };
   }
 }
 
@@ -264,13 +301,14 @@ class CommitThenFailJournal extends InMemoryThreadJournal {
     this.#failedAppendNumber = failedAppendNumber;
   }
 
-  override append(record: ThreadRecord, signal?: AbortSignal): void {
-    super.append(record, signal);
+  override append(record: ThreadRecord, signal?: AbortSignal): { readonly recordSequence: number } {
+    const result = super.append(record, signal) as { readonly recordSequence: number };
     this.#appendCount += 1;
     if (!this.#failed && this.#appendCount === this.#failedAppendNumber) {
       this.#failed = true;
       throw new Error("commit outcome unknown");
     }
+    return result;
   }
 }
 
@@ -279,7 +317,13 @@ class HangingReadJournal implements ThreadJournal {
     return new Promise(() => undefined);
   }
 
-  append(): void {}
+  append(record: ThreadRecord): { readonly recordSequence: number } {
+    return { recordSequence: record.recordSequence };
+  }
+
+  barrier({ throughRecordSequence }: { readonly throughRecordSequence: number }): { readonly highestDurableRecordSequence: number } {
+    return { highestDurableRecordSequence: throughRecordSequence };
+  }
 
   findByRecordId(): ThreadRecord | null {
     return null;
@@ -293,7 +337,7 @@ class HangingReadJournal implements ThreadJournal {
 class HangingAppendJournal extends InMemoryThreadJournal {
   readonly #started = deferred<void>();
 
-  override append(_record: ThreadRecord, signal?: AbortSignal): Promise<void> {
+  override append(_record: ThreadRecord, signal?: AbortSignal): Promise<{ readonly recordSequence: number }> {
     this.#started.resolve();
     return new Promise((_, reject) => {
       signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
@@ -1713,6 +1757,42 @@ describe("ThreadActor", () => {
     await actor.stop();
   });
 
+  it("does not resolve commands until journal barrier completes", async () => {
+    const journal = new BlockingBarrierJournal(THREAD_ID);
+    const actor = createActor(journal);
+    await actor.start();
+    let settled = false;
+    const creating = actor
+      .submit(submission("command-create", { type: "thread.create", configRevision: "config-1" }))
+      .finally(() => {
+        settled = true;
+      });
+    await journal.waitUntilBarrierBlocked();
+    await Promise.resolve();
+
+    expect(settled).toBe(false);
+    expect(() => actor.state()).toThrow(ThreadActorBusyError);
+
+    journal.releaseBlockedBarrier();
+    await creating;
+    expect(actor.state()?.thread.configRevision).toBe("config-1");
+    await actor.stop();
+  });
+
+  it("faults when journal barrier fails", async () => {
+    const actor = createActor(new FailingBarrierJournal(THREAD_ID));
+    await actor.start();
+
+    await expect(
+      actor.submit(submission("command-create", { type: "thread.create", configRevision: "config-1" })),
+    ).rejects.toBeInstanceOf(ThreadActorFaultedError);
+    expect(actor.runtimeState).toBe("faulted");
+    await expect(
+      actor.submit(submission("command-queue", { type: "turn.queue", turnId: TURN_ID })),
+    ).rejects.toBeInstanceOf(ThreadActorFaultedError);
+    await actor.stop();
+  });
+
   it("does not restart after a graceful stop", async () => {
     const actor = createActor();
     await actor.start();
@@ -1726,7 +1806,8 @@ describe("ThreadActor", () => {
     const invalid = factory.record({ type: "thread.created", configRevision: "config-1" });
     const journal: ThreadJournal = {
       readAll: () => [{ ...invalid, recordSequence: 2 }],
-      append: () => undefined,
+      append: () => ({ recordSequence: 1 }),
+      barrier: () => ({ highestDurableRecordSequence: 1 }),
       findByRecordId: () => null,
       findByCommandId: () => null,
     };
