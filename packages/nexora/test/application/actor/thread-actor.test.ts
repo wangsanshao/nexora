@@ -334,6 +334,18 @@ class HangingReadJournal implements ThreadJournal {
   }
 }
 
+class CloseRecordingJournal extends InMemoryThreadJournal {
+  closeCalls = 0;
+  failClose = false;
+
+  close(): void {
+    this.closeCalls += 1;
+    if (this.failClose) {
+      throw new Error("close failed");
+    }
+  }
+}
+
 class HangingAppendJournal extends InMemoryThreadJournal {
   readonly #started = deferred<void>();
 
@@ -1755,6 +1767,22 @@ describe("ThreadActor", () => {
     await expect(queueing).rejects.toBeInstanceOf(ThreadActorFaultedError);
     expect(actor.runtimeState).toBe("faulted");
     await actor.stop();
+  });
+
+  it("closes the journal on clean stop and surfaces close failures", async () => {
+    const journal = new CloseRecordingJournal(THREAD_ID);
+    const actor = createActor(journal);
+    await actor.start();
+    await actor.stop();
+    expect(journal.closeCalls).toBe(1);
+    expect(actor.runtimeState).toBe("stopped");
+
+    const failingJournal = new CloseRecordingJournal(THREAD_ID);
+    failingJournal.failClose = true;
+    const failingActor = createActor(failingJournal);
+    await failingActor.start();
+    await expect(failingActor.stop()).rejects.toBeInstanceOf(ThreadActorFaultedError);
+    expect(failingActor.runtimeState).toBe("faulted");
   });
 
   it("does not resolve commands until journal barrier completes", async () => {

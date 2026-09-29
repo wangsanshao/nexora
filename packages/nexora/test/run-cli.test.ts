@@ -1,3 +1,7 @@
+import { mkdirSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import { runCli, type CliIo } from "../src/cli/run-cli.js";
@@ -58,6 +62,28 @@ describe("runCli", () => {
     });
     expect(output.stdout()).not.toContain("hello");
     expect(output.stderr()).toBe("");
+  });
+
+  it("fails closed when the fake exec thread lock is already held", async () => {
+    const previousState = process.env.NEXORA_STATE_DIR;
+    const previousThread = process.env.NEXORA_FAKE_THREAD_ID;
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-cli-lock-"));
+    process.env.NEXORA_STATE_DIR = stateRoot;
+    process.env.NEXORA_FAKE_THREAD_ID = "locked";
+    mkdirSync(path.join(stateRoot, "threads", "thread-fake-exec-locked", ".nexora-lock"), {
+      recursive: true,
+      mode: 0o700,
+    });
+    const output = createIo();
+
+    try {
+      expect(await runCli(["exec", "--fake", "hello"], output.io, "0.0.0")).toBe(1);
+      expect(output.stdout()).toBe("");
+      expect(output.stderr()).toContain("Thread lock is already held");
+    } finally {
+      process.env.NEXORA_STATE_DIR = previousState;
+      process.env.NEXORA_FAKE_THREAD_ID = previousThread;
+    }
   });
 
   it("rejects non-fake exec", async () => {

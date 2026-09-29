@@ -1332,5 +1332,14 @@ export class ThreadActor {
     }
     this.#mailbox.close();
     await this.#loopPromise;
+    try {
+      await awaitWithAbort(
+        this.#journal.close?.(this.#operationAbort.signal) ?? undefined,
+        this.#operationAbort.signal,
+      );
+      this.#runtimeState = "stopped";
+    } catch (error) {
+      throw this.#enterFault(error);
+    }
   }
 }

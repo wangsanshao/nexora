@@ -154,7 +154,13 @@ export class ThreadSupervisor {
       return;
     }
     this.#runtimeState = "stopping";
-    await Promise.all(Array.from(this.#entries.values(), ({ actor }) => actor.stop()));
+    try {
+      await Promise.all(Array.from(this.#entries.values(), ({ actor }) => actor.stop()));
+    } catch (error) {
+      if (this.runtimeState !== "faulted") {
+        throw error;
+      }
+    }
     if (this.#runtimeState === "stopping") {
       this.#runtimeState = "stopped";
     }

@@ -1,14 +1,8 @@
 import path from "node:path";
 import { tmpdir } from "node:os";
 
-import { JsonlThreadJournal } from "../adapters/persistence/jsonl-thread-journal.js";
-import {
-  deleteThreadDirectory,
-  ensureStateDirectory,
-  ensureThreadDirectory,
-  pruneThreadDirectories,
-  threadJournalPath,
-} from "../adapters/persistence/state-directory.js";
+import { createFencedJsonlThreadJournal } from "../adapters/persistence/fenced-thread-journal.js";
+import { ensureStateDirectory, pruneThreadDirectories } from "../adapters/persistence/state-directory.js";
 import { AgentTurnRunner } from "../application/agent/agent-turn-runner.js";
 import { ContextManager } from "../application/agent/context-manager.js";
 import { createFakeReadFileTool } from "../application/tools/fake-tools.js";
@@ -131,22 +125,25 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
 }
 
 async function runFakeExec(prompt: string, io: CliIo): Promise<number> {
-  const thread = threadId("thread-fake-exec");
-  const turn = turnId("turn-fake-exec");
-  const correlation = correlationId("correlation-fake-exec");
+  const runId = process.env.NEXORA_FAKE_THREAD_ID ?? `${process.pid}-${Date.now()}`;
+  const thread = threadId(`thread-fake-exec-${runId}`);
+  const turn = turnId(`turn-fake-exec-${runId}`);
+  const correlation = correlationId(`correlation-fake-exec-${runId}`);
   const registry = new ToolRegistry();
   registry.register(createFakeReadFileTool({ files: { "prompt.txt": prompt } }));
   const router = registry.snapshot();
   const stateRoot = process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), "nexora-stage2-state");
   ensureStateDirectory(stateRoot);
-  deleteThreadDirectory(stateRoot, thread);
-  ensureThreadDirectory(stateRoot, thread);
   pruneThreadDirectories(stateRoot, 16);
   const actor = new ThreadActor({
     threadId: thread,
     mailboxCapacity: 64,
     completedResultCapacity: 64,
-    journal: new JsonlThreadJournal(thread, threadJournalPath(stateRoot, thread)),
+    journal: createFencedJsonlThreadJournal({
+      threadId: thread,
+      stateRoot,
+      ownerLabel: `nexora-cli:${process.pid}`,
+    }),
     clock: fixedClock,
     recordIds: new CliIdSource("record"),
     internalCommandIds: new CliIdSource("internal-command"),
@@ -226,9 +223,19 @@ async function runFakeExec(prompt: string, io: CliIo): Promise<number> {
     return state?.turns.at(-1)?.status === "completed" ? 0 : 1;
   } catch (error) {
     await actor.stop().catch(() => undefined);
-    io.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    io.stderr.write(`${formatCliError(error)}\n`);
     return 1;
   }
+}
+
+function formatCliError(error: unknown): string {
+  const messages: string[] = [];
+  let current: unknown = error;
+  while (current instanceof Error) {
+    messages.push(current.message);
+    current = current.cause;
+  }
+  return messages.length > 0 ? messages.join(": ") : String(error);
 }
 
 function createFakeMaterialSource(router: ReturnType<ToolRegistry["snapshot"]>): StepSnapshotMaterialSource {

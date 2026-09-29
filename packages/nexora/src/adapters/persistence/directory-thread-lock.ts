@@ -1,0 +1,235 @@
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+
+import type { ThreadId } from "../../domain/model.js";
+import {
+  ThreadLockHeldError,
+  ThreadOwnershipLostError,
+  type ThreadLockAcquireRequest,
+  type ThreadLockHandle,
+  type ThreadLockManager,
+  type ThreadLockOwnerRecord,
+  type ThreadLockRepairRequest,
+  type ThreadLockRepairResult,
+} from "../../ports/thread-lock.js";
+
+const lockDirectoryName = ".nexora-lock";
+const ownerFileName = "owner.json";
+const generationFileName = ".nexora-fencing-generation.json";
+const repairEvidenceDirectoryName = ".nexora-lock-repair-evidence";
+
+export class DirectoryThreadLockManager implements ThreadLockManager {
+  acquire(request: ThreadLockAcquireRequest, signal?: AbortSignal): ThreadLockHandle {
+    signal?.throwIfAborted();
+    mkdirSync(request.threadDirectory, { recursive: true, mode: 0o700 });
+    const lockDirectory = lockDirectoryPath(request.threadDirectory);
+    try {
+      mkdirSync(lockDirectory, { recursive: false, mode: 0o700 });
+    } catch (error) {
+      if (isErrorCode(error, "EEXIST")) {
+        throw new ThreadLockHeldError(`Thread lock is already held: ${request.threadId}`, { cause: error });
+      }
+      throw error;
+    }
+    try {
+      syncDirectoryIfSupported(request.threadDirectory);
+      const generation = readGeneration(request.threadDirectory) + 1;
+      writeAtomicJson(generationPath(request.threadDirectory), { schemaVersion: 1, generation });
+      const owner: ThreadLockOwnerRecord = {
+        schemaVersion: 1,
+        threadId: request.threadId,
+        ownerToken: randomUUID(),
+        ownerLabel: request.ownerLabel,
+        generation,
+        pid: process.pid,
+        acquiredAt: new Date().toISOString(),
+      };
+      writeAtomicJson(ownerPath(lockDirectory), owner);
+      return new DirectoryThreadLockHandle(request.threadDirectory, owner);
+    } catch (error) {
+      rmSync(lockDirectory, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
+  repairAfterConfirmedStop(
+    request: ThreadLockRepairRequest,
+    signal?: AbortSignal,
+  ): ThreadLockRepairResult {
+    signal?.throwIfAborted();
+    const lockDirectory = lockDirectoryPath(request.threadDirectory);
+    if (!existsSync(lockDirectory)) {
+      throw new ThreadOwnershipLostError("Thread lock repair requires an existing lock directory");
+    }
+    if (request.evidence.kind === "recorded-owner-stopped") {
+      const owner = readOwner(lockDirectory);
+      if (owner.pid !== request.evidence.confirmedStoppedPid) {
+        throw new ThreadOwnershipLostError("Repair evidence does not match the lock owner pid");
+      }
+      if (processMayBeAlive(owner.pid)) {
+        throw new ThreadLockHeldError("Cannot repair a lock whose owner process may still be alive");
+      }
+    } else if (request.evidence.operatorReason.trim().length === 0) {
+      throw new ThreadOwnershipLostError("Incomplete acquisition repair requires a reason");
+    }
+    const evidenceDirectory = path.join(request.threadDirectory, repairEvidenceDirectoryName);
+    mkdirSync(evidenceDirectory, { recursive: true, mode: 0o700 });
+    const archivedLockPath = path.join(evidenceDirectory, `${Date.now()}-${randomUUID()}`);
+    renameSync(lockDirectory, archivedLockPath);
+    writeAtomicJson(path.join(archivedLockPath, "repair-evidence.json"), request.evidence);
+    syncDirectoryIfSupported(request.threadDirectory);
+    syncDirectoryIfSupported(evidenceDirectory);
+    return { archivedLockPath };
+  }
+}
+
+class DirectoryThreadLockHandle implements ThreadLockHandle {
+  readonly directorySyncSupported = true;
+
+  constructor(
+    readonly threadDirectory: string,
+    readonly owner: ThreadLockOwnerRecord,
+  ) {}
+
+  assertOwned(signal?: AbortSignal): void {
+    signal?.throwIfAborted();
+    const currentOwner = readOwner(lockDirectoryPath(this.threadDirectory));
+    const generation = readGeneration(this.threadDirectory);
+    if (
+      currentOwner.threadId !== this.owner.threadId ||
+      currentOwner.ownerToken !== this.owner.ownerToken ||
+      currentOwner.generation !== this.owner.generation ||
+      generation !== this.owner.generation
+    ) {
+      throw new ThreadOwnershipLostError();
+    }
+  }
+
+  withMutation<T>(operation: () => T | PromiseLike<T>, signal?: AbortSignal): T | PromiseLike<T> {
+    this.assertOwned(signal);
+    try {
+      const result = operation();
+      if (isPromiseLike(result)) {
+        return Promise.resolve(result).then((value) => {
+          this.assertOwned(signal);
+          return value;
+        });
+      }
+      this.assertOwned(signal);
+      return result;
+    } catch (error) {
+      throw error;
+    }
+  }
+
+  release(signal?: AbortSignal): void {
+    this.assertOwned(signal);
+    rmSync(lockDirectoryPath(this.threadDirectory), { recursive: true, force: false });
+    syncDirectoryIfSupported(this.threadDirectory);
+  }
+}
+
+function lockDirectoryPath(threadDirectory: string): string {
+  return path.join(threadDirectory, lockDirectoryName);
+}
+
+function ownerPath(lockDirectory: string): string {
+  return path.join(lockDirectory, ownerFileName);
+}
+
+function generationPath(threadDirectory: string): string {
+  return path.join(threadDirectory, generationFileName);
+}
+
+function readGeneration(threadDirectory: string): number {
+  const filePath = generationPath(threadDirectory);
+  if (!existsSync(filePath)) {
+    return 0;
+  }
+  const value = JSON.parse(readFileSync(filePath, "utf8")) as { readonly generation?: unknown };
+  const generation = value.generation;
+  if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) {
+    throw new ThreadOwnershipLostError("Invalid fencing generation file");
+  }
+  return generation;
+}
+
+function readOwner(lockDirectory: string): ThreadLockOwnerRecord {
+  try {
+    const value = JSON.parse(readFileSync(ownerPath(lockDirectory), "utf8")) as ThreadLockOwnerRecord;
+    if (
+      value.schemaVersion !== 1 ||
+      typeof value.threadId !== "string" ||
+      typeof value.ownerToken !== "string" ||
+      typeof value.ownerLabel !== "string" ||
+      !Number.isSafeInteger(value.generation) ||
+      !Number.isSafeInteger(value.pid) ||
+      typeof value.acquiredAt !== "string"
+    ) {
+      throw new Error("Invalid owner record");
+    }
+    return value;
+  } catch (error) {
+    throw new ThreadOwnershipLostError("Thread lock owner record is missing or invalid", { cause: error });
+  }
+}
+
+function writeAtomicJson(filePath: string, value: unknown): void {
+  const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(tempPath, `${JSON.stringify(value)}\n`, { encoding: "utf8", mode: 0o600 });
+  syncFile(tempPath);
+  renameSync(tempPath, filePath);
+  syncDirectoryIfSupported(path.dirname(filePath));
+}
+
+function syncFile(filePath: string): void {
+  const fd = openSync(filePath, "r");
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function syncDirectoryIfSupported(directoryPath: string): boolean {
+  let fd: number | null = null;
+  try {
+    fd = openSync(directoryPath, "r");
+    fsyncSync(fd);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      closeSync(fd);
+    }
+  }
+}
+
+function isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
+  return typeof value === "object" && value !== null && "then" in value;
+}
+
+function isErrorCode(error: unknown, code: string): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === code;
+}
+
+function processMayBeAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return !isErrorCode(error, "ESRCH");
+  }
+}

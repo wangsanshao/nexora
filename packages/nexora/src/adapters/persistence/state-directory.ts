@@ -50,6 +50,18 @@ export function threadJournalPath(statePath: string, threadId: string): string {
   return path.join(threadDirectoryPath(statePath, threadId), "journal.jsonl");
 }
 
+export function threadLockDirectoryPath(statePath: string, threadId: string): string {
+  return path.join(threadDirectoryPath(statePath, threadId), ".nexora-lock");
+}
+
+export function threadFencingGenerationPath(statePath: string, threadId: string): string {
+  return path.join(threadDirectoryPath(statePath, threadId), ".nexora-fencing-generation.json");
+}
+
+export function threadLockRepairEvidenceDirectoryPath(statePath: string, threadId: string): string {
+  return path.join(threadDirectoryPath(statePath, threadId), ".nexora-lock-repair-evidence");
+}
+
 export function ensureThreadDirectory(statePath: string, threadId: string): string {
   const directory = threadDirectoryPath(statePath, threadId);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -87,6 +99,7 @@ export function pruneThreadDirectories(statePath: string, maxThreads: number): r
       const fullPath = path.join(root, entry.name);
       return { name: entry.name, fullPath, mtimeMs: statSync(fullPath).mtimeMs };
     })
+    .filter(({ fullPath }) => !safeLstat(path.join(fullPath, ".nexora-lock")))
     .sort((left, right) => left.mtimeMs - right.mtimeMs || left.name.localeCompare(right.name));
   const deleted: string[] = [];
   for (const directory of directories.slice(0, Math.max(0, directories.length - maxThreads))) {
