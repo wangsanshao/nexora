@@ -43,9 +43,11 @@ export class DirectoryThreadLockManager implements ThreadLockManager {
       throw error;
     }
     try {
-      syncDirectoryIfSupported(request.threadDirectory);
+      let directorySyncSupported = syncDirectoryIfSupported(request.threadDirectory);
       const generation = readGeneration(request.threadDirectory) + 1;
-      writeAtomicJson(generationPath(request.threadDirectory), { schemaVersion: 1, generation });
+      directorySyncSupported =
+        writeAtomicJson(generationPath(request.threadDirectory), { schemaVersion: 1, generation }) &&
+        directorySyncSupported;
       const owner: ThreadLockOwnerRecord = {
         schemaVersion: 1,
         threadId: request.threadId,
@@ -55,8 +57,8 @@ export class DirectoryThreadLockManager implements ThreadLockManager {
         pid: process.pid,
         acquiredAt: new Date().toISOString(),
       };
-      writeAtomicJson(ownerPath(lockDirectory), owner);
-      return new DirectoryThreadLockHandle(request.threadDirectory, owner);
+      directorySyncSupported = writeAtomicJson(ownerPath(lockDirectory), owner) && directorySyncSupported;
+      return new DirectoryThreadLockHandle(request.threadDirectory, owner, directorySyncSupported);
     } catch (error) {
       rmSync(lockDirectory, { recursive: true, force: true });
       throw error;
@@ -95,11 +97,10 @@ export class DirectoryThreadLockManager implements ThreadLockManager {
 }
 
 class DirectoryThreadLockHandle implements ThreadLockHandle {
-  readonly directorySyncSupported = true;
-
   constructor(
     readonly threadDirectory: string,
     readonly owner: ThreadLockOwnerRecord,
+    readonly directorySyncSupported: boolean,
   ) {}
 
   assertOwned(signal?: AbortSignal): void {
@@ -185,18 +186,24 @@ function readOwner(lockDirectory: string): ThreadLockOwnerRecord {
   }
 }
 
-function writeAtomicJson(filePath: string, value: unknown): void {
+function writeAtomicJson(filePath: string, value: unknown): boolean {
   const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   writeFileSync(tempPath, `${JSON.stringify(value)}\n`, { encoding: "utf8", mode: 0o600 });
-  syncFile(tempPath);
+  const fileSyncSupported = syncFileIfSupported(tempPath);
   renameSync(tempPath, filePath);
-  syncDirectoryIfSupported(path.dirname(filePath));
+  return syncDirectoryIfSupported(path.dirname(filePath)) && fileSyncSupported;
 }
 
-function syncFile(filePath: string): void {
+function syncFileIfSupported(filePath: string): boolean {
   const fd = openSync(filePath, "r");
   try {
     fsyncSync(fd);
+    return true;
+  } catch (error) {
+    if (isUnsupportedSyncError(error)) {
+      return false;
+    }
+    throw error;
   } finally {
     closeSync(fd);
   }
@@ -219,6 +226,10 @@ function syncDirectoryIfSupported(directoryPath: string): boolean {
 
 function isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
   return typeof value === "object" && value !== null && "then" in value;
+}
+
+function isUnsupportedSyncError(error: unknown): boolean {
+  return process.platform === "win32" && (isErrorCode(error, "EPERM") || isErrorCode(error, "EINVAL"));
 }
 
 function isErrorCode(error: unknown, code: string): boolean {
