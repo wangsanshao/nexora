@@ -1,13 +1,15 @@
 import {
   closeSync,
   existsSync,
-  fsyncSync,
   openSync,
   readFileSync,
+  truncateSync,
   writeSync,
 } from "node:fs";
 import path from "node:path";
 
+import { type DurabilitySyncHooks, syncDirectoryStrict, syncFileStrict } from "./durability-sync.js";
+import { assertNonSymlinkDirectory, assertRegularFileIfExists } from "./state-directory.js";
 import type { CommandId, RecordId, ThreadId } from "../../domain/model.js";
 import { replayThread } from "../../domain/reducer.js";
 import type { ThreadRecord } from "../../domain/records.js";
@@ -19,38 +21,46 @@ import {
   type ThreadJournal,
 } from "../../ports/thread-journal.js";
 
+export interface JsonlThreadJournalOptions {
+  readonly durabilityHooks?: DurabilitySyncHooks;
+}
+
 export class JsonlThreadJournal implements ThreadJournal {
   readonly #threadId: ThreadId;
   readonly #filePath: string;
+  readonly #durabilityHooks: DurabilitySyncHooks;
   readonly #records: ThreadRecord[] = [];
   readonly #recordsById = new Map<RecordId, ThreadRecord>();
   readonly #recordsByCommandId = new Map<CommandId, ThreadRecord>();
   #highestDurableRecordSequence = 0;
   #terminalFailure: ThreadJournalTerminalFailureError | null = null;
 
-  constructor(threadId: ThreadId, filePath: string) {
+  constructor(threadId: ThreadId, filePath: string, options: JsonlThreadJournalOptions = {}) {
     this.#threadId = threadId;
     this.#filePath = filePath;
-    if (existsSync(filePath)) {
-      try {
-        const lines = readFileSync(filePath, "utf8").split("\n");
-        if (lines.at(-1) !== "") {
-          throw new Error("JSONL journal has an unterminated tail line");
-        }
-        for (const line of lines.slice(0, -1)) {
+    this.#durabilityHooks = options.durabilityHooks ?? {};
+    try {
+      assertJournalPathSafe(filePath);
+      if (existsSync(filePath)) {
+        const loadResult = readRecoverableJsonl(filePath);
+        for (const line of loadResult.lines) {
           if (line.length === 0) {
             throw new Error("JSONL journal contains an empty line");
           }
           const record = JSON.parse(line) as ThreadRecord;
           this.#appendInMemory(record);
         }
+        if (loadResult.truncatedTail) {
+          truncateSync(filePath, loadResult.validPrefixBytes);
+          syncJournalFile(filePath, this.#durabilityHooks);
+        }
         if (this.#records.length > 0) {
           replayThread(this.#records);
           this.#highestDurableRecordSequence = this.#records.at(-1)!.recordSequence;
         }
-      } catch (error) {
-        throw new ThreadJournalTerminalFailureError("JSONL journal failed to load", { cause: error });
       }
+    } catch (error) {
+      throw new ThreadJournalTerminalFailureError("JSONL journal failed to load", { cause: error });
     }
   }
 
@@ -66,6 +76,7 @@ export class JsonlThreadJournal implements ThreadJournal {
     const snapshot = structuredClone(record) as ThreadRecord;
     this.#validateNextRecord(snapshot);
     try {
+      assertJournalPathSafe(this.#filePath);
       writeFullLine(this.#filePath, `${JSON.stringify(redactKnownCredentials(snapshot))}\n`);
       this.#appendInMemory(snapshot);
       return { recordSequence: snapshot.recordSequence };
@@ -85,7 +96,8 @@ export class JsonlThreadJournal implements ThreadJournal {
       throw this.#failTerminal("JSONL journal barrier exceeds appended records");
     }
     try {
-      syncFile(this.#filePath);
+      assertJournalPathSafe(this.#filePath);
+      syncJournalFile(this.#filePath, this.#durabilityHooks);
       this.#highestDurableRecordSequence = Math.max(
         this.#highestDurableRecordSequence,
         request.throughRecordSequence,
@@ -171,6 +183,29 @@ export function redactKnownCredentials(value: unknown): unknown {
   );
 }
 
+function readRecoverableJsonl(filePath: string): { readonly lines: readonly string[]; readonly truncatedTail: boolean; readonly validPrefixBytes: number } {
+  const content = readFileSync(filePath);
+  if (content.byteLength === 0) {
+    return { lines: [], truncatedTail: false, validPrefixBytes: 0 };
+  }
+  const lastNewline = content.lastIndexOf(0x0a);
+  if (lastNewline === -1) {
+    return { lines: [], truncatedTail: true, validPrefixBytes: 0 };
+  }
+  const validPrefixBytes = lastNewline + 1;
+  const complete = content.subarray(0, validPrefixBytes).toString("utf8");
+  return {
+    lines: complete.split("\n").slice(0, -1),
+    truncatedTail: validPrefixBytes < content.byteLength,
+    validPrefixBytes,
+  };
+}
+
+function assertJournalPathSafe(filePath: string): void {
+  assertNonSymlinkDirectory(path.dirname(filePath), "Journal directory");
+  assertRegularFileIfExists(filePath, "Journal file");
+}
+
 function writeFullLine(filePath: string, line: string): void {
   const fd = openSync(filePath, "a", 0o600);
   try {
@@ -184,28 +219,9 @@ function writeFullLine(filePath: string, line: string): void {
   }
 }
 
-function syncFile(filePath: string): void {
-  const fd = openSync(filePath, "r");
-  try {
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  syncDirectoryIfSupported(path.dirname(filePath));
-}
-
-function syncDirectoryIfSupported(directoryPath: string): void {
-  let fd: number | null = null;
-  try {
-    fd = openSync(directoryPath, "r");
-    fsyncSync(fd);
-  } catch {
-    // Some platforms do not allow directory fsync; Stage 3a only requires file-level barrier.
-  } finally {
-    if (fd !== null) {
-      closeSync(fd);
-    }
-  }
+function syncJournalFile(filePath: string, hooks: DurabilitySyncHooks): void {
+  syncFileStrict(filePath, hooks);
+  syncDirectoryStrict(path.dirname(filePath), hooks);
 }
 
 function isCredentialKey(key: string): boolean {

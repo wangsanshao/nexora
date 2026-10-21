@@ -84,7 +84,7 @@ Nexora 主进程 ──► 模型 Provider（显式网络与数据出站边界�
 1. **模型边界**：模型只能提出 intent，不能直接调用 backend。
 2. **ToolRouter 边界**：所有副作用统一经过 schema、intent、policy、approval、persistence、backend 和 terminal output；不得存在旁路。
 3. **自有 file backend 边界**：`workspace-write` 只约束 Nexora 自己实现的文件操作，不能约束任意进程。
-4. **host process 边界**：结构化 `program + args[]` 与 raw shell 都运行在主机权限域中；`shell:false` 只减少 shell 注入，不减少程序权限。
+4. **host process 边界**：结构化 `program + args[]` 与 raw shell 都运行在主机权限域中；`shell:false` 只减少 shell 注入，不减少程序权限。当前 `node_exec` 最小闭环只实现结构化 argv host process backend/tool，不在 CLI 注册，也不改变该边界。
 5. **native backend 边界**：未来 helper 是版本化 `ExecutionBackend`，其可用性、能力和平台保证必须由运行时探测，不得由配置字符串推定。
 6. **持久化边界**：canonical session storage 为恢复需要保存敏感内容；日志、公开协议、遥测和 doctor bundle 使用独立、默认脱敏的投影。
 
@@ -99,7 +99,7 @@ Nexora 主进程 ──► 模型 Provider（显式网络与数据出站边界�
 | TM-03 | 审批后路径、参数、cwd、环境、backend 或 preimage 被替换 | 版本化 canonical intent；hash 绑定工具版本、规范化参数、cwd/realpath、preimage、环境变化、policy/backend revision 和 StepSnapshot；执行前重算，不一致则重新审批或拒绝 | approval 后 mutation/race 测试；跨平台 canonical fixture |
 | TM-04 | 用户把 host process 当作 workspace sandbox | host backend 持续显示 degraded；明确 `OS isolation: unavailable`；所有真实进程要求 `dangerous-host-access` 审批；`never` 表示拒绝而非批准 | TUI/plain/JSONL 行为测试；无审批时拒绝测试 |
 | TM-05 | 恶意构建、Git hook 或子进程访问主机文件/网络 | 不作隔离承诺；默认 host 执行只在降级提示和危险权限审批下允许；环境 allowlist、凭据按需注入、stdin 默认关闭 | 恶意脚本 fixture；环境和提示快照 |
-| TM-06 | raw shell 注入或解释差异 | 默认结构化 argv 且 `shell:false`；raw shell 为独立高风险工具；两者均按 host 完整权限审批 | POSIX/Windows argv 与 `.cmd/.bat` contract test |
+| TM-06 | raw shell 注入或解释差异 | 默认结构化 argv 且 `shell:false`；raw shell 为独立高风险工具；两者均按 host 完整权限审批。当前 `node_exec` 不提供 raw shell/PTY/stdin/env 注入，只接受 `program + argv[]` | POSIX/Windows argv 与 `.cmd/.bat` contract test |
 | TM-07 | 模型 response 半截、retry 或崩溃导致重复副作用 | 完整 response 后才处理 tool call；副作用前 `executionStarted` barrier；started 无 terminal output 恢复为 `uncertain`；禁止自动重试 | partial stream、barrier fault injection、恢复测试 |
 | TM-08 | 取消后进程树仍运行 | Turn AbortSignal 贯穿工具；有限 grace；跟踪并终止 process tree；只有确认全部停止才写 `cancelled`，否则写 `uncertain` | timeout、双平台进程树、kill 无法确认测试 |
 | TM-09 | patch 部分成功或覆盖并发修改 | 全量预检、preimage SHA-256、临时文件同步、同目录 rename、best-effort rollback；明确 `committed/partially_applied/failed_before_commit` | preimage 冲突、partial apply、metadata 与 crash 测试 |

@@ -37,3 +37,15 @@ Execa 可作为进程启动和直接进程取消的基础库，但不能单独�
 - 只有确认所有受跟踪后代停止时才记录 `cancelled`；否则记录 `uncertain`，不得自动重试。
 
 Windows `.cmd/.bat`、process tree 与 quoting 结果必须由六格 CI 补齐。当前 spike 不实现 production exec、PTY、raw shell 工具或 OS sandbox。
+
+## Stage 3 当前实现状态
+
+当前工作树已经在 spike 结论基础上实现了最小 process/exec backend 闭环：
+
+- `ProcessExecBackend` contract 使用结构化 `program + argv[]`，不提供 raw command string。
+- `ExecaProcessExecBackend` 固定 `shell:false`、stdin 关闭、`extendEnv:false`，并对 stdout/stderr 做字节上限。
+- `node_exec` tool 标记为 `sideEffect: "process"`、`concurrency: "exclusive"`、backend revision `execa:v1`，并将 cwd realpath、`shell:false`、timeout 和输出上限纳入 intent preconditions。
+- timeout 或 AbortSignal cancellation 后，由于当前还不能证明整棵 process tree 已停止，结果映射为 `uncertain`，而不是 confirmed `cancelled`。
+- `node_exec` 当前不注册到 CLI，也没有 `--allow-exec`；production side-effect gate 仍拒绝 process。
+
+因此，这一实现只表示 backend/tool/schema/intent/测试链路已经出现，不表示真实 host execution 已对用户开放，也不改变本文 Stage 0 的边界结论。

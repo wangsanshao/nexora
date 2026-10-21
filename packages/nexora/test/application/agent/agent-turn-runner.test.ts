@@ -6,11 +6,12 @@ import { InMemoryThreadJournal } from "../../../src/adapters/persistence/in-memo
 import { AgentTurnRunner } from "../../../src/application/agent/agent-turn-runner.js";
 import { ContextManager } from "../../../src/application/agent/context-manager.js";
 import { createFakeReadFileTool } from "../../../src/application/tools/fake-tools.js";
-import { ToolRegistry } from "../../../src/application/tools/tool-registry.js";
+import { ToolRegistry, type ToolDefinition } from "../../../src/application/tools/tool-registry.js";
 import type { StepSnapshotMaterialSource } from "../../../src/application/actor/step-snapshot-capture.js";
-import { ThreadActor } from "../../../src/application/actor/thread-actor.js";
+import { ThreadActor, ThreadActorFaultedError } from "../../../src/application/actor/thread-actor.js";
 import type { ThreadCommand, ThreadCommandSubmission } from "../../../src/application/actor/thread-command.js";
 import { hashCanonicalJson } from "../../../src/domain/canonical-hash.js";
+import { hashCanonicalIntent } from "../../../src/domain/canonical-intent.js";
 import {
   commandId,
   correlationId,
@@ -72,12 +73,16 @@ function resolvedModel(): ResolvedModel {
   };
 }
 
-function createActor(threadIdValue: ThreadId, materialSource: StepSnapshotMaterialSource): ThreadActor {
+function createActor(
+  threadIdValue: ThreadId,
+  materialSource: StepSnapshotMaterialSource,
+  journal = new InMemoryThreadJournal(threadIdValue),
+): ThreadActor {
   return new ThreadActor({
     threadId: threadIdValue,
     mailboxCapacity: 64,
     completedResultCapacity: 64,
-    journal: new InMemoryThreadJournal(threadIdValue),
+    journal,
     clock: new FakeClock("2026-01-01T00:00:00.000Z"),
     recordIds: new DeterministicIdSource("record", 1),
     internalCommandIds: new DeterministicIdSource("internal-command", 1),
@@ -87,6 +92,19 @@ function createActor(threadIdValue: ThreadId, materialSource: StepSnapshotMateri
     maxPendingSteerBytes: 4_096,
     maxSteerItemBytes: 2_048,
   });
+}
+
+class ToolOutputBarrierFailureJournal extends InMemoryThreadJournal {
+  override barrier(request: { readonly throughRecordSequence: number }, signal?: AbortSignal) {
+    const record = this.readAll(signal).find(({ recordSequence }) => recordSequence === request.throughRecordSequence);
+    if (
+      record?.payload.type === "modelItem.appended" &&
+      record.payload.item.itemType === "tool_output"
+    ) {
+      throw new Error("tool output barrier failed");
+    }
+    return super.barrier(request, signal);
+  }
 }
 
 function submission(id: string, command: ThreadCommand): ThreadCommandSubmission {
@@ -234,6 +252,216 @@ describe("AgentTurnRunner", () => {
       state?.modelItems.find((item) => item.type === "tool_output")?.outputHash,
     );
     await actor.stop();
+  });
+
+  it("faults without retrying or sampling again when tool output durable ack fails", async () => {
+    const registry = new ToolRegistry();
+    const readTool = createFakeReadFileTool({ files: { "a.txt": "hello" } });
+    let handlerStarted = 0;
+    const wrappedReadTool: ToolDefinition<{ readonly path: string }> = {
+      ...readTool,
+      async execute(input, context) {
+        handlerStarted += 1;
+        return readTool.execute(input, context);
+      },
+    };
+    registry.register(wrappedReadTool);
+    const router = registry.snapshot();
+    const materialSource: StepSnapshotMaterialSource = ({ state, stepId }) => ({
+      model: {
+        provider: "scripted",
+        model: "scripted-model",
+        capabilities: resolvedModel().capabilities,
+        opaqueStateCompatibilityKey: null,
+        parameters: {},
+        outputSchema: null,
+      },
+      tools: {
+        catalogRevision: router.catalogRevision,
+        visibleSpecsHash: router.visibleSpecsHash,
+        entries: router.entries,
+        visibleSpecs: router.visibleSpecs,
+      },
+      environment: {
+        cwd: "/workspace",
+        workspaceRoots: ["/workspace"],
+        platform: "darwin",
+        shell: "/bin/zsh",
+        gitHead: null,
+      },
+      context: {
+        windowId: `window-${stepId}`,
+        itemIds: state.modelItems.map(({ id }) => id),
+        fragments: [],
+        estimatedTokens: 0,
+        compactionCheckpointId: null,
+      },
+      policyRevision: "policy-1",
+    });
+    const actor = createActor(THREAD_ID, materialSource, new ToolOutputBarrierFailureJournal(THREAD_ID));
+    const seenRequests: ModelRequest[] = [];
+    const provider = providerFromResponses(
+      [
+        [
+          { type: "response.started", responseId: "response-1", requestId: "request-1" },
+          {
+            type: "tool_call.started",
+            providerItemId: "provider-tool-1",
+            providerCallId: "provider-call-1",
+            providerOutputIndex: 0,
+            name: "read_file",
+          },
+          { type: "tool_call.done", providerItemId: "provider-tool-1", providerCallId: "provider-call-1", providerOutputIndex: 0, name: "read_file", argumentsJson: '{"path":"a.txt"}' },
+          { type: "response.completed", responseId: "response-1" },
+        ],
+        [
+          { type: "response.started", responseId: "response-2", requestId: "request-2" },
+          { type: "output_text.done", providerItemId: "text-1", text: "should not sample" },
+          { type: "response.completed", responseId: "response-2" },
+        ],
+      ],
+      seenRequests,
+    );
+
+    await actor.start();
+    await prepareTurn(actor);
+    await actor.startTurnTask(
+      TURN_ID,
+      CORRELATION_ID,
+      new AgentTurnRunner({
+        threadId: THREAD_ID,
+        actor,
+        provider,
+        contextManager: new ContextManager({ limits: requestLimits }),
+        toolRouter: router,
+        ids: {
+          samplingStepIds: new DeterministicIdSource("step", 1),
+          commandIds: new DeterministicIdSource("command", 100),
+          modelItemIds: new DeterministicIdSource("model", 100),
+          agentItemIds: new DeterministicIdSource("agent", 100),
+          toolCallIds: new DeterministicIdSource("call", 100),
+        },
+        correlationId: CORRELATION_ID,
+        maxSamplingSteps: 4,
+      }),
+    );
+    await actor.waitForTurnTask();
+
+    expect(handlerStarted).toBe(1);
+    expect(seenRequests).toHaveLength(1);
+    expect(actor.runtimeState).toBe("faulted");
+    await expect(actor.submit(submission("after-fault", { type: "thread.archive" }))).rejects.toBeInstanceOf(
+      ThreadActorFaultedError,
+    );
+  });
+
+  it("passes custom side-effect safety gates into tool scheduling", async () => {
+    for (const [allowWrite, expectedHandlerStarted] of [[false, 0], [true, 1]] as const) {
+      const registry = new ToolRegistry();
+      const baseTool = createFakeReadFileTool({ files: { "a.txt": "hello" } });
+      let handlerStarted = 0;
+      const writeTool: ToolDefinition<{ readonly path: string }> = {
+        ...baseTool,
+        sideEffect: "write",
+        async execute(input, context) {
+          handlerStarted += 1;
+          return baseTool.execute(input, context);
+        },
+      };
+      registry.register(writeTool);
+      const router = registry.snapshot();
+      const materialSource: StepSnapshotMaterialSource = ({ state, stepId }) => ({
+        model: {
+          provider: "scripted",
+          model: "scripted-model",
+          capabilities: resolvedModel().capabilities,
+          opaqueStateCompatibilityKey: null,
+          parameters: {},
+          outputSchema: null,
+        },
+        tools: {
+          catalogRevision: router.catalogRevision,
+          visibleSpecsHash: router.visibleSpecsHash,
+          entries: router.entries,
+          visibleSpecs: router.visibleSpecs,
+        },
+        environment: {
+          cwd: "/workspace",
+          workspaceRoots: ["/workspace"],
+          platform: "darwin",
+          shell: "/bin/zsh",
+          gitHead: null,
+        },
+        context: {
+          windowId: `window-${stepId}`,
+          itemIds: state.modelItems.map(({ id }) => id),
+          fragments: [],
+          estimatedTokens: 0,
+          compactionCheckpointId: null,
+        },
+        policyRevision: "policy-1",
+      });
+      const actor = createActor(THREAD_ID, materialSource);
+      const provider = providerFromResponses(
+        [
+          [
+            { type: "response.started", responseId: "response-1", requestId: "request-1" },
+            { type: "tool_call.started", providerItemId: "provider-tool-1", providerCallId: "provider-call-1", providerOutputIndex: 0, name: "read_file" },
+            { type: "tool_call.done", providerItemId: "provider-tool-1", providerCallId: "provider-call-1", providerOutputIndex: 0, name: "read_file", argumentsJson: '{"path":"a.txt"}' },
+            { type: "response.completed", responseId: "response-1" },
+          ],
+          [
+            { type: "response.started", responseId: "response-2", requestId: "request-2" },
+            { type: "output_text.done", providerItemId: "text-1", text: "done" },
+            { type: "response.completed", responseId: "response-2" },
+          ],
+        ],
+        [],
+      );
+
+      await actor.start();
+      await prepareTurn(actor);
+      await actor.startTurnTask(
+        TURN_ID,
+        CORRELATION_ID,
+        new AgentTurnRunner({
+          threadId: THREAD_ID,
+          actor,
+          provider,
+          contextManager: new ContextManager({ limits: requestLimits }),
+          toolRouter: router,
+          toolPolicy: {
+            evaluate(input) {
+              return {
+                outcome: "allow",
+                approval: "none",
+                intentHash: hashCanonicalIntent(input.intent),
+                policyRevision: input.intent.policyRevision,
+                permissionProfile: "workspace-write",
+                approvalMode: "never",
+                risk: "write",
+                reasonCode: "test_allow_write",
+              };
+            },
+          },
+          ...(allowWrite ? { sideEffectSafetyGate: { decide: () => ({ outcome: "allow" as const }) } } : {}),
+          ids: {
+            samplingStepIds: new DeterministicIdSource(`gate-step-${allowWrite}`, 1),
+            commandIds: new DeterministicIdSource(`gate-command-${allowWrite}`, 100),
+            modelItemIds: new DeterministicIdSource(`gate-model-${allowWrite}`, 100),
+            agentItemIds: new DeterministicIdSource(`gate-agent-${allowWrite}`, 100),
+            toolCallIds: new DeterministicIdSource(`gate-call-${allowWrite}`, 100),
+          },
+          correlationId: CORRELATION_ID,
+          maxSamplingSteps: 4,
+        }),
+      );
+      await actor.waitForTurnTask();
+
+      expect(handlerStarted).toBe(expectedHandlerStarted);
+      expect(actor.state()?.turns[0]?.status).toBe("completed");
+      await actor.stop();
+    }
   });
 
   it("runs the model-tool-model loop with the OpenAI Responses fixture adapter", async () => {

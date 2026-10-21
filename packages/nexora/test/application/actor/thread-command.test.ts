@@ -9,6 +9,7 @@ import {
 } from "../../../src/application/actor/thread-command.js";
 import {
   agentItemId,
+  approvalId,
   modelItemId,
   samplingStepId,
   threadId,
@@ -25,6 +26,21 @@ const TURN_ID = turnId("turn-1");
 const STEP_ID = samplingStepId("step-1");
 const MODEL_ITEM_ID = modelItemId("model-item-1");
 const STEP_SNAPSHOT = createValidatedStepSnapshot();
+const APPROVAL_ID = approvalId("approval-1");
+const INTENT_HASH = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" as const;
+const APPROVAL_SUMMARY = {
+  title: "Read file",
+  risk: "read" as const,
+  detailsHash: "sha256:summary",
+};
+const ARTIFACT_REFERENCE = {
+  schemaVersion: 1 as const,
+  artifactId: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" as const,
+  threadId: THREAD_ID,
+  relativePath: "threads/thread-1/artifacts/sha256/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bin",
+  hash: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" as const,
+  sizeBytes: 123,
+};
 
 describe("ThreadCommand", () => {
   it("maps every current command to an independent DurableRecord payload", () => {
@@ -95,6 +111,22 @@ describe("ThreadCommand", () => {
           text: "assistant",
         },
       },
+      {
+        type: "approval.request",
+        turnId: TURN_ID,
+        approvalId: APPROVAL_ID,
+        intentHash: INTENT_HASH,
+        summary: APPROVAL_SUMMARY,
+      },
+      {
+        type: "approval.resolve",
+        turnId: TURN_ID,
+        approvalId: APPROVAL_ID,
+        intentHash: INTENT_HASH,
+        status: "approved",
+        reason: null,
+      },
+      { type: "artifact.reference", reference: ARTIFACT_REFERENCE },
     ];
 
     expect(commands.map(threadCommandToRecordPayload)).toEqual([
@@ -164,6 +196,23 @@ describe("ThreadCommand", () => {
           text: "assistant",
         },
       },
+      {
+        type: "approval.requested",
+        turnId: TURN_ID,
+        approvalId: APPROVAL_ID,
+        intentHash: INTENT_HASH,
+        intentSchemaVersion: 1,
+        summary: APPROVAL_SUMMARY,
+      },
+      {
+        type: "approval.resolved",
+        turnId: TURN_ID,
+        approvalId: APPROVAL_ID,
+        intentHash: INTENT_HASH,
+        status: "approved",
+        reason: null,
+      },
+      { type: "artifact.referenced", reference: ARTIFACT_REFERENCE },
     ]);
     expect(commands.map(threadCommandTurnId)).toEqual([
       null,
@@ -181,6 +230,9 @@ describe("ThreadCommand", () => {
       TURN_ID,
       TURN_ID,
       TURN_ID,
+      TURN_ID,
+      TURN_ID,
+      null,
     ]);
   });
 
@@ -198,6 +250,19 @@ describe("ThreadCommand", () => {
     (command.failure as { message: string }).message = "after";
 
     expect(payload.failure).toEqual({ code: "failed", message: "before" });
+  });
+
+  it("copies artifact references rather than retaining mutable references", () => {
+    const reference = { ...ARTIFACT_REFERENCE };
+    const command: ThreadCommand = { type: "artifact.reference", reference };
+    const payload = threadCommandToRecordPayload(command);
+    if (payload.type !== "artifact.referenced") {
+      throw new Error("Expected artifact reference conversion");
+    }
+
+    (command.reference as { relativePath: string }).relativePath = "mutated";
+
+    expect(payload.reference.relativePath).toBe(ARTIFACT_REFERENCE.relativePath);
   });
 
   it("maps a complete snapshot to a deeply detached durable value while retaining redundant fields", () => {

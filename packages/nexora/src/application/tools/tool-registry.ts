@@ -1,9 +1,22 @@
 import { hashCanonicalJson } from "../../domain/canonical-hash.js";
-import type { JsonObject, JsonValue } from "../../domain/json-value.js";
+import type { JsonObject, JsonValue, JsonValueLimits } from "../../domain/json-value.js";
 import { cloneJsonValue, deepFreeze } from "../../domain/json-value.js";
 import type { CapturedToolSpec, ResolvedToolRef } from "../../domain/step-snapshot.js";
 
 export type ToolConcurrency = "parallel-safe" | "exclusive";
+export type ToolSideEffect = "none" | "read" | "write" | "process" | "network";
+
+export interface ToolBackendRef {
+  readonly kind: string;
+  readonly revision: string;
+}
+
+export interface ToolRuntimeMetadata {
+  readonly sideEffect: ToolSideEffect;
+  readonly backend: ToolBackendRef;
+  readonly outputLimits?: JsonValueLimits;
+  readonly timeoutMs?: number;
+}
 
 export interface ToolInputContract<TInput> {
   readonly schema: JsonObject;
@@ -14,38 +27,53 @@ export interface ToolExecutionContext {
   readonly signal: AbortSignal;
 }
 
+export interface ToolIntentBindingContext {
+  readonly signal: AbortSignal;
+}
+
+export interface ToolIntentBinding {
+  readonly preconditions: JsonValue | null;
+  revalidate(signal: AbortSignal): Promise<void> | void;
+}
+
 export interface ToolDefinition<TInput = unknown> {
   readonly name: string;
   readonly description: string;
   readonly revision: string;
   readonly input: ToolInputContract<TInput>;
   readonly concurrency: ToolConcurrency;
-  readonly sideEffect: "none";
+  readonly sideEffect: ToolSideEffect;
+  readonly backend?: ToolBackendRef;
+  readonly outputLimits?: JsonValueLimits;
+  readonly timeoutMs?: number;
+  prepareIntentBinding?(input: TInput, context: ToolIntentBindingContext): Promise<ToolIntentBinding> | ToolIntentBinding;
   execute(input: TInput, context: ToolExecutionContext): Promise<JsonValue>;
 }
+
+export type RegisteredToolDefinition<TInput = unknown> = Omit<ToolDefinition<TInput>, "backend" | "outputLimits" | "timeoutMs"> & ToolRuntimeMetadata;
 
 export interface ToolRouterSnapshot {
   readonly catalogRevision: string;
   readonly visibleSpecsHash: string;
   readonly entries: readonly ResolvedToolRef[];
   readonly visibleSpecs: readonly CapturedToolSpec[];
-  resolve(name: string): ToolDefinition | null;
+  resolve(name: string): RegisteredToolDefinition | null;
 }
 
 export class ToolRegistry {
-  readonly #definitions = new Map<string, ToolDefinition>();
+  readonly #definitions = new Map<string, RegisteredToolDefinition>();
 
   register(definition: ToolDefinition): void {
     if (definition.name.length === 0 || definition.revision.length === 0) {
       throw new TypeError("Tool name and revision must not be empty");
     }
-    if (definition.sideEffect !== "none") {
-      throw new TypeError("Stage 2 ToolRegistry only accepts side-effect-free tools");
+    if (!isToolSideEffect(definition.sideEffect)) {
+      throw new TypeError("Tool sideEffect is invalid");
     }
     if (this.#definitions.has(definition.name)) {
       throw new TypeError(`Duplicate tool definition: ${definition.name}`);
     }
-    this.#definitions.set(definition.name, definition);
+    this.#definitions.set(definition.name, normalizeToolDefinition(definition));
   }
 
   snapshot(): ToolRouterSnapshot {
@@ -71,7 +99,7 @@ export class ToolRegistry {
       visibleSpecsHash,
       entries,
       visibleSpecs,
-      resolve(name: string): ToolDefinition | null {
+      resolve(name: string): RegisteredToolDefinition | null {
         return byName.get(name) ?? null;
       },
     });
@@ -111,6 +139,50 @@ export class ObjectStringFieldContract implements ToolInputContract<{ readonly [
       result[key] = value;
     }
     return deepFreeze(result);
+  }
+}
+
+function normalizeToolDefinition(definition: ToolDefinition): RegisteredToolDefinition {
+  const backend = definition.backend ?? { kind: "none", revision: "none" };
+  assertNonEmpty(backend.kind, "Tool backend kind");
+  assertNonEmpty(backend.revision, "Tool backend revision");
+  if (definition.timeoutMs !== undefined) {
+    assertPositiveSafeInteger(definition.timeoutMs, "Tool timeoutMs");
+  }
+  if (definition.outputLimits !== undefined) {
+    assertJsonValueLimits(definition.outputLimits);
+  }
+  const normalized = {
+    ...definition,
+    backend: { kind: backend.kind, revision: backend.revision },
+    ...(definition.outputLimits ? { outputLimits: { ...definition.outputLimits } } : {}),
+    ...(definition.timeoutMs !== undefined ? { timeoutMs: definition.timeoutMs } : {}),
+  } as RegisteredToolDefinition;
+  return deepFreeze(normalized);
+}
+
+function isToolSideEffect(value: unknown): value is ToolSideEffect {
+  return value === "none" || value === "read" || value === "write" || value === "process" || value === "network";
+}
+
+function assertJsonValueLimits(limits: JsonValueLimits): void {
+  assertPositiveSafeInteger(limits.maxDepth, "outputLimits.maxDepth");
+  assertPositiveSafeInteger(limits.maxArrayItems, "outputLimits.maxArrayItems");
+  assertPositiveSafeInteger(limits.maxObjectEntries, "outputLimits.maxObjectEntries");
+  assertPositiveSafeInteger(limits.maxStringBytes, "outputLimits.maxStringBytes");
+  assertPositiveSafeInteger(limits.maxNodes, "outputLimits.maxNodes");
+  assertPositiveSafeInteger(limits.maxTotalBytes, "outputLimits.maxTotalBytes");
+}
+
+function assertPositiveSafeInteger(value: number, label: string): void {
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new TypeError(`${label} must be a positive safe integer`);
+  }
+}
+
+function assertNonEmpty(value: string, label: string): void {
+  if (value.length === 0) {
+    throw new TypeError(`${label} must not be empty`);
   }
 }
 

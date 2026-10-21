@@ -86,6 +86,8 @@ function createThreadState(options: ThreadStateOptions = {}): ThreadState {
       enqueuedRecordSequence: index + 2,
     })),
     toolExecutions: [],
+    artifactReferences: [],
+    approvals: [],
   };
 }
 

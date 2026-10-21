@@ -40,6 +40,7 @@ import {
   type ThreadCommand,
   type ThreadCommandSubmission,
 } from "./thread-command.js";
+import { planUncertainToolRecovery } from "./uncertain-tool-recovery.js";
 import type { TurnTaskOutcome, TurnTaskRunner } from "./turn-task.js";
 
 export type ThreadActorRuntimeState = "loading" | "idle" | "running" | "stopped" | "faulted";
@@ -552,11 +553,26 @@ export class ThreadActor {
       this.#reducer = reducer;
       this.#lastRecordSequence = state?.thread.lastRecordSequence ?? 0;
       this.#lastActivitySequence = this.#lastRecordSequence;
+      await this.#recoverUncertainToolExecutions();
       this.#refreshAvailableRuntimeState();
       this.#loopPromise = this.#runLoop();
     } catch (error) {
       const fault = this.#enterFault(error);
       throw fault;
+    }
+  }
+
+  async #recoverUncertainToolExecutions(): Promise<void> {
+    const state = this.#reducer?.state();
+    if (!state) {
+      return;
+    }
+    const plan = planUncertainToolRecovery(state);
+    for (const output of plan.outputs) {
+      await this.#commitInternalCommand(output.command, output.correlationId, output.commandId);
+    }
+    for (const turn of plan.turns) {
+      await this.#commitInternalCommand(turn.command, turn.correlationId, turn.commandId);
     }
   }
 

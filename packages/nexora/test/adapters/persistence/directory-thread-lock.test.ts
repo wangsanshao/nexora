@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -41,6 +41,75 @@ describe("DirectoryThreadLockManager", () => {
 
     writeFileSync(path.join(directory, ".nexora-fencing-generation.json"), JSON.stringify({ schemaVersion: 1, generation: 99 }));
     expect(() => handle.assertOwned()).toThrow(ThreadOwnershipLostError);
+  });
+
+  it("rejects symlink thread and metadata paths", () => {
+    const parent = mkdtempSync(path.join(tmpdir(), "nexora-lock-parent-"));
+    const outside = mkdtempSync(path.join(tmpdir(), "nexora-lock-outside-"));
+    const threadDirectory = path.join(parent, "thread");
+    symlinkSync(outside, threadDirectory, "dir");
+
+    expect(() =>
+      new DirectoryThreadLockManager().acquire({ threadId: THREAD_ID, threadDirectory, ownerLabel: "owner" }),
+    ).toThrow(ThreadOwnershipLostError);
+
+    rmSync(threadDirectory);
+    mkdirSync(threadDirectory, { mode: 0o700 });
+    const generationTarget = path.join(parent, "generation-target.json");
+    writeFileSync(generationTarget, JSON.stringify({ schemaVersion: 1, generation: 1 }));
+    symlinkSync(generationTarget, path.join(threadDirectory, ".nexora-fencing-generation.json"));
+    expect(() =>
+      new DirectoryThreadLockManager().acquire({ threadId: THREAD_ID, threadDirectory, ownerLabel: "owner" }),
+    ).toThrow(ThreadOwnershipLostError);
+  });
+
+  it("rejects owner and generation symlinks during ownership checks", () => {
+    const directory = tempThreadDirectory();
+    const handle = new DirectoryThreadLockManager().acquire({
+      threadId: THREAD_ID,
+      threadDirectory: directory,
+      ownerLabel: "owner",
+    });
+    const ownerPath = path.join(directory, ".nexora-lock", "owner.json");
+    const ownerCopy = path.join(directory, "owner-copy.json");
+    writeFileSync(ownerCopy, readFileSync(ownerPath));
+    rmSync(ownerPath);
+    symlinkSync(ownerCopy, ownerPath);
+    expect(() => handle.assertOwned()).toThrow(ThreadOwnershipLostError);
+
+    rmSync(ownerPath);
+    writeFileSync(ownerPath, readFileSync(ownerCopy));
+    const generationPath = path.join(directory, ".nexora-fencing-generation.json");
+    const generationCopy = path.join(directory, "generation-copy.json");
+    writeFileSync(generationCopy, readFileSync(generationPath));
+    rmSync(generationPath);
+    symlinkSync(generationCopy, generationPath);
+    expect(() => handle.assertOwned()).toThrow(ThreadOwnershipLostError);
+  });
+
+  it("rejects repair and release through symlink lock directories", () => {
+    const directory = tempThreadDirectory();
+    const handle = new DirectoryThreadLockManager().acquire({
+      threadId: THREAD_ID,
+      threadDirectory: directory,
+      ownerLabel: "owner",
+    });
+    const lockDirectory = path.join(directory, ".nexora-lock");
+    const outside = mkdtempSync(path.join(tmpdir(), "nexora-lock-outside-"));
+    rmSync(lockDirectory, { recursive: true });
+    symlinkSync(outside, lockDirectory, "dir");
+
+    expect(() => handle.release()).toThrow(ThreadOwnershipLostError);
+    expect(() =>
+      new DirectoryThreadLockManager().repairAfterConfirmedStop?.({
+        threadDirectory: directory,
+        evidence: {
+          kind: "incomplete-acquisition",
+          confirmedNoWriterProcesses: true,
+          operatorReason: "repair",
+        },
+      }),
+    ).toThrow(ThreadOwnershipLostError);
   });
 
   it("rejects repair while the recorded owner process may still be alive", () => {

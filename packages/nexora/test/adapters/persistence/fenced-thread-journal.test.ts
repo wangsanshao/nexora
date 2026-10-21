@@ -1,10 +1,10 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { FencedThreadJournal } from "../../../src/adapters/persistence/fenced-thread-journal.js";
+import { FencedThreadJournal, createFencedJsonlThreadJournal } from "../../../src/adapters/persistence/fenced-thread-journal.js";
 import { threadId } from "../../../src/domain/model.js";
 import type { ThreadRecord } from "../../../src/domain/records.js";
 import { ThreadOwnershipLostError, type ThreadLockHandle, type ThreadLockManager, type ThreadLockOwnerRecord } from "../../../src/ports/thread-lock.js";
@@ -83,6 +83,39 @@ class FakeJournal implements ThreadJournal {
 }
 
 describe("FencedThreadJournal", () => {
+  it("factory rejects unsafe state paths and invokes Windows ACL hook", () => {
+    const parent = mkdtempSync(path.join(tmpdir(), "nexora-fenced-factory-"));
+    const state = path.join(parent, "state");
+    const link = path.join(parent, "state-link");
+    symlinkSync(parent, link, "dir");
+    expect(() =>
+      createFencedJsonlThreadJournal({ threadId: FIXTURE_THREAD_ID, stateRoot: link, ownerLabel: "test" }),
+    ).toThrow("State directory must not be a symlink");
+
+    let aclPath = "";
+    const journal = createFencedJsonlThreadJournal({
+      threadId: FIXTURE_THREAD_ID,
+      stateRoot: state,
+      ownerLabel: "test",
+      stateDirectoryHooks: { platform: "win32", ensureWindowsAcl: (target) => { aclPath = target; } },
+    });
+    expect(journal).toBeInstanceOf(FencedThreadJournal);
+    expect(aclPath).toBe(path.resolve(state));
+  });
+
+  it("factory rejects symlink thread roots", () => {
+    const parent = mkdtempSync(path.join(tmpdir(), "nexora-fenced-factory-"));
+    const state = path.join(parent, "state");
+    const outside = mkdtempSync(path.join(tmpdir(), "nexora-fenced-outside-"));
+    createFencedJsonlThreadJournal({ threadId: threadId("setup"), stateRoot: state, ownerLabel: "setup" });
+    rmSync(path.join(state, "threads"), { recursive: true, force: true });
+    symlinkSync(outside, path.join(state, "threads"), "dir");
+
+    expect(() =>
+      createFencedJsonlThreadJournal({ threadId: FIXTURE_THREAD_ID, stateRoot: state, ownerLabel: "test" }),
+    ).toThrow("Thread root must not be a symlink");
+  });
+
   it("acquires the lock before constructing the underlying journal", () => {
     const manager = new FakeLockManager();
     let constructedAfterAcquire = false;

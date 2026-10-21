@@ -1,3 +1,13 @@
+import {
+  ApprovalStateError,
+  approveApproval,
+  cancelApproval,
+  createApprovalRequest,
+  denyApproval,
+  expireApproval,
+  type ApprovalRequest,
+} from "./approval.js";
+import type { ArtifactReference } from "./artifacts.js";
 import { assertPositiveSafeSequence } from "./envelopes.js";
 import { assertThreadInvariants } from "./invariants.js";
 import {
@@ -5,6 +15,7 @@ import {
   isTerminalTurnStatus,
   type ActiveTurnStatus,
   type AgentItem,
+  type ApprovalProjection,
   type ModelItem,
   type SamplingStep,
   type SamplingStepId,
@@ -41,6 +52,8 @@ interface MutableThreadState {
   agentItems: AgentItem[];
   pendingSteers: ThreadState["pendingSteers"][number][];
   toolExecutions: ToolExecution[];
+  artifactReferences: ArtifactReference[];
+  approvals: ApprovalProjection[];
 }
 
 /**
@@ -56,6 +69,7 @@ export class ThreadRecordReducer {
   readonly #toolCalls = new Map<string, Extract<ModelItem, { readonly type: "tool_call" }>>();
   readonly #toolOutputsByCallId = new Set<string>();
   readonly #toolExecutionsByCallId = new Set<string>();
+  readonly #approvalIndexes = new Map<string, number>();
   readonly #stepCountByTurn = new Map<string, number>();
   readonly #activeStepByTurn = new Map<string, SamplingStepId>();
   #state: MutableThreadState | undefined;
@@ -128,6 +142,8 @@ export class ThreadRecordReducer {
       agentItems: [],
       pendingSteers: [],
       toolExecutions: [],
+      artifactReferences: [],
+      approvals: [],
     };
   }
 
@@ -210,6 +226,15 @@ export class ThreadRecordReducer {
         return;
       case "agentItem.appended":
         this.#appendAgentItem(projectAgentItem(payload.item, record.recordSequence));
+        return;
+      case "artifact.referenced":
+        this.#appendArtifactReference(payload.reference);
+        return;
+      case "approval.requested":
+        this.#requestApproval(payload, record.recordedAt);
+        return;
+      case "approval.resolved":
+        this.#resolveApproval(payload, record.recordedAt);
         return;
     }
   }
@@ -345,6 +370,7 @@ export class ThreadRecordReducer {
   ): void {
     const turn = this.#requireActiveTurn(id);
     assertFailure(failure);
+    this.#assertNoUnresolvedToolCalls(id);
     this.#interruptActiveStep(id, recordedAt, recordSequence);
     this.#terminalTurn({
       ...turn,
@@ -618,6 +644,88 @@ export class ThreadRecordReducer {
     state.agentItems.push(item);
   }
 
+  #appendArtifactReference(reference: ArtifactReference): void {
+    const state = this.#requireState();
+    if (reference.schemaVersion !== 1) {
+      throw new DomainRecordError("Unsupported ArtifactReference schema version");
+    }
+    if (reference.threadId !== state.thread.id) {
+      throw new DomainRecordError("ArtifactReference belongs to another Thread");
+    }
+    if (reference.artifactId !== reference.hash) {
+      throw new DomainRecordError("ArtifactReference artifactId must match hash");
+    }
+    if (!/^sha256:[0-9a-f]{64}$/.test(reference.hash)) {
+      throw new DomainRecordError("ArtifactReference hash must be a sha256 hex digest");
+    }
+    if (!Number.isSafeInteger(reference.sizeBytes) || reference.sizeBytes < 0) {
+      throw new DomainRecordError("ArtifactReference size must be a non-negative safe integer");
+    }
+    if (state.artifactReferences.some((existing) => existing.artifactId === reference.artifactId)) {
+      throw new DomainRecordError(`Duplicate Artifact reference: ${reference.artifactId}`);
+    }
+    state.artifactReferences.push(structuredClone(reference) as ArtifactReference);
+  }
+
+  #requestApproval(payload: Extract<ThreadRecordPayload, { readonly type: "approval.requested" }>, recordedAt: string): void {
+    const state = this.#requireState();
+    const turn = this.#requireActiveTurn(payload.turnId);
+    if (turn.status !== "awaitingApproval") {
+      throw new DomainRecordError("Approval can only be requested while awaiting approval");
+    }
+    if (this.#approvalIndexes.has(payload.approvalId)) {
+      throw new DomainRecordError(`Duplicate Approval ID: ${payload.approvalId}`);
+    }
+    try {
+      const request = createApprovalRequest({
+        approvalId: payload.approvalId,
+        intentHash: payload.intentHash,
+        requestedAt: recordedAt,
+        summary: payload.summary,
+      });
+      state.approvals.push(toApprovalProjection(request, state.thread.id, payload.turnId));
+      this.#approvalIndexes.set(payload.approvalId, state.approvals.length - 1);
+    } catch (error) {
+      throw domainRecordErrorFromApproval(error);
+    }
+  }
+
+  #resolveApproval(payload: Extract<ThreadRecordPayload, { readonly type: "approval.resolved" }>, recordedAt: string): void {
+    const state = this.#requireState();
+    const index = this.#approvalIndexes.get(payload.approvalId);
+    const existing = index === undefined ? undefined : state.approvals[index];
+    if (index === undefined || !existing) {
+      throw new DomainRecordError(`Approval does not exist: ${payload.approvalId}`);
+    }
+    if (existing.turnId !== payload.turnId) {
+      throw new DomainRecordError("Approval resolution Turn does not match request");
+    }
+    try {
+      const request = approvalProjectionToRequest(existing);
+      const input = {
+        approvalId: payload.approvalId,
+        intentHash: payload.intentHash,
+        resolvedAt: recordedAt,
+        reason: payload.reason,
+      };
+      const resolved = (() => {
+        switch (payload.status) {
+          case "approved":
+            return approveApproval(request, input);
+          case "denied":
+            return denyApproval(request, input);
+          case "cancelled":
+            return cancelApproval(request, input);
+          case "expired":
+            return expireApproval(request, input);
+        }
+      })();
+      state.approvals[index] = toApprovalProjection(resolved, existing.threadId, existing.turnId);
+    } catch (error) {
+      throw domainRecordErrorFromApproval(error);
+    }
+  }
+
   #requireActiveTurn(id: TurnId): Turn {
     const state = this.#requireState();
     const index = this.#turnIndexes.get(id);
@@ -683,6 +791,44 @@ export class ThreadRecordReducer {
     }
     return this.#state;
   }
+}
+
+function toApprovalProjection(request: ApprovalRequest, threadId: ThreadState["thread"]["id"], turnId: TurnId): ApprovalProjection {
+  return {
+    approvalId: request.approvalId,
+    threadId,
+    turnId,
+    intentHash: request.intentHash,
+    intentSchemaVersion: request.intentSchemaVersion,
+    status: request.status,
+    requestedAt: request.requestedAt,
+    resolvedAt: request.resolvedAt,
+    summary: structuredClone(request.summary) as ApprovalRequest["summary"],
+    resolutionReason: request.resolutionReason,
+  };
+}
+
+function approvalProjectionToRequest(approval: ApprovalProjection): ApprovalRequest {
+  return {
+    approvalId: approval.approvalId,
+    intentHash: approval.intentHash,
+    intentSchemaVersion: approval.intentSchemaVersion,
+    status: approval.status,
+    requestedAt: approval.requestedAt,
+    resolvedAt: approval.resolvedAt,
+    summary: structuredClone(approval.summary) as ApprovalRequest["summary"],
+    resolutionReason: approval.resolutionReason,
+  };
+}
+
+function domainRecordErrorFromApproval(error: unknown): DomainRecordError {
+  if (error instanceof ApprovalStateError) {
+    return new DomainRecordError(error.message);
+  }
+  if (error instanceof Error) {
+    return new DomainRecordError(error.message);
+  }
+  return new DomainRecordError("Invalid approval record");
 }
 
 export function cloneThreadState(state: ThreadState): ThreadState {

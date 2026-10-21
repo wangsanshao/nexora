@@ -1,8 +1,12 @@
+import type { ApprovalAuditSummary, ApprovalStatus } from "../../domain/approval.js";
+import type { ArtifactReference } from "../../domain/artifacts.js";
+import type { CanonicalIntentHash } from "../../domain/canonical-intent.js";
 import type { JsonValue } from "../../domain/json-value.js";
 import type {
   ActiveTurnStatus,
   ActivityRef,
   AgentItemId,
+  ApprovalId,
   CommandId,
   CorrelationId,
   DomainFailure,
@@ -138,6 +142,22 @@ export type ThreadCommand =
       readonly toolRevision: string;
       readonly argumentsHash: string;
     }
+  | {
+      readonly type: "approval.request";
+      readonly turnId: TurnId;
+      readonly approvalId: ApprovalId;
+      readonly intentHash: CanonicalIntentHash;
+      readonly summary: ApprovalAuditSummary;
+    }
+  | {
+      readonly type: "approval.resolve";
+      readonly turnId: TurnId;
+      readonly approvalId: ApprovalId;
+      readonly intentHash: CanonicalIntentHash;
+      readonly status: Exclude<ApprovalStatus, "requested">;
+      readonly reason?: string | null;
+    }
+  | { readonly type: "artifact.reference"; readonly reference: ArtifactReference }
   | { readonly type: "modelItem.append"; readonly item: ModelItemCommandData }
   | { readonly type: "agentItem.append"; readonly item: AgentItemCommandData };
 
@@ -167,6 +187,7 @@ export function threadCommandTurnId(command: ThreadCommand): TurnId | null {
   switch (command.type) {
     case "thread.create":
     case "thread.archive":
+    case "artifact.reference":
       return null;
     case "turn.queue":
     case "turn.steer":
@@ -180,6 +201,8 @@ export function threadCommandTurnId(command: ThreadCommand): TurnId | null {
     case "samplingStep.complete":
     case "samplingStep.fail":
     case "toolExecution.start":
+    case "approval.request":
+    case "approval.resolve":
       return command.turnId;
     case "modelItem.append":
     case "agentItem.append":
@@ -273,6 +296,29 @@ export function threadCommandToRecordPayload(command: ThreadCommand): ThreadReco
         name: command.name,
         toolRevision: command.toolRevision,
         argumentsHash: command.argumentsHash,
+      };
+    case "approval.request":
+      return {
+        type: "approval.requested",
+        turnId: command.turnId,
+        approvalId: command.approvalId,
+        intentHash: command.intentHash,
+        intentSchemaVersion: 1,
+        summary: structuredClone(command.summary) as ApprovalAuditSummary,
+      };
+    case "approval.resolve":
+      return {
+        type: "approval.resolved",
+        turnId: command.turnId,
+        approvalId: command.approvalId,
+        intentHash: command.intentHash,
+        status: command.status,
+        reason: command.reason ?? null,
+      };
+    case "artifact.reference":
+      return {
+        type: "artifact.referenced",
+        reference: structuredClone(command.reference) as ArtifactReference,
       };
     case "modelItem.append":
       return { type: "modelItem.appended", item: cloneModelItemCommandData(command.item) };

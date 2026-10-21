@@ -7,6 +7,7 @@ import {
 } from "../../src/domain/core-events.js";
 import {
   agentItemId,
+  approvalId,
   commandId,
   commandRef,
   eventId,
@@ -25,6 +26,9 @@ const STEP_ID = samplingStepId("step-1");
 const USER_MODEL_ITEM_ID = modelItemId("model-user-1");
 const ASSISTANT_MODEL_ITEM_ID = modelItemId("model-assistant-1");
 const USER_AGENT_ITEM_ID = agentItemId("agent-user-1");
+const APPROVAL_ID = approvalId("approval-1");
+const INTENT_HASH = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" as const;
+const APPROVAL_SUMMARY = { title: "Read file", risk: "read" as const, detailsHash: "sha256:summary" };
 
 describe("CoreEvent projection", () => {
   it("projects every current DurableRecord payload into an independent CoreEvent", () => {
@@ -114,6 +118,22 @@ describe("CoreEvent projection", () => {
           text: "public projection",
         },
       },
+      {
+        type: "approval.requested",
+        turnId: TURN_ID,
+        approvalId: APPROVAL_ID,
+        intentHash: INTENT_HASH,
+        intentSchemaVersion: 1,
+        summary: APPROVAL_SUMMARY,
+      },
+      {
+        type: "approval.resolved",
+        turnId: TURN_ID,
+        approvalId: APPROVAL_ID,
+        intentHash: INTENT_HASH,
+        status: "approved",
+        reason: null,
+      },
     ];
     const records = payloads.map((payload) => factory.record(payload));
     const events = records.map((record, index) =>
@@ -173,6 +193,26 @@ describe("CoreEvent projection", () => {
       },
     });
     expect(JSON.stringify([userModelEvent, assistantModelEvent])).not.toContain("private model");
+
+    expect(events.at(-2)!.event).toEqual({
+      durability: "durable",
+      type: "approval.requested",
+      turnId: TURN_ID,
+      approvalId: APPROVAL_ID,
+      intentHash: INTENT_HASH,
+      intentSchemaVersion: 1,
+      summary: APPROVAL_SUMMARY,
+    });
+    expect(events.at(-1)!.event).toEqual({
+      durability: "durable",
+      type: "approval.resolved",
+      turnId: TURN_ID,
+      approvalId: APPROVAL_ID,
+      intentHash: INTENT_HASH,
+      status: "approved",
+      reason: null,
+    });
+    expect(JSON.stringify([events.at(-2)!.event, events.at(-1)!.event])).not.toContain("private");
   });
 
   it("copies mutable record values instead of retaining input references", () => {

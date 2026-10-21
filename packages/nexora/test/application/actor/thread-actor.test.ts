@@ -34,6 +34,7 @@ import {
   modelItemId,
   samplingStepId,
   threadId,
+  toolCallId,
   turnId,
   type CommandId,
   type RecordId,
@@ -151,6 +152,100 @@ async function prepareSamplingTurn(actor: ThreadActor): Promise<void> {
       to: "sampling",
     }),
   );
+}
+
+function startedToolExecutionRecords({
+  callCount = 1,
+  existingOutputIndexes = [],
+  includeExecutions = true,
+}: {
+  readonly callCount?: number;
+  readonly existingOutputIndexes?: readonly number[];
+  readonly includeExecutions?: boolean;
+} = {}): ThreadRecord[] {
+  const factory = createRecordFactory({ thread: THREAD_ID });
+  const callIds = Array.from({ length: callCount }, (_, index) => toolCallId(`call-${index + 1}`));
+  const records: ThreadRecord[] = [
+    factory.record({ type: "thread.created", configRevision: "config-1" }),
+    factory.record({ type: "turn.queued", turnId: TURN_ID }),
+    factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "queued", to: "preparing" }),
+    factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "preparing", to: "sampling" }),
+    factory.record({
+      type: "samplingStep.started",
+      turnId: TURN_ID,
+      stepId: STEP_ID,
+      ordinal: 1,
+      consumedSteerItemIds: [],
+      snapshot: createStepSnapshotInput({ stepId: STEP_ID }),
+    }),
+  ];
+  for (const [index, callId] of callIds.entries()) {
+    records.push(
+      factory.record({
+        type: "modelItem.appended",
+        item: {
+          itemType: "tool_call",
+          itemId: modelItemId(`tool-call-${index + 1}`),
+          threadId: THREAD_ID,
+          turnId: TURN_ID,
+          stepId: STEP_ID,
+          callId,
+          callIndex: index,
+          name: "read_file",
+          argumentsJson: JSON.stringify({ path: `${index + 1}.txt` }),
+          argumentsHash: `sha256:args-${index + 1}`,
+          providerItemId: `provider-item-${index + 1}`,
+          providerCallId: `provider-call-${index + 1}`,
+          providerOutputIndex: index,
+        },
+      }),
+    );
+  }
+  records.push(
+    factory.record({ type: "samplingStep.completed", turnId: TURN_ID, stepId: STEP_ID }),
+    factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "sampling", to: "executingTools" }),
+  );
+  if (includeExecutions) {
+    for (const [index, callId] of callIds.entries()) {
+      records.push(
+        factory.record({
+          type: "toolExecution.started",
+          turnId: TURN_ID,
+          stepId: STEP_ID,
+          callId,
+          callIndex: index,
+          name: "read_file",
+          toolRevision: "tool-1",
+          argumentsHash: `sha256:args-${index + 1}`,
+        }),
+      );
+    }
+  }
+  for (const index of existingOutputIndexes) {
+    const callId = callIds[index]!;
+    records.push(
+      factory.record({
+        type: "modelItem.appended",
+        item: {
+          itemType: "tool_output",
+          itemId: modelItemId(`tool-output-${index + 1}`),
+          threadId: THREAD_ID,
+          turnId: TURN_ID,
+          stepId: STEP_ID,
+          callId,
+          callIndex: index,
+          status: "ok",
+          output: { content: `${index + 1}` },
+          outputHash: hashCanonicalJson({ content: `${index + 1}` }),
+        },
+      }),
+    );
+  }
+  return records;
+}
+
+function actorForRecoveryJournal(journal: ThreadJournal, existingRecords: readonly ThreadRecord[]): ThreadActor {
+  return createActor(journal, { recordIds: new DeterministicIdSource("record", existingRecords.length + 1) });
 }
 
 interface Deferred<T> {
@@ -312,6 +407,25 @@ class CommitThenFailJournal extends InMemoryThreadJournal {
   }
 }
 
+class FailOnceOnRecoverableMarkerJournal extends InMemoryThreadJournal {
+  #failed = false;
+
+  constructor(thread: typeof THREAD_ID, records: readonly ThreadRecord[]) {
+    super(thread);
+    for (const record of records) {
+      super.append(record);
+    }
+  }
+
+  override append(record: ThreadRecord, signal?: AbortSignal): { readonly recordSequence: number } {
+    if (!this.#failed && record.payload.type === "turn.recoverable") {
+      this.#failed = true;
+      throw new Error("recoverable marker append failed");
+    }
+    return super.append(record, signal) as { readonly recordSequence: number };
+  }
+}
+
 class HangingReadJournal implements ThreadJournal {
   readAll(): Promise<readonly ThreadRecord[]> {
     return new Promise(() => undefined);
@@ -392,6 +506,118 @@ describe("ThreadActor", () => {
     expect(archived.runtimeState).toBe("idle");
     expect(archived.state()?.thread.lifecycle).toBe("archived");
     await archived.stop();
+  });
+
+  it("recovers a started tool execution without output as uncertain before marking the Turn recoverable", async () => {
+    const records = startedToolExecutionRecords();
+    const journal = new InMemoryThreadJournal(THREAD_ID, records);
+    const actor = actorForRecoveryJournal(journal, records);
+
+    await actor.start();
+
+    const state = actor.state();
+    const toolOutputs = state?.modelItems.filter((item) => item.type === "tool_output") ?? [];
+    expect(toolOutputs).toHaveLength(1);
+    expect(toolOutputs[0]).toMatchObject({
+      callId: toolCallId("call-1"),
+      callIndex: 0,
+      status: "uncertain",
+      outputHash: hashCanonicalJson({
+        error: {
+          code: "uncertain_tool_execution",
+          message: "Tool execution outcome is unknown; automatic retry is disabled.",
+        },
+      }),
+    });
+    expect(state?.turns[0]).toMatchObject({
+      status: "recoverable",
+      terminalFailure: {
+        code: "uncertain_tool_execution",
+        message: "One or more tool execution outcomes are unknown; automatic retry is disabled.",
+      },
+    });
+    expect(state?.thread.activeTurnId).toBeNull();
+    expect(journal.readAll().slice(-2).map((record) => record.payload.type)).toEqual([
+      "modelItem.appended",
+      "turn.recoverable",
+    ]);
+    await actor.stop();
+  });
+
+  it("recovers multiple missing tool outputs in callIndex order", async () => {
+    const records = startedToolExecutionRecords({ callCount: 2 });
+    const journal = new InMemoryThreadJournal(THREAD_ID, records);
+    const actor = actorForRecoveryJournal(journal, records);
+
+    await actor.start();
+
+    expect(
+      journal
+        .readAll()
+        .slice(-3)
+        .map((record) =>
+          record.payload.type === "modelItem.appended" && record.payload.item.itemType === "tool_output"
+            ? record.payload.item.callIndex
+            : record.payload.type,
+        ),
+    ).toEqual([0, 1, "turn.recoverable"]);
+    expect(actor.state()?.modelItems.filter((item) => item.type === "tool_output")).toHaveLength(2);
+    await actor.stop();
+  });
+
+  it("recovers only missing outputs and is idempotent across reloads", async () => {
+    const records = startedToolExecutionRecords({ callCount: 2, existingOutputIndexes: [0] });
+    const journal = new InMemoryThreadJournal(THREAD_ID, records);
+    const actor = actorForRecoveryJournal(journal, records);
+
+    await actor.start();
+
+    const afterFirstStart = journal.readAll();
+    expect(actor.state()?.modelItems.filter((item) => item.type === "tool_output")).toHaveLength(2);
+    expect(afterFirstStart.filter((record) => record.payload.type === "turn.recoverable")).toHaveLength(1);
+    await actor.stop();
+
+    const reloaded = actorForRecoveryJournal(
+      journal,
+      afterFirstStart,
+    );
+    await reloaded.start();
+
+    expect(journal.readAll()).toHaveLength(afterFirstStart.length);
+    expect(reloaded.state()?.turns[0]?.status).toBe("recoverable");
+    await reloaded.stop();
+  });
+
+  it("does not synthesize uncertain output for a tool call that never started executing", async () => {
+    const records = startedToolExecutionRecords({ includeExecutions: false });
+    const journal = new InMemoryThreadJournal(THREAD_ID, records);
+    const actor = actorForRecoveryJournal(journal, records);
+
+    await actor.start();
+
+    expect(actor.state()?.modelItems.filter((item) => item.type === "tool_output")).toHaveLength(0);
+    expect(actor.state()?.turns[0]?.status).toBe("executingTools");
+    expect(journal.readAll()).toHaveLength(records.length);
+    await actor.stop();
+  });
+
+  it("can reload after the uncertain output commits but the recoverable marker fails", async () => {
+    const records = startedToolExecutionRecords();
+    const journal = new FailOnceOnRecoverableMarkerJournal(THREAD_ID, records);
+    const actor = actorForRecoveryJournal(journal, records);
+
+    await expect(actor.start()).rejects.toBeInstanceOf(ThreadActorFaultedError);
+    expect(journal.readAll().filter((record) => record.payload.type === "modelItem.appended")).toHaveLength(2);
+    expect(journal.readAll().filter((record) => record.payload.type === "turn.recoverable")).toHaveLength(0);
+
+    const reloadedRecords = journal.readAll();
+    const reloaded = actorForRecoveryJournal(journal, reloadedRecords);
+    await reloaded.start();
+
+    expect(journal.readAll().filter((record) => record.payload.type === "modelItem.appended")).toHaveLength(2);
+    expect(journal.readAll().filter((record) => record.payload.type === "turn.recoverable")).toHaveLength(1);
+    expect(reloaded.state()?.turns[0]?.status).toBe("recoverable");
+    await reloaded.stop();
   });
 
   it("serializes concurrent commands into one continuous journal", async () => {

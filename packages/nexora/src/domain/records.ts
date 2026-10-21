@@ -1,9 +1,13 @@
+import type { ApprovalAuditSummary, ApprovalStatus } from "./approval.js";
+import type { ArtifactReference } from "./artifacts.js";
+import type { CanonicalIntentHash } from "./canonical-intent.js";
 import type { DurableEnvelope } from "./envelopes.js";
 import type { JsonValue } from "./json-value.js";
 import type {
   ActiveTurnStatus,
   AgentItem,
   AgentItemId,
+  ApprovalId,
   DomainFailure,
   ModelItem,
   ModelItemId,
@@ -147,7 +151,24 @@ export type ThreadRecordPayload =
       readonly argumentsHash: string;
     }
   | { readonly type: "modelItem.appended"; readonly item: ModelItemRecordData }
-  | { readonly type: "agentItem.appended"; readonly item: AgentItemRecordData };
+  | { readonly type: "agentItem.appended"; readonly item: AgentItemRecordData }
+  | { readonly type: "artifact.referenced"; readonly reference: ArtifactReference }
+  | {
+      readonly type: "approval.requested";
+      readonly turnId: TurnId;
+      readonly approvalId: ApprovalId;
+      readonly intentHash: CanonicalIntentHash;
+      readonly intentSchemaVersion: 1;
+      readonly summary: ApprovalAuditSummary;
+    }
+  | {
+      readonly type: "approval.resolved";
+      readonly turnId: TurnId;
+      readonly approvalId: ApprovalId;
+      readonly intentHash: CanonicalIntentHash;
+      readonly status: Exclude<ApprovalStatus, "requested">;
+      readonly reason: string | null;
+    };
 
 export type ThreadRecord = DurableEnvelope<ThreadRecordPayload>;
 

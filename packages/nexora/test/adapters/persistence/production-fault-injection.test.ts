@@ -1,0 +1,130 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { FilesystemArtifactStore } from "../../../src/adapters/persistence/filesystem-artifact-store.js";
+import { JsonlThreadJournal } from "../../../src/adapters/persistence/jsonl-thread-journal.js";
+import { createProductionThreadStorage } from "../../../src/adapters/persistence/production-thread-storage.js";
+import { ProductionSideEffectSafetyGate } from "../../../src/application/tools/side-effect-safety-gate.js";
+import { threadId } from "../../../src/domain/model.js";
+import { ArtifactStoreTerminalFailureError } from "../../../src/ports/artifact-store.js";
+import { ThreadJournalTerminalFailureError } from "../../../src/ports/thread-journal.js";
+import { createRecordFactory, FIXTURE_THREAD_ID } from "../../domain/record-fixture.js";
+import { createProductionFaultHarness } from "./production-fault-injection-harness.js";
+
+const THREAD_ID = threadId("thread-1");
+let tempRoots: string[] = [];
+
+afterEach(() => {
+  for (const root of tempRoots) {
+    rmSync(root, { recursive: true, force: true });
+  }
+  tempRoots = [];
+});
+
+function tempRoot(prefix = "nexora-production-fault-"): string {
+  const root = mkdtempSync(path.join(tmpdir(), prefix));
+  tempRoots.push(root);
+  return root;
+}
+
+describe("production persistence fault injection", () => {
+  it("keeps JSONL journal sticky-failed when barrier directory sync fails", () => {
+    const root = tempRoot();
+    const harness = createProductionFaultHarness({ operation: "syncDirectory", timing: "before" });
+    const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, path.join(root, "journal.jsonl"), {
+      durabilityHooks: harness.hooks,
+    });
+    const record = createRecordFactory().record({ type: "thread.created", configRevision: "config-1" });
+
+    journal.append(record);
+
+    expect(() => journal.barrier({ throughRecordSequence: 1 })).toThrow(ThreadJournalTerminalFailureError);
+    expect(() => journal.readAll()).toThrow(ThreadJournalTerminalFailureError);
+    expect(harness.events.some((event) => event.startsWith("syncDirectory:"))).toBe(true);
+  });
+
+  it("keeps artifact store sticky-failed when temp file sync fails", () => {
+    const root = tempRoot();
+    const harness = createProductionFaultHarness({ operation: "syncFile", timing: "before" });
+    const store = new FilesystemArtifactStore({
+      stateRoot: root,
+      maxArtifactBytes: 1024,
+      maxTotalArtifactBytes: 4096,
+      minFreeBytes: 0,
+      hooks: harness.hooks,
+    });
+
+    expect(() => store.put({ threadId: THREAD_ID, content: Buffer.from("hello") })).toThrow(ArtifactStoreTerminalFailureError);
+    expect(() => store.scanOrphans({ referencedArtifacts: [] })).toThrow(ArtifactStoreTerminalFailureError);
+    expect(harness.events.some((event) => event.startsWith("syncFile:"))).toBe(true);
+  });
+
+  it("fails closed on startup when artifact rename succeeded but publication failed", async () => {
+    const root = tempRoot();
+    const harness = createProductionFaultHarness({ operation: "rename", timing: "after" });
+    const store = new FilesystemArtifactStore({
+      stateRoot: root,
+      maxArtifactBytes: 1024,
+      maxTotalArtifactBytes: 4096,
+      minFreeBytes: 0,
+      hooks: harness.hooks,
+    });
+
+    expect(() => store.put({ threadId: THREAD_ID, content: Buffer.from("orphan") })).toThrow(ArtifactStoreTerminalFailureError);
+    const storage = createProductionThreadStorage({
+      threadId: THREAD_ID,
+      stateRoot: root,
+      ownerLabel: "test-owner",
+      artifactLimits: { minFreeBytes: 0 },
+    });
+
+    await expect(storage.journal.readAll()).rejects.toBeInstanceOf(ArtifactStoreTerminalFailureError);
+  });
+
+  it("fails closed when a durable artifact reference points to tampered content", async () => {
+    const root = tempRoot();
+    const storage = createProductionThreadStorage({
+      threadId: THREAD_ID,
+      stateRoot: root,
+      ownerLabel: "test-owner",
+      artifactLimits: { minFreeBytes: 0 },
+    });
+    const reference = await storage.artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
+    const factory = createRecordFactory({ thread: THREAD_ID });
+    const created = factory.record({ type: "thread.created", configRevision: "config-1" });
+    const referenced = factory.record({ type: "artifact.referenced", reference });
+    await storage.journal.append(created);
+    await storage.journal.barrier({ throughRecordSequence: created.recordSequence });
+    await storage.journal.append(referenced);
+    await storage.journal.barrier({ throughRecordSequence: referenced.recordSequence });
+    await storage.journal.close?.();
+    writeFileSync(path.resolve(root, reference.relativePath), "tampered");
+
+    const reloaded = createProductionThreadStorage({
+      threadId: THREAD_ID,
+      stateRoot: root,
+      ownerLabel: "test-owner-reloaded",
+      artifactLimits: { minFreeBytes: 0 },
+    });
+
+    await expect(reloaded.journal.readAll()).rejects.toBeInstanceOf(ArtifactStoreTerminalFailureError);
+  });
+
+  it("keeps write side effects denied while durability remains unverified", () => {
+    const storage = createProductionThreadStorage({
+      threadId: THREAD_ID,
+      stateRoot: tempRoot(),
+      ownerLabel: "test-owner",
+      artifactLimits: { minFreeBytes: 0 },
+    });
+    const gate = new ProductionSideEffectSafetyGate({ durability: storage.durability, allowedWriteTools: ["apply_patch"] });
+
+    expect(gate.decide({ tool: { name: "apply_patch", sideEffect: "write" } })).toEqual({
+      outcome: "deny",
+      reasonCode: "production_durability_unverified",
+    });
+  });
+});

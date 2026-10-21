@@ -1,4 +1,7 @@
+import path from "node:path";
+
 import type { ThreadId, CommandId, RecordId } from "../../domain/model.js";
+import type { DurabilitySyncHooks } from "./durability-sync.js";
 import type { ThreadRecord } from "../../domain/records.js";
 import type { ThreadLockHandle, ThreadLockManager } from "../../ports/thread-lock.js";
 import {
@@ -10,7 +13,12 @@ import {
   type ThreadJournal,
 } from "../../ports/thread-journal.js";
 import { DirectoryThreadLockManager } from "./directory-thread-lock.js";
-import { ensureThreadDirectory, threadJournalPath } from "./state-directory.js";
+import {
+  ensureStateDirectory,
+  ensureThreadDirectory,
+  threadJournalPath,
+  type StateDirectoryPlatformHooks,
+} from "./state-directory.js";
 import { JsonlThreadJournal } from "./jsonl-thread-journal.js";
 
 export interface FencedThreadJournalOptions {
@@ -26,6 +34,8 @@ export interface CreateFencedJsonlThreadJournalOptions {
   readonly stateRoot: string;
   readonly ownerLabel: string;
   readonly lockManager?: ThreadLockManager;
+  readonly stateDirectoryHooks?: StateDirectoryPlatformHooks;
+  readonly durabilityHooks?: DurabilitySyncHooks;
 }
 
 export class FencedThreadJournal implements ThreadJournal {
@@ -131,13 +141,19 @@ export function createFencedJsonlThreadJournal({
   stateRoot,
   ownerLabel,
   lockManager = new DirectoryThreadLockManager(),
+  stateDirectoryHooks,
+  durabilityHooks,
 }: CreateFencedJsonlThreadJournalOptions): ThreadJournal {
-  const threadDirectory = ensureThreadDirectory(stateRoot, threadId);
+  const resolvedStateRoot = path.resolve(stateRoot);
+  ensureStateDirectory(resolvedStateRoot, stateDirectoryHooks);
+  const threadDirectory = ensureThreadDirectory(resolvedStateRoot, threadId, stateDirectoryHooks);
   return new FencedThreadJournal({
     threadId,
     threadDirectory,
     ownerLabel,
     lockManager,
-    createJournal: () => new JsonlThreadJournal(threadId, threadJournalPath(stateRoot, threadId)),
+    createJournal: () => new JsonlThreadJournal(threadId, threadJournalPath(resolvedStateRoot, threadId), {
+      ...(durabilityHooks ? { durabilityHooks } : {}),
+    }),
   });
 }

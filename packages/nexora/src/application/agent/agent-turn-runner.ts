@@ -5,7 +5,12 @@ import { ModelProviderError, type ModelProvider } from "../../ports/model-provid
 import type { CommittedCommandResult } from "../actor/thread-actor.js";
 import type { ThreadCommand, ThreadCommandSubmission } from "../actor/thread-command.js";
 import type { TurnTaskContext, TurnTaskOutcome, TurnTaskRunner } from "../actor/turn-task.js";
-import { DeterministicToolScheduler } from "../tools/deterministic-tool-scheduler.js";
+import {
+  DeterministicToolScheduler,
+  type ApprovalResolver,
+  type ToolPolicy,
+} from "../tools/deterministic-tool-scheduler.js";
+import type { SideEffectSafetyGate } from "../tools/side-effect-safety-gate.js";
 import type { ToolRouterSnapshot } from "../tools/tool-registry.js";
 import type { ContextManager } from "./context-manager.js";
 import { collectCompletedModelResponse } from "./model-response-collector.js";
@@ -22,9 +27,13 @@ export interface AgentTurnRunnerOptions {
   readonly provider: ModelProvider;
   readonly contextManager: ContextManager;
   readonly toolRouter: ToolRouterSnapshot;
+  readonly toolPolicy?: ToolPolicy;
+  readonly approvalResolver?: ApprovalResolver;
+  readonly sideEffectSafetyGate?: SideEffectSafetyGate;
   readonly ids: ModelResponseNormalizerIds & {
     readonly samplingStepIds: IdSource;
     readonly commandIds: IdSource;
+    readonly approvalIds?: IdSource;
   };
   readonly correlationId: CorrelationId;
   readonly maxSamplingSteps: number;
@@ -42,6 +51,7 @@ export class AgentTurnRunner implements TurnTaskRunner {
 
   async run(context: TurnTaskContext): Promise<TurnTaskOutcome> {
     for (let ordinal = 1; ordinal <= this.#options.maxSamplingSteps; ordinal += 1) {
+      context.signal.throwIfAborted();
       const stepId = nextSamplingStepId(this.#options.ids.samplingStepIds);
       let snapshot;
       try {
@@ -76,27 +86,43 @@ export class AgentTurnRunner implements TurnTaskRunner {
         if (normalized.toolCalls.length === 0) {
           return { type: "completed" };
         }
-        await this.#submit({
-          type: "turn.changePhase",
-          turnId: context.turnId,
-          from: "sampling",
-          to: "executingTools",
-        });
         const scheduler = new DeterministicToolScheduler({
           actor: this.#options.actor,
           router: this.#options.toolRouter,
+          ...(this.#options.toolPolicy ? { policy: this.#options.toolPolicy } : {}),
+          ...(this.#options.approvalResolver ? { approvalResolver: this.#options.approvalResolver } : {}),
+          ...(this.#options.sideEffectSafetyGate ? { sideEffectSafetyGate: this.#options.sideEffectSafetyGate } : {}),
+          ...(this.#options.ids.approvalIds ? { approvalIds: this.#options.ids.approvalIds } : {}),
           ids: {
             commandIds: this.#options.ids.commandIds,
             modelItemIds: this.#options.ids.modelItemIds,
           },
+          changePhase: (from, to) =>
+            this.#submit({
+              type: "turn.changePhase",
+              turnId: context.turnId,
+              from,
+              to,
+            }).then(() => undefined),
         });
-        await scheduler.executeToolCalls({
+        const toolResult = await scheduler.executeToolCalls({
           threadId: this.#options.threadId,
           turnId: context.turnId,
           calls: normalized.toolCalls,
+          snapshot,
           correlationId: this.#options.correlationId,
           signal: context.signal,
         });
+        if (toolResult.type === "uncertain") {
+          return { type: "uncertain", failure: toolResult.failure };
+        }
+        if (toolResult.type === "failed") {
+          return { type: "failed", failure: toolResult.failure };
+        }
+        if (toolResult.type === "cancelled") {
+          return { type: "cancelled" };
+        }
+        context.signal.throwIfAborted();
         await this.#submit({
           type: "turn.changePhase",
           turnId: context.turnId,

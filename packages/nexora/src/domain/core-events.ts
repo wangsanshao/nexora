@@ -1,8 +1,12 @@
+import type { ApprovalAuditSummary, ApprovalStatus } from "./approval.js";
+import type { ArtifactHash, ArtifactId } from "./artifacts.js";
+import type { CanonicalIntentHash } from "./canonical-intent.js";
 import { assertPositiveSafeSequence } from "./envelopes.js";
 import { recordRef } from "./model.js";
 import type {
   ActivityRef,
   AgentItemId,
+  ApprovalId,
   CorrelationId,
   DomainFailure,
   EventId,
@@ -139,6 +143,31 @@ export type DurableCoreEventPayload =
         readonly sourceModelItemId: ModelItemId;
         readonly text: string;
       };
+    }
+  | {
+      readonly durability: "durable";
+      readonly type: "artifact.referenced";
+      readonly artifactId: ArtifactId;
+      readonly hash: ArtifactHash;
+      readonly sizeBytes: number;
+    }
+  | {
+      readonly durability: "durable";
+      readonly type: "approval.requested";
+      readonly turnId: TurnId;
+      readonly approvalId: ApprovalId;
+      readonly intentHash: CanonicalIntentHash;
+      readonly intentSchemaVersion: 1;
+      readonly summary: ApprovalAuditSummary;
+    }
+  | {
+      readonly durability: "durable";
+      readonly type: "approval.resolved";
+      readonly turnId: TurnId;
+      readonly approvalId: ApprovalId;
+      readonly intentHash: CanonicalIntentHash;
+      readonly status: Exclude<ApprovalStatus, "requested">;
+      readonly reason: string | null;
     };
 
 export type EphemeralCoreEventPayload =
@@ -400,6 +429,49 @@ export function projectThreadRecordToCoreEvent(
             sourceModelItemId: payload.item.sourceModelItemId,
             text: payload.item.text,
           },
+        },
+      };
+    case "artifact.referenced":
+      return {
+        ...base,
+        turnId: null,
+        itemId: null,
+        event: {
+          durability: "durable",
+          type: payload.type,
+          artifactId: payload.reference.artifactId,
+          hash: payload.reference.hash,
+          sizeBytes: payload.reference.sizeBytes,
+        },
+      };
+    case "approval.requested":
+      return {
+        ...base,
+        turnId: payload.turnId,
+        itemId: null,
+        event: {
+          durability: "durable",
+          type: payload.type,
+          turnId: payload.turnId,
+          approvalId: payload.approvalId,
+          intentHash: payload.intentHash,
+          intentSchemaVersion: payload.intentSchemaVersion,
+          summary: structuredClone(payload.summary) as ApprovalAuditSummary,
+        },
+      };
+    case "approval.resolved":
+      return {
+        ...base,
+        turnId: payload.turnId,
+        itemId: null,
+        event: {
+          durability: "durable",
+          type: payload.type,
+          turnId: payload.turnId,
+          approvalId: payload.approvalId,
+          intentHash: payload.intentHash,
+          status: payload.status,
+          reason: payload.reason,
         },
       };
   }

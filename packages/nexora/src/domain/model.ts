@@ -1,3 +1,6 @@
+import type { ApprovalAuditSummary, ApprovalStatus } from "./approval.js";
+import type { ArtifactReference } from "./artifacts.js";
+import type { CanonicalIntentHash } from "./canonical-intent.js";
 import type { JsonValue } from "./json-value.js";
 import type { ValidatedStepSnapshot } from "./step-snapshot.js";
 
@@ -11,6 +14,7 @@ export type ModelItemId = BrandedId<"ModelItemId">;
 export type AgentItemId = BrandedId<"AgentItemId">;
 export type ToolCallId = BrandedId<"ToolCallId">;
 export type CommandId = BrandedId<"CommandId">;
+export type ApprovalId = BrandedId<"ApprovalId">;
 export type EventId = BrandedId<"EventId">;
 export type RecordId = BrandedId<"RecordId">;
 export type CorrelationId = BrandedId<"CorrelationId">;
@@ -191,6 +195,19 @@ export interface ToolExecution {
   readonly startedRecordSequence: number;
 }
 
+export interface ApprovalProjection {
+  readonly approvalId: ApprovalId;
+  readonly threadId: ThreadId;
+  readonly turnId: TurnId;
+  readonly intentHash: CanonicalIntentHash;
+  readonly intentSchemaVersion: 1;
+  readonly status: ApprovalStatus;
+  readonly requestedAt: IsoTimestamp;
+  readonly resolvedAt: IsoTimestamp | null;
+  readonly summary: ApprovalAuditSummary;
+  readonly resolutionReason: string | null;
+}
+
 export interface ThreadState {
   readonly thread: Thread;
   readonly turns: readonly Turn[];
@@ -199,6 +216,8 @@ export interface ThreadState {
   readonly agentItems: readonly AgentItem[];
   readonly pendingSteers: readonly PendingSteer[];
   readonly toolExecutions: readonly ToolExecution[];
+  readonly artifactReferences: readonly ArtifactReference[];
+  readonly approvals: readonly ApprovalProjection[];
 }
 
 export class DomainRecordError extends Error {
@@ -222,6 +241,7 @@ export const modelItemId = (value: string): ModelItemId => asId(value, "ModelIte
 export const agentItemId = (value: string): AgentItemId => asId(value, "AgentItemId");
 export const toolCallId = (value: string): ToolCallId => asId(value, "ToolCallId");
 export const commandId = (value: string): CommandId => asId(value, "CommandId");
+export const approvalId = (value: string): ApprovalId => asId(value, "ApprovalId");
 export const eventId = (value: string): EventId => asId(value, "EventId");
 export const recordId = (value: string): RecordId => asId(value, "RecordId");
 export const correlationId = (value: string): CorrelationId => asId(value, "CorrelationId");

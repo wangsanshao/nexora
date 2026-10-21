@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 
 import {
   agentItemId,
+  approvalId,
   modelItemId,
   samplingStepId,
+  threadId,
   toolCallId,
   turnId,
   type ActiveTurnStatus,
@@ -20,6 +22,21 @@ const TURN_ID = turnId("turn-1");
 const STEP_ID = samplingStepId("step-1");
 const USER_MODEL_ITEM_ID = modelItemId("model-user-1");
 const ASSISTANT_MODEL_ITEM_ID = modelItemId("model-assistant-1");
+const APPROVAL_ID = approvalId("approval-1");
+const INTENT_HASH = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" as const;
+const APPROVAL_SUMMARY = {
+  title: "Read file",
+  risk: "read" as const,
+  detailsHash: "sha256:summary",
+};
+const ARTIFACT_REFERENCE = {
+  schemaVersion: 1 as const,
+  artifactId: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" as const,
+  threadId: FIXTURE_THREAD_ID,
+  relativePath: "threads/thread-1/artifacts/sha256/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bin",
+  hash: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" as const,
+  sizeBytes: 123,
+};
 
 function buildHappyPath(): ThreadRecord[] {
   const factory = createRecordFactory();
@@ -151,6 +168,8 @@ describe("Thread reducer", () => {
       ],
       pendingSteers: [],
       toolExecutions: [],
+      artifactReferences: [],
+      approvals: [],
       agentItems: [
         {
           type: "userMessage",
@@ -292,6 +311,141 @@ describe("Thread reducer", () => {
     expect(() => replayThread(records)).toThrow("Terminal SamplingStep cannot accept ModelItems");
   });
 
+  it("projects artifact references and rejects invalid references", () => {
+    const factory = createRecordFactory();
+    const valid = [
+      factory.record({ type: "thread.created", configRevision: "config-1" }),
+      factory.record({ type: "artifact.referenced", reference: ARTIFACT_REFERENCE }),
+    ];
+    expect(replayThread(valid).artifactReferences).toEqual([ARTIFACT_REFERENCE]);
+
+    const wrongThread = createRecordFactory();
+    expect(() =>
+      replayThread([
+        wrongThread.record({ type: "thread.created", configRevision: "config-1" }),
+        wrongThread.record({
+          type: "artifact.referenced",
+          reference: { ...ARTIFACT_REFERENCE, threadId: threadId("other-thread") },
+        }),
+      ]),
+    ).toThrow("ArtifactReference belongs to another Thread");
+
+    const mismatch = createRecordFactory();
+    expect(() =>
+      replayThread([
+        mismatch.record({ type: "thread.created", configRevision: "config-1" }),
+        mismatch.record({
+          type: "artifact.referenced",
+          reference: {
+            ...ARTIFACT_REFERENCE,
+            artifactId: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          },
+        }),
+      ]),
+    ).toThrow("ArtifactReference artifactId must match hash");
+
+    const invalidHash = createRecordFactory();
+    expect(() =>
+      replayThread([
+        invalidHash.record({ type: "thread.created", configRevision: "config-1" }),
+        invalidHash.record({
+          type: "artifact.referenced",
+          reference: { ...ARTIFACT_REFERENCE, hash: "sha256:not-hex" as never },
+        }),
+      ]),
+    ).toThrow("ArtifactReference artifactId must match hash");
+
+    const duplicate = createRecordFactory();
+    expect(() =>
+      replayThread([
+        duplicate.record({ type: "thread.created", configRevision: "config-1" }),
+        duplicate.record({ type: "artifact.referenced", reference: ARTIFACT_REFERENCE }),
+        duplicate.record({ type: "artifact.referenced", reference: ARTIFACT_REFERENCE }),
+      ]),
+    ).toThrow("Duplicate Artifact reference");
+  });
+
+  it("projects durable approval lifecycle records", () => {
+    for (const status of ["approved", "denied", "cancelled", "expired"] as const) {
+      const { factory, records } = buildHistoryToStatus("awaitingApproval");
+      records.push(
+        factory.record({
+          type: "approval.requested",
+          turnId: TURN_ID,
+          approvalId: approvalId(`approval-${status}`),
+          intentHash: INTENT_HASH,
+          intentSchemaVersion: 1,
+          summary: APPROVAL_SUMMARY,
+        }),
+        factory.record({
+          type: "approval.resolved",
+          turnId: TURN_ID,
+          approvalId: approvalId(`approval-${status}`),
+          intentHash: INTENT_HASH,
+          status,
+          reason: status === "denied" ? "denied by test" : null,
+        }),
+      );
+
+      const approval = replayThread(records).approvals[0];
+      expect(approval).toMatchObject({
+        approvalId: approvalId(`approval-${status}`),
+        threadId: FIXTURE_THREAD_ID,
+        turnId: TURN_ID,
+        intentHash: INTENT_HASH,
+        intentSchemaVersion: 1,
+        status,
+        requestedAt: "2026-01-01T00:00:05.000Z",
+        resolvedAt: "2026-01-01T00:00:06.000Z",
+        resolutionReason: status === "denied" ? "denied by test" : null,
+      });
+    }
+  });
+
+  it("keeps pending approvals and rejects invalid approval records", () => {
+    const { factory, records } = buildHistoryToStatus("awaitingApproval");
+    records.push(
+      factory.record({
+        type: "approval.requested",
+        turnId: TURN_ID,
+        approvalId: APPROVAL_ID,
+        intentHash: INTENT_HASH,
+        intentSchemaVersion: 1,
+        summary: APPROVAL_SUMMARY,
+      }),
+    );
+    expect(replayThread(records).approvals[0]).toMatchObject({ status: "requested", resolvedAt: null });
+
+    const duplicate = [...records, factory.record({ type: "approval.requested", turnId: TURN_ID, approvalId: APPROVAL_ID, intentHash: INTENT_HASH, intentSchemaVersion: 1, summary: APPROVAL_SUMMARY })];
+    expect(() => replayThread(duplicate)).toThrow("Duplicate Approval ID");
+
+    const unknown = buildHistoryToStatus("awaitingApproval");
+    unknown.records.push(unknown.factory.record({ type: "approval.resolved", turnId: TURN_ID, approvalId: APPROVAL_ID, intentHash: INTENT_HASH, status: "approved", reason: null }));
+    expect(() => replayThread(unknown.records)).toThrow("Approval does not exist");
+
+    const mismatchSetup = buildHistoryToStatus("awaitingApproval");
+    mismatchSetup.records.push(
+      mismatchSetup.factory.record({ type: "approval.requested", turnId: TURN_ID, approvalId: APPROVAL_ID, intentHash: INTENT_HASH, intentSchemaVersion: 1, summary: APPROVAL_SUMMARY }),
+      mismatchSetup.factory.record({ type: "approval.resolved", turnId: TURN_ID, approvalId: APPROVAL_ID, intentHash: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", status: "approved", reason: null }),
+    );
+    expect(() => replayThread(mismatchSetup.records)).toThrow("intent hash");
+
+    const secondResolveSetup = buildHistoryToStatus("awaitingApproval");
+    secondResolveSetup.records.push(
+      secondResolveSetup.factory.record({ type: "approval.requested", turnId: TURN_ID, approvalId: APPROVAL_ID, intentHash: INTENT_HASH, intentSchemaVersion: 1, summary: APPROVAL_SUMMARY }),
+      secondResolveSetup.factory.record({ type: "approval.resolved", turnId: TURN_ID, approvalId: APPROVAL_ID, intentHash: INTENT_HASH, status: "approved", reason: null }),
+      secondResolveSetup.factory.record({ type: "approval.resolved", turnId: TURN_ID, approvalId: APPROVAL_ID, intentHash: INTENT_HASH, status: "denied", reason: "no" }),
+    );
+    expect(() => replayThread(secondResolveSetup.records)).toThrow("already terminal");
+  });
+
+  it("rejects approval requests outside awaitingApproval", () => {
+    const { factory, records } = buildHistoryToStatus("sampling");
+    records.push(factory.record({ type: "approval.requested", turnId: TURN_ID, approvalId: APPROVAL_ID, intentHash: INTENT_HASH, intentSchemaVersion: 1, summary: APPROVAL_SUMMARY }));
+
+    expect(() => replayThread(records)).toThrow("Approval can only be requested while awaiting approval");
+  });
+
   it("persists tool calls, execution starts, and tool outputs with one terminal output per call", () => {
     const callId = toolCallId("call-1");
     const toolCallItemId = modelItemId("tool-call-1");
@@ -391,6 +545,129 @@ describe("Thread reducer", () => {
       factory.record({ type: "samplingStep.completed", turnId: TURN_ID, stepId: STEP_ID }),
       factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "sampling", to: "executingTools" }),
       factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "executingTools", to: "sampling" }),
+    );
+
+    expect(() => replayThread(records)).toThrow("Turn has unresolved tool calls");
+  });
+
+  it("allows uncertain tool output before marking a Turn recoverable", () => {
+    const callId = toolCallId("call-1");
+    const { factory, records } = buildHistoryToStatus("sampling");
+    records.push(
+      factory.record({
+        type: "samplingStep.started",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        ordinal: 1,
+        consumedSteerItemIds: [],
+        snapshot: createStepSnapshotInput({ stepId: STEP_ID }),
+      }),
+      factory.record({
+        type: "modelItem.appended",
+        item: {
+          itemType: "tool_call",
+          itemId: modelItemId("tool-call-1"),
+          threadId: FIXTURE_THREAD_ID,
+          turnId: TURN_ID,
+          stepId: STEP_ID,
+          callId,
+          callIndex: 0,
+          name: "read_file",
+          argumentsJson: '{}',
+          argumentsHash: "sha256:args",
+          providerItemId: "provider-item-1",
+          providerCallId: "provider-call-1",
+          providerOutputIndex: 0,
+        },
+      }),
+      factory.record({ type: "samplingStep.completed", turnId: TURN_ID, stepId: STEP_ID }),
+      factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "sampling", to: "executingTools" }),
+      factory.record({
+        type: "toolExecution.started",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        callId,
+        callIndex: 0,
+        name: "read_file",
+        toolRevision: "tool-1",
+        argumentsHash: "sha256:args",
+      }),
+      factory.record({
+        type: "modelItem.appended",
+        item: {
+          itemType: "tool_output",
+          itemId: modelItemId("tool-output-1"),
+          threadId: FIXTURE_THREAD_ID,
+          turnId: TURN_ID,
+          stepId: STEP_ID,
+          callId,
+          callIndex: 0,
+          status: "uncertain",
+          output: { error: { code: "uncertain_tool_execution" } },
+          outputHash: "sha256:uncertain",
+        },
+      }),
+      factory.record({
+        type: "turn.recoverable",
+        turnId: TURN_ID,
+        failure: { code: "uncertain_tool_execution", message: "Tool execution outcome is unknown" },
+        interruptionReason: null,
+      }),
+    );
+
+    const state = replayThread(records);
+    expect(state.turns[0]).toMatchObject({ status: "recoverable" });
+    expect(state.modelItems.find((item) => item.type === "tool_output")).toMatchObject({ status: "uncertain" });
+  });
+
+  it("rejects marking a Turn recoverable while tool outputs are missing", () => {
+    const callId = toolCallId("call-1");
+    const { factory, records } = buildHistoryToStatus("sampling");
+    records.push(
+      factory.record({
+        type: "samplingStep.started",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        ordinal: 1,
+        consumedSteerItemIds: [],
+        snapshot: createStepSnapshotInput({ stepId: STEP_ID }),
+      }),
+      factory.record({
+        type: "modelItem.appended",
+        item: {
+          itemType: "tool_call",
+          itemId: modelItemId("tool-call-1"),
+          threadId: FIXTURE_THREAD_ID,
+          turnId: TURN_ID,
+          stepId: STEP_ID,
+          callId,
+          callIndex: 0,
+          name: "read_file",
+          argumentsJson: '{}',
+          argumentsHash: "sha256:args",
+          providerItemId: "provider-item-1",
+          providerCallId: "provider-call-1",
+          providerOutputIndex: 0,
+        },
+      }),
+      factory.record({ type: "samplingStep.completed", turnId: TURN_ID, stepId: STEP_ID }),
+      factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "sampling", to: "executingTools" }),
+      factory.record({
+        type: "toolExecution.started",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        callId,
+        callIndex: 0,
+        name: "read_file",
+        toolRevision: "tool-1",
+        argumentsHash: "sha256:args",
+      }),
+      factory.record({
+        type: "turn.recoverable",
+        turnId: TURN_ID,
+        failure: { code: "uncertain_tool_execution", message: "Tool execution outcome is unknown" },
+        interruptionReason: null,
+      }),
     );
 
     expect(() => replayThread(records)).toThrow("Turn has unresolved tool calls");
