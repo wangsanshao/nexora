@@ -121,11 +121,11 @@ describe("createNodeExecTool", () => {
     const backend = new FakeProcessBackend();
     const tool = createNodeExecTool({ workspaceRoot: root, backend });
 
-    await expect(tool.execute({ program: "/bin/echo", argv: ["hello world"], cwd: "src", timeoutMs: 1000 }, { signal: new AbortController().signal })).resolves.toMatchObject({
+    await expect(tool.execute({ program: process.execPath, argv: ["hello world"], cwd: "src", timeoutMs: 1000 }, { signal: new AbortController().signal })).resolves.toMatchObject({
       status: "completed",
       stdout: "ok",
     });
-    expect(backend.requests[0]).toMatchObject({ program: "/bin/echo", argv: ["hello world"], timeoutMs: 1000 });
+    expect(backend.requests[0]).toMatchObject({ program: process.execPath, argv: ["hello world"], timeoutMs: 1000 });
     expect(backend.requests[0]?.cwd).toBe(path.join(root, "src"));
   });
 

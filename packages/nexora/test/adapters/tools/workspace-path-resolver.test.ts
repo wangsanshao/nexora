@@ -91,12 +91,12 @@ describe("WorkspacePathResolver", () => {
     const resolver = new WorkspacePathResolver({ workspaceRoot: root, cwd: "src", maxFileBytes: 1024 });
 
     expect(resolver.resolveDirectory(".")).toMatchObject({ relativePath: "src" });
-    expect((await resolver.listDirectory(".", { maxDepth: 2, maxEntries: 10, maxScanBytes: 1024 })).map((entry) => entry.path)).toEqual([
+    expect((await resolver.listDirectory(".", { maxDepth: 2, maxEntries: 10, maxScanBytes: 1024 * 1024 })).map((entry) => entry.path)).toEqual([
       "src/a.txt",
       "src/nested",
       "src/nested/b.txt",
     ]);
-    await expect(resolver.listDirectory(".", { maxDepth: 2, maxEntries: 1, maxScanBytes: 1024 })).rejects.toThrow("entry limit");
+    await expect(resolver.listDirectory(".", { maxDepth: 2, maxEntries: 1, maxScanBytes: 1024 * 1024 })).rejects.toThrow("entry limit");
     await expect(resolver.listDirectory(".", { maxDepth: 2, maxEntries: 10, maxScanBytes: 1 })).rejects.toThrow("scan byte limit");
   });
 
