@@ -1,12 +1,14 @@
-import type { ApprovalStatus } from "../../domain/approval.js";
-import type { CanonicalIntentHash, CanonicalIntentV1 } from "../../domain/canonical-intent.js";
+import type { ApprovalPurpose, ApprovalStatus } from "../../domain/approval.js";
+import { hashCanonicalIntent, type CanonicalIntentHash, type CanonicalIntent } from "../../domain/canonical-intent.js";
+import { deepFreeze } from "../../domain/json-value.js";
 import type { ApprovalId } from "../../domain/model.js";
 import type { PolicyDecision } from "../../domain/policy.js";
 import type { ApprovalResolver, ApprovalResolverInput, ApprovalResolverResult } from "./approval-resolver.js";
 
 export interface PendingApproval {
   readonly approvalId: ApprovalId;
-  readonly intent: CanonicalIntentV1;
+  readonly intent: CanonicalIntent;
+  readonly purpose?: ApprovalPurpose;
   readonly decision: Extract<PolicyDecision, { readonly outcome: "needs_approval" }>;
 }
 
@@ -25,17 +27,20 @@ export class ApprovalBroker implements ApprovalResolver {
   readonly #pending = new Map<ApprovalId, PendingApprovalEntry>();
 
   pending(): readonly PendingApproval[] {
-    return [...this.#pending.values()].map(({ approvalId, intent, decision }) => ({ approvalId, intent, decision }));
+    return [...this.#pending.values()].map(({ approvalId, intent, decision, purpose }) => ({ approvalId, intent, decision, ...(purpose ? { purpose } : {}) }));
   }
 
   get(approvalId: ApprovalId): PendingApproval | null {
     const entry = this.#pending.get(approvalId);
-    return entry ? { approvalId: entry.approvalId, intent: entry.intent, decision: entry.decision } : null;
+    return entry ? { approvalId: entry.approvalId, intent: entry.intent, decision: entry.decision, ...(entry.purpose ? { purpose: entry.purpose } : {}) } : null;
   }
 
   resolve(input: ApprovalResolverInput): Promise<ApprovalResolverResult> {
     if (input.signal.aborted) {
       return Promise.resolve({ status: "cancelled", reason: "approval_wait_aborted" });
+    }
+    if (hashCanonicalIntent(input.intent) !== input.decision.intentHash) {
+      return Promise.reject(new ApprovalBrokerIntentHashMismatchError(input.approvalId));
     }
     if (this.#pending.has(input.approvalId)) {
       return Promise.reject(new ApprovalBrokerDuplicateApprovalError(input.approvalId));
@@ -49,8 +54,9 @@ export class ApprovalBroker implements ApprovalResolver {
     input.signal.addEventListener("abort", abort, { once: true });
     const entry: PendingApprovalEntry = {
       approvalId: input.approvalId,
-      intent: input.intent,
-      decision: input.decision,
+      intent: deepFreeze(structuredClone(input.intent) as CanonicalIntent),
+      decision: deepFreeze(structuredClone(input.decision) as PendingApproval["decision"]),
+      ...(input.purpose ? { purpose: input.purpose } : {}),
       resolve: resolvePromise,
       cleanup: () => input.signal.removeEventListener("abort", abort),
     };

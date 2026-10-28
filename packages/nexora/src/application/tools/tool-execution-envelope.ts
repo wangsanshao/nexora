@@ -13,7 +13,11 @@ export interface ExecuteToolWithEnvelopeInput<TInput = unknown> {
   readonly execute: (input: TInput, context: ToolExecutionContext) => Promise<JsonValue>;
   readonly signal: AbortSignal;
   readonly timeoutMs?: number;
+  readonly cancellationGraceMs?: number;
   readonly outputLimits?: JsonValueLimits;
+  readonly metadataLossApproved?: boolean;
+  readonly commitArtifact?: ToolExecutionContext["commitArtifact"];
+  readonly ownResource?: (resource: Promise<unknown>) => void;
 }
 
 export const DEFAULT_TOOL_OUTPUT_LIMITS: JsonValueLimits = Object.freeze({
@@ -25,7 +29,17 @@ export const DEFAULT_TOOL_OUTPUT_LIMITS: JsonValueLimits = Object.freeze({
   maxTotalBytes: 256 * 1024,
 });
 
-const abortSettleGraceMs = 5;
+export class ToolExecutionFailedError extends Error {
+  readonly code: string;
+  readonly output: JsonValue;
+
+  constructor(code: string, output: JsonValue) {
+    super(code);
+    this.name = "ToolExecutionFailedError";
+    this.code = code;
+    this.output = output;
+  }
+}
 
 export class ToolExecutionUncertainError extends Error {
   readonly code: string;
@@ -49,104 +63,116 @@ export class ToolExecutionCancelledError extends Error {
   }
 }
 
+type Settlement =
+  | { readonly type: "fulfilled"; readonly output: JsonValue }
+  | { readonly type: "rejected"; readonly error: unknown };
+
 export async function executeToolWithEnvelope<TInput = unknown>({
   input,
   execute,
   signal,
   timeoutMs,
+  cancellationGraceMs = 1_000,
   outputLimits = DEFAULT_TOOL_OUTPUT_LIMITS,
+  metadataLossApproved,
+  commitArtifact,
+  ownResource,
 }: ExecuteToolWithEnvelopeInput<TInput>): Promise<ToolExecutionEnvelopeResult> {
-  if (signal.aborted) {
-    return cancelledOutput();
+  if (signal.aborted) return validateResult(cancelledOutput(), outputLimits);
+  if (!Number.isSafeInteger(cancellationGraceMs) || cancellationGraceMs <= 0 || cancellationGraceMs > 60_000) {
+    throw new RangeError("cancellationGraceMs must be between 1 and 60000");
   }
-
   const controller = new AbortController();
+  let resolveAbort!: (result: { readonly type: "aborted" }) => void;
+  const aborted = new Promise<{ readonly type: "aborted" }>((resolve) => { resolveAbort = resolve; });
+  const onAbort = () => resolveAbort({ type: "aborted" });
   const abortFromParent = () => controller.abort(signal.reason ?? new Error("Tool execution cancelled"));
+  controller.signal.addEventListener("abort", onAbort, { once: true });
   signal.addEventListener("abort", abortFromParent, { once: true });
-
+  if (signal.aborted) abortFromParent();
   let timedOut = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   if (timeoutMs !== undefined) {
     timer = setTimeout(() => {
       timedOut = true;
       controller.abort(new Error("Tool execution timed out"));
     }, timeoutMs);
   }
-
-  const execution = Promise.resolve()
-    .then(() => execute(input, { signal: controller.signal }))
-    .then(
-      (output) => ({ type: "fulfilled" as const, output }),
-      (error: unknown) => ({ type: "rejected" as const, error }),
-    );
-  execution.catch(() => undefined);
-
+  const execution: Promise<Settlement> = Promise.resolve().then(() => {
+    // The parent can cancel between scheduling and actual handler dispatch.
+    controller.signal.throwIfAborted();
+    return execute(input, {
+      signal: controller.signal,
+      ...(metadataLossApproved === true ? { metadataLossApproved: true } : {}),
+      ...(commitArtifact ? { commitArtifact } : {}),
+    });
+  }).then(
+    (output) => ({ type: "fulfilled", output }),
+    (error: unknown) => ({ type: "rejected", error }),
+  );
   try {
-    const result = await Promise.race([
-      execution,
-      waitForAbort(controller.signal).then(() => ({ type: "aborted" as const })),
-    ]);
-
-    if (result.type === "fulfilled") {
-      return validateOutput(result.output, outputLimits);
+    try { ownResource?.(execution); }
+    catch (error) { controller.abort(error); throw error; }
+    const result = await Promise.race([execution, aborted]);
+    let settled: Settlement | null;
+    if (result.type === "aborted") {
+      settled = await settleAfterAbort(execution, cancellationGraceMs);
+    } else {
+      settled = result;
     }
-    if (result.type === "rejected") {
-      if (result.error instanceof ToolExecutionCancelledError) {
-        return { status: "cancelled", output: result.error.output };
-      }
-      if (result.error instanceof ToolExecutionUncertainError) {
-        return { status: "uncertain", output: result.error.output };
-      }
-      return errorOutput("tool_failed", result.error instanceof Error ? result.error.message : "Tool failed");
-    }
-
-    const settled = await settleAfterAbort(execution);
     if (!settled) {
-      return timedOut ? uncertainOutput("tool_timeout_uncertain") : uncertainOutput("tool_cancelled_uncertain");
+      return validateResult(uncertainOutput(timedOut ? "tool_timeout_uncertain" : "tool_cancelled_uncertain"), outputLimits);
     }
-    if (settled.type === "fulfilled") {
-      return timedOut ? errorOutput("tool_timeout", "Tool execution timed out") : cancelledOutput();
+    if (settled.type === "rejected") {
+      const error = settled.error;
+      if (error instanceof ToolExecutionUncertainError) {
+        return validateResult({ status: "uncertain", output: error.output }, outputLimits);
+      }
+      if (error instanceof ToolExecutionCancelledError) {
+        return validateResult({ status: "cancelled", output: error.output }, outputLimits);
+      }
+      if (error instanceof ToolExecutionFailedError) {
+        return validateResult({ status: "error", output: error.output }, outputLimits);
+      }
+      if (!controller.signal.aborted) {
+        return validateResult(errorOutput("tool_failed", error instanceof Error ? error.message : "Tool failed"), outputLimits);
+      }
     }
-    if (settled.error instanceof ToolExecutionCancelledError) {
-      return { status: "cancelled", output: settled.error.output };
+    if (controller.signal.aborted) {
+      return validateResult(timedOut ? errorOutput("tool_timeout", "Tool execution timed out") : cancelledOutput(), outputLimits);
     }
-    if (settled.error instanceof ToolExecutionUncertainError) {
-      return { status: "uncertain", output: settled.error.output };
-    }
-    return timedOut ? errorOutput("tool_timeout", "Tool execution timed out") : cancelledOutput();
+    return validateResult({ status: "ok", output: settled.type === "fulfilled" ? settled.output : null }, outputLimits);
   } finally {
-    if (timer) {
-      clearTimeout(timer);
-    }
+    if (timer !== undefined) clearTimeout(timer);
+    controller.signal.removeEventListener("abort", onAbort);
     signal.removeEventListener("abort", abortFromParent);
   }
 }
 
-function validateOutput(output: unknown, limits: JsonValueLimits): ToolExecutionEnvelopeResult {
+export function validateToolOutput(result: ToolExecutionEnvelopeResult, limits: JsonValueLimits = DEFAULT_TOOL_OUTPUT_LIMITS): ToolExecutionEnvelopeResult {
+  return validateResult(result, limits);
+}
+
+function validateResult(result: ToolExecutionEnvelopeResult, limits: JsonValueLimits): ToolExecutionEnvelopeResult {
   try {
-    return { status: "ok", output: cloneJsonValue(output, limits) };
+    return { status: result.status, output: cloneJsonValue(result.output, limits) };
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Tool output is not a valid JSON value";
     const code = error instanceof RangeError ? "tool_output_exceeded" : "tool_output_invalid";
-    return errorOutput(code, message);
+    // Uncertain outcomes must never be downgraded to a retryable failure.
+    return { status: result.status === "uncertain" ? "uncertain" : "error", output: cloneJsonValue({ error: { code } }, DEFAULT_TOOL_OUTPUT_LIMITS) };
   }
 }
 
-function waitForAbort(signal: AbortSignal): Promise<void> {
-  if (signal.aborted) {
-    return Promise.resolve();
+async function settleAfterAbort(promise: Promise<Settlement>, graceMs: number): Promise<Settlement | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), graceMs); }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
-  return new Promise((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
-}
-
-async function settleAfterAbort<T>(promise: Promise<T>): Promise<T | null> {
-  const result = await Promise.race([
-    promise.then((value) => ({ settled: true as const, value })),
-    new Promise<{ readonly settled: false }>((resolve) =>
-      setTimeout(() => resolve({ settled: false }), abortSettleGraceMs),
-    ),
-  ]);
-  return result.settled ? result.value : null;
 }
 
 function errorOutput(code: string, message: string): ToolExecutionEnvelopeResult {

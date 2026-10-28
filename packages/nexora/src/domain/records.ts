@@ -1,6 +1,6 @@
-import type { ApprovalAuditSummary, ApprovalStatus } from "./approval.js";
+import type { ApprovalAuditSummary, ApprovalPurpose, ApprovalStatus } from "./approval.js";
 import type { ArtifactReference } from "./artifacts.js";
-import type { CanonicalIntentHash } from "./canonical-intent.js";
+import type { CanonicalIntentHash, CanonicalIntentV2 } from "./canonical-intent.js";
 import type { DurableEnvelope } from "./envelopes.js";
 import type { JsonValue } from "./json-value.js";
 import type {
@@ -149,6 +149,11 @@ export type ThreadRecordPayload =
       readonly name: string;
       readonly toolRevision: string;
       readonly argumentsHash: string;
+      readonly executionSchemaVersion?: 1 | 2;
+      readonly intent?: CanonicalIntentV2;
+      readonly intentHash?: CanonicalIntentHash;
+      readonly approvalId?: ApprovalId | null;
+      readonly metadataLossApprovalId?: ApprovalId | null;
     }
   | { readonly type: "modelItem.appended"; readonly item: ModelItemRecordData }
   | { readonly type: "agentItem.appended"; readonly item: AgentItemRecordData }
@@ -158,7 +163,8 @@ export type ThreadRecordPayload =
       readonly turnId: TurnId;
       readonly approvalId: ApprovalId;
       readonly intentHash: CanonicalIntentHash;
-      readonly intentSchemaVersion: 1;
+      readonly intentSchemaVersion: 1 | 2;
+      readonly purpose?: ApprovalPurpose;
       readonly summary: ApprovalAuditSummary;
     }
   | {

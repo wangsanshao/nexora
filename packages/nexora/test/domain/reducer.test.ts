@@ -11,7 +11,9 @@ import {
   type ActiveTurnStatus,
 } from "../../src/domain/model.js";
 import { replayThread, ThreadRecordReducer } from "../../src/domain/reducer.js";
-import type { ThreadRecord } from "../../src/domain/records.js";
+import type { ThreadRecord, ThreadRecordPayload } from "../../src/domain/records.js";
+import { createToolCallIntentV2, hashCanonicalIntent } from "../../src/domain/canonical-intent.js";
+import { hashCanonicalJson } from "../../src/domain/canonical-hash.js";
 import {
   createStepSnapshotInput,
   createValidatedStepSnapshot,
@@ -104,7 +106,73 @@ function buildHappyPath(): ThreadRecord[] {
   ];
 }
 
+function version2ExecutionHistory(metadataLoss: readonly string[] = []) {
+  const factory = createRecordFactory();
+  const snapshot = createStepSnapshotInput();
+  const callId = toolCallId("bound-call");
+  const argumentsValue = { path: "a.txt" };
+  const argumentsHash = hashCanonicalJson(argumentsValue);
+  const intent = createToolCallIntentV2({
+    call: { threadId: FIXTURE_THREAD_ID, turnId: TURN_ID, stepId: STEP_ID, callId, callIndex: 0 },
+    tool: { name: "read_file", revision: "tool-1" }, argumentsHash, arguments: argumentsValue,
+    snapshot: { toolCatalogRevision: snapshot.tools.catalogRevision, visibleSpecsHash: snapshot.tools.visibleSpecsHash },
+    environment: { cwd: snapshot.environment.cwd, workspaceRoots: snapshot.environment.workspaceRoots, platform: snapshot.environment.platform },
+    policyRevision: snapshot.policyRevision, metadataLoss,
+  });
+  const intentHash = hashCanonicalIntent(intent);
+  const records = [
+    factory.record({ type: "thread.created", configRevision: "config-1" }),
+    factory.record({ type: "turn.queued", turnId: TURN_ID }),
+    factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "queued", to: "preparing" }),
+    factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "preparing", to: "sampling" }),
+    factory.record({ type: "samplingStep.started", turnId: TURN_ID, stepId: STEP_ID, ordinal: 1, consumedSteerItemIds: [], snapshot }),
+    factory.record({ type: "modelItem.appended", item: { itemType: "tool_call", itemId: modelItemId("bound-call-item"), threadId: FIXTURE_THREAD_ID,
+      turnId: TURN_ID, stepId: STEP_ID, callId, callIndex: 0, name: "read_file", argumentsJson: JSON.stringify(argumentsValue), argumentsHash,
+      providerItemId: "provider-item", providerCallId: "provider-call", providerOutputIndex: 0 } }),
+    factory.record({ type: "samplingStep.completed", turnId: TURN_ID, stepId: STEP_ID }),
+    factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "sampling", to: "awaitingApproval" }),
+    factory.record({ type: "approval.requested", turnId: TURN_ID, approvalId: APPROVAL_ID, intentHash, intentSchemaVersion: 2, purpose: "execution", summary: { ...APPROVAL_SUMMARY, detailsHash: intentHash } }),
+    factory.record({ type: "approval.resolved", turnId: TURN_ID, approvalId: APPROVAL_ID, intentHash, status: "approved", reason: null }),
+    factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "awaitingApproval", to: "executingTools" }),
+  ];
+  const payload: Extract<ThreadRecordPayload, { readonly type: "toolExecution.started" }> = {
+    type: "toolExecution.started", turnId: TURN_ID, stepId: STEP_ID, callId, callIndex: 0, name: "read_file", toolRevision: "tool-1", argumentsHash,
+    executionSchemaVersion: 2, intent, intentHash, approvalId: APPROVAL_ID, metadataLossApprovalId: null,
+  };
+  return { records, payload, factory };
+}
+
 describe("Thread reducer", () => {
+  it("binds version 2 starts to their accepted call, captured snapshot and approved intent", () => {
+    const { records, payload, factory } = version2ExecutionHistory();
+    const state = replayThread([...records, factory.record(payload)]);
+    expect(state.toolExecutions[0]).toMatchObject({ executionSchemaVersion: 2, intent: payload.intent, intentHash: payload.intentHash, approvalId: APPROVAL_ID });
+    expect(state.approvals[0]).toMatchObject({ intentSchemaVersion: 2, purpose: "execution", status: "approved" });
+  });
+
+  it("rejects forged intent hashes, changed arguments, snapshot revisions and wrong approvals", () => {
+    for (const change of ["hash", "arguments", "snapshot", "approval"] as const) {
+      const { records, payload, factory } = version2ExecutionHistory();
+      let forged = payload;
+      if (change === "hash") forged = { ...payload, intentHash: INTENT_HASH };
+      if (change === "approval") forged = { ...payload, approvalId: approvalId("missing") };
+      if (change === "arguments" || change === "snapshot") {
+        const intent = createToolCallIntentV2({ ...payload.intent!,
+          ...(change === "arguments" ? { arguments: { path: "other.txt" } } : { snapshot: { ...payload.intent!.snapshot, toolCatalogRevision: "other" } }),
+        });
+        forged = { ...payload, intent, intentHash: hashCanonicalIntent(intent) };
+      }
+      expect(() => replayThread([...records, factory.record(forged)])).toThrow(/intent|snapshot|approval/i);
+    }
+  });
+
+  it("does not let execution approval double as independent metadata-loss approval", () => {
+    const { records, payload, factory } = version2ExecutionHistory(["acl"]);
+    expect(() => replayThread([...records, factory.record({ ...payload, metadataLossApprovalId: APPROVAL_ID })])).toThrow("purpose");
+    const fresh = version2ExecutionHistory(["acl"]);
+    expect(() => replayThread([...fresh.records, fresh.factory.record(fresh.payload)])).toThrow("independent");
+  });
+
   it("replays a complete Thread history into one deterministic projection", () => {
     expect(replayThread(buildHappyPath())).toEqual({
       thread: {

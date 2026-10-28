@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_TOOL_OUTPUT_LIMITS,
   ToolExecutionCancelledError,
+  ToolExecutionFailedError,
   ToolExecutionUncertainError,
   executeToolWithEnvelope,
 } from "../../../src/application/tools/tool-execution-envelope.js";
@@ -27,6 +28,48 @@ function deferred<T>() {
 }
 
 describe("executeToolWithEnvelope", () => {
+  it("checks cancellation at microtask dispatch before calling the handler", async () => {
+    const controller = new AbortController();
+    let calls = 0;
+    const running = executeToolWithEnvelope({ input: {}, signal: controller.signal, async execute() { calls += 1; return {}; } });
+    controller.abort();
+    expect((await running).status).toBe("cancelled");
+    expect(calls).toBe(0);
+  });
+
+  it("waits for owned cleanup past the old five-millisecond grace", async () => {
+    const controller = new AbortController();
+    let cleaned = false;
+    let owned: Promise<unknown> | undefined;
+    const running = executeToolWithEnvelope({
+      input: {}, signal: controller.signal, cancellationGraceMs: 100,
+      ownResource(resource) { owned = resource; },
+      async execute(_input, { signal }) {
+        return new Promise((resolve) => signal.addEventListener("abort", () => {
+          setTimeout(() => { cleaned = true; resolve({ cleaned: true }); }, 20);
+        }, { once: true }));
+      },
+    });
+    await Promise.resolve();
+    controller.abort();
+    expect((await running).status).toBe("cancelled");
+    expect(cleaned).toBe(true);
+    await owned;
+  });
+
+  it("validates explicit failed, cancelled and uncertain error outputs", async () => {
+    for (const error of [
+      new ToolExecutionFailedError("file_conflict", { value: "x".repeat(100) }),
+      new ToolExecutionCancelledError({ value: "x".repeat(100) }),
+      new ToolExecutionUncertainError("unknown", { value: "x".repeat(100) }),
+    ]) {
+      const result = await executeToolWithEnvelope({ input: {}, signal: new AbortController().signal, outputLimits: smallLimits, async execute() { throw error; } });
+      expect(result.status).toBe(error instanceof ToolExecutionUncertainError ? "uncertain" : "error");
+      expect(result.output).toEqual({ error: { code: "tool_output_exceeded" } });
+    }
+    expect(await executeToolWithEnvelope({ input: {}, signal: new AbortController().signal, async execute() { throw new ToolExecutionFailedError("file_conflict", { error: { code: "file_conflict" } }); } })).toEqual({ status: "error", output: { error: { code: "file_conflict" } } });
+  });
+
   it("returns ok for valid JSON output", async () => {
     await expect(
       executeToolWithEnvelope({
@@ -141,6 +184,7 @@ describe("executeToolWithEnvelope", () => {
         return new Promise(() => undefined);
       },
     });
+    await Promise.resolve();
     controller.abort();
     await expect(running).resolves.toMatchObject({ status: "uncertain", output: { error: { code: "tool_cancelled_uncertain" } } });
   });

@@ -58,6 +58,17 @@ describe("createNodeSearchTextTool", () => {
     await expect(hardlinkTool.execute({ path: ".", query: "alpha" }, { signal: new AbortController().signal })).resolves.toMatchObject({ error: { code: "hard_link_not_allowed" } });
   });
 
+  it("rejects unknown fields and yields for cancellable text scanning", async () => {
+    const root = workspace();
+    const tool = createNodeSearchTextTool({ workspaceRoot: root, cwd: "src" });
+    expect(() => tool.input.parse({ path: ".", query: "alpha", extra: true })).toThrow("unknown");
+    writeFileSync(path.join(root, "src", "a.txt"), "no match\n".repeat(1000));
+    const controller = new AbortController();
+    const execution = tool.execute({ path: ".", query: "absent" }, { signal: controller.signal });
+    setImmediate(() => controller.abort(new Error("search cancelled")));
+    await expect(execution).rejects.toThrow("search cancelled");
+  });
+
   it("honors match and scan limits", async () => {
     const root = workspace();
     const limitedMatches = createNodeSearchTextTool({ workspaceRoot: root, cwd: "src", maxMatches: 1 });

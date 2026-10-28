@@ -8,8 +8,10 @@ import {
   ThreadJournalTerminalFailureError,
   type Awaitable,
   type JournalAppendAck,
+  ThreadJournalClosedError,
   type JournalBarrierAck,
   type JournalBarrierRequest,
+  type JournalCloseAck,
   type ThreadJournal,
 } from "../../ports/thread-journal.js";
 import { DirectoryThreadLockManager } from "./directory-thread-lock.js";
@@ -20,6 +22,7 @@ import {
   type StateDirectoryPlatformHooks,
 } from "./state-directory.js";
 import { JsonlThreadJournal } from "./jsonl-thread-journal.js";
+import { SegmentedThreadJournal, type SegmentedThreadJournalOptions } from "./segmented-thread-journal.js";
 
 export interface FencedThreadJournalOptions {
   readonly threadId: ThreadId;
@@ -38,10 +41,16 @@ export interface CreateFencedJsonlThreadJournalOptions {
   readonly durabilityHooks?: DurabilitySyncHooks;
 }
 
+export interface CreateFencedSegmentedThreadJournalOptions extends CreateFencedJsonlThreadJournalOptions {
+  readonly segmentOptions?: Pick<SegmentedThreadJournalOptions, "maxSegmentBytes" | "maxSegmentRecords">;
+}
+
 export class FencedThreadJournal implements ThreadJournal {
   readonly #options: FencedThreadJournalOptions;
   #lock: ThreadLockHandle | null = null;
   #journal: ThreadJournal | null = null;
+  #closedAck: JournalCloseAck | null = null;
+  #opening: Promise<{ readonly journal: ThreadJournal; readonly lock: ThreadLockHandle }> | null = null;
   #terminalFailure: ThreadJournalTerminalFailureError | null = null;
 
   constructor(options: FencedThreadJournalOptions) {
@@ -68,26 +77,33 @@ export class FencedThreadJournal implements ThreadJournal {
     return this.#withOwnedJournal((journal) => journal.findByCommandId(commandId, signal), signal);
   }
 
-  async close(signal?: AbortSignal): Promise<void> {
+  async close(signal?: AbortSignal): Promise<JournalCloseAck> {
     this.#assertUsable();
     signal?.throwIfAborted();
-    const journal = this.#journal;
-    const lock = this.#lock;
-    if (journal?.close) {
-      await journal.close(signal);
-    }
-    if (lock) {
-      await lock.release(signal);
-      this.#lock = null;
-      this.#journal = null;
+    if (this.#closedAck) return this.#closedAck;
+    try {
+      if (this.#opening) await this.#opening;
+      this.#assertUsable();
+      const journal = this.#journal;
+      const lock = this.#lock;
+      const ack = journal && lock
+        ? await lock.withMutation(() => journal.close(signal), signal)
+        : { status: "closed" as const, closedRecordSequence: 0, highestDurableRecordSequence: 0 };
+      if (lock) {
+        await lock.release(signal);
+        this.#lock = null;
+        this.#journal = null;
+      }
+      this.#closedAck = ack;
+      return ack;
+    } catch (error) {
+      throw this.#failTerminal("Fenced thread journal close failed", error);
     }
   }
 
   #withOwnedJournal<T>(operation: (journal: ThreadJournal) => Awaitable<T>, signal?: AbortSignal): Awaitable<T> {
     try {
-      const { journal, lock } = this.#ensureOpen(signal);
-      const result = lock.withMutation(() => operation(journal), signal);
-      return result;
+      return this.#runOwned(operation, signal);
     } catch (error) {
       throw this.#failTerminal("Fenced thread journal ownership check failed", error);
     }
@@ -95,28 +111,56 @@ export class FencedThreadJournal implements ThreadJournal {
 
   #withOwnedMutation<T>(operation: (journal: ThreadJournal) => Awaitable<T>, signal?: AbortSignal): Awaitable<T> {
     try {
-      const { journal, lock } = this.#ensureOpen(signal);
-      return lock.withMutation(() => operation(journal), signal);
+      return this.#runOwned(operation, signal);
     } catch (error) {
       throw this.#failTerminal("Fenced thread journal mutation failed", error);
     }
   }
 
-  #ensureOpen(signal?: AbortSignal): { readonly journal: ThreadJournal; readonly lock: ThreadLockHandle } {
+  #runOwned<T>(operation: (journal: ThreadJournal) => Awaitable<T>, signal?: AbortSignal): Awaitable<T> {
+    const opened = this.#ensureOpen(signal);
+    const run = ({ journal, lock }: { readonly journal: ThreadJournal; readonly lock: ThreadLockHandle }): Awaitable<T> => {
+      this.#assertUsable();
+      return lock.withMutation(() => operation(journal), signal);
+    };
+    return this.#guardRejection(isPromiseLike(opened) ? Promise.resolve(opened).then(run) : run(opened));
+  }
+
+  #ensureOpen(signal?: AbortSignal): Awaitable<{ readonly journal: ThreadJournal; readonly lock: ThreadLockHandle }> {
     this.#assertUsable();
+    this.#assertOpen();
     signal?.throwIfAborted();
-    if (!this.#lock) {
-      this.#lock = this.#options.lockManager.acquire(
-        {
-          threadId: this.#options.threadId,
-          threadDirectory: this.#options.threadDirectory,
-          ownerLabel: this.#options.ownerLabel,
-        },
-        signal,
-      ) as ThreadLockHandle;
+    if (this.#opening) return this.#opening;
+    if (this.#lock) return { journal: this.#journal!, lock: this.#lock };
+    const acquired = this.#options.lockManager.acquire({
+      threadId: this.#options.threadId,
+      threadDirectory: this.#options.threadDirectory,
+      ownerLabel: this.#options.ownerLabel,
+    }, signal);
+    const open = (lock: ThreadLockHandle) => {
+      this.#assertUsable();
+      this.#lock = lock;
       this.#journal = this.#options.createJournal();
+      return { journal: this.#journal, lock };
+    };
+    if (isPromiseLike(acquired)) {
+      this.#opening = Promise.resolve(acquired).then(open).finally(() => { this.#opening = null; });
+      return this.#opening;
     }
-    return { journal: this.#journal!, lock: this.#lock };
+    return open(acquired);
+  }
+
+  #guardRejection<T>(result: Awaitable<T>): Awaitable<T> {
+    if (isPromiseLike(result)) {
+      return Promise.resolve(result).catch((error: unknown) => {
+        throw this.#failTerminal("Fenced thread journal asynchronous operation failed", error);
+      });
+    }
+    return result;
+  }
+
+  #assertOpen(): void {
+    if (this.#closedAck) throw new ThreadJournalClosedError();
   }
 
   #assertUsable(): void {
@@ -136,24 +180,56 @@ export class FencedThreadJournal implements ThreadJournal {
   }
 }
 
+function isPromiseLike<T>(value: Awaitable<T>): value is PromiseLike<T> {
+  return (typeof value === "object" && value !== null || typeof value === "function") && "then" in value;
+}
+
 export function createFencedJsonlThreadJournal({
   threadId,
   stateRoot,
   ownerLabel,
-  lockManager = new DirectoryThreadLockManager(),
+  lockManager,
   stateDirectoryHooks,
   durabilityHooks,
 }: CreateFencedJsonlThreadJournalOptions): ThreadJournal {
   const resolvedStateRoot = path.resolve(stateRoot);
-  ensureStateDirectory(resolvedStateRoot, stateDirectoryHooks);
-  const threadDirectory = ensureThreadDirectory(resolvedStateRoot, threadId, stateDirectoryHooks);
+  const directoryHooks = { ...stateDirectoryHooks, ...durabilityHooks };
+  ensureStateDirectory(resolvedStateRoot, directoryHooks);
+  const threadDirectory = ensureThreadDirectory(resolvedStateRoot, threadId, directoryHooks);
   return new FencedThreadJournal({
     threadId,
     threadDirectory,
     ownerLabel,
-    lockManager,
+    lockManager: lockManager ?? new DirectoryThreadLockManager(directoryHooks),
     createJournal: () => new JsonlThreadJournal(threadId, threadJournalPath(resolvedStateRoot, threadId), {
       ...(durabilityHooks ? { durabilityHooks } : {}),
+    }),
+  });
+}
+
+export function createFencedSegmentedThreadJournal({
+  threadId,
+  stateRoot,
+  ownerLabel,
+  lockManager,
+  stateDirectoryHooks,
+  durabilityHooks,
+  segmentOptions,
+}: CreateFencedSegmentedThreadJournalOptions): ThreadJournal {
+  const resolvedStateRoot = path.resolve(stateRoot);
+  const directoryHooks = { ...stateDirectoryHooks, ...durabilityHooks };
+  ensureStateDirectory(resolvedStateRoot, directoryHooks);
+  const threadDirectory = ensureThreadDirectory(resolvedStateRoot, threadId, directoryHooks);
+  return new FencedThreadJournal({
+    threadId,
+    threadDirectory,
+    ownerLabel,
+    lockManager: lockManager ?? new DirectoryThreadLockManager(directoryHooks),
+    createJournal: () => new SegmentedThreadJournal(threadId, resolvedStateRoot, {
+      ...(durabilityHooks ? { durabilityHooks } : {}),
+      ...(stateDirectoryHooks ? { stateDirectoryHooks } : {}),
+      ...(segmentOptions?.maxSegmentBytes !== undefined ? { maxSegmentBytes: segmentOptions.maxSegmentBytes } : {}),
+      ...(segmentOptions?.maxSegmentRecords !== undefined ? { maxSegmentRecords: segmentOptions.maxSegmentRecords } : {}),
     }),
   });
 }

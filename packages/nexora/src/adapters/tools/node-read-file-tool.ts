@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-
 import type { JsonValueLimits } from "../../domain/json-value.js";
 import {
   ObjectStringFieldContract,
@@ -55,6 +53,10 @@ export function createNodeReadFileTool(options: NodeReadFileToolOptions): ToolDe
         revalidate(signal) {
           resolver.revalidateResolvedFile(snapshot, signal);
         },
+        async execute({ signal }) {
+          const bytes = resolver.readResolvedFile(snapshot, signal);
+          return { content: Buffer.from(bytes).toString("utf8"), path: snapshot.relativePath };
+        },
       };
     },
     async execute(input, context: ToolExecutionContext) {
@@ -62,7 +64,7 @@ export function createNodeReadFileTool(options: NodeReadFileToolOptions): ToolDe
       try {
         const resolved = resolver.resolve(input.path, context.signal);
         context.signal.throwIfAborted();
-        const content = readFileSync(resolved.absolutePath, "utf8");
+        const content = Buffer.from(resolver.readResolvedFile(resolved, context.signal)).toString("utf8");
         return { content, path: resolved.relativePath };
       } catch (error) {
         if (error instanceof WorkspacePathResolutionError) {
@@ -74,12 +76,17 @@ export function createNodeReadFileTool(options: NodeReadFileToolOptions): ToolDe
   };
 }
 
-function filePreconditions(snapshot: { readonly relativePath: string; readonly realPath: string; readonly sizeBytes: number; readonly nlink: number }) {
+function filePreconditions(snapshot: import("./workspace-path-resolver.js").ResolvedWorkspacePath) {
   return {
     kind: "workspace_file",
     relativePath: snapshot.relativePath,
     realPath: snapshot.realPath,
     sizeBytes: snapshot.sizeBytes,
     nlink: snapshot.nlink,
+    device: snapshot.device,
+    inode: snapshot.inode,
+    mode: snapshot.mode,
+    uid: snapshot.uid,
+    gid: snapshot.gid,
   };
 }

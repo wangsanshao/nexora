@@ -1,4 +1,5 @@
 import { assertHashMatchesCanonicalJson, assertHashMatchesText } from "./canonical-hash.js";
+import { isCredentialFieldName } from "./credential-fields.js";
 import type { JsonObject, JsonValue, JsonValueLimits } from "./json-value.js";
 import { cloneJsonValue, deepFreeze } from "./json-value.js";
 import {
@@ -117,33 +118,6 @@ export const STORED_STEP_SNAPSHOT_LIMITS = deepFreeze({
 
 const textEncoder = new TextEncoder();
 const validatedSnapshots = new WeakSet<object>();
-const credentialFieldNames = new Set([
-  "authorization",
-  "cookie",
-  "credential",
-  "secret",
-]);
-const credentialFieldSuffixes = [
-  "accesskeyid",
-  "accesstoken",
-  "authorization",
-  "apikey",
-  "apisecret",
-  "apitoken",
-  "authtoken",
-  "bearertoken",
-  "clientsecret",
-  "cookie",
-  "idtoken",
-  "oauthtoken",
-  "password",
-  "privatekey",
-  "refreshtoken",
-  "secretaccesskey",
-  "secretkey",
-  "sessiontoken",
-  "token",
-];
 const platformValues = new Set<NodeJS.Platform>([
   "aix",
   "android",
@@ -610,13 +584,6 @@ function assertAllowedSchemaPropertyName(propertyName: string, path: string): vo
 
 function normalizeFieldName(value: string): string {
   return value.replaceAll(/[^a-zA-Z0-9]/g, "").toLowerCase();
-}
-
-function isCredentialFieldName(normalized: string): boolean {
-  return (
-    credentialFieldNames.has(normalized) ||
-    credentialFieldSuffixes.some((suffix) => normalized.endsWith(suffix))
-  );
 }
 
 function assertSnapshotLimits(limits: StepSnapshotLimits): void {

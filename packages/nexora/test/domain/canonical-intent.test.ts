@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   createToolCallIntentV1,
+  createToolCallIntentV2,
   hashCanonicalIntent,
   canonicalIntentBytes,
   type CanonicalIntentV1,
@@ -31,6 +32,33 @@ function intent(overrides: Partial<CanonicalIntentV1> = {}): CanonicalIntentV1 {
   });
   return { ...base, ...overrides } as CanonicalIntentV1;
 }
+
+describe("canonical intent v2", () => {
+  it("preserves Unicode spelling, environment case, path separators and signed zero", () => {
+    const make = (argumentsValue: CanonicalIntentV1["arguments"]) => createToolCallIntentV2({ ...intent(), arguments: argumentsValue });
+    expect(hashCanonicalIntent(make({ text: "e\u0301" }))).not.toBe(hashCanonicalIntent(make({ text: "é" })));
+    expect(hashCanonicalIntent(make({ "e\u0301": 1, "é": 2 }))).not.toBe(hashCanonicalIntent(make({ "é": 2 })));
+    expect(hashCanonicalIntent(make({ number: -0 }))).not.toBe(hashCanonicalIntent(make({ number: 0 })));
+    const windows = createToolCallIntentV2({ ...intent(), environment: { cwd: "C:\\Workspace", workspaceRoots: ["C:\\Workspace"], platform: "win32" } });
+    expect(hashCanonicalIntent(windows)).not.toBe(hashCanonicalIntent(createToolCallIntentV2({ ...windows, environment: { ...windows.environment, cwd: "c:/workspace" } })));
+    expect(hashCanonicalIntent(make({ env: { Path: "a", PATH: "b" } }))).not.toBe(hashCanonicalIntent(make({ env: { PATH: "b" } })));
+  });
+
+  it("orders object keys by UTF-8 bytes, not locale, and retains v1 separately", () => {
+    const left = createToolCallIntentV2({ ...intent(), arguments: { z: 1, ä: 2, a: 3 } });
+    const right = createToolCallIntentV2({ ...intent(), arguments: { ä: 2, a: 3, z: 1 } });
+    expect(hashCanonicalIntent(left)).toBe(hashCanonicalIntent(right));
+    expect(Buffer.from(canonicalIntentBytes(left)).toString("utf8")).toContain('"arguments":{"a":3,"z":1,"ä":2}');
+    expect(hashCanonicalIntent(left)).not.toBe(hashCanonicalIntent(intent()));
+    expect(hashCanonicalIntent(intent({ arguments: { text: "e\u0301" } }))).toBe(hashCanonicalIntent(intent({ arguments: { text: "é" } })));
+  });
+
+  it("rejects malformed Unicode and oversized or non-finite values", () => {
+    expect(() => createToolCallIntentV2({ ...intent(), arguments: { text: "\ud800" } })).toThrow("surrogate");
+    expect(() => createToolCallIntentV2({ ...intent(), arguments: { number: Infinity } })).toThrow("finite");
+    expect(() => createToolCallIntentV2({ ...intent(), arguments: { text: "a".repeat(128 * 1024 + 1) } })).toThrow("byte limit");
+  });
+});
 
 describe("canonical intent", () => {
   it("hashes identical intents stably", () => {

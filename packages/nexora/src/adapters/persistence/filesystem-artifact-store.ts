@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
-  existsSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
-  readdirSync,
+  opendirSync,
+  rmdirSync,
   rmSync,
   statSync,
   statfsSync,
@@ -16,6 +16,7 @@ import path from "node:path";
 
 import type { ThreadId } from "../../domain/model.js";
 import {
+  ArtifactStoreBusyError,
   ArtifactStoreLimitError,
   ArtifactStoreTerminalFailureError,
   type ArtifactHash,
@@ -28,11 +29,14 @@ import {
 } from "../../ports/artifact-store.js";
 import { renameStrict, syncDirectoryStrict, syncFileStrict } from "./durability-sync.js";
 import {
+  assertNonSymlinkDirectory,
+  assertRegularFileIfExists,
   assertStateDirectory,
   assertThreadsRootDirectory,
   ensureStateDirectory,
   ensureThreadDirectory,
   threadArtifactPath,
+  threadDirectoryPath,
   type StateDirectoryPlatformHooks,
 } from "./state-directory.js";
 
@@ -49,6 +53,8 @@ export interface FilesystemArtifactStoreOptions {
   readonly maxArtifactBytes: number;
   readonly maxTotalArtifactBytes: number;
   readonly minFreeBytes: number;
+  readonly maxScanEntries?: number;
+  readonly maxScanDepth?: number;
   readonly hooks?: FilesystemArtifactStoreHooks;
   readonly stateDirectoryHooks?: StateDirectoryPlatformHooks;
 }
@@ -58,6 +64,8 @@ export class FilesystemArtifactStore implements ArtifactStore {
   readonly #maxArtifactBytes: number;
   readonly #maxTotalArtifactBytes: number;
   readonly #minFreeBytes: number;
+  readonly #maxScanEntries: number;
+  readonly #maxScanDepth: number;
   readonly #hooks: FilesystemArtifactStoreHooks;
   readonly #stateDirectoryHooks: StateDirectoryPlatformHooks;
   #terminalFailure: ArtifactStoreTerminalFailureError | null = null;
@@ -67,13 +75,20 @@ export class FilesystemArtifactStore implements ArtifactStore {
     assertNonNegativeSafeInteger(options.maxTotalArtifactBytes, "maxTotalArtifactBytes");
     assertNonNegativeSafeInteger(options.minFreeBytes, "minFreeBytes");
     const resolvedStateRoot = path.resolve(options.stateRoot);
-    ensureStateDirectory(resolvedStateRoot, options.stateDirectoryHooks);
+    const directoryHooks = { ...options.stateDirectoryHooks, ...options.hooks };
+    ensureStateDirectory(resolvedStateRoot, directoryHooks);
+    const maxScanEntries = options.maxScanEntries ?? 100_000;
+    const maxScanDepth = options.maxScanDepth ?? 4;
+    assertNonNegativeSafeInteger(maxScanEntries, "maxScanEntries");
+    assertNonNegativeSafeInteger(maxScanDepth, "maxScanDepth");
+    this.#maxScanEntries = Math.min(maxScanEntries, 100_000);
+    this.#maxScanDepth = Math.min(maxScanDepth, 4);
     this.#stateRoot = resolvedStateRoot;
     this.#maxArtifactBytes = options.maxArtifactBytes;
     this.#maxTotalArtifactBytes = options.maxTotalArtifactBytes;
     this.#minFreeBytes = options.minFreeBytes;
-    this.#hooks = options.hooks ?? {};
-    this.#stateDirectoryHooks = options.stateDirectoryHooks ?? {};
+    this.#hooks = directoryHooks;
+    this.#stateDirectoryHooks = directoryHooks;
   }
 
   put(request: ArtifactPutRequest, signal?: AbortSignal): ArtifactReference {
@@ -93,25 +108,28 @@ export class FilesystemArtifactStore implements ArtifactStore {
     const reference = this.#reference(request.threadId, finalPath, hash, content.byteLength);
 
     try {
-      ensureThreadDirectory(this.#stateRoot, request.threadId, this.#stateDirectoryHooks);
-      this.#ensureDirectoryDurable(finalDirectory);
-      const existing = safeLstat(finalPath);
-      if (existing) {
-        if (existing.isSymbolicLink() || !existing.isFile()) {
-          throw new Error("Artifact target exists but is not a regular file");
+      return this.#withQuotaMutation(() => {
+        ensureThreadDirectory(this.#stateRoot, request.threadId, this.#stateDirectoryHooks);
+        this.#ensureDirectoryDurable(finalDirectory);
+        const existing = safeLstat(finalPath);
+        if (existing) {
+          if (existing.isSymbolicLink() || !existing.isFile()) {
+            throw new Error("Artifact target exists but is not a regular file");
+          }
+          this.#verifyExisting(reference);
+          return reference;
         }
+        this.#assertQuotaAllows(content.byteLength);
+        this.#assertFreeSpaceAllows(finalDirectory, content.byteLength);
+        const tempPath = path.join(finalDirectory, `.${path.basename(finalPath)}.${process.pid}.${this.#randomUuid()}.tmp`);
+        writeFullFile(tempPath, content);
+        assertRegularFileIfExists(tempPath, "Artifact temporary file", this.#stateDirectoryHooks);
+        this.#syncFile(tempPath);
+        this.#rename(tempPath, finalPath);
+        this.#syncDirectory(finalDirectory);
         this.#verifyExisting(reference);
         return reference;
-      }
-      this.#assertQuotaAllows(content.byteLength);
-      this.#assertFreeSpaceAllows(finalDirectory, content.byteLength);
-      const tempPath = path.join(finalDirectory, `.${path.basename(finalPath)}.${process.pid}.${this.#randomUuid()}.tmp`);
-      writeFullFile(tempPath, content);
-      this.#syncFile(tempPath);
-      this.#rename(tempPath, finalPath);
-      this.#syncDirectory(finalDirectory);
-      this.#verifyExisting(reference);
-      return reference;
+      });
     } catch (error) {
       throw this.#failTerminal("Artifact store failed to commit artifact", error);
     }
@@ -143,8 +161,21 @@ export class FilesystemArtifactStore implements ArtifactStore {
     signal?.throwIfAborted();
     this.#ensureStateRoot();
     try {
+      if (typeof request.threadId !== "string" || request.threadId.length === 0) {
+        throw new Error("Artifact orphan scan requires an explicit thread id");
+      }
+      if (request.referencedArtifacts.length > this.#maxScanEntries) {
+        throw new ArtifactStoreLimitError("Artifact scan reference count exceeds the entry limit");
+      }
+      for (const reference of request.referencedArtifacts) {
+        if (reference.threadId !== request.threadId) {
+          throw new Error("Artifact orphan scan references must match the requested thread");
+        }
+        this.#validateReference(reference);
+        this.#verifyExisting(reference);
+      }
       const referenced = new Set(request.referencedArtifacts.map((reference) => normalizeRelativePath(reference.relativePath)));
-      const artifacts = this.#scanArtifacts(signal);
+      const artifacts = this.#scanArtifacts(signal, request.threadId);
       const orphanArtifacts = artifacts.references.filter((reference) => !referenced.has(reference.relativePath));
       return {
         totalArtifactsScanned: artifacts.references.length,
@@ -194,11 +225,11 @@ export class FilesystemArtifactStore implements ArtifactStore {
   #verifyExisting(reference: ArtifactReference): void {
     const filePath = this.#resolveRelativePath(reference.relativePath);
     this.#assertSafeDirectoryPath(path.dirname(filePath));
-    const link = lstatSync(filePath);
-    if (link.isSymbolicLink() || !link.isFile()) {
-      throw new Error("Artifact is not a regular file");
-    }
+    assertRegularFileIfExists(filePath, "Artifact", this.#stateDirectoryHooks);
     const stat = statSync(filePath);
+    if (stat.size > this.#maxArtifactBytes) {
+      throw new Error("Artifact exceeds the per-artifact verification byte limit");
+    }
     if (stat.size !== reference.sizeBytes) {
       throw new Error("Artifact size does not match reference");
     }
@@ -228,7 +259,8 @@ export class FilesystemArtifactStore implements ArtifactStore {
   }
 
   #assertQuotaAllows(additionalBytes: number): void {
-    const currentBytes = sumBytes(this.#scanArtifacts().references);
+    const scan = this.#scanArtifacts();
+    const currentBytes = sumBytes(scan.references) + scan.temporaryBytes;
     if (currentBytes + additionalBytes > this.#maxTotalArtifactBytes) {
       throw new ArtifactStoreLimitError("Artifact store exceeds the global byte quota");
     }
@@ -242,7 +274,7 @@ export class FilesystemArtifactStore implements ArtifactStore {
     }
   }
 
-  #scanArtifacts(signal?: AbortSignal): {
+  #scanArtifacts(signal?: AbortSignal, scopedThreadId?: ThreadId): {
     readonly references: readonly ArtifactReference[];
     readonly temporaryArtifacts: readonly string[];
     readonly temporaryBytes: number;
@@ -250,47 +282,91 @@ export class FilesystemArtifactStore implements ArtifactStore {
     const references: ArtifactReference[] = [];
     const temporaryArtifacts: string[] = [];
     let temporaryBytes = 0;
+    const budget = { remaining: this.#maxScanEntries };
     const threadsRoot = assertThreadsRootDirectory(this.#stateRoot, this.#stateDirectoryHooks);
     if (!threadsRoot) {
       return { references, temporaryArtifacts, temporaryBytes };
     }
-    for (const threadEntry of readdirSync(threadsRoot, { withFileTypes: true })) {
-      signal?.throwIfAborted();
-      if (threadEntry.isSymbolicLink()) {
-        throw new Error("Artifact thread directory must not be a symlink");
+    const scanThread = (threadDirectory: string, threadId: ThreadId): void => {
+      this.#assertSafeDirectoryPath(threadDirectory);
+      const artifactRoot = path.join(threadDirectory, "artifacts");
+      if (!safeLstat(artifactRoot)) {
+        return;
       }
-      if (!threadEntry.isDirectory()) {
-        continue;
-      }
-      const threadId = decodeURIComponent(threadEntry.name) as ThreadId;
-      const artifactRoot = path.join(threadsRoot, threadEntry.name, "artifacts", "sha256");
-      if (!existsSync(artifactRoot)) {
-        continue;
-      }
-      for (const filePath of walkFiles(artifactRoot, signal)) {
-        const link = lstatSync(filePath);
-        if (link.isSymbolicLink() || !link.isFile()) {
-          throw new Error("Artifact scan encountered a non-regular file");
-        }
+      this.#assertSafeDirectoryPath(artifactRoot);
+      for (const filePath of walkFiles(artifactRoot, budget, this.#maxScanDepth, this.#stateDirectoryHooks, signal)) {
+        assertRegularFileIfExists(filePath, "Artifact scan file", this.#stateDirectoryHooks);
         const relativePath = this.#relativePath(filePath);
+        const sizeBytes = statSync(filePath).size;
         if (filePath.endsWith(".tmp")) {
           temporaryArtifacts.push(relativePath);
-          temporaryBytes += statSync(filePath).size;
+          temporaryBytes += sizeBytes;
+          if (!Number.isSafeInteger(temporaryBytes)) {
+            throw new ArtifactStoreLimitError("Artifact temporary bytes exceed the scan accounting limit");
+          }
           continue;
         }
         const hash = hashFromArtifactPath(filePath);
-        const sizeBytes = statSync(filePath).size;
-        references.push({
-          schemaVersion: 1,
-          artifactId: hash,
-          threadId,
-          relativePath,
-          hash,
-          sizeBytes,
-        });
+        const reference = this.#reference(threadId, filePath, hash, sizeBytes);
+        this.#validateReference(reference);
+        this.#verifyExisting(reference);
+        references.push(reference);
+      }
+    };
+    if (scopedThreadId !== undefined) {
+      const threadDirectory = threadDirectoryPath(this.#stateRoot, scopedThreadId);
+      if (safeLstat(threadDirectory)) {
+        scanThread(threadDirectory, scopedThreadId);
+      }
+    } else {
+      const directory = opendirSync(threadsRoot);
+      try {
+        let entry;
+        while ((entry = directory.readSync()) !== null) {
+          signal?.throwIfAborted();
+          consumeScanEntry(budget);
+          if (entry.isSymbolicLink() || !entry.isDirectory()) {
+            throw new Error("Artifact thread root contains an unsafe entry");
+          }
+          const threadId = decodeURIComponent(entry.name) as ThreadId;
+          const threadDirectory = threadDirectoryPath(this.#stateRoot, threadId);
+          if (path.basename(threadDirectory) !== entry.name) {
+            throw new Error("Artifact thread directory name is not canonical");
+          }
+          scanThread(threadDirectory, threadId);
+        }
+      } finally {
+        directory.closeSync();
       }
     }
     return { references, temporaryArtifacts, temporaryBytes };
+  }
+
+  #withQuotaMutation<T>(operation: () => T): T {
+    const lockPath = path.join(this.#stateRoot, ".nexora-artifact-quota-lock");
+    try {
+      mkdirSync(lockPath, { mode: 0o700 });
+    } catch (error) {
+      if (typeof error === "object" && error !== null && "code" in error && error.code === "EEXIST") {
+        throw new ArtifactStoreBusyError(undefined, { cause: error });
+      }
+      throw error;
+    }
+    // No takeover: a crash leaves this exclusive marker for offline operator recovery.
+    assertNonSymlinkDirectory(lockPath, "Artifact quota lock", this.#stateDirectoryHooks);
+    this.#syncDirectory(this.#stateRoot);
+    const identity = lstatSync(lockPath);
+    try {
+      return operation();
+    } finally {
+      assertNonSymlinkDirectory(lockPath, "Artifact quota lock", this.#stateDirectoryHooks);
+      const current = lstatSync(lockPath);
+      if (current.dev !== identity.dev || current.ino !== identity.ino) {
+        throw new Error("Artifact quota lock ownership was lost");
+      }
+      rmdirSync(lockPath);
+      this.#syncDirectory(this.#stateRoot);
+    }
   }
 
   #syncFile(filePath: string): void {
@@ -337,16 +413,10 @@ export class FilesystemArtifactStore implements ArtifactStore {
     const resolved = this.#resolveAbsolutePath(directoryPath);
     const relative = path.relative(this.#stateRoot, resolved);
     let current = this.#stateRoot;
-    const rootLink = lstatSync(current);
-    if (rootLink.isSymbolicLink() || !rootLink.isDirectory()) {
-      throw new Error("Artifact state root must be a directory");
-    }
+    assertNonSymlinkDirectory(current, "Artifact state root", this.#stateDirectoryHooks);
     for (const segment of relative.split(path.sep).filter(Boolean)) {
       current = path.join(current, segment);
-      const link = lstatSync(current);
-      if (link.isSymbolicLink() || !link.isDirectory()) {
-        throw new Error("Artifact directory path must not contain symlinks or non-directories");
-      }
+      assertNonSymlinkDirectory(current, "Artifact directory path", this.#stateDirectoryHooks);
     }
   }
 
@@ -365,7 +435,7 @@ export class FilesystemArtifactStore implements ArtifactStore {
   }
 
   #failTerminal(message: string, cause: unknown): ArtifactStoreTerminalFailureError {
-    if (cause instanceof ArtifactStoreLimitError) {
+    if (cause instanceof ArtifactStoreLimitError || cause instanceof ArtifactStoreBusyError) {
       throw cause;
     }
     if (!this.#terminalFailure) {
@@ -389,24 +459,42 @@ function writeFullFile(filePath: string, content: Uint8Array): void {
   }
 }
 
-function walkFiles(root: string, signal?: AbortSignal): string[] {
-  const link = lstatSync(root);
-  if (link.isSymbolicLink() || !link.isDirectory()) {
-    throw new Error("Artifact root must be a directory");
+function* walkFiles(
+  root: string,
+  budget: { remaining: number },
+  maxDepth: number,
+  hooks: StateDirectoryPlatformHooks,
+  signal?: AbortSignal,
+  depth = 0,
+): Generator<string> {
+  if (depth > maxDepth) {
+    throw new ArtifactStoreLimitError("Artifact scan exceeds the directory depth limit");
   }
-  const files: string[] = [];
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    signal?.throwIfAborted();
-    const fullPath = path.join(root, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...walkFiles(fullPath, signal));
-    } else if (entry.isFile()) {
-      files.push(fullPath);
-    } else if (entry.isSymbolicLink()) {
-      throw new Error("Artifact tree must not contain symlinks");
+  assertNonSymlinkDirectory(root, "Artifact root", hooks);
+  const directory = opendirSync(root);
+  try {
+    let entry;
+    while ((entry = directory.readSync()) !== null) {
+      signal?.throwIfAborted();
+      consumeScanEntry(budget);
+      const fullPath = path.join(root, entry.name);
+      if (entry.isDirectory()) {
+        yield* walkFiles(fullPath, budget, maxDepth, hooks, signal, depth + 1);
+      } else if (entry.isFile()) {
+        yield fullPath;
+      } else {
+        throw new Error("Artifact tree contains a symlink or non-regular entry");
+      }
     }
+  } finally {
+    directory.closeSync();
   }
-  return files;
+}
+
+function consumeScanEntry(budget: { remaining: number }): void {
+  if (budget.remaining-- <= 0) {
+    throw new ArtifactStoreLimitError("Artifact scan exceeds the entry limit");
+  }
 }
 
 function artifactHash(content: Uint8Array): ArtifactHash {

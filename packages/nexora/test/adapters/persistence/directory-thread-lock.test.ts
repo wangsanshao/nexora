@@ -8,6 +8,8 @@ import { DirectoryThreadLockManager } from "../../../src/adapters/persistence/di
 import { threadId } from "../../../src/domain/model.js";
 import { ThreadLockHeldError, ThreadOwnershipLostError } from "../../../src/ports/thread-lock.js";
 
+import { testStateDirectoryHooks } from "./test-state-directory-hooks.js";
+
 const THREAD_ID = threadId("thread-lock-test");
 
 function tempThreadDirectory(): string {
@@ -17,7 +19,7 @@ function tempThreadDirectory(): string {
 describe("DirectoryThreadLockManager", () => {
   it("allows exactly one owner at a time and increments generation after release", () => {
     const directory = tempThreadDirectory();
-    const manager = new DirectoryThreadLockManager();
+    const manager = new DirectoryThreadLockManager(testStateDirectoryHooks);
     const first = manager.acquire({ threadId: THREAD_ID, threadDirectory: directory, ownerLabel: "first" });
 
     expect(first.owner.generation).toBe(1);
@@ -33,7 +35,7 @@ describe("DirectoryThreadLockManager", () => {
 
   it("fails ownership checks when owner metadata is missing or generation changes", () => {
     const directory = tempThreadDirectory();
-    const handle = new DirectoryThreadLockManager().acquire({
+    const handle = new DirectoryThreadLockManager(testStateDirectoryHooks).acquire({
       threadId: THREAD_ID,
       threadDirectory: directory,
       ownerLabel: "owner",
@@ -50,7 +52,7 @@ describe("DirectoryThreadLockManager", () => {
     symlinkSync(outside, threadDirectory, "dir");
 
     expect(() =>
-      new DirectoryThreadLockManager().acquire({ threadId: THREAD_ID, threadDirectory, ownerLabel: "owner" }),
+      new DirectoryThreadLockManager(testStateDirectoryHooks).acquire({ threadId: THREAD_ID, threadDirectory, ownerLabel: "owner" }),
     ).toThrow(ThreadOwnershipLostError);
 
     rmSync(threadDirectory);
@@ -59,13 +61,13 @@ describe("DirectoryThreadLockManager", () => {
     writeFileSync(generationTarget, JSON.stringify({ schemaVersion: 1, generation: 1 }));
     symlinkSync(generationTarget, path.join(threadDirectory, ".nexora-fencing-generation.json"));
     expect(() =>
-      new DirectoryThreadLockManager().acquire({ threadId: THREAD_ID, threadDirectory, ownerLabel: "owner" }),
+      new DirectoryThreadLockManager(testStateDirectoryHooks).acquire({ threadId: THREAD_ID, threadDirectory, ownerLabel: "owner" }),
     ).toThrow(ThreadOwnershipLostError);
   });
 
   it("rejects owner and generation symlinks during ownership checks", () => {
     const directory = tempThreadDirectory();
-    const handle = new DirectoryThreadLockManager().acquire({
+    const handle = new DirectoryThreadLockManager(testStateDirectoryHooks).acquire({
       threadId: THREAD_ID,
       threadDirectory: directory,
       ownerLabel: "owner",
@@ -89,7 +91,7 @@ describe("DirectoryThreadLockManager", () => {
 
   it("rejects repair and release through symlink lock directories", () => {
     const directory = tempThreadDirectory();
-    const handle = new DirectoryThreadLockManager().acquire({
+    const handle = new DirectoryThreadLockManager(testStateDirectoryHooks).acquire({
       threadId: THREAD_ID,
       threadDirectory: directory,
       ownerLabel: "owner",
@@ -101,7 +103,7 @@ describe("DirectoryThreadLockManager", () => {
 
     expect(() => handle.release()).toThrow(ThreadOwnershipLostError);
     expect(() =>
-      new DirectoryThreadLockManager().repairAfterConfirmedStop?.({
+      new DirectoryThreadLockManager(testStateDirectoryHooks).repairAfterConfirmedStop?.({
         threadDirectory: directory,
         evidence: {
           kind: "incomplete-acquisition",
@@ -114,34 +116,39 @@ describe("DirectoryThreadLockManager", () => {
 
   it("rejects repair while the recorded owner process may still be alive", () => {
     const directory = tempThreadDirectory();
-    new DirectoryThreadLockManager().acquire({ threadId: THREAD_ID, threadDirectory: directory, ownerLabel: "owner" });
+    new DirectoryThreadLockManager(testStateDirectoryHooks).acquire({ threadId: THREAD_ID, threadDirectory: directory, ownerLabel: "owner" });
 
     expect(() =>
-      new DirectoryThreadLockManager().repairAfterConfirmedStop?.({
+      new DirectoryThreadLockManager(testStateDirectoryHooks).repairAfterConfirmedStop?.({
         threadDirectory: directory,
         evidence: { kind: "recorded-owner-stopped", confirmedStoppedPid: process.pid },
       }),
     ).toThrow(ThreadLockHeldError);
   });
 
-  it("archives lock repair evidence for incomplete acquisition", () => {
+  it("does not treat missing owner metadata as reliable stopped-process evidence", () => {
     const directory = tempThreadDirectory();
-    mkdirSync(path.join(directory, ".nexora-lock"), { mode: 0o700 });
+    const lockDirectory = path.join(directory, ".nexora-lock");
+    mkdirSync(lockDirectory, { mode: 0o700 });
 
-    const result = new DirectoryThreadLockManager().repairAfterConfirmedStop?.({
+    expect(() => new DirectoryThreadLockManager(testStateDirectoryHooks).repairAfterConfirmedStop({
       threadDirectory: directory,
-      evidence: {
-        kind: "incomplete-acquisition",
-        confirmedNoWriterProcesses: true,
-        operatorReason: "test repair",
-      },
-    });
+      evidence: { kind: "incomplete-acquisition", confirmedNoWriterProcesses: true, operatorReason: "test repair" },
+    })).toThrow(ThreadOwnershipLostError);
+    expect(existsSync(lockDirectory)).toBe(true);
+    expect(existsSync(path.join(directory, ".nexora-lock-repair-evidence"))).toBe(false);
+  });
 
-    expect(result?.archivedLockPath).toEqual(expect.stringContaining(".nexora-lock-repair-evidence"));
-    expect(existsSync(path.join(directory, ".nexora-lock"))).toBe(false);
-    expect(readFileSync(path.join(result!.archivedLockPath, "repair-evidence.json"), "utf8")).toContain(
-      "test repair",
-    );
+  it("cannot bypass a valid live owner using incomplete-acquisition evidence", () => {
+    const directory = tempThreadDirectory();
+    const manager = new DirectoryThreadLockManager(testStateDirectoryHooks);
+    const handle = manager.acquire({ threadId: THREAD_ID, threadDirectory: directory, ownerLabel: "owner" });
+    expect(() => manager.repairAfterConfirmedStop({
+      threadDirectory: directory,
+      evidence: { kind: "incomplete-acquisition", confirmedNoWriterProcesses: true, operatorReason: "repair" },
+    })).toThrow(ThreadOwnershipLostError);
+    expect(() => handle.assertOwned()).not.toThrow();
+    handle.release();
   });
 
   it("rejects incomplete acquisition repair without a reason", () => {
@@ -149,7 +156,7 @@ describe("DirectoryThreadLockManager", () => {
     mkdirSync(path.join(directory, ".nexora-lock"), { mode: 0o700 });
 
     expect(() =>
-      new DirectoryThreadLockManager().repairAfterConfirmedStop?.({
+      new DirectoryThreadLockManager(testStateDirectoryHooks).repairAfterConfirmedStop?.({
         threadDirectory: directory,
         evidence: {
           kind: "incomplete-acquisition",

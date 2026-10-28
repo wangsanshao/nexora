@@ -9,6 +9,19 @@ function errno(code: string): NodeJS.ErrnoException {
 }
 
 describe("terminateProcessTree", () => {
+  it("bounds Windows taskkill even when the hook never settles", async () => {
+    const result = await terminateProcessTree({ rootPid: 123, reason: "timeout", platform: "win32", taskkillTimeoutMs: 10 }, {
+      runTaskkill: () => new Promise(() => {}),
+    });
+    expect(result).toMatchObject({ confirmed: false, probe: "taskkill_best_effort", error: { code: "taskkill_timeout" } });
+  });
+
+  it("does not turn a nonzero taskkill exit into success", async () => {
+    const result = await terminateProcessTree({ rootPid: 123, reason: "cancelled", platform: "win32" }, {
+      runTaskkill: async () => ({ exitCode: 1 }),
+    });
+    expect(result).toMatchObject({ confirmed: false, probe: "taskkill_best_effort", error: { code: "taskkill_failed" } });
+  });
   it("confirms POSIX process group termination when SIGTERM removes the group", async () => {
     const signals: string[] = [];
     const result = await terminateProcessTree({ rootPid: 123, reason: "cancelled", platform: "linux", graceMs: 0 }, {

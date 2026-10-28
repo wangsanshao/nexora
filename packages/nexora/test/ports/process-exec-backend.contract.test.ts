@@ -54,8 +54,8 @@ describe("ProcessExecBackend contract", () => {
 
     expect(result).toMatchObject({
       status: "completed",
-      stdout: "abc",
-      stderr: "uvwx",
+      stdout: "abf",
+      stderr: "uvyz",
       truncated: { stdout: true, stderr: true },
     });
   });

@@ -1,8 +1,31 @@
-import { existsSync, linkSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+const readProbe = vi.hoisted(() => ({ action: undefined as (() => void) | undefined, bytes: 0, calls: 0, directoryReads: 0 }));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...fs,
+    opendirSync(...args: Parameters<typeof fs.opendirSync>) {
+      const directory = fs.opendirSync(...args);
+      const read = directory.readSync.bind(directory);
+      directory.readSync = () => { readProbe.directoryReads++; return read(); };
+      return directory;
+    },
+    readSync(fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: number | null) {
+      const action = readProbe.action;
+      readProbe.action = undefined;
+      action?.();
+      const count = fs.readSync(fd, buffer, offset, length, position);
+      readProbe.bytes += count;
+      readProbe.calls++;
+      return count;
+    },
+  };
+});
 
 import {
   WorkspacePathResolutionError,
@@ -61,20 +84,79 @@ describe("WorkspacePathResolver", () => {
     expect(() => resolver.resolve("large.txt")).toThrow("byte limit");
   });
 
-  it("lists directories with stable limits", () => {
+  it("lists directories with stable limits", async () => {
     const root = workspace();
     mkdirSync(path.join(root, "src", "nested"));
     writeFileSync(path.join(root, "src", "nested", "b.txt"), "world");
     const resolver = new WorkspacePathResolver({ workspaceRoot: root, cwd: "src", maxFileBytes: 1024 });
 
     expect(resolver.resolveDirectory(".")).toMatchObject({ relativePath: "src" });
-    expect(resolver.listDirectory(".", { maxDepth: 2, maxEntries: 10, maxScanBytes: 1024 }).map((entry) => entry.path)).toEqual([
+    expect((await resolver.listDirectory(".", { maxDepth: 2, maxEntries: 10, maxScanBytes: 1024 })).map((entry) => entry.path)).toEqual([
       "src/a.txt",
       "src/nested",
       "src/nested/b.txt",
     ]);
-    expect(() => resolver.listDirectory(".", { maxDepth: 2, maxEntries: 1, maxScanBytes: 1024 })).toThrow("entry limit");
-    expect(() => resolver.listDirectory(".", { maxDepth: 2, maxEntries: 10, maxScanBytes: 1 })).toThrow("scan byte limit");
+    await expect(resolver.listDirectory(".", { maxDepth: 2, maxEntries: 1, maxScanBytes: 1024 })).rejects.toThrow("entry limit");
+    await expect(resolver.listDirectory(".", { maxDepth: 2, maxEntries: 10, maxScanBytes: 1 })).rejects.toThrow("scan byte limit");
+  });
+
+  it("rejects same-size new file identities and changed mode", () => {
+    const root = workspace();
+    const resolver = new WorkspacePathResolver({ workspaceRoot: root, maxFileBytes: 1024 });
+    const before = resolver.snapshotResolvedFile("src/a.txt");
+    writeFileSync(path.join(root, "replacement"), "hello");
+    renameSync(path.join(root, "replacement"), path.join(root, "src", "a.txt"));
+    expect(() => resolver.revalidateResolvedFile(before)).toThrow("identity changed");
+    const after = resolver.snapshotResolvedFile("src/a.txt");
+    chmodSync(path.join(root, "src", "a.txt"), 0o600);
+    expect(() => resolver.revalidateResolvedFile(after)).toThrow("metadata changed");
+  });
+
+  it("allows names beginning with two dots but rejects actual traversal", () => {
+    const root = workspace();
+    writeFileSync(path.join(root, "..safe"), "hello");
+    const resolver = new WorkspacePathResolver({ workspaceRoot: root, maxFileBytes: 1024 });
+    expect(resolver.resolve("..safe").relativePath).toBe("..safe");
+    expect(() => resolver.resolve("../escape")).toThrow("escapes");
+  });
+
+  it("yields during bounded enumeration so cancellation stops the scan", async () => {
+    const root = workspace();
+    for (let index = 0; index < 200; index++) writeFileSync(path.join(root, "src", `entry-${index}`), "x");
+    const controller = new AbortController();
+    const resolver = new WorkspacePathResolver({ workspaceRoot: root, maxFileBytes: 1024 });
+    const scan = resolver.listDirectory("src", { maxDepth: 1, maxEntries: 512, maxScanBytes: 64 * 1024 }, controller.signal);
+    setImmediate(() => controller.abort(new Error("scan cancelled")));
+    await expect(scan).rejects.toThrow("scan cancelled");
+  });
+
+  it("enforces the byte cap again when a file grows after resolution", () => {
+    const root = workspace();
+    const resolver = new WorkspacePathResolver({ workspaceRoot: root, maxFileBytes: 5 });
+    const snapshot = resolver.snapshotResolvedFile("src/a.txt");
+    writeFileSync(path.join(root, "src", "a.txt"), "123456");
+    expect(() => resolver.readResolvedFile(snapshot)).toThrow("byte limit");
+  });
+
+  it("stops enumeration at the entry cap without reading the entire directory", async () => {
+    const root = workspace();
+    for (let index = 0; index < 20; index++) writeFileSync(path.join(root, "src", `entry-${index}`), "x");
+    const resolver = new WorkspacePathResolver({ workspaceRoot: root, maxFileBytes: 1024 });
+    readProbe.directoryReads = 0;
+    await expect(resolver.listDirectory("src", { maxDepth: 1, maxEntries: 1, maxScanBytes: 1024 })).rejects.toThrow("entry limit");
+    expect(readProbe.directoryReads).toBe(2);
+  });
+
+  it("reads at most cap+1 bytes even if the opened inode grows after fstat", () => {
+    const root = workspace();
+    const resolver = new WorkspacePathResolver({ workspaceRoot: root, maxFileBytes: 5 });
+    const snapshot = resolver.snapshotResolvedFile("src/a.txt");
+    readProbe.bytes = 0;
+    readProbe.calls = 0;
+    readProbe.action = () => writeFileSync(path.join(root, "src", "a.txt"), "x".repeat(1024 * 1024));
+    expect(() => resolver.readResolvedFile(snapshot)).toThrow("byte limit");
+    expect(readProbe.bytes).toBe(6);
+    expect(readProbe.calls).toBe(1);
   });
 
   it("honors aborted signals", () => {

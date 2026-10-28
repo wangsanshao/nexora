@@ -19,6 +19,7 @@ import {
   type StepSnapshotMaterialSource,
   type StepSnapshotMaterialSourceRequest,
 } from "../../../src/application/actor/step-snapshot-capture.js";
+import type { TurnTaskContext } from "../../../src/application/actor/turn-task.js";
 import type {
   ThreadCommand,
   ThreadCommandSubmission,
@@ -47,7 +48,7 @@ import {
   type StepSnapshotLimits,
   type ValidatedStepSnapshot,
 } from "../../../src/domain/step-snapshot.js";
-import type { ThreadJournal } from "../../../src/ports/thread-journal.js";
+import type { JournalCloseAck, ThreadJournal } from "../../../src/ports/thread-journal.js";
 import { createStepSnapshotInput } from "../../fixtures/step-snapshot-fixture.js";
 import { createRecordFactory } from "../../domain/record-fixture.js";
 
@@ -308,6 +309,10 @@ class FirstAppendBlockingJournal implements ThreadJournal {
     return { highestDurableRecordSequence: throughRecordSequence };
   }
 
+  close(): JournalCloseAck {
+    return { status: "closed", closedRecordSequence: this.#records.length, highestDurableRecordSequence: this.#records.length };
+  }
+
   releaseBlockedAppend(): void {
     this.#blockedAppend.resolve();
   }
@@ -363,6 +368,10 @@ class FailingAppendJournal implements ThreadJournal {
 
   barrier(): { readonly highestDurableRecordSequence: number } {
     return { highestDurableRecordSequence: 0 };
+  }
+
+  close(): JournalCloseAck {
+    return { status: "closed", closedRecordSequence: this.#records.length, highestDurableRecordSequence: 0 };
   }
 }
 
@@ -446,17 +455,22 @@ class HangingReadJournal implements ThreadJournal {
   findByCommandId(): ThreadRecord | null {
     return null;
   }
+
+  close(): Promise<JournalCloseAck> {
+    return new Promise(() => undefined);
+  }
 }
 
 class CloseRecordingJournal extends InMemoryThreadJournal {
   closeCalls = 0;
   failClose = false;
 
-  close(): void {
+  override close(): JournalCloseAck {
     this.closeCalls += 1;
     if (this.failClose) {
       throw new Error("close failed");
     }
+    return super.close();
   }
 }
 
@@ -476,6 +490,72 @@ class HangingAppendJournal extends InMemoryThreadJournal {
 }
 
 describe("ThreadActor", () => {
+  it("drains accepted tool outputs through its task-owned terminal sink during stop", async () => {
+    const records = startedToolExecutionRecords({ callCount: 2, includeExecutions: false });
+    const journal = new InMemoryThreadJournal(THREAD_ID, records);
+    const actor = actorForRecoveryJournal(journal, records);
+    await actor.start();
+    const ready = deferred<TurnTaskContext>();
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-1"), { async run(context) {
+      ready.resolve(context);
+      await new Promise<void>((resolve) => context.signal.addEventListener("abort", () => resolve(), { once: true }));
+      await expect(context.commandSink.submit(submission("forbidden-approval", { type: "approval.request", turnId: TURN_ID, approvalId: "late" as never,
+        intentHash: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", summary: { title: "late", risk: "read", detailsHash: "hash" } }))).rejects.toBeInstanceOf(ThreadActorStoppedError);
+      await expect(context.startSamplingStep(NEXT_STEP_ID, 2)).rejects.toBeDefined();
+      for (let index = 0; index < 2; index += 1) {
+        const output = { error: { code: "cancelled" } };
+        await context.commandSink.submit(submission(`terminal-${index}`, { type: "modelItem.append", item: {
+          itemType: "tool_output", itemId: modelItemId(`terminal-output-${index}`), threadId: THREAD_ID, turnId: TURN_ID, stepId: STEP_ID,
+          callId: toolCallId(`call-${index + 1}`), callIndex: index, status: "cancelled", output, outputHash: hashCanonicalJson(output),
+        } }));
+      }
+      return { type: "cancelled" };
+    } });
+    const context = await ready.promise;
+    await actor.stop();
+    expect(actor.runtimeState).toBe("stopped");
+    expect(actor.state()?.turns[0]?.status).toBe("interrupted");
+    expect(actor.state()?.modelItems.filter((item) => item.type === "tool_output").map((item) => item.type === "tool_output" ? item.callIndex : -1)).toEqual([0, 1]);
+    await expect(context.commandSink.submit(submission("stale", { type: "turn.changePhase", turnId: TURN_ID, from: "executingTools", to: "sampling" }))).rejects.toThrow("stale");
+  });
+
+  it("finishes an active sampling step during cancellation before committing the turn terminal", async () => {
+    const actor = createActor();
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    const ready = deferred<void>();
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-1"), { async run(context) {
+      await context.startSamplingStep(STEP_ID, 1);
+      ready.resolve();
+      await new Promise<void>((resolve) => context.signal.addEventListener("abort", () => resolve(), { once: true }));
+      await context.failSamplingStep(STEP_ID, { code: "cancelled", message: "cancelled" });
+      return { type: "cancelled" };
+    } });
+    await ready.promise;
+    await actor.stop();
+    expect(actor.runtimeState).toBe("stopped");
+    expect(actor.state()?.samplingSteps[0]?.status).toBe("failed");
+    expect(actor.state()?.turns[0]?.status).toBe("interrupted");
+  });
+
+  it("refuses new turns while owned resources have not converged", async () => {
+    const actor = createActor();
+    await actor.start();
+    await prepareSamplingTurn(actor);
+    const resource = deferred<void>();
+    await actor.startTurnTask(TURN_ID, correlationId("correlation-1"), { async run(context) {
+      context.ownResource(resource.promise);
+      return { type: "uncertain", failure: { code: "cleanup_unknown", message: "unknown" } };
+    } });
+    await actor.waitForTurnTask();
+    const queue = submission("new-turn", { type: "turn.queue", turnId: turnId("turn-2") });
+    await expect(actor.submit(queue)).rejects.toThrow("resources have not settled");
+    resource.resolve();
+    await Promise.resolve();
+    await expect(actor.submit(queue)).resolves.toMatchObject({ status: "committed" });
+    await actor.stop();
+  });
+
   it("loads empty, active, and archived histories into independent runtime states", async () => {
     const empty = createActor();
     expect(empty.runtimeState).toBe("loading");
@@ -2064,6 +2144,7 @@ describe("ThreadActor", () => {
       barrier: () => ({ highestDurableRecordSequence: 1 }),
       findByRecordId: () => null,
       findByCommandId: () => null,
+      close: () => ({ status: "closed", closedRecordSequence: 0, highestDurableRecordSequence: 0 }),
     };
     const actor = createActor(journal);
 

@@ -1,4 +1,5 @@
 import { hashCanonicalJson } from "../../domain/canonical-hash.js";
+import { assertNoCredentialFields } from "../../domain/credential-fields.js";
 import type { JsonValue } from "../../domain/json-value.js";
 import {
   agentItemId,
@@ -121,6 +122,7 @@ export function normalizeCompletedModelResponse({
     const itemId = nextModelItemId(ids.modelItemIds);
     const canonicalCallId = nextToolCallId(ids.toolCallIds);
     const parsedArguments = JSON.parse(call.argumentsJson) as JsonValue;
+    assertNoCredentialFields(parsedArguments, "tool arguments");
     const argumentsHash = hashCanonicalJson(parsedArguments);
     const normalized: NormalizedToolCall = {
       callId: canonicalCallId,

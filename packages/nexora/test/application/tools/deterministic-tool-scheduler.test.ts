@@ -5,14 +5,16 @@ import { ApprovalBroker } from "../../../src/application/tools/approval-broker.j
 import { DeterministicToolScheduler, type ApprovalResolver, type ToolPolicy } from "../../../src/application/tools/deterministic-tool-scheduler.js";
 import { createFakeReadFileTool } from "../../../src/application/tools/fake-tools.js";
 import { ProductionSideEffectSafetyGate } from "../../../src/application/tools/side-effect-safety-gate.js";
-import { ToolRegistry, type ToolDefinition } from "../../../src/application/tools/tool-registry.js";
+import { ToolRegistry, type ToolDefinition, type ToolRouterSnapshot } from "../../../src/application/tools/tool-registry.js";
 import { hashCanonicalJson } from "../../../src/domain/canonical-hash.js";
-import { hashCanonicalIntent, type CanonicalIntentV1 } from "../../../src/domain/canonical-intent.js";
+import { hashCanonicalIntent, type CanonicalIntent } from "../../../src/domain/canonical-intent.js";
 import { approvalId, correlationId, samplingStepId, threadId, toolCallId, turnId } from "../../../src/domain/model.js";
 import type { CommittedCommandResult } from "../../../src/application/actor/thread-actor.js";
 import type { ThreadCommandSubmission } from "../../../src/application/actor/thread-command.js";
 import type { NormalizedToolCall } from "../../../src/application/agent/model-response-normalizer.js";
 import type { PolicyDecision } from "../../../src/domain/policy.js";
+import { parseStoredStepSnapshot } from "../../../src/domain/step-snapshot.js";
+import { ToolExecutionUncertainError } from "../../../src/application/tools/tool-execution-envelope.js";
 import { createValidatedStepSnapshot } from "../../fixtures/step-snapshot-fixture.js";
 
 const THREAD_ID = threadId("thread-1");
@@ -124,28 +126,175 @@ function scheduler(sink: { submit(submission: ThreadCommandSubmission): Promise<
   for (const tool of tools) {
     registry.register(tool);
   }
-  return new DeterministicToolScheduler({
+  const router = registry.snapshot();
+  const instance = new DeterministicToolScheduler({
     actor: sink,
-    router: registry.snapshot(),
+    router,
     ids: {
       commandIds: new DeterministicIdSource("command", 1),
       modelItemIds: new DeterministicIdSource("model", 1),
     },
   });
+  return { executeToolCalls(input: ReturnType<typeof executeInput>) {
+    return instance.executeToolCalls({ ...input, snapshot: executeInput(input.calls, router).snapshot });
+  } };
 }
 
-function executeInput(calls: readonly NormalizedToolCall[]) {
+function executeInput(calls: readonly NormalizedToolCall[], router?: ToolRouterSnapshot) {
+  if (!router) {
+    const registry = new ToolRegistry();
+    registry.register(createFakeReadFileTool({ files: {} }));
+    router = registry.snapshot();
+  }
+  const snapshot = createValidatedStepSnapshot({ stepId: STEP_ID });
   return {
     threadId: THREAD_ID,
     turnId: TURN_ID,
     calls,
-    snapshot: createValidatedStepSnapshot({ stepId: STEP_ID }),
+    snapshot: parseStoredStepSnapshot({ ...snapshot, tools: { catalogRevision: router.catalogRevision, visibleSpecsHash: router.visibleSpecsHash, entries: router.entries, visibleSpecs: router.visibleSpecs } }),
     correlationId: CORRELATION_ID,
     signal: new AbortController().signal,
   };
 }
 
 describe("DeterministicToolScheduler", () => {
+  it("drains the entire parallel batch and later calls when uncertain takes priority", async () => {
+    const sink = new RecordingSink();
+    const base = createFakeReadFileTool({ files: {} });
+    const called: string[] = [];
+    const tool = { ...base, async execute(input: { readonly path: string }) {
+      called.push(input.path);
+      if (input.path === "0.txt") throw new ToolExecutionUncertainError("unknown", { error: { code: "unknown" } });
+      return { value: "x".repeat(300_000) };
+    } };
+    const later = { ...base, name: "later", concurrency: "exclusive" as const, async execute() { called.push("later"); return {}; } };
+    const result = await scheduler(sink, [tool, later]).executeToolCalls(executeInput([call(0), call(1), call(2, "later")]));
+    expect(result.type).toBe("uncertain");
+    expect(called).toEqual(["0.txt", "1.txt"]);
+    const outputs = sink.submissions.filter(({ command }) => command.type === "modelItem.append").map(({ command }) => command.type === "modelItem.append" ? command.item : null);
+    expect(outputs).toMatchObject([{ callIndex: 0, status: "uncertain" }, { callIndex: 1, status: "error" }, { callIndex: 2, status: "error" }]);
+  });
+
+  it("writes exactly one terminal output for every call cancelled before preparation", async () => {
+    const sink = new RecordingSink();
+    let prepares = 0;
+    const base = createFakeReadFileTool({ files: {} });
+    const controller = new AbortController();
+    controller.abort();
+    const result = await scheduler(sink, [{ ...base, prepareIntentBinding() { prepares += 1; throw new Error("not called"); } }]).executeToolCalls({ ...executeInput([call(0), call(1), call(2)]), signal: controller.signal });
+    expect(result.type).toBe("cancelled");
+    expect(prepares).toBe(0);
+    expect(sink.submissions).toHaveLength(3);
+    expect(sink.submissions.every(({ command }) => command.type === "modelItem.append" && command.item.itemType === "tool_output" && command.item.status === "cancelled")).toBe(true);
+  });
+
+  it("checks the same binding again after the started durability barrier", async () => {
+    const sink = new ControlledAckSink();
+    const base = createFakeReadFileTool({ files: {} });
+    let changed = false;
+    let executed = 0;
+    let prepared = 0;
+    const tool = { ...base, prepareIntentBinding() {
+      prepared += 1;
+      return { preconditions: { version: 1 }, revalidate() { if (changed) throw new Error("resource_changed"); }, async execute() { executed += 1; return {}; } };
+    } };
+    const running = scheduler(sink, [tool]).executeToolCalls(executeInput([call(0)]));
+    await waitForMicrotasks(() => sink.pendingAcks.length === 1);
+    changed = true;
+    sink.resolveNext();
+    await waitForMicrotasks(() => sink.submissions.length === 2);
+    expect(executed).toBe(0);
+    expect(prepared).toBe(1);
+    expect(sink.submissions[1]?.command).toMatchObject({ type: "modelItem.append", item: { output: { error: { code: "intent_changed_after_started" } } } });
+    sink.resolveNext();
+    expect((await running).type).toBe("failed");
+  });
+
+  it("requires separate metadata-loss approval of the identical intent and executes the bound closure", async () => {
+    for (const approveMetadata of [false, true]) {
+      const sink = new RecordingSink();
+      const registry = new ToolRegistry();
+      const base = createFakeReadFileTool({ files: {} });
+      let boundExecutions = 0;
+      let fallbackExecutions = 0;
+      registry.register({ ...base, sideEffect: "write", prepareIntentBinding() {
+        return { preconditions: { file: 1 }, metadataLoss: ["acl"], revalidate() {}, async execute(context) {
+          expect(context.metadataLossApproved).toBe(true);
+          boundExecutions += 1;
+          return {};
+        } };
+      }, async execute() { fallbackExecutions += 1; return {}; } });
+      const router = registry.snapshot();
+      const purposes: string[] = [];
+      const hashes: string[] = [];
+      const instance = new DeterministicToolScheduler({ actor: sink, router, sideEffectSafetyGate: { decide: () => ({ outcome: "allow" }) },
+        policy: { evaluate(input) { return { outcome: "needs_approval", approval: "required", intentHash: hashCanonicalIntent(input.intent), policyRevision: input.intent.policyRevision,
+          permissionProfile: "workspace-write", approvalMode: "always", risk: "write", requiredProfile: "workspace-write", reasonCode: "approval_required" }; } },
+        approvalResolver: { async resolve(input) { purposes.push(input.purpose!); hashes.push(hashCanonicalIntent(input.intent));
+          return { status: input.purpose === "metadata-loss" && !approveMetadata ? "denied" : "approved" }; } },
+        ids: { commandIds: new DeterministicIdSource("command", 1), modelItemIds: new DeterministicIdSource("model", 1) },
+      });
+      await instance.executeToolCalls(executeInput([call(0)], router));
+      expect(purposes).toEqual(["execution", "metadata-loss"]);
+      expect(hashes[0]).toBe(hashes[1]);
+      expect(boundExecutions).toBe(approveMetadata ? 1 : 0);
+      expect(fallbackExecutions).toBe(0);
+      if (approveMetadata) expect(sink.submissions.find(({ command }) => command.type === "toolExecution.start")?.command).toMatchObject({ executionSchemaVersion: 2, metadataLossApprovalId: expect.any(String), approvalId: expect.any(String) });
+    }
+  });
+
+  it("stops new approvals and handlers after a resolver fails while draining every accepted call", async () => {
+    const sink = new RecordingSink();
+    const registry = new ToolRegistry();
+    const base = createFakeReadFileTool({ files: {} });
+    let handlers = 0;
+    let resolves = 0;
+    registry.register({ ...base, async execute() { handlers += 1; return {}; } });
+    const router = registry.snapshot();
+    const instance = new DeterministicToolScheduler({ actor: sink, router,
+      policy: { evaluate(input) { return { outcome: "needs_approval", approval: "required", intentHash: hashCanonicalIntent(input.intent), policyRevision: input.intent.policyRevision,
+        permissionProfile: "untrusted", approvalMode: "always", risk: "read", requiredProfile: "untrusted", reasonCode: "approval_required" }; } },
+      approvalResolver: { async resolve() { resolves += 1; throw new Error("broken"); } },
+      ids: { commandIds: new DeterministicIdSource("command", 1), modelItemIds: new DeterministicIdSource("model", 1) },
+    });
+    expect((await instance.executeToolCalls(executeInput([call(0), call(1), call(2)], router))).type).toBe("failed");
+    expect(resolves).toBe(1);
+    expect(handlers).toBe(0);
+    expect(sink.submissions.filter(({ command }) => command.type === "modelItem.append")).toHaveLength(3);
+    expect(sink.submissions.find(({ command }) => command.type === "approval.resolve")?.command).toMatchObject({ status: "cancelled" });
+  });
+
+  it("refreshes a changed before-start binding once and records the replacement intent", async () => {
+    const sink = new RecordingSink();
+    const base = createFakeReadFileTool({ files: {} });
+    let version = 1;
+    let prepares = 0;
+    let executedVersion = 0;
+    const tool = { ...base, prepareIntentBinding() {
+      prepares += 1;
+      const capturedVersion = version;
+      if (prepares === 1) version = 2;
+      return { preconditions: { version: capturedVersion }, revalidate() {
+        if (capturedVersion !== version) throw new Error("intent_preconditions_changed");
+      }, async execute() { executedVersion = capturedVersion; return {}; } };
+    } };
+    const result = await scheduler(sink, [tool]).executeToolCalls(executeInput([call(0)]));
+    expect(result.type).toBe("completed");
+    expect(prepares).toBe(2);
+    expect(executedVersion).toBe(2);
+    expect(sink.submissions[0]?.command).toMatchObject({ type: "toolExecution.start", intent: { preconditions: { version: 2 } } });
+  });
+
+  it("fails closed on a router/snapshot mismatch without a handler or approval", async () => {
+    const sink = new RecordingSink();
+    const registry = new ToolRegistry();
+    registry.register(createFakeReadFileTool({ files: {} }));
+    const instance = new DeterministicToolScheduler({ actor: sink, router: registry.snapshot(), ids: { commandIds: new DeterministicIdSource("command", 1), modelItemIds: new DeterministicIdSource("model", 1) } });
+    const result = await instance.executeToolCalls({ ...executeInput([call(0), call(1)]), snapshot: createValidatedStepSnapshot({ stepId: STEP_ID }) });
+    expect(result.type).toBe("failed");
+    expect(sink.submissions.map(({ command }) => command.type)).toEqual(["modelItem.append", "modelItem.append"]);
+  });
+
   it("commits executionStarted before handler and commits outputs in callIndex order", async () => {
     const sink = new RecordingSink();
     const tool = createFakeReadFileTool({ files: { "0.txt": "zero", "1.txt": "one" } });
@@ -454,12 +603,8 @@ describe("DeterministicToolScheduler", () => {
     }).executeToolCalls(executeInput([call(0)]));
 
     expect(handlerStarted).toBe(0);
-    expect(sink.submissions.map(({ command }) => command.type)).toEqual([
-      "approval.request",
-      "approval.resolve",
-      "modelItem.append",
-    ]);
-    expect(sink.submissions[2]?.command).toMatchObject({
+    expect(sink.submissions.map(({ command }) => command.type)).toEqual(["modelItem.append"]);
+    expect(sink.submissions[0]?.command).toMatchObject({
       type: "modelItem.append",
       item: { itemType: "tool_output", status: "denied", output: { error: { reasonCode: "production_durability_unverified" } } },
     });
@@ -512,12 +657,8 @@ describe("DeterministicToolScheduler", () => {
     }).executeToolCalls(executeInput([call(0)]));
 
     expect(handlerStarted).toBe(0);
-    expect(sink.submissions.map(({ command }) => command.type)).toEqual([
-      "approval.request",
-      "approval.resolve",
-      "modelItem.append",
-    ]);
-    expect(sink.submissions[2]?.command).toMatchObject({
+    expect(sink.submissions.map(({ command }) => command.type)).toEqual(["modelItem.append"]);
+    expect(sink.submissions[0]?.command).toMatchObject({
       type: "modelItem.append",
       item: { itemType: "tool_output", status: "denied", output: { error: { reasonCode: "production_durability_unverified" } } },
     });
@@ -578,9 +719,10 @@ describe("DeterministicToolScheduler", () => {
     const wrapped: ToolDefinition<{ readonly path: string }> = {
       ...baseTool,
       prepareIntentBinding(input) {
+        const capturedVersion = version;
         return {
-          preconditions: { path: input.path, version },
-          revalidate() {},
+          preconditions: { path: input.path, version: capturedVersion },
+          revalidate() { if (version !== capturedVersion) throw new Error("bound_resource_changed"); },
         };
       },
       async execute(input, context) {
@@ -631,13 +773,13 @@ describe("DeterministicToolScheduler", () => {
     ]);
     expect(sink.submissions[2]?.command).toMatchObject({
       type: "modelItem.append",
-      item: { itemType: "tool_output", status: "denied", output: { error: { reasonCode: "intent_preconditions_changed" } } },
+      item: { itemType: "tool_output", status: "error", output: { error: { code: "intent_revalidation_failed" } } },
     });
   });
 
   it("passes canonical intent to policy and denies without starting handlers", async () => {
     const sink = new RecordingSink();
-    let seenIntent: CanonicalIntentV1 | null = null;
+    let seenIntent: CanonicalIntent | null = null;
     let handlerStarted = 0;
     const baseTool = createFakeReadFileTool({ files: { "0.txt": "zero" } });
     const wrapped: ToolDefinition<{ readonly path: string }> = {
@@ -679,7 +821,7 @@ describe("DeterministicToolScheduler", () => {
     }).executeToolCalls(executeInput([call(0)]));
 
     expect(seenIntent).toMatchObject({
-      intentSchemaVersion: 1,
+      intentSchemaVersion: 2,
       call: { threadId: THREAD_ID, turnId: TURN_ID, stepId: STEP_ID, callId: toolCallId("call-0"), callIndex: 0 },
       tool: { name: "read_file", revision: "fake-read-file:v1" },
       argumentsHash: hashCanonicalJson({ path: "0.txt" }),
@@ -1093,6 +1235,7 @@ describe("DeterministicToolScheduler", () => {
     await scheduler(capSink, [capTool, secondTool]).executeToolCalls(executeInput([call(0), call(1, "exclusive_read")]));
     expect(capSink.submissions.map(({ command }) => command.type)).toEqual([
       "toolExecution.start",
+      "modelItem.append",
       "modelItem.append",
     ]);
     expect(capSink.submissions[1]?.command).toMatchObject({

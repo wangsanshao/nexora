@@ -1,10 +1,12 @@
 import type { CommandId, RecordId, ThreadId } from "../../domain/model.js";
 import type { ThreadRecord } from "../../domain/records.js";
-import type {
-  JournalAppendAck,
-  JournalBarrierAck,
-  JournalBarrierRequest,
-  ThreadJournal,
+import {
+  ThreadJournalClosedError,
+  type JournalAppendAck,
+  type JournalBarrierAck,
+  type JournalBarrierRequest,
+  type JournalCloseAck,
+  type ThreadJournal,
 } from "../../ports/thread-journal.js";
 
 export class InMemoryThreadJournal implements ThreadJournal {
@@ -12,6 +14,7 @@ export class InMemoryThreadJournal implements ThreadJournal {
   readonly #records: ThreadRecord[] = [];
   readonly #recordsById = new Map<RecordId, ThreadRecord>();
   readonly #recordsByCommandId = new Map<CommandId, ThreadRecord>();
+  #closedAck: JournalCloseAck | null = null;
   #highestDurableRecordSequence = 0;
 
   constructor(threadId: ThreadId, records: readonly ThreadRecord[] = []) {
@@ -22,6 +25,7 @@ export class InMemoryThreadJournal implements ThreadJournal {
   }
 
   append(record: ThreadRecord, signal?: AbortSignal): JournalAppendAck | PromiseLike<JournalAppendAck> {
+    this.#assertOpen();
     signal?.throwIfAborted();
     const snapshot = structuredClone(record) as ThreadRecord;
     if (snapshot.threadId !== this.#threadId) {
@@ -52,6 +56,31 @@ export class InMemoryThreadJournal implements ThreadJournal {
   }
 
   barrier(request: JournalBarrierRequest, signal?: AbortSignal): JournalBarrierAck | PromiseLike<JournalBarrierAck> {
+    return this.#barrierSync(request, signal);
+  }
+
+  readAll(signal?: AbortSignal): readonly ThreadRecord[] {
+    this.#assertOpen();
+    signal?.throwIfAborted();
+    return this.#records.map((record) => structuredClone(record) as ThreadRecord);
+  }
+
+  findByRecordId(recordId: RecordId, signal?: AbortSignal): ThreadRecord | null {
+    this.#assertOpen();
+    signal?.throwIfAborted();
+    const record = this.#recordsById.get(recordId);
+    return record ? (structuredClone(record) as ThreadRecord) : null;
+  }
+
+  findByCommandId(commandId: CommandId, signal?: AbortSignal): ThreadRecord | null {
+    this.#assertOpen();
+    signal?.throwIfAborted();
+    const record = this.#recordsByCommandId.get(commandId);
+    return record ? (structuredClone(record) as ThreadRecord) : null;
+  }
+
+  #barrierSync(request: JournalBarrierRequest, signal?: AbortSignal): JournalBarrierAck {
+    this.#assertOpen();
     signal?.throwIfAborted();
     if (
       !Number.isSafeInteger(request.throughRecordSequence) ||
@@ -67,20 +96,19 @@ export class InMemoryThreadJournal implements ThreadJournal {
     return { highestDurableRecordSequence: this.#highestDurableRecordSequence };
   }
 
-  readAll(signal?: AbortSignal): readonly ThreadRecord[] {
+  close(signal?: AbortSignal): JournalCloseAck {
     signal?.throwIfAborted();
-    return this.#records.map((record) => structuredClone(record) as ThreadRecord);
+    const barrier = this.#barrierSync({ throughRecordSequence: this.#records.length }, signal);
+    return {
+      status: "closed",
+      closedRecordSequence: this.#records.length,
+      highestDurableRecordSequence: barrier.highestDurableRecordSequence,
+    };
   }
 
-  findByRecordId(recordId: RecordId, signal?: AbortSignal): ThreadRecord | null {
-    signal?.throwIfAborted();
-    const record = this.#recordsById.get(recordId);
-    return record ? (structuredClone(record) as ThreadRecord) : null;
-  }
-
-  findByCommandId(commandId: CommandId, signal?: AbortSignal): ThreadRecord | null {
-    signal?.throwIfAborted();
-    const record = this.#recordsByCommandId.get(commandId);
-    return record ? (structuredClone(record) as ThreadRecord) : null;
+  #assertOpen(): void {
+    if (this.#closedAck) {
+      throw new ThreadJournalClosedError();
+    }
   }
 }

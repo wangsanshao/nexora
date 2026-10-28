@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -9,11 +9,14 @@ import { FilesystemArtifactStore } from "../../../src/adapters/persistence/files
 import { threadArtifactPath } from "../../../src/adapters/persistence/state-directory.js";
 import { threadId } from "../../../src/domain/model.js";
 import {
+  ArtifactStoreBusyError,
   ArtifactStoreLimitError,
   ArtifactStoreTerminalFailureError,
   type ArtifactHash,
   type ArtifactReference,
 } from "../../../src/ports/artifact-store.js";
+
+import { testStateDirectoryHooks } from "./test-state-directory-hooks.js";
 
 const THREAD_ID = threadId("thread-1");
 let tempRoots: string[] = [];
@@ -40,8 +43,10 @@ function store(
     maxArtifactBytes: options.maxArtifactBytes ?? 1024,
     maxTotalArtifactBytes: options.maxTotalArtifactBytes ?? 4096,
     minFreeBytes: options.minFreeBytes ?? 0,
+    ...(options.maxScanEntries === undefined ? {} : { maxScanEntries: options.maxScanEntries }),
+    ...(options.maxScanDepth === undefined ? {} : { maxScanDepth: options.maxScanDepth }),
     ...(options.hooks ? { hooks: options.hooks } : {}),
-    ...(options.stateDirectoryHooks ? { stateDirectoryHooks: options.stateDirectoryHooks } : {}),
+    stateDirectoryHooks: { ...testStateDirectoryHooks, ...options.stateDirectoryHooks },
   });
 }
 
@@ -64,7 +69,7 @@ describe("FilesystemArtifactStore", () => {
       stateDirectoryHooks: { platform: "win32", ensureWindowsAcl: () => { aclCalls += 1; } },
     });
     artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
-    artifactStore.scanOrphans({ referencedArtifacts: [] });
+    artifactStore.scanOrphans({ threadId: THREAD_ID, referencedArtifacts: [] });
     expect(aclCalls).toBeGreaterThanOrEqual(3);
   });
 
@@ -83,7 +88,7 @@ describe("FilesystemArtifactStore", () => {
     );
     expect(() => artifactStore.verify(reference)).toThrow(ArtifactStoreTerminalFailureError);
     expect(() => artifactStore.read(reference)).toThrow(ArtifactStoreTerminalFailureError);
-    expect(() => artifactStore.scanOrphans({ referencedArtifacts: [] })).toThrow(ArtifactStoreTerminalFailureError);
+    expect(() => artifactStore.scanOrphans({ threadId: THREAD_ID, referencedArtifacts: [] })).toThrow(ArtifactStoreTerminalFailureError);
   });
 
   it("writes, syncs, renames, syncs the parent directory, and verifies before returning", () => {
@@ -111,7 +116,8 @@ describe("FilesystemArtifactStore", () => {
     expect(reference.sizeBytes).toBe(5);
     expect(events.some((event) => event.startsWith("syncFile:"))).toBe(true);
     expect(events.some((event) => event.startsWith("rename:"))).toBe(true);
-    expect(events.at(-1)).toBe(`syncDirectory:${path.basename(path.dirname(path.resolve(root, reference.relativePath)))}`);
+    expect(events).toContain(`syncDirectory:${path.basename(path.dirname(path.resolve(root, reference.relativePath)))}`);
+    expect(events.at(-1)).toBe(`syncDirectory:${path.basename(root)}`);
     expect(Buffer.from(artifactStore.read(reference)).toString("utf8")).toBe("hello");
   });
 
@@ -123,7 +129,7 @@ describe("FilesystemArtifactStore", () => {
     const second = artifactStore.put({ threadId: THREAD_ID, content });
 
     expect(second).toEqual(first);
-    expect(artifactStore.scanOrphans({ referencedArtifacts: [] }).totalArtifactsScanned).toBe(1);
+    expect(artifactStore.scanOrphans({ threadId: THREAD_ID, referencedArtifacts: [] }).totalArtifactsScanned).toBe(1);
   });
 
   it("rejects per-artifact size limit without entering terminal failure", () => {
@@ -143,7 +149,7 @@ describe("FilesystemArtifactStore", () => {
     expect(() => artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("56") })).toThrow(
       ArtifactStoreLimitError,
     );
-    expect(artifactStore.scanOrphans({ referencedArtifacts: [first] }).totalArtifactsScanned).toBe(1);
+    expect(artifactStore.scanOrphans({ threadId: THREAD_ID, referencedArtifacts: [first] }).totalArtifactsScanned).toBe(1);
   });
 
   it("rejects when disk free space would fall below the reserve", () => {
@@ -169,7 +175,7 @@ describe("FilesystemArtifactStore", () => {
     expect(() => artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("hello") })).toThrow(
       ArtifactStoreTerminalFailureError,
     );
-    expect(() => artifactStore.scanOrphans({ referencedArtifacts: [] })).toThrow(ArtifactStoreTerminalFailureError);
+    expect(() => artifactStore.scanOrphans({ threadId: THREAD_ID, referencedArtifacts: [] })).toThrow(ArtifactStoreTerminalFailureError);
   });
 
   it("enters sticky terminal failure when rename fails", () => {
@@ -256,7 +262,7 @@ describe("FilesystemArtifactStore", () => {
     rmSync(path.join(root, "threads"), { recursive: true, force: true });
     symlinkSync(outside, path.join(root, "threads"), "dir");
 
-    expect(() => artifactStore.scanOrphans({ referencedArtifacts: [] })).toThrow(ArtifactStoreTerminalFailureError);
+    expect(() => artifactStore.scanOrphans({ threadId: THREAD_ID, referencedArtifacts: [] })).toThrow(ArtifactStoreTerminalFailureError);
   });
 
   it("reports orphan and temporary artifacts without deleting them", () => {
@@ -264,14 +270,88 @@ describe("FilesystemArtifactStore", () => {
     const referenced = artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("referenced") });
     const orphan = artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("orphan") });
     const tempPath = path.join(path.dirname(path.resolve(tempRoots[0]!, orphan.relativePath)), ".leftover.tmp");
-    writeFileSync(tempPath, "temp");
+    writeFileSync(tempPath, "temp", { mode: 0o600 });
 
-    const report = artifactStore.scanOrphans({ referencedArtifacts: [referenced] });
+    const report = artifactStore.scanOrphans({ threadId: THREAD_ID, referencedArtifacts: [referenced] });
 
     expect(report.totalArtifactsScanned).toBe(2);
     expect(report.orphanArtifacts.map((reference) => reference.relativePath)).toEqual([orphan.relativePath]);
     expect(report.temporaryArtifacts).toContain(path.relative(tempRoots[0]!, tempPath).split(path.sep).join(path.posix.sep));
     expect(existsSync(tempPath)).toBe(true);
+  });
+
+  it("scopes orphan reports to the explicit thread including an empty thread", () => {
+    const artifactStore = store();
+    const otherId = threadId("thread-other");
+    artifactStore.put({ threadId: otherId, content: Buffer.from("other-thread") });
+    const mine = artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("mine") });
+    expect(artifactStore.scanOrphans({ threadId: THREAD_ID, referencedArtifacts: [mine] })).toMatchObject({ totalArtifactsScanned: 1, orphanArtifacts: [] });
+    expect(artifactStore.scanOrphans({ threadId: threadId("empty-thread"), referencedArtifacts: [] })).toMatchObject({ totalArtifactsScanned: 0, orphanArtifacts: [] });
+  });
+
+  it("accounts retained temporary bytes across threads in global quota", () => {
+    const root = tempRoot();
+    const artifactStore = store(root, { maxTotalArtifactBytes: 8 });
+    const first = artifactStore.put({ threadId: threadId("other-thread"), content: Buffer.from("1234") });
+    const leftover = path.join(path.dirname(path.resolve(root, first.relativePath)), ".crash.tmp");
+    writeFileSync(leftover, "123", { mode: 0o600 });
+    expect(() => artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("12") })).toThrow(ArtifactStoreLimitError);
+    expect(existsSync(leftover)).toBe(true);
+    expect(artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("1") }).sizeBytes).toBe(1);
+  });
+
+  it("rejects a concurrent cross-thread quota mutation and never takes over an existing marker", () => {
+    const root = tempRoot();
+    const contender = store(root);
+    let conflict: unknown;
+    const owner = store(root, { hooks: { syncFile() {
+      try { contender.put({ threadId: threadId("other-thread"), content: Buffer.from("other") }); }
+      catch (error) { conflict = error; }
+    } } });
+    owner.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
+    expect(conflict).toBeInstanceOf(ArtifactStoreBusyError);
+    expect(contender.put({ threadId: threadId("other-thread"), content: Buffer.from("other") }).sizeBytes).toBe(5);
+    const marker = path.join(root, ".nexora-artifact-quota-lock");
+    mkdirSync(marker, { mode: 0o700 });
+    expect(() => contender.put({ threadId: THREAD_ID, content: Buffer.from("again") })).toThrow(ArtifactStoreBusyError);
+    expect(existsSync(marker)).toBe(true);
+  });
+
+  it("bounds scan entries without deleting retained artifacts", () => {
+    const root = tempRoot();
+    const writer = store(root);
+    const reference = writer.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
+    const limited = store(root, { maxScanEntries: 2 });
+    expect(() => limited.scanOrphans({ threadId: THREAD_ID, referencedArtifacts: [] })).toThrow(ArtifactStoreLimitError);
+    expect(existsSync(path.resolve(root, reference.relativePath))).toBe(true);
+  });
+
+  it("bounds scan depth without recursion overflow", () => {
+    const root = tempRoot();
+    const artifactStore = store(root);
+    artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
+    mkdirSync(path.join(root, "threads", THREAD_ID, "artifacts", "a", "b", "c", "d", "e"), { recursive: true, mode: 0o700 });
+    expect(() => artifactStore.scanOrphans({ threadId: THREAD_ID, referencedArtifacts: [] })).toThrow(ArtifactStoreLimitError);
+  });
+
+  it.runIf(process.platform !== "win32")("rechecks artifact directory and file privacy on every operation", () => {
+    const root = tempRoot();
+    const artifactStore = store(root);
+    const reference = artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
+    chmodSync(path.dirname(path.resolve(root, reference.relativePath)), 0o755);
+    expect(() => artifactStore.verify(reference)).toThrow(ArtifactStoreTerminalFailureError);
+    chmodSync(path.dirname(path.resolve(root, reference.relativePath)), 0o700);
+    const reloaded = store(root);
+    chmodSync(path.resolve(root, reference.relativePath), 0o644);
+    expect(() => reloaded.verify(reference)).toThrow(ArtifactStoreTerminalFailureError);
+  });
+
+  it("fails closed on hash-corrupted orphan data rather than treating corruption as a normal crash window", () => {
+    const root = tempRoot();
+    const artifactStore = store(root);
+    const reference = artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
+    writeFileSync(path.resolve(root, reference.relativePath), "wrong");
+    expect(() => artifactStore.scanOrphans({ threadId: THREAD_ID, referencedArtifacts: [] })).toThrow(ArtifactStoreTerminalFailureError);
   });
 
   it("fails closed when verifying a missing artifact", () => {

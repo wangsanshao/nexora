@@ -32,6 +32,7 @@ export type ThreadLockRepairEvidence =
       readonly confirmedStoppedPid: number;
     }
   | {
+      // Retained as a rejected request kind: operator assertions alone cannot prove all writers stopped.
       readonly kind: "incomplete-acquisition";
       readonly confirmedNoWriterProcesses: true;
       readonly operatorReason: string;

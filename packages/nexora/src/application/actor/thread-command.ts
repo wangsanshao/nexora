@@ -1,6 +1,6 @@
-import type { ApprovalAuditSummary, ApprovalStatus } from "../../domain/approval.js";
+import type { ApprovalAuditSummary, ApprovalPurpose, ApprovalStatus } from "../../domain/approval.js";
 import type { ArtifactReference } from "../../domain/artifacts.js";
-import type { CanonicalIntentHash } from "../../domain/canonical-intent.js";
+import type { CanonicalIntentHash, CanonicalIntentV2 } from "../../domain/canonical-intent.js";
 import type { JsonValue } from "../../domain/json-value.js";
 import type {
   ActiveTurnStatus,
@@ -141,12 +141,19 @@ export type ThreadCommand =
       readonly name: string;
       readonly toolRevision: string;
       readonly argumentsHash: string;
+      readonly executionSchemaVersion?: 1 | 2;
+      readonly intent?: CanonicalIntentV2;
+      readonly intentHash?: CanonicalIntentHash;
+      readonly approvalId?: ApprovalId | null;
+      readonly metadataLossApprovalId?: ApprovalId | null;
     }
   | {
       readonly type: "approval.request";
       readonly turnId: TurnId;
       readonly approvalId: ApprovalId;
       readonly intentHash: CanonicalIntentHash;
+      readonly intentSchemaVersion?: 1 | 2;
+      readonly purpose?: ApprovalPurpose;
       readonly summary: ApprovalAuditSummary;
     }
   | {
@@ -296,6 +303,11 @@ export function threadCommandToRecordPayload(command: ThreadCommand): ThreadReco
         name: command.name,
         toolRevision: command.toolRevision,
         argumentsHash: command.argumentsHash,
+        ...(command.executionSchemaVersion !== undefined ? { executionSchemaVersion: command.executionSchemaVersion } : {}),
+        ...(command.intent ? { intent: structuredClone(command.intent) as CanonicalIntentV2 } : {}),
+        ...(command.intentHash ? { intentHash: command.intentHash } : {}),
+        ...(command.approvalId !== undefined ? { approvalId: command.approvalId } : {}),
+        ...(command.metadataLossApprovalId !== undefined ? { metadataLossApprovalId: command.metadataLossApprovalId } : {}),
       };
     case "approval.request":
       return {
@@ -303,7 +315,8 @@ export function threadCommandToRecordPayload(command: ThreadCommand): ThreadReco
         turnId: command.turnId,
         approvalId: command.approvalId,
         intentHash: command.intentHash,
-        intentSchemaVersion: 1,
+        intentSchemaVersion: command.intentSchemaVersion ?? 1,
+        ...(command.purpose ? { purpose: command.purpose } : {}),
         summary: structuredClone(command.summary) as ApprovalAuditSummary,
       };
     case "approval.resolve":

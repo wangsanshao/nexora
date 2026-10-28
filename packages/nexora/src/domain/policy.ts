@@ -1,4 +1,4 @@
-import { hashCanonicalIntent, type CanonicalIntentHash, type CanonicalIntentV1 } from "./canonical-intent.js";
+import { hashCanonicalIntent, type CanonicalIntentHash, type CanonicalIntent } from "./canonical-intent.js";
 
 export type PermissionProfile = "untrusted" | "workspace-write" | "dangerous-host-access";
 export type ApprovalMode = "always" | "on-risk" | "never";
@@ -19,7 +19,7 @@ export interface PolicyToolDescriptor {
 }
 
 export interface PolicyEvaluationInput {
-  readonly intent: CanonicalIntentV1;
+  readonly intent: CanonicalIntent;
   readonly tool: PolicyToolDescriptor;
 }
 

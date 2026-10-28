@@ -46,6 +46,20 @@ function responseFixture(): CompletedModelResponse {
 }
 
 describe("normalizeCompletedModelResponse", () => {
+  it("rejects credential arguments before producing canonical commands", () => {
+    const response = responseFixture();
+    const toolCalls = response.toolCalls.map((call) => ({ ...call, argumentsJson: '{"nested":{"api_key":"DO_NOT_PERSIST"}}' }));
+    expect(() => normalizeCompletedModelResponse({
+      threadId: THREAD_ID, turnId: TURN_ID, stepId: STEP_ID,
+      response: { ...response, toolCalls },
+      ids: {
+        modelItemIds: new DeterministicIdSource("model", 1),
+        agentItemIds: new DeterministicIdSource("agent", 1),
+        toolCallIds: new DeterministicIdSource("call", 1),
+      },
+    })).toThrow(/forbidden credential/);
+  });
+
   it("normalizes text, reasoning, sorted tool calls, and opaque state", () => {
     const normalized = normalizeCompletedModelResponse({
       threadId: THREAD_ID,

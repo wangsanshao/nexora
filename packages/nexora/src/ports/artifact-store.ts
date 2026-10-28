@@ -16,6 +16,7 @@ export interface ArtifactVerifyResult {
 }
 
 export interface ArtifactOrphanScanRequest {
+  readonly threadId: ThreadId;
   readonly referencedArtifacts: readonly ArtifactReference[];
 }
 
@@ -32,6 +33,13 @@ export class ArtifactStoreLimitError extends Error {
   constructor(message: string, options?: { readonly cause?: unknown }) {
     super(message, options);
     this.name = "ArtifactStoreLimitError";
+  }
+}
+
+export class ArtifactStoreBusyError extends Error {
+  constructor(message = "Artifact store quota mutation is already locked", options?: { readonly cause?: unknown }) {
+    super(message, options);
+    this.name = "ArtifactStoreBusyError";
   }
 }
 

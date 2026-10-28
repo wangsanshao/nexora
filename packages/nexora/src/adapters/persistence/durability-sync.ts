@@ -32,6 +32,37 @@ export function syncDirectoryStrict(directoryPath: string, hooks: DurabilitySync
   }
 }
 
+export function syncDirectoryIfSupported(directoryPath: string, hooks: DurabilitySyncHooks = {}): boolean {
+  if (hooks.syncDirectory) {
+    try {
+      hooks.syncDirectory(directoryPath);
+      return true;
+    } catch (error) {
+      if (isUnsupportedDirectorySync(error)) return false;
+      throw error;
+    }
+  }
+  const fd = openSync(directoryPath, "r");
+  try {
+    try {
+      fsyncSync(fd);
+      return true;
+    } catch (error) {
+      if (isUnsupportedDirectorySync(error)) {
+        return false;
+      }
+      throw error;
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function isUnsupportedDirectorySync(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error &&
+    ["EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"].includes(String(error.code));
+}
+
 export function renameStrict(from: string, to: string, hooks: DurabilitySyncHooks = {}): void {
   if (hooks.rename) {
     hooks.rename(from, to);

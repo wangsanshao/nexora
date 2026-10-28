@@ -4,7 +4,11 @@ import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { JsonlThreadJournal, redactKnownCredentials } from "../../../src/adapters/persistence/jsonl-thread-journal.js";
+import { JsonlThreadJournal } from "../../../src/adapters/persistence/jsonl-thread-journal.js";
+import { assertNoCredentialFields, isCredentialFieldName, redactCredentialFields } from "../../../src/domain/credential-fields.js";
+import { hashCanonicalJson } from "../../../src/domain/canonical-hash.js";
+import { replayThread } from "../../../src/domain/reducer.js";
+import { createStepSnapshotInput } from "../../fixtures/step-snapshot-fixture.js";
 import {
   deleteThreadDirectory,
   ensureStateDirectory,
@@ -12,7 +16,7 @@ import {
   pruneThreadDirectories,
   threadJournalPath,
 } from "../../../src/adapters/persistence/state-directory.js";
-import { threadId } from "../../../src/domain/model.js";
+import { modelItemId, samplingStepId, threadId, toolCallId, turnId } from "../../../src/domain/model.js";
 import { createRecordFactory, FIXTURE_THREAD_ID } from "../../domain/record-fixture.js";
 
 describe("JsonlThreadJournal", () => {
@@ -85,7 +89,7 @@ describe("JsonlThreadJournal", () => {
     const first = factory.record({ type: "thread.created", configRevision: "config-1" });
     const second = factory.record({ type: "turn.queued", turnId: "turn-1" as never });
     const third = factory.record({ type: "thread.archived" });
-    writeFileSync(file, `${JSON.stringify(first)}\n${JSON.stringify(second)}\n${JSON.stringify(third).slice(0, 12)}`);
+    writeFileSync(file, `${JSON.stringify(first)}\n${JSON.stringify(second)}\n${JSON.stringify(third).slice(0, 12)}`, { mode: 0o600 });
 
     const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, file);
 
@@ -168,10 +172,59 @@ describe("JsonlThreadJournal", () => {
     expect(() => journal.readAll()).toThrow("JSONL journal barrier failed");
   });
 
-  it("redacts known credential fields before writing", () => {
-    expect(
-      redactKnownCredentials({ keep: "visible", nested: { accessToken: "SECRET", password: "SECRET" } }),
-    ).toEqual({ keep: "visible", nested: { accessToken: "[REDACTED]", password: "[REDACTED]" } });
+  it("shares exact credential rules without redacting token metadata", () => {
+    const value = { estimatedTokens: 42, tokenCount: 5, secretName: "name", cookieMode: "none", nested: { accessToken: "SECRET", api_key: "SECRET", password: "SECRET" } };
+    expect(redactCredentialFields(value)).toEqual({
+      ...value, nested: { accessToken: "[REDACTED]", api_key: "[REDACTED]", password: "[REDACTED]" },
+    });
+    expect(isCredentialFieldName("OPENAI_API_KEY")).toBe(true);
+    expect(() => assertNoCredentialFields(value)).toThrow(/credential/);
+    expect(() => assertNoCredentialFields(redactCredentialFields(value), "stored", true)).not.toThrow();
+  });
+
+  it("persists sampling snapshots unchanged and replays their integer token estimates", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "nexora-jsonl-snapshot-"));
+    try {
+      const file = path.join(dir, "thread.jsonl");
+      const factory = createRecordFactory();
+      const turn = turnId("turn-1");
+      const step = samplingStepId("step-1");
+      const snapshot = createStepSnapshotInput({ stepId: step });
+      const records = [
+        factory.record({ type: "thread.created", configRevision: "config-1" }),
+        factory.record({ type: "turn.queued", turnId: turn }),
+        factory.record({ type: "turn.phaseChanged", turnId: turn, from: "queued", to: "preparing" }),
+        factory.record({ type: "turn.phaseChanged", turnId: turn, from: "preparing", to: "sampling" }),
+        factory.record({ type: "samplingStep.started", turnId: turn, stepId: step, ordinal: 1, snapshot, consumedSteerItemIds: [] }),
+      ];
+      const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, file);
+      records.forEach((record) => journal.append(record));
+      journal.barrier({ throughRecordSequence: records.length });
+      const reopened = new JsonlThreadJournal(FIXTURE_THREAD_ID, file);
+      expect(reopened.readAll()).toEqual(journal.readAll());
+      expect(replayThread(reopened.readAll()).samplingSteps[0]?.snapshot.context.estimatedTokens).toBe(42);
+      expect(readFileSync(file, "utf8")).not.toContain("[REDACTED]");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("rejects unprocessed credentials inside serialized tool arguments before writing", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "nexora-jsonl-credentials-"));
+    try {
+      const file = path.join(dir, "thread.jsonl");
+      const factory = createRecordFactory();
+      const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, file);
+      journal.append(factory.record({ type: "thread.created", configRevision: "config-1" }));
+      const secretArguments = { nested: { apiKey: "DO_NOT_PERSIST" } };
+      const record = factory.record({ type: "modelItem.appended", item: {
+        itemType: "tool_call", itemId: modelItemId("item-1"), threadId: FIXTURE_THREAD_ID,
+        turnId: turnId("turn-1"), stepId: samplingStepId("step-1"), callId: toolCallId("call-1"),
+        callIndex: 0, name: "read_file", argumentsJson: JSON.stringify(secretArguments),
+        argumentsHash: hashCanonicalJson(secretArguments), providerItemId: "provider-item-1",
+        providerCallId: "provider-call-1", providerOutputIndex: 0,
+      } });
+      expect(() => journal.append(record)).toThrow("JSONL journal append failed");
+      expect(readFileSync(file, "utf8")).not.toContain("DO_NOT_PERSIST");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
 
@@ -183,7 +236,7 @@ describe("state directory helpers", () => {
 
     const link = path.join(parent, "link");
     symlinkSync(state, link);
-    expect(() => ensureStateDirectory(link)).toThrow("State directory must not be a symlink");
+    expect(() => ensureStateDirectory(link)).toThrow(/symlink/);
   });
 
   it("invokes the Windows ACL hook instead of Unix mode checks", () => {

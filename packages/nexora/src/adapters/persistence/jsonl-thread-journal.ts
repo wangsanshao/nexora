@@ -9,29 +9,37 @@ import {
 import path from "node:path";
 
 import { type DurabilitySyncHooks, syncDirectoryStrict, syncFileStrict } from "./durability-sync.js";
-import { assertNonSymlinkDirectory, assertRegularFileIfExists } from "./state-directory.js";
+import { assertNonSymlinkDirectory, assertRegularFileIfExists, type StateDirectoryPlatformHooks } from "./state-directory.js";
+import { assertNoCredentialFields } from "../../domain/credential-fields.js";
+import { cloneJsonValue } from "../../domain/json-value.js";
+import { STORED_STEP_SNAPSHOT_LIMITS } from "../../domain/step-snapshot.js";
 import type { CommandId, RecordId, ThreadId } from "../../domain/model.js";
 import { replayThread } from "../../domain/reducer.js";
 import type { ThreadRecord } from "../../domain/records.js";
 import {
+  ThreadJournalClosedError,
   ThreadJournalTerminalFailureError,
   type JournalAppendAck,
   type JournalBarrierAck,
   type JournalBarrierRequest,
+  type JournalCloseAck,
   type ThreadJournal,
 } from "../../ports/thread-journal.js";
 
 export interface JsonlThreadJournalOptions {
   readonly durabilityHooks?: DurabilitySyncHooks;
+  readonly stateDirectoryHooks?: StateDirectoryPlatformHooks;
 }
 
 export class JsonlThreadJournal implements ThreadJournal {
   readonly #threadId: ThreadId;
   readonly #filePath: string;
   readonly #durabilityHooks: DurabilitySyncHooks;
+  readonly #stateDirectoryHooks: StateDirectoryPlatformHooks;
   readonly #records: ThreadRecord[] = [];
   readonly #recordsById = new Map<RecordId, ThreadRecord>();
   readonly #recordsByCommandId = new Map<CommandId, ThreadRecord>();
+  #closedAck: JournalCloseAck | null = null;
   #highestDurableRecordSequence = 0;
   #terminalFailure: ThreadJournalTerminalFailureError | null = null;
 
@@ -39,8 +47,9 @@ export class JsonlThreadJournal implements ThreadJournal {
     this.#threadId = threadId;
     this.#filePath = filePath;
     this.#durabilityHooks = options.durabilityHooks ?? {};
+    this.#stateDirectoryHooks = options.stateDirectoryHooks ?? {};
     try {
-      assertJournalPathSafe(filePath);
+      assertJournalPathSafe(filePath, this.#stateDirectoryHooks);
       if (existsSync(filePath)) {
         const loadResult = readRecoverableJsonl(filePath);
         for (const line of loadResult.lines) {
@@ -48,6 +57,7 @@ export class JsonlThreadJournal implements ThreadJournal {
             throw new Error("JSONL journal contains an empty line");
           }
           const record = JSON.parse(line) as ThreadRecord;
+          assertStoredCredentialSafety(record);
           this.#appendInMemory(record);
         }
         if (loadResult.truncatedTail) {
@@ -66,18 +76,21 @@ export class JsonlThreadJournal implements ThreadJournal {
 
   readAll(signal?: AbortSignal): readonly ThreadRecord[] {
     this.#assertUsable();
+    this.#assertOpen();
     signal?.throwIfAborted();
     return this.#records.map((record) => structuredClone(record) as ThreadRecord);
   }
 
   append(record: ThreadRecord, signal?: AbortSignal): JournalAppendAck {
     this.#assertUsable();
+    this.#assertOpen();
     signal?.throwIfAborted();
     const snapshot = structuredClone(record) as ThreadRecord;
     this.#validateNextRecord(snapshot);
     try {
-      assertJournalPathSafe(this.#filePath);
-      writeFullLine(this.#filePath, `${JSON.stringify(redactKnownCredentials(snapshot))}\n`);
+      assertJournalPathSafe(this.#filePath, this.#stateDirectoryHooks);
+      assertStoredCredentialSafety(snapshot);
+      writeFullLine(this.#filePath, `${JSON.stringify(snapshot)}\n`);
       this.#appendInMemory(snapshot);
       return { recordSequence: snapshot.recordSequence };
     } catch (error) {
@@ -87,6 +100,7 @@ export class JsonlThreadJournal implements ThreadJournal {
 
   barrier(request: JournalBarrierRequest, signal?: AbortSignal): JournalBarrierAck {
     this.#assertUsable();
+    this.#assertOpen();
     signal?.throwIfAborted();
     if (
       !Number.isSafeInteger(request.throughRecordSequence) ||
@@ -96,7 +110,7 @@ export class JsonlThreadJournal implements ThreadJournal {
       throw this.#failTerminal("JSONL journal barrier exceeds appended records");
     }
     try {
-      assertJournalPathSafe(this.#filePath);
+      assertJournalPathSafe(this.#filePath, this.#stateDirectoryHooks);
       syncJournalFile(this.#filePath, this.#durabilityHooks);
       this.#highestDurableRecordSequence = Math.max(
         this.#highestDurableRecordSequence,
@@ -110,6 +124,7 @@ export class JsonlThreadJournal implements ThreadJournal {
 
   findByRecordId(recordId: RecordId, signal?: AbortSignal): ThreadRecord | null {
     this.#assertUsable();
+    this.#assertOpen();
     signal?.throwIfAborted();
     const record = this.#recordsById.get(recordId);
     return record ? (structuredClone(record) as ThreadRecord) : null;
@@ -117,13 +132,28 @@ export class JsonlThreadJournal implements ThreadJournal {
 
   findByCommandId(commandId: CommandId, signal?: AbortSignal): ThreadRecord | null {
     this.#assertUsable();
+    this.#assertOpen();
     signal?.throwIfAborted();
     const record = this.#recordsByCommandId.get(commandId);
     return record ? (structuredClone(record) as ThreadRecord) : null;
   }
 
-  close(signal?: AbortSignal): void {
+  close(signal?: AbortSignal): JournalCloseAck {
+    this.#assertUsable();
     signal?.throwIfAborted();
+    if (!this.#closedAck) {
+      try {
+        const barrier = this.barrier({ throughRecordSequence: this.#records.length }, signal);
+        this.#closedAck = {
+          status: "closed",
+          closedRecordSequence: this.#records.length,
+          highestDurableRecordSequence: barrier.highestDurableRecordSequence,
+        };
+      } catch (error) {
+        throw this.#failTerminal("JSONL journal close failed", error);
+      }
+    }
+    return this.#closedAck;
   }
 
   #appendInMemory(record: ThreadRecord): void {
@@ -154,6 +184,12 @@ export class JsonlThreadJournal implements ThreadJournal {
     }
   }
 
+  #assertOpen(): void {
+    if (this.#closedAck) {
+      throw new ThreadJournalClosedError();
+    }
+  }
+
   #assertUsable(): void {
     if (this.#terminalFailure) {
       throw this.#terminalFailure;
@@ -168,19 +204,18 @@ export class JsonlThreadJournal implements ThreadJournal {
   }
 }
 
-export function redactKnownCredentials(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(redactKnownCredentials);
+function assertStoredCredentialSafety(record: ThreadRecord): void {
+  const value = cloneJsonValue(record, STORED_STEP_SNAPSHOT_LIMITS.jsonValue);
+  const payload = record.payload;
+  // Opaque state is an uninterpreted provider recovery protocol, not credential configuration.
+  if (payload.type === "modelItem.appended" && payload.item.itemType === "provider_opaque_state") {
+    assertNoCredentialFields({ ...record, payload: { ...payload, item: { ...payload.item, payload: null } } }, "journal", true);
+    return;
   }
-  if (typeof value !== "object" || value === null) {
-    return value;
+  assertNoCredentialFields(value, "journal", true);
+  if (payload.type === "modelItem.appended" && payload.item.itemType === "tool_call") {
+    assertNoCredentialFields(cloneJsonValue(JSON.parse(payload.item.argumentsJson), STORED_STEP_SNAPSHOT_LIMITS.jsonValue), "tool arguments");
   }
-  return Object.fromEntries(
-    Object.entries(value).map(([key, child]) => [
-      key,
-      isCredentialKey(key) ? "[REDACTED]" : redactKnownCredentials(child),
-    ]),
-  );
 }
 
 function readRecoverableJsonl(filePath: string): { readonly lines: readonly string[]; readonly truncatedTail: boolean; readonly validPrefixBytes: number } {
@@ -201,9 +236,9 @@ function readRecoverableJsonl(filePath: string): { readonly lines: readonly stri
   };
 }
 
-function assertJournalPathSafe(filePath: string): void {
-  assertNonSymlinkDirectory(path.dirname(filePath), "Journal directory");
-  assertRegularFileIfExists(filePath, "Journal file");
+function assertJournalPathSafe(filePath: string, hooks: StateDirectoryPlatformHooks): void {
+  assertNonSymlinkDirectory(path.dirname(filePath), "Journal directory", hooks);
+  assertRegularFileIfExists(filePath, "Journal file", hooks);
 }
 
 function writeFullLine(filePath: string, line: string): void {
@@ -222,15 +257,4 @@ function writeFullLine(filePath: string, line: string): void {
 function syncJournalFile(filePath: string, hooks: DurabilitySyncHooks): void {
   syncFileStrict(filePath, hooks);
   syncDirectoryStrict(path.dirname(filePath), hooks);
-}
-
-function isCredentialKey(key: string): boolean {
-  const normalized = key.toLowerCase().replaceAll(/[^a-z0-9]/g, "");
-  return (
-    normalized === "authorization" ||
-    normalized === "cookie" ||
-    normalized.includes("token") ||
-    normalized.includes("secret") ||
-    normalized.includes("password")
-  );
 }

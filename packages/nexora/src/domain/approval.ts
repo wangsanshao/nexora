@@ -1,6 +1,8 @@
 import type { ApprovalId, IsoTimestamp } from "./model.js";
 import type { CanonicalIntentHash } from "./canonical-intent.js";
 
+export type ApprovalPurpose = "execution" | "metadata-loss";
+
 export type ApprovalStatus = "requested" | "approved" | "denied" | "cancelled" | "expired";
 
 export interface ApprovalAuditSummary {
@@ -12,7 +14,8 @@ export interface ApprovalAuditSummary {
 export interface ApprovalRequest {
   readonly approvalId: ApprovalId;
   readonly intentHash: CanonicalIntentHash;
-  readonly intentSchemaVersion: 1;
+  readonly intentSchemaVersion: 1 | 2;
+  readonly purpose?: ApprovalPurpose;
   readonly status: ApprovalStatus;
   readonly requestedAt: IsoTimestamp;
   readonly resolvedAt: IsoTimestamp | null;
@@ -22,6 +25,8 @@ export interface ApprovalRequest {
 
 export interface CreateApprovalRequestInput {
   readonly approvalId: ApprovalId;
+  readonly intentSchemaVersion?: 1 | 2;
+  readonly purpose?: ApprovalPurpose;
   readonly intentHash: CanonicalIntentHash;
   readonly requestedAt: IsoTimestamp;
   readonly summary: ApprovalAuditSummary;
@@ -38,10 +43,13 @@ export function createApprovalRequest(input: CreateApprovalRequestInput): Approv
   assertIntentHash(input.intentHash);
   assertIsoTimestamp(input.requestedAt, "requestedAt");
   assertSummary(input.summary);
+  if (input.intentSchemaVersion !== undefined && input.intentSchemaVersion !== 1 && input.intentSchemaVersion !== 2) throw new TypeError("Unsupported approval intent schema version");
+  if (input.purpose !== undefined && input.purpose !== "execution" && input.purpose !== "metadata-loss") throw new TypeError("Unsupported approval purpose");
   return deepFreeze({
     approvalId: input.approvalId,
     intentHash: input.intentHash,
-    intentSchemaVersion: 1,
+    intentSchemaVersion: input.intentSchemaVersion ?? 1,
+    ...(input.purpose ? { purpose: input.purpose } : {}),
     status: "requested" as const,
     requestedAt: input.requestedAt,
     resolvedAt: null,

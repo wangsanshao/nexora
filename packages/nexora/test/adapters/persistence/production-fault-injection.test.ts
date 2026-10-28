@@ -58,11 +58,11 @@ describe("production persistence fault injection", () => {
     });
 
     expect(() => store.put({ threadId: THREAD_ID, content: Buffer.from("hello") })).toThrow(ArtifactStoreTerminalFailureError);
-    expect(() => store.scanOrphans({ referencedArtifacts: [] })).toThrow(ArtifactStoreTerminalFailureError);
+    expect(() => store.scanOrphans({ threadId: THREAD_ID, referencedArtifacts: [] })).toThrow(ArtifactStoreTerminalFailureError);
     expect(harness.events.some((event) => event.startsWith("syncFile:"))).toBe(true);
   });
 
-  it("fails closed on startup when artifact rename succeeded but publication failed", async () => {
+  it("retains allowed orphan artifacts when rename succeeded before acknowledgement failed", async () => {
     const root = tempRoot();
     const harness = createProductionFaultHarness({ operation: "rename", timing: "after" });
     const store = new FilesystemArtifactStore({
@@ -81,7 +81,8 @@ describe("production persistence fault injection", () => {
       artifactLimits: { minFreeBytes: 0 },
     });
 
-    await expect(storage.journal.readAll()).rejects.toBeInstanceOf(ArtifactStoreTerminalFailureError);
+    await expect(storage.journal.readAll()).resolves.toEqual([]);
+    expect(await storage.artifactStore.scanOrphans({ threadId: THREAD_ID, referencedArtifacts: [] })).toMatchObject({ orphanBytes: 6 });
   });
 
   it("fails closed when a durable artifact reference points to tampered content", async () => {

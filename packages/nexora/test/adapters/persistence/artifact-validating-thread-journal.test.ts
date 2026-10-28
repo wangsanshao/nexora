@@ -13,6 +13,8 @@ import type { ThreadRecord } from "../../../src/domain/records.js";
 import { ArtifactStoreTerminalFailureError, type ArtifactReference } from "../../../src/ports/artifact-store.js";
 import { createRecordFactory } from "../../domain/record-fixture.js";
 
+import { testStateDirectoryHooks } from "./test-state-directory-hooks.js";
+
 const THREAD_ID = threadId("thread-1");
 let tempRoots: string[] = [];
 
@@ -32,6 +34,7 @@ function tempRoot(): string {
 function artifactStore(root: string): FilesystemArtifactStore {
   return new FilesystemArtifactStore({
     stateRoot: root,
+    stateDirectoryHooks: testStateDirectoryHooks,
     maxArtifactBytes: 1024,
     maxTotalArtifactBytes: 4096,
     minFreeBytes: 0,
@@ -59,6 +62,7 @@ describe("ArtifactValidatingThreadJournal", () => {
     const reloaded = new ArtifactValidatingThreadJournal(
       new JsonlThreadJournal(THREAD_ID, path.join(root, "thread.jsonl")),
       store,
+      THREAD_ID,
     );
 
     await expect(reloaded.readAll()).resolves.toHaveLength(2);
@@ -70,7 +74,7 @@ describe("ArtifactValidatingThreadJournal", () => {
     const reference = store.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
     rmSync(path.resolve(root, reference.relativePath));
     const journal = new InMemoryThreadJournal(THREAD_ID, referenceRecord(reference));
-    const validating = new ArtifactValidatingThreadJournal(journal, store);
+    const validating = new ArtifactValidatingThreadJournal(journal, store, THREAD_ID);
 
     await expect(validating.readAll()).rejects.toBeInstanceOf(ArtifactStoreTerminalFailureError);
   });
@@ -81,19 +85,20 @@ describe("ArtifactValidatingThreadJournal", () => {
     const reference = store.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
     writeFileSync(path.resolve(root, reference.relativePath), "tampered");
     const journal = new InMemoryThreadJournal(THREAD_ID, referenceRecord(reference));
-    const validating = new ArtifactValidatingThreadJournal(journal, store);
+    const validating = new ArtifactValidatingThreadJournal(journal, store, THREAD_ID);
 
     await expect(validating.readAll()).rejects.toBeInstanceOf(ArtifactStoreTerminalFailureError);
   });
 
-  it("fails closed when orphan artifacts exist during read", async () => {
+  it("retains and reports allowed orphan crash-window artifacts during read", async () => {
     const root = tempRoot();
     const store = artifactStore(root);
     store.put({ threadId: THREAD_ID, content: Buffer.from("orphan") });
     const journal = new InMemoryThreadJournal(THREAD_ID, []);
-    const validating = new ArtifactValidatingThreadJournal(journal, store);
+    const validating = new ArtifactValidatingThreadJournal(journal, store, THREAD_ID);
 
-    await expect(validating.readAll()).rejects.toBeInstanceOf(ArtifactStoreTerminalFailureError);
+    await expect(validating.readAll()).resolves.toEqual([]);
+    expect(validating.lastOrphanScanReport?.orphanArtifacts).toHaveLength(1);
   });
 
   it("validates before appending artifact references", async () => {
@@ -102,7 +107,7 @@ describe("ArtifactValidatingThreadJournal", () => {
     const reference = store.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
     rmSync(path.resolve(root, reference.relativePath));
     const inner = new InMemoryThreadJournal(THREAD_ID);
-    const validating = new ArtifactValidatingThreadJournal(inner, store);
+    const validating = new ArtifactValidatingThreadJournal(inner, store, THREAD_ID);
     const records = referenceRecord(reference);
 
     await expect(validating.append(records[1]!)).rejects.toBeInstanceOf(ArtifactStoreTerminalFailureError);

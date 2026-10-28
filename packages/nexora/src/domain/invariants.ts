@@ -1,3 +1,4 @@
+import { createToolCallIntentV2, hashCanonicalIntent } from "./canonical-intent.js";
 import {
   DomainRecordError,
   isTerminalTurnStatus,
@@ -279,6 +280,31 @@ export function checkThreadInvariants(state: ThreadState): readonly InvariantVio
     }
     toolExecutionsByCallId.add(execution.callId);
     const call = toolCallsById.get(execution.callId);
+    if (execution.executionSchemaVersion === 2) {
+      const intent = execution.intent;
+      const step = stepById.get(execution.stepId);
+      try {
+        if (!intent || intent.intentSchemaVersion !== 2 || hashCanonicalIntent(createToolCallIntentV2(intent)) !== execution.intentHash
+          || intent.call.threadId !== state.thread.id || intent.call.turnId !== execution.turnId || intent.call.stepId !== execution.stepId
+          || intent.call.callId !== execution.callId || intent.call.callIndex !== execution.callIndex
+          || intent.tool.name !== execution.name || intent.tool.revision !== execution.toolRevision || intent.argumentsHash !== execution.argumentsHash
+          || intent.snapshot.toolCatalogRevision !== step?.snapshot.tools.catalogRevision
+          || intent.snapshot.visibleSpecsHash !== step?.snapshot.tools.visibleSpecsHash || intent.policyRevision !== step?.snapshot.policyRevision) {
+          add("toolExecution.invalidIntent", `Tool execution ${execution.callId} has invalid intent binding`);
+        }
+      } catch { add("toolExecution.invalidIntent", `Tool execution ${execution.callId} has invalid intent binding`); }
+      for (const [id, purpose] of [[execution.approvalId, "execution"], [execution.metadataLossApprovalId, "metadata-loss"]] as const) {
+        if (id === null) continue;
+        const approval = state.approvals.find((entry) => entry.approvalId === id);
+        if (!approval || approval.status !== "approved" || approval.turnId !== execution.turnId || approval.intentHash !== execution.intentHash
+          || approval.intentSchemaVersion !== 2 || (approval.purpose ?? "execution") !== purpose) {
+          add("toolExecution.invalidApproval", `Tool execution ${execution.callId} lacks matching approval`);
+        }
+      }
+      if (intent && Array.isArray(intent.metadataLoss) && intent.metadataLoss.length > 0 && !execution.metadataLossApprovalId) {
+        add("toolExecution.metadataLossUnapproved", `Tool execution ${execution.callId} lacks independent metadata-loss approval`);
+      }
+    }
     if (!call) {
       add("toolExecution.missingCall", `Tool execution references a missing ToolCall ${execution.callId}`);
     } else if (

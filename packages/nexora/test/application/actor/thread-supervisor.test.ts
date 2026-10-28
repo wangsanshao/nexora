@@ -229,6 +229,7 @@ describe("ThreadSupervisor", () => {
                   barrier: () => ({ highestDurableRecordSequence: 1 }),
                   findByRecordId: () => null,
                   findByCommandId: () => null,
+                  close: () => ({ status: "closed", closedRecordSequence: 0, highestDurableRecordSequence: 0 }),
                 }
               : new InMemoryThreadJournal(id),
           clock: new FakeClock("2026-01-01T00:00:00.000Z"),

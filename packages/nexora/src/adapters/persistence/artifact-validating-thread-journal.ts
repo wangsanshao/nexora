@@ -1,34 +1,44 @@
-import type { CommandId, RecordId } from "../../domain/model.js";
+import type { CommandId, RecordId, ThreadId } from "../../domain/model.js";
 import type { ThreadRecord } from "../../domain/records.js";
-import { ArtifactStoreTerminalFailureError, type ArtifactStore } from "../../ports/artifact-store.js";
+import { ArtifactStoreTerminalFailureError, type ArtifactOrphanScanReport, type ArtifactStore } from "../../ports/artifact-store.js";
 import type {
   Awaitable,
   JournalAppendAck,
   JournalBarrierAck,
   JournalBarrierRequest,
+  JournalCloseAck,
   ThreadJournal,
 } from "../../ports/thread-journal.js";
 
 export class ArtifactValidatingThreadJournal implements ThreadJournal {
   readonly #journal: ThreadJournal;
   readonly #artifactStore: Pick<ArtifactStore, "verify" | "scanOrphans">;
+  readonly #threadId: ThreadId;
+  #lastOrphanScanReport: ArtifactOrphanScanReport | null = null;
 
-  constructor(journal: ThreadJournal, artifactStore: Pick<ArtifactStore, "verify" | "scanOrphans">) {
+  constructor(journal: ThreadJournal, artifactStore: Pick<ArtifactStore, "verify" | "scanOrphans">, threadId: ThreadId) {
     this.#journal = journal;
     this.#artifactStore = artifactStore;
+    this.#threadId = threadId;
+  }
+
+  get lastOrphanScanReport(): ArtifactOrphanScanReport | null {
+    return this.#lastOrphanScanReport;
   }
 
   async readAll(signal?: AbortSignal): Promise<readonly ThreadRecord[]> {
     const records = await this.#journal.readAll(signal);
+    this.#assertThread(records);
     await verifyArtifactReferencesInRecords(records, this.#artifactStore, signal);
-    const report = await this.#artifactStore.scanOrphans({ referencedArtifacts: artifactReferencesInRecords(records) }, signal);
-    if (report.orphanArtifacts.length > 0 || report.temporaryArtifacts.length > 0) {
-      throw new ArtifactStoreTerminalFailureError("Artifact orphan scan found unreferenced or temporary artifacts");
-    }
+    this.#lastOrphanScanReport = await this.#artifactStore.scanOrphans({
+      threadId: this.#threadId,
+      referencedArtifacts: artifactReferencesInRecords(records),
+    }, signal);
     return records;
   }
 
   async append(record: ThreadRecord, signal?: AbortSignal): Promise<JournalAppendAck> {
+    this.#assertThread([record]);
     await verifyArtifactReferencesInRecords([record], this.#artifactStore, signal);
     return this.#journal.append(record, signal);
   }
@@ -45,8 +55,15 @@ export class ArtifactValidatingThreadJournal implements ThreadJournal {
     return this.#journal.findByCommandId(commandId, signal);
   }
 
-  close(signal?: AbortSignal): Awaitable<void> {
-    return this.#journal.close?.(signal);
+  #assertThread(records: readonly ThreadRecord[]): void {
+    if (records.some((record) => record.threadId !== this.#threadId ||
+        record.payload.type === "artifact.referenced" && record.payload.reference.threadId !== this.#threadId)) {
+      throw new ArtifactStoreTerminalFailureError("Artifact journal records and references must match their thread");
+    }
+  }
+
+  close(signal?: AbortSignal): Awaitable<JournalCloseAck> {
+    return this.#journal.close(signal);
   }
 }
 

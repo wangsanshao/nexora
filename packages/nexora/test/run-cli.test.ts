@@ -1,11 +1,16 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import { runCli, type CliIo } from "../src/cli/run-cli.js";
+import { createProductionThreadStorage } from "../src/adapters/persistence/production-thread-storage.js";
+import { ThreadActor } from "../src/application/actor/thread-actor.js";
+import { threadId } from "../src/domain/model.js";
+import { DeterministicIdSource, FakeClock } from "@nexora-codeworks/testkit";
+import { createCaptureMaterial, TEST_STEP_SNAPSHOT_LIMITS } from "./fixtures/step-snapshot-fixture.js";
 
 function digest(filePath: string): `sha256:${string}` {
   return `sha256:${createHash("sha256").update(readFileSync(filePath)).digest("hex")}`;
@@ -35,6 +40,60 @@ function createIo(): { io: CliIo; stdout: () => string; stderr: () => string } {
 }
 
 describe("runCli", () => {
+  it.skipIf(process.platform === "win32")("reopens a completed real CLI journal through a production Actor", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "nexora-cli-replay-"));
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-cli-replay-state-"));
+    let actor: ThreadActor | undefined;
+    try {
+      writeFileSync(path.join(root, "prompt.txt"), "canonical content stays private");
+      const output = createIo();
+      expect(await runCli(["exec", "--workspace", root, "--state-dir", stateRoot, "prompt.txt"], output.io, "0.0.0")).toBe(0);
+      const summary = JSON.parse(output.stdout()) as { threadId: string };
+      const id = threadId(summary.threadId);
+      const storage = createProductionThreadStorage({ threadId: id, stateRoot, ownerLabel: "replay-test" });
+      actor = new ThreadActor({
+        threadId: id, mailboxCapacity: 8, completedResultCapacity: 8, journal: storage.journal,
+        clock: new FakeClock("2026-01-01T00:00:00.000Z"),
+        recordIds: new DeterministicIdSource("reopened", 1), internalCommandIds: new DeterministicIdSource("internal", 1),
+        stepSnapshotMaterialSource: () => createCaptureMaterial(), stepSnapshotLimits: TEST_STEP_SNAPSHOT_LIMITS,
+        maxPendingSteerItems: 2, maxPendingSteerBytes: 128, maxSteerItemBytes: 64,
+      });
+      await actor.start();
+      expect(actor.state()?.turns.at(-1)?.status).toBe("completed");
+      expect(actor.state()?.samplingSteps[0]?.snapshot.context.estimatedTokens).toBe(0);
+      expect(actor.state()?.modelItems.some((item) => item.type === "tool_output" && item.status === "ok")).toBe(true);
+      expect(output.stdout()).not.toContain("canonical content");
+    } finally {
+      await actor?.stop();
+      rmSync(root, { recursive: true, force: true });
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("does not echo malformed JSON, credential values, or oversized inputs", async () => {
+    for (const value of ['{"name":"apply_patch","arguments":{"password":"DO_NOT_ECHO"}}', '{"DO_NOT_ECHO":', "DO_NOT_ECHO".repeat(256)]) {
+      const output = createIo();
+      expect(await runCli(["exec", "--allow-apply-patch", "--scripted-tool-call", value], output.io, "0.0.0")).toBe(2);
+      expect(output.stdout()).toBe("");
+      expect(output.stderr()).not.toContain("DO_NOT_ECHO");
+      expect(output.stderr().length).toBeLessThan(256);
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("returns failure for missing files without exposing raw tool errors", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "nexora-cli-missing-"));
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-cli-missing-state-"));
+    try {
+      const output = createIo();
+      expect(await runCli(["exec", "--workspace", root, "--state-dir", stateRoot, "missing.txt"], output.io, "0.0.0")).toBe(1);
+      expect(output.stderr()).not.toContain(" at ");
+      expect(output.stdout()).not.toContain("missing.txt");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
   it("shows help when no arguments are provided", async () => {
     const output = createIo();
 
@@ -114,7 +173,8 @@ describe("runCli", () => {
       status: "completed",
     });
     expect(output.stdout()).not.toContain("hello from disk");
-    expect(output.stderr()).toBe("");
+    expect(output.stderr()).toContain("OS isolation: unavailable");
+    expect(output.stderr()).toContain("not an OS sandbox");
   });
 
   it("requires explicit apply_patch opt-in for scripted patch calls", async () => {
@@ -205,7 +265,7 @@ describe("runCli", () => {
     ], output.io, "0.0.0")).toBe(1);
 
     expect(readFileSync(target, "utf8")).toBe("hello\nworld\n");
-    expect(output.stderr()).toContain("production_durability_unverified");
+    expect(output.stderr()).toContain("intent_binding_invalid");
   });
 
   it("does not write outside the workspace for scripted apply_patch", async () => {
@@ -225,7 +285,7 @@ describe("runCli", () => {
       "--allow-apply-patch",
       "--scripted-tool-call",
       scriptedPatch("../outside.txt", digest(outside)),
-    ], output.io, "0.0.0")).toBe(0);
+    ], output.io, "0.0.0")).toBe(1);
 
     expect(readFileSync(outside, "utf8")).toBe("hello\nworld\n");
   });
@@ -257,6 +317,6 @@ describe("runCli", () => {
 
     expect(await runCli(["unknown"], output.io, "0.0.0")).toBe(2);
     expect(output.stdout()).toBe("");
-    expect(output.stderr()).toContain("Unknown argument: unknown");
+    expect(output.stderr()).toContain("Unknown argument");
   });
 });

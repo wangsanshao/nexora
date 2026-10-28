@@ -8,6 +8,8 @@ import { FilesystemArtifactStore } from "../../src/adapters/persistence/filesyst
 import { threadId } from "../../src/domain/model.js";
 import type { ArtifactStore } from "../../src/ports/artifact-store.js";
 
+import { testStateDirectoryHooks } from "../adapters/persistence/test-state-directory-hooks.js";
+
 const THREAD_ID = threadId("thread-1");
 
 let tempRoots: string[] = [];
@@ -28,6 +30,7 @@ function tempRoot(): string {
 function store(root = tempRoot()): ArtifactStore {
   return new FilesystemArtifactStore({
     stateRoot: root,
+    stateDirectoryHooks: testStateDirectoryHooks,
     maxArtifactBytes: 1024,
     maxTotalArtifactBytes: 4096,
     minFreeBytes: 0,
@@ -48,7 +51,7 @@ describe("ArtifactStore contract", () => {
     expect(reference.sizeBytes).toBe(content.byteLength);
     expect((await artifactStore.verify(reference)).verified).toBe(true);
     expect(Buffer.from(await artifactStore.read(reference)).toString("utf8")).toBe("hello artifact");
-    expect(await artifactStore.scanOrphans({ referencedArtifacts: [reference] })).toMatchObject({
+    expect(await artifactStore.scanOrphans({ threadId: THREAD_ID, referencedArtifacts: [reference] })).toMatchObject({
       totalArtifactsScanned: 1,
       orphanArtifacts: [],
       orphanBytes: 0,

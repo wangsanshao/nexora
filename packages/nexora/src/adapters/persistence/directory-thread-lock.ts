@@ -13,8 +13,8 @@ import {
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 
-import { assertNonSymlinkDirectory, assertRegularFileIfExists } from "./state-directory.js";
-import type { ThreadId } from "../../domain/model.js";
+import { assertNonSymlinkDirectory, assertRegularFileIfExists, ensureStateDirectory, type StateDirectoryPlatformHooks } from "./state-directory.js";
+import { syncDirectoryIfSupported } from "./durability-sync.js";
 import {
   ThreadLockHeldError,
   ThreadOwnershipLostError,
@@ -32,10 +32,16 @@ const generationFileName = ".nexora-fencing-generation.json";
 const repairEvidenceDirectoryName = ".nexora-lock-repair-evidence";
 
 export class DirectoryThreadLockManager implements ThreadLockManager {
+  constructor(readonly stateDirectoryHooks: StateDirectoryPlatformHooks = {}) {}
+
   acquire(request: ThreadLockAcquireRequest, signal?: AbortSignal): ThreadLockHandle {
     signal?.throwIfAborted();
-    mkdirSync(request.threadDirectory, { recursive: true, mode: 0o700 });
-    assertThreadDirectorySafe(request.threadDirectory);
+    try {
+      ensureStateDirectory(request.threadDirectory, this.stateDirectoryHooks);
+    } catch (error) {
+      throw new ThreadOwnershipLostError("Thread directory is missing or unsafe", { cause: error });
+    }
+    assertThreadDirectorySafe(request.threadDirectory, this.stateDirectoryHooks);
     const lockDirectory = lockDirectoryPath(request.threadDirectory);
     const existingLock = safeLstat(lockDirectory);
     if (existingLock?.isSymbolicLink()) {
@@ -50,10 +56,14 @@ export class DirectoryThreadLockManager implements ThreadLockManager {
       throw error;
     }
     try {
-      let directorySyncSupported = syncDirectoryIfSupported(request.threadDirectory);
-      const generation = readGeneration(request.threadDirectory) + 1;
+      assertLockDirectorySafe(lockDirectory, this.stateDirectoryHooks);
+      let directorySyncSupported = syncDirectoryIfSupported(request.threadDirectory, this.stateDirectoryHooks);
+      const generation = readGeneration(request.threadDirectory, this.stateDirectoryHooks) + 1;
+      if (!Number.isSafeInteger(generation)) {
+        throw new ThreadOwnershipLostError("Thread fencing generation exhausted");
+      }
       directorySyncSupported =
-        writeAtomicJson(generationPath(request.threadDirectory), { schemaVersion: 1, generation }) &&
+        writeAtomicJson(generationPath(request.threadDirectory), { schemaVersion: 1, generation }, this.stateDirectoryHooks) &&
         directorySyncSupported;
       const owner: ThreadLockOwnerRecord = {
         schemaVersion: 1,
@@ -64,8 +74,8 @@ export class DirectoryThreadLockManager implements ThreadLockManager {
         pid: process.pid,
         acquiredAt: new Date().toISOString(),
       };
-      directorySyncSupported = writeAtomicJson(ownerPath(lockDirectory), owner) && directorySyncSupported;
-      return new DirectoryThreadLockHandle(request.threadDirectory, owner, directorySyncSupported);
+      directorySyncSupported = writeAtomicJson(ownerPath(lockDirectory), owner, this.stateDirectoryHooks) && directorySyncSupported;
+      return new DirectoryThreadLockHandle(request.threadDirectory, owner, directorySyncSupported, this.stateDirectoryHooks);
     } catch (error) {
       rmSync(lockDirectory, { recursive: true, force: true });
       throw error;
@@ -77,31 +87,31 @@ export class DirectoryThreadLockManager implements ThreadLockManager {
     signal?: AbortSignal,
   ): ThreadLockRepairResult {
     signal?.throwIfAborted();
-    assertThreadDirectorySafe(request.threadDirectory);
+    assertThreadDirectorySafe(request.threadDirectory, this.stateDirectoryHooks);
     const lockDirectory = lockDirectoryPath(request.threadDirectory);
     if (!existsSync(lockDirectory)) {
       throw new ThreadOwnershipLostError("Thread lock repair requires an existing lock directory");
     }
-    assertLockDirectorySafe(lockDirectory);
+    assertLockDirectorySafe(lockDirectory, this.stateDirectoryHooks);
     if (request.evidence.kind === "recorded-owner-stopped") {
-      const owner = readOwner(lockDirectory);
+      const owner = readOwner(lockDirectory, this.stateDirectoryHooks);
       if (owner.pid !== request.evidence.confirmedStoppedPid) {
         throw new ThreadOwnershipLostError("Repair evidence does not match the lock owner pid");
       }
       if (processMayBeAlive(owner.pid)) {
         throw new ThreadLockHeldError("Cannot repair a lock whose owner process may still be alive");
       }
-    } else if (request.evidence.operatorReason.trim().length === 0) {
-      throw new ThreadOwnershipLostError("Incomplete acquisition repair requires a reason");
+    } else {
+      throw new ThreadOwnershipLostError("Incomplete acquisition repair has no reliable stopped-owner evidence and is disabled");
     }
     const evidenceDirectory = path.join(request.threadDirectory, repairEvidenceDirectoryName);
-    mkdirSync(evidenceDirectory, { recursive: true, mode: 0o700 });
-    assertNonSymlinkDirectory(evidenceDirectory, "Thread lock repair evidence directory");
+    ensureStateDirectory(evidenceDirectory, this.stateDirectoryHooks);
+    assertNonSymlinkDirectory(evidenceDirectory, "Thread lock repair evidence directory", this.stateDirectoryHooks);
     const archivedLockPath = path.join(evidenceDirectory, `${Date.now()}-${randomUUID()}`);
     renameSync(lockDirectory, archivedLockPath);
-    writeAtomicJson(path.join(archivedLockPath, "repair-evidence.json"), request.evidence);
-    syncDirectoryIfSupported(request.threadDirectory);
-    syncDirectoryIfSupported(evidenceDirectory);
+    writeAtomicJson(path.join(archivedLockPath, "repair-evidence.json"), request.evidence, this.stateDirectoryHooks);
+    syncDirectoryIfSupported(request.threadDirectory, this.stateDirectoryHooks);
+    syncDirectoryIfSupported(evidenceDirectory, this.stateDirectoryHooks);
     return { archivedLockPath };
   }
 }
@@ -111,14 +121,15 @@ class DirectoryThreadLockHandle implements ThreadLockHandle {
     readonly threadDirectory: string,
     readonly owner: ThreadLockOwnerRecord,
     readonly directorySyncSupported: boolean,
+    readonly stateDirectoryHooks: StateDirectoryPlatformHooks,
   ) {}
 
   assertOwned(signal?: AbortSignal): void {
     signal?.throwIfAborted();
-    assertThreadDirectorySafe(this.threadDirectory);
-    assertLockDirectorySafe(lockDirectoryPath(this.threadDirectory));
-    const currentOwner = readOwner(lockDirectoryPath(this.threadDirectory));
-    const generation = readGeneration(this.threadDirectory);
+    assertThreadDirectorySafe(this.threadDirectory, this.stateDirectoryHooks);
+    assertLockDirectorySafe(lockDirectoryPath(this.threadDirectory), this.stateDirectoryHooks);
+    const currentOwner = readOwner(lockDirectoryPath(this.threadDirectory), this.stateDirectoryHooks);
+    const generation = readGeneration(this.threadDirectory, this.stateDirectoryHooks);
     if (
       currentOwner.threadId !== this.owner.threadId ||
       currentOwner.ownerToken !== this.owner.ownerToken ||
@@ -149,7 +160,7 @@ class DirectoryThreadLockHandle implements ThreadLockHandle {
   release(signal?: AbortSignal): void {
     this.assertOwned(signal);
     rmSync(lockDirectoryPath(this.threadDirectory), { recursive: true, force: false });
-    syncDirectoryIfSupported(this.threadDirectory);
+    syncDirectoryIfSupported(this.threadDirectory, this.stateDirectoryHooks);
   }
 }
 
@@ -165,16 +176,16 @@ function generationPath(threadDirectory: string): string {
   return path.join(threadDirectory, generationFileName);
 }
 
-function readGeneration(threadDirectory: string): number {
+function readGeneration(threadDirectory: string, hooks: StateDirectoryPlatformHooks): number {
   const filePath = generationPath(threadDirectory);
   try {
-    assertRegularFileIfExists(filePath, "Thread fencing generation file");
+    assertRegularFileIfExists(filePath, "Thread fencing generation file", hooks);
     if (!existsSync(filePath)) {
       return 0;
     }
-    const value = JSON.parse(readFileSync(filePath, "utf8")) as { readonly generation?: unknown };
+    const value = JSON.parse(readFileSync(filePath, "utf8")) as { readonly schemaVersion?: unknown; readonly generation?: unknown };
     const generation = value.generation;
-    if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) {
+    if (value.schemaVersion !== 1 || typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) {
       throw new Error("Invalid fencing generation file");
     }
     return generation;
@@ -183,18 +194,18 @@ function readGeneration(threadDirectory: string): number {
   }
 }
 
-function readOwner(lockDirectory: string): ThreadLockOwnerRecord {
+function readOwner(lockDirectory: string, hooks: StateDirectoryPlatformHooks): ThreadLockOwnerRecord {
   try {
-    assertRegularFileIfExists(ownerPath(lockDirectory), "Thread lock owner file");
+    assertRegularFileIfExists(ownerPath(lockDirectory), "Thread lock owner file", hooks);
     const value = JSON.parse(readFileSync(ownerPath(lockDirectory), "utf8")) as ThreadLockOwnerRecord;
     if (
       value.schemaVersion !== 1 ||
-      typeof value.threadId !== "string" ||
-      typeof value.ownerToken !== "string" ||
+      typeof value.threadId !== "string" || value.threadId.length === 0 ||
+      typeof value.ownerToken !== "string" || value.ownerToken.length === 0 ||
       typeof value.ownerLabel !== "string" ||
-      !Number.isSafeInteger(value.generation) ||
-      !Number.isSafeInteger(value.pid) ||
-      typeof value.acquiredAt !== "string"
+      !Number.isSafeInteger(value.generation) || value.generation < 1 ||
+      !Number.isSafeInteger(value.pid) || value.pid < 1 ||
+      typeof value.acquiredAt !== "string" || !Number.isFinite(Date.parse(value.acquiredAt))
     ) {
       throw new Error("Invalid owner record");
     }
@@ -204,13 +215,14 @@ function readOwner(lockDirectory: string): ThreadLockOwnerRecord {
   }
 }
 
-function writeAtomicJson(filePath: string, value: unknown): boolean {
-  assertRegularFileIfExists(filePath, "Thread lock metadata file");
+function writeAtomicJson(filePath: string, value: unknown, hooks: StateDirectoryPlatformHooks): boolean {
+  assertRegularFileIfExists(filePath, "Thread lock metadata file", hooks);
   const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  writeFileSync(tempPath, `${JSON.stringify(value)}\n`, { encoding: "utf8", mode: 0o600 });
+  writeFileSync(tempPath, `${JSON.stringify(value)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+  assertRegularFileIfExists(tempPath, "Thread lock temporary metadata file", hooks);
   const fileSyncSupported = syncFileIfSupported(tempPath);
   renameSync(tempPath, filePath);
-  return syncDirectoryIfSupported(path.dirname(filePath)) && fileSyncSupported;
+  return syncDirectoryIfSupported(path.dirname(filePath), hooks) && fileSyncSupported;
 }
 
 function syncFileIfSupported(filePath: string): boolean {
@@ -228,32 +240,17 @@ function syncFileIfSupported(filePath: string): boolean {
   }
 }
 
-function syncDirectoryIfSupported(directoryPath: string): boolean {
-  let fd: number | null = null;
+function assertThreadDirectorySafe(threadDirectory: string, hooks: StateDirectoryPlatformHooks): void {
   try {
-    fd = openSync(directoryPath, "r");
-    fsyncSync(fd);
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (fd !== null) {
-      closeSync(fd);
-    }
-  }
-}
-
-function assertThreadDirectorySafe(threadDirectory: string): void {
-  try {
-    assertNonSymlinkDirectory(threadDirectory, "Thread directory");
+    assertNonSymlinkDirectory(threadDirectory, "Thread directory", hooks);
   } catch (error) {
     throw new ThreadOwnershipLostError("Thread directory is missing or unsafe", { cause: error });
   }
 }
 
-function assertLockDirectorySafe(lockDirectory: string): void {
+function assertLockDirectorySafe(lockDirectory: string, hooks: StateDirectoryPlatformHooks): void {
   try {
-    assertNonSymlinkDirectory(lockDirectory, "Thread lock directory");
+    assertNonSymlinkDirectory(lockDirectory, "Thread lock directory", hooks);
   } catch (error) {
     throw new ThreadOwnershipLostError("Thread lock directory is missing or unsafe", { cause: error });
   }

@@ -67,7 +67,7 @@ describe("nexora executable", () => {
     expect(executeCli(["unknown"])).toEqual({
       signal: null,
       status: 2,
-      stderr: "Unknown argument: unknown\nRun 'nexora --help' for usage.\n",
+      stderr: "Unknown argument. Run 'nexora --help' for usage.\n",
       stdout: "",
     });
   });

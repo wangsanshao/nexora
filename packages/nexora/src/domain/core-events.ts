@@ -1,4 +1,4 @@
-import type { ApprovalAuditSummary, ApprovalStatus } from "./approval.js";
+import type { ApprovalAuditSummary, ApprovalPurpose, ApprovalStatus } from "./approval.js";
 import type { ArtifactHash, ArtifactId } from "./artifacts.js";
 import type { CanonicalIntentHash } from "./canonical-intent.js";
 import { assertPositiveSafeSequence } from "./envelopes.js";
@@ -157,7 +157,8 @@ export type DurableCoreEventPayload =
       readonly turnId: TurnId;
       readonly approvalId: ApprovalId;
       readonly intentHash: CanonicalIntentHash;
-      readonly intentSchemaVersion: 1;
+      readonly intentSchemaVersion: 1 | 2;
+      readonly purpose?: ApprovalPurpose;
       readonly summary: ApprovalAuditSummary;
     }
   | {
@@ -456,6 +457,7 @@ export function projectThreadRecordToCoreEvent(
           approvalId: payload.approvalId,
           intentHash: payload.intentHash,
           intentSchemaVersion: payload.intentSchemaVersion,
+          ...(payload.purpose ? { purpose: payload.purpose } : {}),
           summary: structuredClone(payload.summary) as ApprovalAuditSummary,
         },
       };

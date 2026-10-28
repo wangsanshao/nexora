@@ -7,6 +7,7 @@ export interface ProcessExecRequest {
   readonly output: {
     readonly maxStdoutBytes: number;
     readonly maxStderrBytes: number;
+    readonly maxCaptureBytes?: number;
   };
   readonly signal: AbortSignal;
 }
@@ -16,7 +17,7 @@ export interface ProcessExecTruncation {
   readonly stderr: boolean;
 }
 
-export type ProcessExecTerminationReason = "cancelled" | "timeout";
+export type ProcessExecTerminationReason = "cancelled" | "timeout" | "root_exit" | "adapter_failure";
 export type ProcessExecTerminationMethod = "posix_process_group" | "windows_taskkill";
 export type ProcessExecTerminationProbe =
   | "probe_failed"
@@ -37,13 +38,20 @@ export type ProcessExecUncertainReasonCode =
   | "cancelled_process_tree_unconfirmed"
   | "descendant_process_survived"
   | "process_tree_probe_unknown"
-  | "timeout_process_tree_unconfirmed";
+  | "timeout_process_tree_unconfirmed"
+  | "process_adapter_failed";
 
 interface ProcessExecBaseResult {
   readonly stdout: string;
   readonly stderr: string;
   readonly truncated: ProcessExecTruncation;
   readonly durationMs: number;
+  readonly previewMode?: "head_tail";
+  readonly capture?: {
+    readonly stdout: Uint8Array;
+    readonly stderr: Uint8Array;
+    readonly complete: ProcessExecTruncation;
+  };
 }
 
 export type ProcessExecResult =
@@ -58,7 +66,7 @@ export type ProcessExecResult =
     })
   | (ProcessExecBaseResult & {
       readonly status: "cancelled";
-      readonly reason: ProcessExecTerminationReason;
+      readonly reason: "cancelled" | "timeout";
       readonly confirmed: true;
       readonly exitCode: number | null;
       readonly signal: string | null;

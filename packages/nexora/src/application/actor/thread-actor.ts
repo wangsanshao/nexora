@@ -126,7 +126,8 @@ export class CommandIdCollisionError extends Error {
 
 interface QueuedCommand {
   readonly kind: "command";
-  readonly source: "external" | "internal";
+  readonly source: "external" | "internal" | "task";
+  readonly taskToken?: number;
   readonly submission: ThreadCommandSubmission;
   readonly resolve: (result: CommittedCommandResult) => void;
   readonly reject: (reason: unknown) => void;
@@ -287,6 +288,7 @@ export class ThreadActor {
   readonly #pendingCommands = new Map<CommandId, PendingCommand>();
   readonly #completedCommands = new Map<CommandId, CompletedCommand>();
   readonly #operationAbort = new AbortController();
+  readonly #ownedResources = new Set<Promise<unknown>>();
   #reducer: ThreadRecordReducer | null = null;
   #runtimeState: ThreadActorRuntimeState = "loading";
   #faultCause: unknown;
@@ -628,6 +630,10 @@ export class ThreadActor {
       message.reject(new ThreadActorStoppedError());
       return;
     }
+    if (this.#ownedResources.size > 0) {
+      message.reject(new DomainRecordError("Previous Turn task resources have not settled"));
+      return;
+    }
     if (this.#activeTurnTask) {
       message.reject(new DomainRecordError("ThreadActor already supervises a Turn task"));
       return;
@@ -665,6 +671,12 @@ export class ThreadActor {
       outcome = await runner.run({
         turnId: task.turnId,
         signal: task.scope.signal,
+        commandSink: { submit: (submission) => this.#submitTaskCommand(task, submission) },
+        ownResource: (resource) => {
+          if (this.#activeTurnTask !== task) throw new DomainRecordError("Resource belongs to a stale Turn task");
+          this.#ownedResources.add(resource);
+          void resource.then(() => this.#ownedResources.delete(resource), () => this.#ownedResources.delete(resource));
+        },
         startSamplingStep: (stepId, ordinal) =>
           this.#captureSamplingStep(task, stepId, ordinal),
         completeSamplingStep: (stepId) =>
@@ -704,6 +716,48 @@ export class ThreadActor {
     }
   }
 
+  async #submitTaskCommand(task: ActiveTurnTask, submission: ThreadCommandSubmission): Promise<CommittedCommandResult> {
+    if (this.#runtimeState === "faulted") throw this.#faultError ?? new ThreadActorFaultedError(this.#faultCause);
+    this.#assertTaskCommand(task.token, submission.command);
+    const ownedSubmission = structuredClone(submission) as ThreadCommandSubmission;
+    const pending = this.#pendingCommands.get(ownedSubmission.commandId);
+    if (pending) return this.#reusePending(ownedSubmission, pending);
+    const completed = this.#completedCommands.get(ownedSubmission.commandId);
+    if (completed) return this.#reuseCompleted(ownedSubmission, completed);
+    if (this.#pendingInterrupt?.request.commandId === ownedSubmission.commandId) throw new CommandIdCollisionError(ownedSubmission.commandId);
+    let resolveCommand!: (result: CommittedCommandResult) => void;
+    let rejectCommand!: (reason: unknown) => void;
+    const promise = new Promise<CommittedCommandResult>((resolve, reject) => { resolveCommand = resolve; rejectCommand = reject; });
+    // Backpressure and durability are identical to other mailbox commands; cancellation
+    // does not cancel the terminal-only sink that owns accepted-call cleanup.
+    this.#pendingCommands.set(ownedSubmission.commandId, { submission: ownedSubmission, promise, reject: rejectCommand });
+    try {
+      const result = await this.#mailbox.put({ kind: "command", source: "task", taskToken: task.token, submission: ownedSubmission, resolve: resolveCommand, reject: rejectCommand }, this.#operationAbort.signal);
+      if (result === "closed") throw new ThreadActorStoppedError();
+    } catch (error) {
+      this.#pendingCommands.delete(ownedSubmission.commandId);
+      rejectCommand(error);
+    }
+    return promise;
+  }
+
+  #assertTaskCommand(token: number, command: ThreadCommand): void {
+    const task = this.#activeTurnTask;
+    if (!task || task.token !== token) throw new DomainRecordError("Command belongs to a stale Turn task");
+    if (threadCommandTurnId(command) !== task.turnId && command.type !== "artifact.reference") {
+      throw new DomainRecordError("Turn task command belongs to another Turn");
+    }
+    const allowed = command.type === "modelItem.append" || command.type === "agentItem.append" || command.type === "turn.changePhase"
+      || command.type === "toolExecution.start" || command.type === "approval.request" || command.type === "approval.resolve" || command.type === "artifact.reference";
+    if (!allowed) throw new ThreadActorInternalCommandError(command.type);
+    if (this.#stopping || task.scope.signal.aborted) {
+      const terminal = (command.type === "modelItem.append" && command.item.itemType === "tool_output")
+        || (command.type === "approval.resolve" && command.status === "cancelled")
+        || (command.type === "turn.changePhase" && command.to === "executingTools");
+      if (!terminal) throw new ThreadActorStoppedError();
+    }
+  }
+
   async #captureSamplingStep(
     task: ActiveTurnTask,
     stepId: SamplingStepId,
@@ -738,6 +792,10 @@ export class ThreadActor {
     const task = this.#activeTurnTask;
     if (!task || task.token !== message.token || task.turnId !== message.turnId) {
       message.reject(new DomainRecordError("SamplingStep capture belongs to a stale Turn task"));
+      return;
+    }
+    if (this.#stopping || task.scope.signal.aborted) {
+      message.reject(new ThreadActorStoppedError());
       return;
     }
     let request: StepSnapshotMaterialSourceRequest;
@@ -816,7 +874,7 @@ export class ThreadActor {
         resolve: resolveFinish,
         reject: rejectFinish,
       },
-      task.scope.signal,
+      this.#operationAbort.signal,
     );
     if (result === "closed") {
       throw new ThreadActorStoppedError();
@@ -1028,6 +1086,18 @@ export class ThreadActor {
 
   async #processCommand(queued: QueuedCommand): Promise<void> {
     const submission = queued.submission;
+    try {
+      if (queued.source === "task") this.#assertTaskCommand(queued.taskToken!, submission.command);
+      if (submission.command.type === "toolExecution.start" && submission.command.executionSchemaVersion !== 2) {
+        throw new DomainRecordError("New Tool execution requires version 2 intent binding");
+      }
+      if (this.#ownedResources.size > 0 && submission.command.type === "turn.queue") {
+        throw new DomainRecordError("Previous Turn task resources have not settled");
+      }
+    } catch (error) {
+      this.#completeRejected(queued, error instanceof DomainRecordError ? error : new DomainRecordError(error instanceof Error ? error.message : String(error)));
+      return;
+    }
     if (queued.source === "external" && isSamplingStepLifecycleCommand(submission.command)) {
       this.#completeRejected(queued, new ThreadActorInternalCommandError(submission.command.type));
       return;
@@ -1349,10 +1419,13 @@ export class ThreadActor {
     this.#mailbox.close();
     await this.#loopPromise;
     try {
-      await awaitWithAbort(
-        this.#journal.close?.(this.#operationAbort.signal) ?? undefined,
+      const closeAck = await awaitWithAbort(
+        this.#journal.close(this.#operationAbort.signal),
         this.#operationAbort.signal,
       );
+      if (closeAck.status !== "closed" || closeAck.closedRecordSequence !== this.#lastRecordSequence || closeAck.highestDurableRecordSequence < this.#lastRecordSequence) {
+        throw new Error("Journal close did not acknowledge the actor's committed prefix");
+      }
       this.#runtimeState = "stopped";
     } catch (error) {
       throw this.#enterFault(error);

@@ -1,3 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
+import { createToolCallIntentV2, hashCanonicalIntent } from "./canonical-intent.js";
+import { hashCanonicalJson } from "./canonical-hash.js";
 import {
   ApprovalStateError,
   approveApproval,
@@ -39,7 +42,7 @@ const turnTransitions: Readonly<Record<ActiveTurnStatus, readonly ActiveTurnStat
   queued: ["preparing"],
   preparing: ["sampling"],
   sampling: ["executingTools", "awaitingApproval", "compacting"],
-  executingTools: ["sampling"],
+  executingTools: ["sampling", "awaitingApproval"],
   awaitingApproval: ["executingTools", "sampling"],
   compacting: ["sampling"],
 };
@@ -606,6 +609,53 @@ export class ThreadRecordReducer {
     if (call.argumentsHash !== payload.argumentsHash) {
       throw new DomainRecordError("Tool execution argumentsHash must match its tool call");
     }
+    if (this.#toolOutputsByCallId.has(payload.callId)) {
+      throw new DomainRecordError("Terminal tool call cannot start execution");
+    }
+    if (payload.executionSchemaVersion === 2) {
+      try {
+        const intent = payload.intent;
+        if (!intent || intent.intentSchemaVersion !== 2 || payload.approvalId === undefined || payload.metadataLossApprovalId === undefined) {
+          throw new DomainRecordError("Version 2 Tool execution requires its intent and approval bindings");
+        }
+        const validated = createToolCallIntentV2(intent);
+        if (!isDeepStrictEqual(validated, intent) || hashCanonicalIntent(validated) !== payload.intentHash) {
+          throw new DomainRecordError("Tool execution canonical intent hash does not match");
+        }
+        if (intent.call.threadId !== state.thread.id || intent.call.turnId !== turn.id || intent.call.stepId !== step.id
+          || intent.call.callId !== call.callId || intent.call.callIndex !== call.callIndex
+          || intent.tool.name !== payload.name || intent.tool.revision !== payload.toolRevision
+          || intent.argumentsHash !== call.argumentsHash || !isDeepStrictEqual(intent.arguments, JSON.parse(call.argumentsJson))) {
+          throw new DomainRecordError("Tool execution intent does not match accepted call");
+        }
+        if (hashCanonicalJson(JSON.parse(call.argumentsJson)) !== call.argumentsHash
+          || intent.snapshot.toolCatalogRevision !== step.snapshot.tools.catalogRevision
+          || intent.snapshot.visibleSpecsHash !== step.snapshot.tools.visibleSpecsHash
+          || !step.snapshot.tools.entries.some((entry) => entry.name === intent.tool.name && entry.revision === intent.tool.revision)
+          || intent.policyRevision !== step.snapshot.policyRevision
+          || !isDeepStrictEqual(intent.environment, { cwd: step.snapshot.environment.cwd, workspaceRoots: step.snapshot.environment.workspaceRoots, platform: step.snapshot.environment.platform })) {
+          throw new DomainRecordError("Tool execution intent does not match captured snapshot");
+        }
+        for (const [id, purpose] of [[payload.approvalId, "execution"], [payload.metadataLossApprovalId, "metadata-loss"]] as const) {
+          if (id === null) continue;
+          const approval = state.approvals.find((entry) => entry.approvalId === id);
+          if (!approval || approval.status !== "approved" || approval.turnId !== turn.id
+            || approval.intentHash !== payload.intentHash || approval.intentSchemaVersion !== 2
+            || (approval.purpose ?? "execution") !== purpose) {
+            throw new DomainRecordError("Tool execution requires approval of the same intent and purpose");
+          }
+        }
+        if (intent.metadataLoss.length > 0 && payload.metadataLossApprovalId === null) {
+          throw new DomainRecordError("Tool execution metadata loss requires independent approval");
+        }
+      } catch (error) {
+        if (error instanceof DomainRecordError) throw error;
+        throw new DomainRecordError(error instanceof Error ? error.message : "Invalid Tool execution intent");
+      }
+    } else if ((payload.executionSchemaVersion !== undefined && payload.executionSchemaVersion !== 1)
+      || payload.intent !== undefined || payload.intentHash !== undefined || payload.approvalId !== undefined || payload.metadataLossApprovalId !== undefined) {
+      throw new DomainRecordError("Unsupported Tool execution binding schema");
+    }
     if (this.#toolExecutionsByCallId.has(payload.callId)) {
       throw new DomainRecordError(`Duplicate Tool execution for call ID: ${payload.callId}`);
     }
@@ -619,6 +669,11 @@ export class ThreadRecordReducer {
       name: payload.name,
       toolRevision: payload.toolRevision,
       argumentsHash: payload.argumentsHash,
+      ...(payload.executionSchemaVersion !== undefined ? { executionSchemaVersion: payload.executionSchemaVersion } : {}),
+      ...(payload.intent ? { intent: structuredClone(payload.intent) } : {}),
+      ...(payload.intentHash ? { intentHash: payload.intentHash } : {}),
+      ...(payload.approvalId !== undefined ? { approvalId: payload.approvalId } : {}),
+      ...(payload.metadataLossApprovalId !== undefined ? { metadataLossApprovalId: payload.metadataLossApprovalId } : {}),
       startedAt: recordedAt,
       startedRecordSequence: recordSequence,
     });
@@ -680,6 +735,8 @@ export class ThreadRecordReducer {
       const request = createApprovalRequest({
         approvalId: payload.approvalId,
         intentHash: payload.intentHash,
+        intentSchemaVersion: payload.intentSchemaVersion,
+        ...(payload.purpose !== undefined ? { purpose: payload.purpose } : {}),
         requestedAt: recordedAt,
         summary: payload.summary,
       });
@@ -800,6 +857,7 @@ function toApprovalProjection(request: ApprovalRequest, threadId: ThreadState["t
     turnId,
     intentHash: request.intentHash,
     intentSchemaVersion: request.intentSchemaVersion,
+    ...(request.purpose ? { purpose: request.purpose } : {}),
     status: request.status,
     requestedAt: request.requestedAt,
     resolvedAt: request.resolvedAt,
@@ -813,6 +871,7 @@ function approvalProjectionToRequest(approval: ApprovalProjection): ApprovalRequ
     approvalId: approval.approvalId,
     intentHash: approval.intentHash,
     intentSchemaVersion: approval.intentSchemaVersion,
+    ...(approval.purpose ? { purpose: approval.purpose } : {}),
     status: approval.status,
     requestedAt: approval.requestedAt,
     resolvedAt: approval.resolvedAt,

@@ -1,4 +1,5 @@
-import { lstatSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { syncDirectoryStrict } from "./durability-sync.js";
 import path from "node:path";
 
 export interface EnsureStateDirectoryResult {
@@ -9,15 +10,28 @@ export interface EnsureStateDirectoryResult {
 export interface StateDirectoryPlatformHooks {
   readonly platform?: NodeJS.Platform;
   ensureWindowsAcl?(path: string): void;
+  readonly syncDirectory?: (directoryPath: string) => void;
 }
 
 export function ensureStateDirectory(
   statePath: string,
   hooks: StateDirectoryPlatformHooks = {},
 ): EnsureStateDirectoryResult {
-  const existing = safeLstat(statePath);
-  if (!existing) {
-    mkdirSync(statePath, { recursive: true, mode: 0o700 });
+  assertWindowsAclHook(hooks);
+  if (safeLstat(statePath)?.isSymbolicLink()) {
+    throw new Error("State directory must not be a symlink");
+  }
+  assertSafeStatePath(statePath);
+  const missing: string[] = [];
+  let current = path.resolve(statePath);
+  while (!safeLstat(current)) {
+    missing.push(current);
+    current = path.dirname(current);
+  }
+  for (const directory of missing.reverse()) {
+    mkdirSync(directory, { mode: 0o700 });
+    assertNonSymlinkDirectory(directory, "State directory", hooks);
+    syncDirectoryStrict(path.dirname(directory), hooks);
   }
   return assertStateDirectory(statePath, hooks);
 }
@@ -26,23 +40,11 @@ export function assertStateDirectory(
   statePath: string,
   hooks: StateDirectoryPlatformHooks = {},
 ): EnsureStateDirectoryResult {
-  const link = lstatSync(statePath);
-  if (link.isSymbolicLink()) {
-    throw new Error("State directory must not be a symlink");
-  }
-  const stat = statSync(statePath);
-  if (!stat.isDirectory()) {
-    throw new Error("State path must be a directory");
-  }
-  const platform = hooks.platform ?? process.platform;
-  if (platform === "win32") {
-    hooks.ensureWindowsAcl?.(statePath);
-    return { path: statePath, mode: null };
-  }
-  if ((stat.mode & 0o077) !== 0) {
-    throw new Error("State directory must be private to the current user");
-  }
-  return { path: statePath, mode: stat.mode & 0o777 };
+  assertNonSymlinkDirectory(statePath, "State directory", hooks);
+  return {
+    path: statePath,
+    mode: (hooks.platform ?? process.platform) === "win32" ? null : statSync(statePath).mode & 0o777,
+  };
 }
 
 export function threadsRootPath(statePath: string): string {
@@ -58,9 +60,10 @@ export function ensureThreadsRootDirectory(
   const existing = safeLstat(root);
   if (!existing) {
     mkdirSync(root, { mode: 0o700 });
+    assertNonSymlinkDirectory(root, "Thread root", hooks);
+    syncDirectoryStrict(statePath, hooks);
   }
-  assertNonSymlinkDirectory(root, "Thread root");
-  assertPrivateDirectoryMode(root, hooks, "Thread root");
+  assertNonSymlinkDirectory(root, "Thread root", hooks);
   return root;
 }
 
@@ -74,23 +77,31 @@ export function assertThreadsRootDirectory(
   if (!existing) {
     return null;
   }
-  assertNonSymlinkDirectory(root, "Thread root");
-  assertPrivateDirectoryMode(root, hooks, "Thread root");
+  assertNonSymlinkDirectory(root, "Thread root", hooks);
   return root;
 }
 
-export function assertNonSymlinkDirectory(directoryPath: string, label: string): void {
+export function assertNonSymlinkDirectory(
+  directoryPath: string,
+  label: string,
+  hooks: StateDirectoryPlatformHooks = {},
+): void {
   const link = lstatSync(directoryPath);
   if (link.isSymbolicLink()) {
     throw new Error(`${label} must not be a symlink`);
   }
-  const stat = statSync(directoryPath);
-  if (!stat.isDirectory()) {
+  assertSafeStatePath(directoryPath);
+  if (!link.isDirectory()) {
     throw new Error(`${label} must be a directory`);
   }
+  assertPrivateOwnership(directoryPath, link, hooks, label);
 }
 
-export function assertRegularFileIfExists(filePath: string, label: string): void {
+export function assertRegularFileIfExists(
+  filePath: string,
+  label: string,
+  hooks: StateDirectoryPlatformHooks = {},
+): void {
   const link = safeLstat(filePath);
   if (!link) {
     return;
@@ -98,9 +109,11 @@ export function assertRegularFileIfExists(filePath: string, label: string): void
   if (link.isSymbolicLink()) {
     throw new Error(`${label} must not be a symlink`);
   }
-  if (!link.isFile()) {
-    throw new Error(`${label} must be a regular file`);
+  if (!link.isFile() || link.nlink !== 1) {
+    throw new Error(`${label} must be a regular file with one link`);
   }
+  assertSafeStatePath(filePath);
+  assertPrivateOwnership(filePath, link, hooks, label);
 }
 
 export function threadDirectoryPath(statePath: string, threadId: string): string {
@@ -109,6 +122,18 @@ export function threadDirectoryPath(statePath: string, threadId: string): string
 
 export function threadJournalPath(statePath: string, threadId: string): string {
   return path.join(threadDirectoryPath(statePath, threadId), "journal.jsonl");
+}
+
+export function threadJournalManifestPath(statePath: string, threadId: string): string {
+  return path.join(threadDirectoryPath(statePath, threadId), "journal.manifest.json");
+}
+
+export function threadJournalSegmentsDirectoryPath(statePath: string, threadId: string): string {
+  return path.join(threadDirectoryPath(statePath, threadId), "journal-segments");
+}
+
+export function threadJournalSegmentPath(statePath: string, threadId: string, segmentId: string): string {
+  return path.join(threadJournalSegmentsDirectoryPath(statePath, threadId), `${segmentId}.jsonl`);
 }
 
 export function threadArtifactDirectoryPath(statePath: string, threadId: string): string {
@@ -142,9 +167,10 @@ export function ensureThreadDirectory(
   const existing = safeLstat(directory);
   if (!existing) {
     mkdirSync(directory, { mode: 0o700 });
+    assertNonSymlinkDirectory(directory, "Thread directory", hooks);
+    syncDirectoryStrict(root, hooks);
   }
-  assertNonSymlinkDirectory(directory, "Thread directory");
-  assertPrivateDirectoryMode(directory, hooks, "Thread directory");
+  assertNonSymlinkDirectory(directory, "Thread directory", hooks);
   return directory;
 }
 
@@ -168,7 +194,9 @@ export function deleteThreadDirectory(
   if (!link.isDirectory()) {
     throw new Error("Thread directory must be a directory");
   }
+  assertNonSymlinkDirectory(directory, "Thread directory", hooks);
   rmSync(directory, { recursive: true, force: false });
+  syncDirectoryStrict(root, hooks);
 }
 
 export function pruneThreadDirectories(
@@ -187,15 +215,16 @@ export function pruneThreadDirectories(
     .filter((entry) => entry.isDirectory())
     .map((entry) => {
       const fullPath = path.join(root, entry.name);
-      assertNonSymlinkDirectory(fullPath, "Thread directory");
+      assertNonSymlinkDirectory(fullPath, "Thread directory", hooks);
       return { name: entry.name, fullPath, mtimeMs: statSync(fullPath).mtimeMs };
     })
     .filter(({ fullPath }) => !safeLstat(path.join(fullPath, ".nexora-lock")))
     .sort((left, right) => left.mtimeMs - right.mtimeMs || left.name.localeCompare(right.name));
   const deleted: string[] = [];
   for (const directory of directories.slice(0, Math.max(0, directories.length - maxThreads))) {
-    assertNonSymlinkDirectory(directory.fullPath, "Thread directory");
+    assertNonSymlinkDirectory(directory.fullPath, "Thread directory", hooks);
     rmSync(directory.fullPath, { recursive: true, force: false });
+    syncDirectoryStrict(root, hooks);
     deleted.push(decodeThreadDirectoryName(directory.name));
   }
   return deleted;
@@ -217,18 +246,45 @@ function decodeThreadDirectoryName(directoryName: string): string {
   return decoded;
 }
 
-function assertPrivateDirectoryMode(
-  directoryPath: string,
+function assertPrivateOwnership(
+  targetPath: string,
+  stat: { readonly mode?: number | bigint; readonly uid?: number | bigint },
   hooks: StateDirectoryPlatformHooks,
   label: string,
 ): void {
-  const platform = hooks.platform ?? process.platform;
-  if (platform === "win32") {
+  assertWindowsAclHook(hooks);
+  if ((hooks.platform ?? process.platform) === "win32") {
+    hooks.ensureWindowsAcl!(targetPath);
     return;
   }
-  const stat = statSync(directoryPath);
-  if ((stat.mode & 0o077) !== 0) {
-    throw new Error(`${label} must be private to the current user`);
+  const mode = Number(stat.mode);
+  const uid = Number(stat.uid);
+  if (!Number.isFinite(mode) || !Number.isFinite(uid) || typeof process.getuid !== "function" || uid !== process.getuid() || (mode & 0o077) !== 0) {
+    throw new Error(`${label} must be owned by and private to the current user`);
+  }
+}
+
+function assertWindowsAclHook(hooks: StateDirectoryPlatformHooks): void {
+  if ((hooks.platform ?? process.platform) === "win32" && typeof hooks.ensureWindowsAcl !== "function") {
+    throw new Error("Windows state storage requires a verified private ACL hook");
+  }
+}
+
+export function assertSafeStatePath(targetPath: string): void {
+  const resolved = path.resolve(targetPath);
+  let current = path.parse(resolved).root;
+  for (const segment of path.relative(current, resolved).split(path.sep).filter(Boolean)) {
+    current = path.join(current, segment);
+    const entry = safeLstat(current);
+    if (!entry) {
+      return;
+    }
+    if (entry.isSymbolicLink()) {
+      const expectedAlias = current === "/var" ? "/private/var" : current === "/tmp" ? "/private/tmp" : null;
+      if (process.platform !== "darwin" || entry.uid !== 0 || !expectedAlias || realpathSync(current) !== expectedAlias || statSync(expectedAlias).uid !== 0) {
+        throw new Error("State path ancestors must not contain symlinks");
+      }
+    }
   }
 }
 

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import { createNodeExecTool } from "../../../src/adapters/tools/node-exec-tool.js";
 import { executeToolWithEnvelope } from "../../../src/application/tools/tool-execution-envelope.js";
 import { ToolRegistry } from "../../../src/application/tools/tool-registry.js";
+import { threadId } from "../../../src/domain/model.js";
 import type { ProcessExecBackend, ProcessExecRequest, ProcessExecResult } from "../../../src/ports/process-exec-backend.js";
 
 function workspace(): string {
@@ -35,6 +36,74 @@ class FakeProcessBackend implements ProcessExecBackend {
 }
 
 describe("createNodeExecTool", () => {
+  it("executes the prepared launcher/cwd/argv even when the input object changes", async () => {
+    const root = workspace();
+    const backend = new FakeProcessBackend();
+    const tool = createNodeExecTool({ workspaceRoot: root, backend });
+    const input = { program: process.execPath, argv: ["original"], cwd: "src", timeoutMs: 1000 };
+    const binding = await tool.prepareIntentBinding!(input, { signal: new AbortController().signal });
+    input.program = "/unbound-program";
+    input.cwd = ".";
+    input.argv[0] = "changed";
+    await binding.execute!({ signal: new AbortController().signal });
+    expect(backend.requests[0]).toMatchObject({ program: process.execPath, argv: ["original"], cwd: path.join(root, "src") });
+  });
+
+  it.skipIf(process.platform === "win32")("fails closed when the approved executable is replaced", async () => {
+    const root = workspace();
+    const program = path.join(root, "launcher");
+    writeFileSync(program, "#!/usr/bin/env node\n");
+    chmodSync(program, 0o755);
+    const backend = new FakeProcessBackend();
+    const tool = createNodeExecTool({ workspaceRoot: root, backend });
+    const binding = await tool.prepareIntentBinding!({ program, argv: [], cwd: ".", timeoutMs: 1000 }, { signal: new AbortController().signal });
+    renameSync(program, `${program}.old`);
+    writeFileSync(program, "#!/bin/sh\n");
+    chmodSync(program, 0o755);
+    await expect(binding.execute!({ signal: new AbortController().signal })).rejects.toThrow("Executable changed");
+    expect(backend.requests).toHaveLength(0);
+  });
+
+  it("rejects Windows bare names, cmd/bat shims, renamed scripts and indirect launchers", async () => {
+    const root = workspace();
+    const fakeExe = path.join(root, "node.exe");
+    writeFileSync(fakeExe, "@echo injected");
+    const backend = new FakeProcessBackend();
+    const tool = createNodeExecTool({ workspaceRoot: root, backend, platform: "win32" });
+    for (const program of ["node", "npm", "npm.cmd", path.join(root, "npm.bat"), fakeExe]) {
+      await expect(executeToolWithEnvelope({ input: { program, argv: [], cwd: ".", timeoutMs: 1000 }, execute: tool.execute, signal: new AbortController().signal })).resolves.toMatchObject({ status: "error", output: { status: "failed_before_start" } });
+    }
+    expect(backend.requests).toHaveLength(0);
+  });
+
+  it.each(["failed_to_start", "nonzero"])("maps backend %s to an error envelope retaining bounded output", async (scenario) => {
+    const backend = new FakeProcessBackend();
+    backend.result = scenario === "failed_to_start" ? {
+      status: "failed_to_start", durationMs: 1, error: { code: "process_failed_to_start", message: "missing" }, stdout: "", stderr: "", truncated: { stdout: false, stderr: false },
+    } : { ...backend.result, status: "completed", exitCode: 7, signal: null };
+    const tool = createNodeExecTool({ workspaceRoot: workspace(), backend });
+    await expect(executeToolWithEnvelope({ input: { program: process.execPath, argv: [], cwd: ".", timeoutMs: 1000 }, execute: tool.execute, signal: new AbortController().signal })).resolves.toMatchObject({ status: "error", output: { status: scenario === "nonzero" ? "completed" : "failed_to_start" } });
+  });
+
+  it("commits only complete capped capture, and never claims an artifact on quota/I/O failure", async () => {
+    const backend = new FakeProcessBackend();
+    backend.result = { ...backend.result, stdout: "headtail", truncated: { stdout: true, stderr: false }, capture: { stdout: Buffer.from("full-output"), stderr: Buffer.alloc(0), complete: { stdout: true, stderr: true } } };
+    const tool = createNodeExecTool({ workspaceRoot: workspace(), backend, maxStdoutBytes: 8 });
+    const reference = { schemaVersion: 1 as const, artifactId: "sha256:test" as const, threadId: threadId("thread-test"), hash: "sha256:test" as const, relativePath: "artifact", sizeBytes: 11 };
+    const output = await tool.execute({ program: process.execPath, argv: [], cwd: ".", timeoutMs: 1000 }, {
+      signal: new AbortController().signal,
+      commitArtifact: async (bytes) => { expect(Buffer.from(bytes).toString()).toBe("full-output"); return reference; },
+    });
+    expect(output).toMatchObject({ artifacts: { stdout: { saved: true, complete: true, reference } } });
+    expect(output).not.toHaveProperty("capture");
+    await expect(tool.execute({ program: process.execPath, argv: [], cwd: ".", timeoutMs: 1000 }, {
+      signal: new AbortController().signal, commitArtifact: async () => { throw new Error("quota exhausted"); },
+    })).resolves.toMatchObject({ artifacts: { stdout: { saved: false, reason: "capture_commit_failed" } } });
+    backend.result = { ...backend.result, capture: { stdout: Buffer.from("partial"), stderr: Buffer.alloc(0), complete: { stdout: false, stderr: true } } };
+    await expect(tool.execute({ program: process.execPath, argv: [], cwd: ".", timeoutMs: 1000 }, {
+      signal: new AbortController().signal, commitArtifact: async () => { throw new Error("must not commit incomplete capture"); },
+    })).resolves.toMatchObject({ artifacts: { stdout: { saved: false, reason: "capture_incomplete_or_exceeded" } } });
+  });
   it("registers process/exclusive metadata", () => {
     const root = workspace();
     const registry = new ToolRegistry();
@@ -85,9 +154,8 @@ describe("createNodeExecTool", () => {
     expect(() => tool.input.parse({ program: "" })).toThrow("program must not be empty");
     expect(() => tool.input.parse({ program: "node", argv: "--version" })).toThrow("argv must be an array");
     expect(() => tool.input.parse({ program: "node", timeoutMs: 0 })).toThrow("timeoutMs");
-    await expect(tool.execute({ program: "node", argv: [], cwd: "link", timeoutMs: 1000 }, { signal: new AbortController().signal })).resolves.toMatchObject({
-      status: "failed_before_start",
-      error: { code: "symlink_not_allowed" },
+    await expect(executeToolWithEnvelope({ input: { program: "node", argv: [], cwd: "link", timeoutMs: 1000 }, execute: tool.execute, signal: new AbortController().signal })).resolves.toMatchObject({
+      status: "error", output: { status: "failed_before_start", error: { code: "symlink_not_allowed" } },
     });
   });
 

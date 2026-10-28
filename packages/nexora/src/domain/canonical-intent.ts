@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-import type { JsonValue } from "./json-value.js";
+import { cloneJsonValue, type JsonValue } from "./json-value.js";
 import type { SamplingStepId, ThreadId, ToolCallId, TurnId } from "./model.js";
 
 export type CanonicalIntentHash = `sha256:${string}`;
@@ -95,12 +95,86 @@ export function createToolCallIntentV1(input: CreateToolCallIntentV1Input): Cano
   });
 }
 
-export function canonicalIntentBytes(intent: CanonicalIntentV1): Uint8Array {
-  assertCanonicalJsonValue(intent as unknown as JsonValue);
-  return Buffer.from(canonicalizeJson(intent as unknown as JsonValue), "utf8");
+export interface CanonicalIntentV2 extends Omit<CanonicalIntentV1, "intentSchemaVersion"> {
+  readonly intentSchemaVersion: 2;
+  readonly metadataLoss: readonly string[];
 }
 
-export function hashCanonicalIntent(intent: CanonicalIntentV1): CanonicalIntentHash {
+export type CanonicalIntent = CanonicalIntentV1 | CanonicalIntentV2;
+
+const intentLimits = {
+  maxDepth: 32,
+  maxArrayItems: 4_096,
+  maxObjectEntries: 4_096,
+  maxStringBytes: 128 * 1024,
+  maxNodes: 32_768,
+  maxTotalBytes: 512 * 1024,
+};
+
+export function createToolCallIntentV2(
+  input: CreateToolCallIntentV1Input & { readonly metadataLoss?: readonly string[] },
+): CanonicalIntentV2 {
+  const owned = cloneJsonValue(input, intentLimits) as unknown as typeof input;
+  const legacy = createToolCallIntentV1(owned);
+  for (const [key, value] of Object.entries(owned.call)) {
+    if (key !== "callIndex" && (typeof value !== "string" || value.length === 0)) {
+      throw new TypeError(`call.${key} must be a non-empty string`);
+    }
+  }
+  assertNonEmpty(owned.environment.platform, "environment.platform");
+  const metadataLoss = [...(owned.metadataLoss ?? [])];
+  if (metadataLoss.some((item) => typeof item !== "string" || item.length === 0)) {
+    throw new TypeError("metadataLoss must contain non-empty strings");
+  }
+  const intent: CanonicalIntentV2 = { ...legacy, intentSchemaVersion: 2, metadataLoss };
+  canonicalizeJsonV2(intent as unknown as JsonValue);
+  return deepFreeze(intent);
+}
+
+export function canonicalIntentBytes(intent: CanonicalIntent): Uint8Array {
+  if (intent.intentSchemaVersion === 1) {
+    // Historical hashes retain the original v1 normalization and ordering rules.
+    assertCanonicalJsonValue(intent as unknown as JsonValue);
+    return Buffer.from(canonicalizeJson(intent as unknown as JsonValue), "utf8");
+  }
+  if (intent.intentSchemaVersion !== 2) {
+    throw new TypeError("Unsupported canonical intent schema version");
+  }
+  const owned = cloneJsonValue(intent, intentLimits);
+  return Buffer.from(canonicalizeJsonV2(owned), "utf8");
+}
+
+function canonicalizeJsonV2(value: JsonValue): string {
+  if (typeof value === "string") {
+    assertWellFormedUnicode(value);
+    return JSON.stringify(value);
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new TypeError("Canonical intent cannot encode non-finite numbers");
+    return Object.is(value, -0) ? "-0" : JSON.stringify(value);
+  }
+  if (value === null || typeof value === "boolean") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalizeJsonV2).join(",")}]`;
+  const entries = Object.entries(value);
+  for (const [key] of entries) assertWellFormedUnicode(key);
+  entries.sort(([left], [right]) => Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8")));
+  return `{${entries.map(([key, child]) => `${JSON.stringify(key)}:${canonicalizeJsonV2(child)}`).join(",")}}`;
+}
+
+function assertWellFormedUnicode(value: string): void {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) throw new TypeError("Canonical intent contains an unpaired Unicode surrogate");
+      index += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      throw new TypeError("Canonical intent contains an unpaired Unicode surrogate");
+    }
+  }
+}
+
+export function hashCanonicalIntent(intent: CanonicalIntent): CanonicalIntentHash {
   return `sha256:${createHash("sha256").update(canonicalIntentBytes(intent)).digest("hex")}`;
 }
 

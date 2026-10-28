@@ -2,6 +2,7 @@ import { hashCanonicalJson } from "../../domain/canonical-hash.js";
 import type { JsonObject, JsonValue, JsonValueLimits } from "../../domain/json-value.js";
 import { cloneJsonValue, deepFreeze } from "../../domain/json-value.js";
 import type { CapturedToolSpec, ResolvedToolRef } from "../../domain/step-snapshot.js";
+import type { ArtifactReference } from "../../ports/artifact-store.js";
 
 export type ToolConcurrency = "parallel-safe" | "exclusive";
 export type ToolSideEffect = "none" | "read" | "write" | "process" | "network";
@@ -16,6 +17,7 @@ export interface ToolRuntimeMetadata {
   readonly backend: ToolBackendRef;
   readonly outputLimits?: JsonValueLimits;
   readonly timeoutMs?: number;
+  readonly cancellationGraceMs?: number;
 }
 
 export interface ToolInputContract<TInput> {
@@ -25,6 +27,8 @@ export interface ToolInputContract<TInput> {
 
 export interface ToolExecutionContext {
   readonly signal: AbortSignal;
+  readonly metadataLossApproved?: boolean;
+  readonly commitArtifact?: (content: Uint8Array, signal: AbortSignal) => Promise<ArtifactReference>;
 }
 
 export interface ToolIntentBindingContext {
@@ -33,7 +37,9 @@ export interface ToolIntentBindingContext {
 
 export interface ToolIntentBinding {
   readonly preconditions: JsonValue | null;
+  readonly metadataLoss?: readonly string[];
   revalidate(signal: AbortSignal): Promise<void> | void;
+  execute?(context: ToolExecutionContext): Promise<JsonValue>;
 }
 
 export interface ToolDefinition<TInput = unknown> {
@@ -46,6 +52,7 @@ export interface ToolDefinition<TInput = unknown> {
   readonly backend?: ToolBackendRef;
   readonly outputLimits?: JsonValueLimits;
   readonly timeoutMs?: number;
+  readonly cancellationGraceMs?: number;
   prepareIntentBinding?(input: TInput, context: ToolIntentBindingContext): Promise<ToolIntentBinding> | ToolIntentBinding;
   execute(input: TInput, context: ToolExecutionContext): Promise<JsonValue>;
 }
@@ -77,7 +84,7 @@ export class ToolRegistry {
   }
 
   snapshot(): ToolRouterSnapshot {
-    const tools = [...this.#definitions.values()].sort((left, right) => left.name.localeCompare(right.name));
+    const tools = [...this.#definitions.values()].sort((left, right) => Buffer.compare(Buffer.from(left.name, "utf8"), Buffer.from(right.name, "utf8")));
     const entries = tools.map(({ name, revision }) => ({ name, revision }));
     const visibleSpecs = tools.map(({ name, description, input }) => ({
       name,
@@ -148,6 +155,10 @@ function normalizeToolDefinition(definition: ToolDefinition): RegisteredToolDefi
   assertNonEmpty(backend.revision, "Tool backend revision");
   if (definition.timeoutMs !== undefined) {
     assertPositiveSafeInteger(definition.timeoutMs, "Tool timeoutMs");
+  }
+  if (definition.cancellationGraceMs !== undefined) {
+    assertPositiveSafeInteger(definition.cancellationGraceMs, "Tool cancellationGraceMs");
+    if (definition.cancellationGraceMs > 60_000) throw new RangeError("Tool cancellationGraceMs exceeds 60000");
   }
   if (definition.outputLimits !== undefined) {
     assertJsonValueLimits(definition.outputLimits);

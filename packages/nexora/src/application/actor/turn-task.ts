@@ -1,9 +1,13 @@
 import type { DomainFailure, SamplingStepId, TurnId } from "../../domain/model.js";
+import type { CommittedCommandResult } from "./thread-actor.js";
+import type { ThreadCommandSubmission } from "./thread-command.js";
 import type { ValidatedStepSnapshot } from "../../domain/step-snapshot.js";
 
 export interface TurnTaskContext {
   readonly turnId: TurnId;
   readonly signal: AbortSignal;
+  readonly commandSink: { submit(submission: ThreadCommandSubmission): Promise<CommittedCommandResult> };
+  ownResource(resource: Promise<unknown>): void;
   startSamplingStep(
     stepId: SamplingStepId,
     ordinal: number,

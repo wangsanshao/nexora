@@ -15,6 +15,26 @@ export interface JournalBarrierAck {
   readonly highestDurableRecordSequence: number;
 }
 
+export interface JournalCloseAck {
+  readonly status: "closed";
+  readonly closedRecordSequence: number;
+  readonly highestDurableRecordSequence: number;
+}
+
+export class ThreadJournalClosedError extends Error {
+  constructor(message = "Thread journal is closed") {
+    super(message);
+    this.name = "ThreadJournalClosedError";
+  }
+}
+
+export class ThreadJournalQueueFullError extends Error {
+  constructor(message = "Thread journal writer queue is full") {
+    super(message);
+    this.name = "ThreadJournalQueueFullError";
+  }
+}
+
 export class ThreadJournalTerminalFailureError extends Error {
   constructor(message: string, options?: { readonly cause?: unknown }) {
     super(message, options);
@@ -28,5 +48,5 @@ export interface ThreadJournal {
   barrier(request: JournalBarrierRequest, signal?: AbortSignal): Awaitable<JournalBarrierAck>;
   findByRecordId(recordId: RecordId, signal?: AbortSignal): Awaitable<ThreadRecord | null>;
   findByCommandId(commandId: CommandId, signal?: AbortSignal): Awaitable<ThreadRecord | null>;
-  close?(signal?: AbortSignal): Awaitable<void>;
+  close(signal?: AbortSignal): Awaitable<JournalCloseAck>;
 }

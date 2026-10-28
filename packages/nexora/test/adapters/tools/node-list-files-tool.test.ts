@@ -57,6 +57,11 @@ describe("createNodeListFilesTool", () => {
     await expect(limitedTool.execute({ path: "." }, { signal: new AbortController().signal })).resolves.toMatchObject({ error: { code: "entry_limit_exceeded" } });
   });
 
+  it("rejects fields excluded by its schema", () => {
+    const tool = createNodeListFilesTool({ workspaceRoot: workspace() });
+    expect(() => tool.input.parse({ path: ".", extra: "ignored" })).toThrow("unknown");
+  });
+
   it("lists hard-link metadata without reading content", async () => {
     const root = workspace();
     linkSync(path.join(root, "src", "a.txt"), path.join(root, "src", "hard.txt"));

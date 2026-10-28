@@ -1,3 +1,5 @@
+import path from "node:path";
+
 import { execa } from "execa";
 
 import type { ProcessExecTermination, ProcessExecTerminationReason } from "../../ports/process-exec-backend.js";
@@ -7,6 +9,7 @@ export interface ProcessTreeTerminationRequest {
   readonly reason: ProcessExecTerminationReason;
   readonly platform?: NodeJS.Platform;
   readonly graceMs?: number;
+  readonly taskkillTimeoutMs?: number;
 }
 
 export interface ProcessTreeTerminatorHooks {
@@ -21,6 +24,10 @@ export async function terminateProcessTree(
   request: ProcessTreeTerminationRequest,
   hooks: ProcessTreeTerminatorHooks = {},
 ): Promise<ProcessExecTermination> {
+  if (!Number.isSafeInteger(request.rootPid) || request.rootPid <= 0) throw new TypeError("rootPid must be a positive safe integer");
+  for (const value of [request.graceMs ?? defaultGraceMs, request.taskkillTimeoutMs ?? 1000]) {
+    if (!Number.isSafeInteger(value) || value < 0 || value > 1000) throw new TypeError("Process teardown grace must be bounded to 1000ms");
+  }
   const platform = request.platform ?? process.platform;
   if (platform === "win32") {
     return terminateWindows(request, hooks);
@@ -46,9 +53,6 @@ async function terminatePosix(
     if (firstProbe === "gone") {
       return { ...base, confirmed: true, probe: "process_group_gone" };
     }
-    if (firstProbe === "failed") {
-      return { ...base, confirmed: false, probe: "probe_failed" };
-    }
     safeKill(kill, pgid, "SIGKILL");
     await wait(request.graceMs ?? defaultGraceMs);
     const secondProbe = probeGroup(kill, pgid);
@@ -73,11 +77,33 @@ async function terminateWindows(
   request: ProcessTreeTerminationRequest,
   hooks: ProcessTreeTerminatorHooks,
 ): Promise<ProcessExecTermination> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const taskkillTimeoutMs = request.taskkillTimeoutMs ?? 1000;
+  let running: Pick<ReturnType<typeof execa>, "nodeChildProcess"> | undefined;
+  let taskkill: PromiseLike<{ readonly exitCode?: number | null | undefined }> | undefined;
   try {
-    if (hooks.runTaskkill) {
-      await hooks.runTaskkill(request.rootPid);
-    } else {
-      await execa("taskkill.exe", ["/PID", String(request.rootPid), "/T", "/F"], { reject: false, shell: false });
+    if (!hooks.runTaskkill) {
+      const systemRoot = process.env.SystemRoot ?? process.env.windir;
+      if (!systemRoot || !/^[a-z]:[\\/]/i.test(systemRoot)) throw new Error("Windows system taskkill location is unavailable");
+      const subprocess = execa(path.win32.join(systemRoot, "System32", "taskkill.exe"), ["/PID", String(request.rootPid), "/T", "/F"], {
+        reject: false, shell: false, buffer: false, cleanup: false, killDescendants: false, stdin: "ignore", stdout: "ignore", stderr: "ignore",
+      });
+      running = subprocess;
+      taskkill = subprocess;
+    }
+    const result = await Promise.race([
+      hooks.runTaskkill ? hooks.runTaskkill(request.rootPid) : taskkill!,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          try { running?.nodeChildProcess.kill("SIGKILL"); }
+          catch { /* taskkill cleanup remains best effort. */ }
+          running?.nodeChildProcess.unref();
+          reject(Object.assign(new Error("taskkill exceeded teardown deadline"), { code: "taskkill_timeout" }));
+        }, taskkillTimeoutMs);
+      }),
+    ]);
+    if (result.exitCode !== 0) {
+      throw Object.assign(new Error("taskkill did not succeed"), { code: "taskkill_failed" });
     }
     return {
       method: "windows_taskkill",
@@ -95,6 +121,8 @@ async function terminateWindows(
       probe: "taskkill_best_effort",
       error: errorDetails(error),
     };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
