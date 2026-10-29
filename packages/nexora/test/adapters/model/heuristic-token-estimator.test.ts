@@ -13,10 +13,10 @@ describe("HeuristicTokenEstimator", () => {
     const estimator = new HeuristicTokenEstimator();
 
     expect(estimator.estimateText("")).toBe(0);
-    expect(estimator.estimateText("abcd")).toBe(1);
-    expect(estimator.estimateText("abcde")).toBe(2);
+    expect(estimator.estimateText("abc")).toBe(1);
+    expect(estimator.estimateText("abcd")).toBe(2);
     expect(estimator.estimateText("世界")).toBe(2);
-    expect(estimator.estimateText("a".repeat(4_001))).toBe(1_001);
+    expect(estimator.estimateText("a".repeat(4_001))).toBe(1_334);
   });
 
   it("adds fixed per-item framing and tool-call framing", () => {

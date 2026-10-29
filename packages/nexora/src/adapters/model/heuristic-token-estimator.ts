@@ -2,7 +2,10 @@ import type { ModelItem } from "../../domain/model.js";
 import type { TokenEstimator } from "../../ports/token-estimator.js";
 
 export interface HeuristicTokenEstimatorOptions {
-  /** UTF-8 bytes per token; 4 is a conservative default for mixed prose. */
+  /**
+   * UTF-8 bytes per token. 3 biases upward for CJK (~1 token per 3 bytes) and
+   * ASCII prose (~1 token per 4 bytes) without claiming an exact bound.
+   */
   readonly bytesPerToken?: number;
   /** Fixed per-item framing cost (role markers, separators). */
   readonly itemOverheadTokens?: number;
@@ -10,13 +13,14 @@ export interface HeuristicTokenEstimatorOptions {
   readonly toolCallOverheadTokens?: number;
 }
 
-const defaultBytesPerToken = 4;
+const defaultBytesPerToken = 3;
 const defaultItemOverheadTokens = 4;
 const defaultToolCallOverheadTokens = 8;
 
 /**
- * Conservative, deterministic estimator. It intentionally overestimates CJK and
- * structured JSON rather than under-reporting a context window.
+ * Deterministic byte heuristic for unknown tokenizer encodings (ADR-0037). It
+ * biases upward for CJK and structured JSON but is not a proven upper bound and
+ * must never be reported as provider usage.
  */
 export class HeuristicTokenEstimator implements TokenEstimator {
   readonly #bytesPerToken: number;
