@@ -14,5 +14,10 @@ export interface ProjectionStore {
     records: readonly ThreadRecord[],
     confirmedThrough: number,
   ): Awaitable<void>;
+  /**
+   * Discards the current projection for the Thread and replays the supplied
+   * journal records. Used when the projection lags or the database was lost.
+   */
+  rebuild(threadId: ThreadId, records: readonly ThreadRecord[]): Awaitable<void>;
   readThread(threadId: ThreadId): Awaitable<ThreadProjectionSnapshot | null>;
 }

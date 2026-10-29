@@ -1,7 +1,7 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 
 import { InMemoryProjectionStore } from "../../src/adapters/persistence/in-memory-projection-store.js";
-import { modelItemId, samplingStepId, turnId } from "../../src/domain/model.js";
+import { modelItemId, samplingStepId, threadId, turnId } from "../../src/domain/model.js";
 import { isValidatedStepSnapshot } from "../../src/domain/step-snapshot.js";
 import type { ProjectionStore } from "../../src/ports/projection-store.js";
 import { createRecordFactory, FIXTURE_THREAD_ID } from "../domain/record-fixture.js";
@@ -208,6 +208,29 @@ describe("ProjectionStore port", () => {
     );
     expect(store.getWatermark(FIXTURE_THREAD_ID)).toBe(prefix.length);
     expect(store.readThread(FIXTURE_THREAD_ID)).toEqual(before);
+  });
+
+  it("rebuilds a Thread projection from journal records", () => {
+    const store = new InMemoryProjectionStore();
+    const factory = createRecordFactory();
+    const first = factory.record({ type: "thread.created", configRevision: "config-1" });
+    const second = factory.record({ type: "turn.queued", turnId: turnId("turn-1") });
+    store.applyConfirmed([first, second], 2);
+
+    store.rebuild(FIXTURE_THREAD_ID, [first]);
+    expect(store.getWatermark(FIXTURE_THREAD_ID)).toBe(1);
+    expect(store.readThread(FIXTURE_THREAD_ID)).toMatchObject({ watermark: 1, state: { thread: { lastRecordSequence: 1 } } });
+
+    store.rebuild(FIXTURE_THREAD_ID, []);
+    expect(store.getWatermark(FIXTURE_THREAD_ID)).toBe(0);
+    expect(store.readThread(FIXTURE_THREAD_ID)).toBeNull();
+  });
+
+  it("rejects rebuild batches from another Thread", () => {
+    const store = new InMemoryProjectionStore();
+    const other = createRecordFactory({ thread: threadId("thread-2") }).record({ type: "thread.created", configRevision: "config-1" });
+
+    expect(() => store.rebuild(FIXTURE_THREAD_ID, [other])).toThrow("must belong to the requested Thread");
   });
 
   it("returns detached snapshots", () => {

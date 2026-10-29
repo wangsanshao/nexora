@@ -133,6 +133,18 @@ Production adapter 在阶段 4 还必须增加：
 - 删除 DB/WAL/SHM 后重建；
 - corruption backup、ACL、symlink 和 retention 测试。
 
+### 阶段 4 实现进度
+
+已落地（`adapters/persistence/sqlite-projection-*`）：
+
+- `sqlite-projection-core`：`node:sqlite` 窄接口、WAL/foreign keys/busy timeout 显式校验、`user_version` transaction migration、`projection_thread` + `projection_record` schema、watermark 与 batch 在同一 transaction 内提交、拒绝未 barrier-confirmed 记录和 schema 更新版本、DB/WAL/SHM `0600`。
+- `sqlite-projection-worker-protocol`：版本化 request/response，threadId、batch 上限、safe-integer 边界在 worker 边界校验。
+- `sqlite-projection-worker`：worker 独占连接，仅吞掉 `node:sqlite` 的 `ExperimentalWarning`，其他 warning 继续传播。
+- `sqlite-projection-store`：单 worker facade，有界队列、sticky fatal、shutdown ack + terminate 兜底，主线程不创建 SQLite 连接。
+- 测试：core transaction/rollback、watermark 不领先 journal barrier、删除 DB/WAL/SHM 后从 journal 重建、协议版本不匹配、worker crash/exit、队列上限和 clean shutdown；真实 worker 集成测试在 `dist` 存在时运行。
+
+仍未完成：migration golden fixture、corruption backup、ACL/symlink 与 retention、thread list/search 查询面。
+
 ## 复审条件
 
 - `node:sqlite` 在最低 Node 或当前 LTS 出现 contract 回归；

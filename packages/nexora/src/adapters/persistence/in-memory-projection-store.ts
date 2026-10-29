@@ -57,6 +57,19 @@ export class InMemoryProjectionStore implements ProjectionStore {
     });
   }
 
+  rebuild(threadId: ThreadId, records: readonly ThreadRecord[]): void {
+    for (const record of records) {
+      if (record.threadId !== threadId) {
+        throw new Error("Rebuild records must belong to the requested Thread");
+      }
+    }
+    this.#entries.delete(threadId);
+    if (records.length === 0) {
+      return;
+    }
+    this.applyConfirmed(records, records.at(-1)!.recordSequence);
+  }
+
   readThread(threadId: ThreadId): ThreadProjectionSnapshot | null {
     const snapshot = this.#entries.get(threadId)?.snapshot;
     return snapshot ? { ...snapshot, state: cloneThreadState(snapshot.state) } : null;

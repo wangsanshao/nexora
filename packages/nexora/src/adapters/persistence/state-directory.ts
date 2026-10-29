@@ -157,6 +157,10 @@ export function threadLockRepairEvidenceDirectoryPath(statePath: string, threadI
   return path.join(threadDirectoryPath(statePath, threadId), ".nexora-lock-repair-evidence");
 }
 
+export function projectionDatabasePath(statePath: string): string {
+  return path.join(statePath, "projection.sqlite");
+}
+
 export function ensureThreadDirectory(
   statePath: string,
   threadId: string,
