@@ -16,7 +16,7 @@ import {
   type ArtifactReference,
 } from "../../../src/ports/artifact-store.js";
 
-import { testStateDirectoryHooks } from "./test-state-directory-hooks.js";
+import { testDurabilityHooks, testStateDirectoryHooks } from "./test-state-directory-hooks.js";
 
 const THREAD_ID = threadId("thread-1");
 let tempRoots: string[] = [];
@@ -45,7 +45,7 @@ function store(
     minFreeBytes: options.minFreeBytes ?? 0,
     ...(options.maxScanEntries === undefined ? {} : { maxScanEntries: options.maxScanEntries }),
     ...(options.maxScanDepth === undefined ? {} : { maxScanDepth: options.maxScanDepth }),
-    ...(options.hooks ? { hooks: options.hooks } : {}),
+    hooks: { ...testDurabilityHooks, ...options.hooks },
     stateDirectoryHooks: { ...testStateDirectoryHooks, ...options.stateDirectoryHooks },
   });
 }

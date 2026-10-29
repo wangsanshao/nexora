@@ -4,8 +4,9 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { createProductionThreadStorage } from "../../../src/adapters/persistence/production-thread-storage.js";
+import { createProductionThreadStorage, type ProductionThreadStorageOptions } from "../../../src/adapters/persistence/production-thread-storage.js";
 import { threadId } from "../../../src/domain/model.js";
+import { testDurabilityHooks, testStateDirectoryHooks } from "./test-state-directory-hooks.js";
 
 const THREAD_ID = threadId("thread-1");
 let tempRoots: string[] = [];
@@ -23,9 +24,17 @@ function tempRoot(): string {
   return root;
 }
 
+function createStorage(options: ProductionThreadStorageOptions) {
+  return createProductionThreadStorage({
+    durabilityHooks: testDurabilityHooks,
+    stateDirectoryHooks: testStateDirectoryHooks,
+    ...options,
+  });
+}
+
 describe("createProductionThreadStorage", () => {
   it("creates a fenced validating journal and artifact store", async () => {
-    const storage = createProductionThreadStorage({
+    const storage = createStorage({
       threadId: THREAD_ID,
       stateRoot: tempRoot(),
       ownerLabel: "test-owner",
@@ -40,7 +49,7 @@ describe("createProductionThreadStorage", () => {
   });
 
   it("exposes state path durability probe results without enabling production durability", () => {
-    const storage = createProductionThreadStorage({
+    const storage = createStorage({
       threadId: THREAD_ID,
       stateRoot: tempRoot(),
       ownerLabel: "test-owner",
@@ -60,7 +69,7 @@ describe("createProductionThreadStorage", () => {
   });
 
   it("fails closed before creating storage when a controlled-directory parent sync fails", () => {
-    expect(() => createProductionThreadStorage({
+    expect(() => createStorage({
       threadId: THREAD_ID,
       stateRoot: tempRoot(),
       ownerLabel: "test-owner",
@@ -70,7 +79,7 @@ describe("createProductionThreadStorage", () => {
   });
 
   it("supports explicit legacy JSONL and default segmented layouts", async () => {
-    const segmented = createProductionThreadStorage({
+    const segmented = createStorage({
       threadId: THREAD_ID,
       stateRoot: tempRoot(),
       ownerLabel: "segmented-owner",
@@ -79,7 +88,7 @@ describe("createProductionThreadStorage", () => {
     });
     await expect(segmented.journal.readAll()).resolves.toEqual([]);
 
-    const legacy = createProductionThreadStorage({
+    const legacy = createStorage({
       threadId: THREAD_ID,
       stateRoot: tempRoot(),
       ownerLabel: "legacy-owner",
@@ -90,7 +99,7 @@ describe("createProductionThreadStorage", () => {
   });
 
   it("retains normal orphan crash-window artifacts without disabling startup", async () => {
-    const storage = createProductionThreadStorage({
+    const storage = createStorage({
       threadId: THREAD_ID,
       stateRoot: tempRoot(),
       ownerLabel: "test-owner",

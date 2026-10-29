@@ -13,6 +13,7 @@ import { ArtifactStoreTerminalFailureError } from "../../../src/ports/artifact-s
 import { ThreadJournalTerminalFailureError } from "../../../src/ports/thread-journal.js";
 import { createRecordFactory, FIXTURE_THREAD_ID } from "../../domain/record-fixture.js";
 import { createProductionFaultHarness } from "./production-fault-injection-harness.js";
+import { testDurabilityHooks, testStateDirectoryHooks } from "./test-state-directory-hooks.js";
 
 const THREAD_ID = threadId("thread-1");
 let tempRoots: string[] = [];
@@ -55,6 +56,7 @@ describe("production persistence fault injection", () => {
       maxTotalArtifactBytes: 4096,
       minFreeBytes: 0,
       hooks: harness.hooks,
+      stateDirectoryHooks: testStateDirectoryHooks,
     });
 
     expect(() => store.put({ threadId: THREAD_ID, content: Buffer.from("hello") })).toThrow(ArtifactStoreTerminalFailureError);
@@ -71,6 +73,7 @@ describe("production persistence fault injection", () => {
       maxTotalArtifactBytes: 4096,
       minFreeBytes: 0,
       hooks: harness.hooks,
+      stateDirectoryHooks: testStateDirectoryHooks,
     });
 
     expect(() => store.put({ threadId: THREAD_ID, content: Buffer.from("orphan") })).toThrow(ArtifactStoreTerminalFailureError);
@@ -79,6 +82,8 @@ describe("production persistence fault injection", () => {
       stateRoot: root,
       ownerLabel: "test-owner",
       artifactLimits: { minFreeBytes: 0 },
+      durabilityHooks: testDurabilityHooks,
+      stateDirectoryHooks: testStateDirectoryHooks,
     });
 
     await expect(storage.journal.readAll()).resolves.toEqual([]);
@@ -92,6 +97,8 @@ describe("production persistence fault injection", () => {
       stateRoot: root,
       ownerLabel: "test-owner",
       artifactLimits: { minFreeBytes: 0 },
+      durabilityHooks: testDurabilityHooks,
+      stateDirectoryHooks: testStateDirectoryHooks,
     });
     const reference = await storage.artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
     const factory = createRecordFactory({ thread: THREAD_ID });
@@ -109,6 +116,8 @@ describe("production persistence fault injection", () => {
       stateRoot: root,
       ownerLabel: "test-owner-reloaded",
       artifactLimits: { minFreeBytes: 0 },
+      durabilityHooks: testDurabilityHooks,
+      stateDirectoryHooks: testStateDirectoryHooks,
     });
 
     await expect(reloaded.journal.readAll()).rejects.toBeInstanceOf(ArtifactStoreTerminalFailureError);
@@ -120,6 +129,8 @@ describe("production persistence fault injection", () => {
       stateRoot: tempRoot(),
       ownerLabel: "test-owner",
       artifactLimits: { minFreeBytes: 0 },
+      durabilityHooks: testDurabilityHooks,
+      stateDirectoryHooks: testStateDirectoryHooks,
     });
     const gate = new ProductionSideEffectSafetyGate({ durability: storage.durability, allowedWriteTools: ["apply_patch"] });
 

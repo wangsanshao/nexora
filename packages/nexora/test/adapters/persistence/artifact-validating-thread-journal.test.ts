@@ -13,7 +13,7 @@ import type { ThreadRecord } from "../../../src/domain/records.js";
 import { ArtifactStoreTerminalFailureError, type ArtifactReference } from "../../../src/ports/artifact-store.js";
 import { createRecordFactory } from "../../domain/record-fixture.js";
 
-import { testStateDirectoryHooks } from "./test-state-directory-hooks.js";
+import { testDurabilityHooks, testStateDirectoryHooks } from "./test-state-directory-hooks.js";
 
 const THREAD_ID = threadId("thread-1");
 let tempRoots: string[] = [];
@@ -35,6 +35,7 @@ function artifactStore(root: string): FilesystemArtifactStore {
   return new FilesystemArtifactStore({
     stateRoot: root,
     stateDirectoryHooks: testStateDirectoryHooks,
+    hooks: testDurabilityHooks,
     maxArtifactBytes: 1024,
     maxTotalArtifactBytes: 4096,
     minFreeBytes: 0,
@@ -54,7 +55,7 @@ describe("ArtifactValidatingThreadJournal", () => {
     const root = tempRoot();
     const store = artifactStore(root);
     const reference = store.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
-    const journal = new JsonlThreadJournal(THREAD_ID, path.join(root, "thread.jsonl"));
+    const journal = new JsonlThreadJournal(THREAD_ID, path.join(root, "thread.jsonl"), { durabilityHooks: testDurabilityHooks, stateDirectoryHooks: testStateDirectoryHooks });
     for (const record of referenceRecord(reference)) {
       journal.append(record);
       journal.barrier({ throughRecordSequence: record.recordSequence });
