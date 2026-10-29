@@ -238,6 +238,7 @@ describe("Thread reducer", () => {
       toolExecutions: [],
       artifactReferences: [],
       approvals: [],
+    checkpoints: [],
       agentItems: [
         {
           type: "userMessage",

@@ -7,6 +7,9 @@ import type {
   ActivityRef,
   AgentItemId,
   ApprovalId,
+  CompactionPhase,
+  CompactionReason,
+  CompactionStrategy,
   CorrelationId,
   DomainFailure,
   EventId,
@@ -150,6 +153,20 @@ export type DurableCoreEventPayload =
       readonly artifactId: ArtifactId;
       readonly hash: ArtifactHash;
       readonly sizeBytes: number;
+    }
+  | {
+      readonly durability: "durable";
+      readonly type: "context.compacted";
+      readonly checkpointId: string;
+      readonly reason: CompactionReason;
+      readonly phase: CompactionPhase;
+      readonly strategy: CompactionStrategy;
+      readonly sourceRecordSequence: number;
+      readonly retainedItemCount: number;
+      readonly droppedItemCount: number;
+      readonly estimatedTokensBefore: number;
+      readonly estimatedTokensAfter: number;
+      readonly targetTokens: number;
     }
   | {
       readonly durability: "durable";
@@ -443,6 +460,26 @@ export function projectThreadRecordToCoreEvent(
           artifactId: payload.reference.artifactId,
           hash: payload.reference.hash,
           sizeBytes: payload.reference.sizeBytes,
+        },
+      };
+    case "context.compacted":
+      return {
+        ...base,
+        turnId: null,
+        itemId: null,
+        event: {
+          durability: "durable",
+          type: payload.type,
+          checkpointId: payload.checkpoint.checkpointId,
+          reason: payload.checkpoint.reason,
+          phase: payload.checkpoint.phase,
+          strategy: payload.checkpoint.strategy,
+          sourceRecordSequence: payload.checkpoint.sourceRecordSequence,
+          retainedItemCount: payload.checkpoint.retainedItemIds.length,
+          droppedItemCount: payload.checkpoint.droppedItemIds.length,
+          estimatedTokensBefore: payload.checkpoint.tokenAccounting.estimatedTokensBefore,
+          estimatedTokensAfter: payload.checkpoint.tokenAccounting.estimatedTokensAfter,
+          targetTokens: payload.checkpoint.tokenAccounting.targetTokens,
         },
       };
     case "approval.requested":

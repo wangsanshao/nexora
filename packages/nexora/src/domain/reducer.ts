@@ -11,6 +11,11 @@ import {
   type ApprovalRequest,
 } from "./approval.js";
 import type { ArtifactReference } from "./artifacts.js";
+import {
+  computeCompactionBaselineHash,
+  computeCompactionCheckpointId,
+  describeCompactionCheckpointProblem,
+} from "./compaction.js";
 import { assertPositiveSafeSequence } from "./envelopes.js";
 import { assertThreadInvariants } from "./invariants.js";
 import {
@@ -19,6 +24,7 @@ import {
   type ActiveTurnStatus,
   type AgentItem,
   type ApprovalProjection,
+  type CompactionCheckpoint,
   type ModelItem,
   type SamplingStep,
   type SamplingStepId,
@@ -57,6 +63,7 @@ interface MutableThreadState {
   toolExecutions: ToolExecution[];
   artifactReferences: ArtifactReference[];
   approvals: ApprovalProjection[];
+  checkpoints: CompactionCheckpoint[];
 }
 
 /**
@@ -147,6 +154,7 @@ export class ThreadRecordReducer {
       toolExecutions: [],
       artifactReferences: [],
       approvals: [],
+      checkpoints: [],
     };
   }
 
@@ -233,6 +241,9 @@ export class ThreadRecordReducer {
       case "artifact.referenced":
         this.#appendArtifactReference(payload.reference);
         return;
+      case "context.compacted":
+        this.#applyCompactionCheckpoint(payload.checkpoint, record.recordSequence);
+        return;
       case "approval.requested":
         this.#requestApproval(payload, record.recordedAt);
         return;
@@ -240,6 +251,61 @@ export class ThreadRecordReducer {
         this.#resolveApproval(payload, record.recordedAt);
         return;
     }
+  }
+
+  #applyCompactionCheckpoint(checkpoint: CompactionCheckpoint, recordSequence: number): void {
+    const state = this.#requireState();
+    const problem = describeCompactionCheckpointProblem(checkpoint);
+    if (problem) {
+      throw new DomainRecordError(problem);
+    }
+    if (checkpoint.strategy !== "drop_oldest") {
+      throw new DomainRecordError("summarized compaction is not supported yet");
+    }
+    if (checkpoint.phase !== "pre_turn") {
+      throw new DomainRecordError("only pre-turn compaction is supported yet");
+    }
+    if (checkpoint.sourceRecordSequence >= recordSequence) {
+      throw new DomainRecordError("Compaction checkpoint must reference earlier records");
+    }
+    const expectedId = computeCompactionCheckpointId({
+      threadId: state.thread.id,
+      sourceRecordSequence: checkpoint.sourceRecordSequence,
+      strategy: checkpoint.strategy,
+      retainedItemIds: checkpoint.retainedItemIds,
+    });
+    if (checkpoint.checkpointId !== expectedId) {
+      throw new DomainRecordError("Compaction checkpoint ID does not match its retained window");
+    }
+    const expectedBaseline = computeCompactionBaselineHash({
+      sourceRecordSequence: checkpoint.sourceRecordSequence,
+      retainedItemIds: checkpoint.retainedItemIds,
+      droppedItemIds: checkpoint.droppedItemIds,
+      tokenAccounting: checkpoint.tokenAccounting,
+    });
+    if (checkpoint.baselineHash !== expectedBaseline) {
+      throw new DomainRecordError("Compaction checkpoint baseline hash does not match its partition");
+    }
+    const previous = state.checkpoints.at(-1)?.checkpointId ?? null;
+    if (checkpoint.previousCheckpointId !== previous) {
+      throw new DomainRecordError("Compaction checkpoint chain is broken");
+    }
+    const covered = state.modelItems.filter((item) => item.appendedRecordSequence <= checkpoint.sourceRecordSequence);
+    const coveredIds = new Set(covered.map((item) => item.id));
+    const listed = [...checkpoint.retainedItemIds, ...checkpoint.droppedItemIds];
+    if (listed.length !== covered.length || !listed.every((id) => coveredIds.has(id))) {
+      throw new DomainRecordError("Compaction checkpoint must partition every item up to its source record");
+    }
+    const order = new Map(covered.map((item, index) => [item.id, index]));
+    let previousIndex = -1;
+    for (const id of checkpoint.retainedItemIds) {
+      const index = order.get(id)!;
+      if (index <= previousIndex) {
+        throw new DomainRecordError("Compaction checkpoint retained items must keep their original order");
+      }
+      previousIndex = index;
+    }
+    state.checkpoints = [...state.checkpoints, structuredClone(checkpoint) as CompactionCheckpoint];
   }
 
   #archiveThread(recordedAt: string): void {

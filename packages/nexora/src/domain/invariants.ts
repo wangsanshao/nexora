@@ -1,5 +1,10 @@
 import { createToolCallIntentV2, hashCanonicalIntent } from "./canonical-intent.js";
 import {
+  computeCompactionBaselineHash,
+  computeCompactionCheckpointId,
+  describeCompactionCheckpointProblem,
+} from "./compaction.js";
+import {
   DomainRecordError,
   isTerminalTurnStatus,
   type AgentItem,
@@ -370,6 +375,71 @@ export function checkThreadInvariants(state: ThreadState): readonly InvariantVio
     } else if (item.appendedRecordSequence <= source.appendedRecordSequence) {
       add("agentItem.beforeSource", `AgentItem ${item.id} must be appended after its source ModelItem`);
     }
+  }
+
+  const checkpointIds = new Set<string>();
+  let previousCheckpointId: string | null = null;
+  let previousSourceSequence = 0;
+  for (const checkpoint of state.checkpoints) {
+    const problem = describeCompactionCheckpointProblem(checkpoint);
+    if (problem) {
+      add("checkpoint.invalid", problem);
+    }
+    if (checkpointIds.has(checkpoint.checkpointId)) {
+      add("checkpoint.duplicateId", `Duplicate compaction checkpoint ID: ${checkpoint.checkpointId}`);
+    }
+    checkpointIds.add(checkpoint.checkpointId);
+    if (checkpoint.previousCheckpointId !== previousCheckpointId) {
+      add("checkpoint.brokenChain", `Compaction checkpoint ${checkpoint.checkpointId} does not follow the previous checkpoint`);
+    }
+    if (checkpoint.sourceRecordSequence <= previousSourceSequence) {
+      add("checkpoint.sourceOrder", `Compaction checkpoint ${checkpoint.checkpointId} must advance its source sequence`);
+    }
+    if (checkpoint.sourceRecordSequence >= state.thread.lastRecordSequence) {
+      add("checkpoint.futureSource", `Compaction checkpoint ${checkpoint.checkpointId} references future records`);
+    }
+    if (
+      checkpoint.checkpointId !==
+      computeCompactionCheckpointId({
+        threadId: state.thread.id,
+        sourceRecordSequence: checkpoint.sourceRecordSequence,
+        strategy: checkpoint.strategy,
+        retainedItemIds: checkpoint.retainedItemIds,
+      })
+    ) {
+      add("checkpoint.idMismatch", `Compaction checkpoint ${checkpoint.checkpointId} does not match its retained window`);
+    }
+    if (
+      checkpoint.baselineHash !==
+      computeCompactionBaselineHash({
+        sourceRecordSequence: checkpoint.sourceRecordSequence,
+        retainedItemIds: checkpoint.retainedItemIds,
+        droppedItemIds: checkpoint.droppedItemIds,
+        tokenAccounting: checkpoint.tokenAccounting,
+      })
+    ) {
+      add("checkpoint.baselineMismatch", `Compaction checkpoint ${checkpoint.checkpointId} baseline hash is invalid`);
+    }
+    const covered = state.modelItems.filter(
+      (item) => item.appendedRecordSequence <= checkpoint.sourceRecordSequence,
+    );
+    const coveredIds = new Set(covered.map((item) => item.id));
+    const listed = [...checkpoint.retainedItemIds, ...checkpoint.droppedItemIds];
+    if (listed.length !== covered.length || !listed.every((id) => coveredIds.has(id))) {
+      add("checkpoint.partitionMismatch", `Compaction checkpoint ${checkpoint.checkpointId} must partition covered items`);
+    }
+    const order = new Map(covered.map((item, index) => [item.id, index]));
+    let previousIndex = -1;
+    for (const id of checkpoint.retainedItemIds) {
+      const index = order.get(id);
+      if (index === undefined || index <= previousIndex) {
+        add("checkpoint.retainedOrder", `Compaction checkpoint ${checkpoint.checkpointId} retained items are not ordered`);
+        break;
+      }
+      previousIndex = index;
+    }
+    previousCheckpointId = checkpoint.checkpointId;
+    previousSourceSequence = checkpoint.sourceRecordSequence;
   }
 
   return violations;

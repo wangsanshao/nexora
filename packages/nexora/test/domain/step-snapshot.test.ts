@@ -182,6 +182,7 @@ function threadStateFixture(): ThreadState {
     toolExecutions: [],
     artifactReferences: [],
     approvals: [],
+    checkpoints: [],
   };
 }
 

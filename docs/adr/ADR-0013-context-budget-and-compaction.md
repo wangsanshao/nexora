@@ -97,6 +97,17 @@ interface CompactionCheckpoint {
 - CJK、代码与 ASCII corpus 下 estimate 保持保守，不冒充 exact usage；
 - snapshot 引用缺失、顺序不一致或 `baselineHash` 不匹配的 checkpoint 时 fail closed。
 
+## 实现进度
+
+已落地：
+
+- `TokenEstimator` + `HeuristicTokenEstimator`（3 UTF-8 bytes/token）、`decideContextBudget`、`planContextCompaction`；
+- `CompactionCheckpoint` 类型与 `createCompactionCheckpoint`：`checkpointId` 由 threadId/来源 sequence/strategy/保留窗口派生，`baselineHash` 覆盖保留/丢弃划分与 token 统计；
+- durable record `context.compacted`：reducer 校验 strategy（首版仅 `drop_oldest`）、phase（仅 `pre_turn`）、来源 sequence 必须早于当前记录、checkpoint 链、划分完整性、保留顺序与两个 hash；`checkThreadInvariants` 在 replay 时重复同样校验；
+- CoreEvent `context.compacted` 仅暴露计数与 token 统计，不暴露 item 内容；public draft 暂不投影。
+
+未落地：`StepSnapshot.context.compactionCheckpointId` 的引用校验、capture 前自动触发压缩与 barrier、以及 mid-turn/summarized 路径。
+
 ## 复审条件
 
 - 长线程质量证明 head-drop 不可接受，需要提前实现 `"summarized"`；

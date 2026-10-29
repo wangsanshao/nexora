@@ -88,6 +88,7 @@ function createThreadState(options: ThreadStateOptions = {}): ThreadState {
     toolExecutions: [],
     artifactReferences: [],
     approvals: [],
+    checkpoints: [],
   };
 }
 

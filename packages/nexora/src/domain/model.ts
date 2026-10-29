@@ -214,6 +214,31 @@ export interface ApprovalProjection {
   readonly resolutionReason: string | null;
 }
 
+export type CompactionReason = "context_limit" | "manual" | "model_switch";
+export type CompactionPhase = "pre_turn" | "mid_turn";
+export type CompactionStrategy = "drop_oldest" | "summarized";
+
+export interface CompactionTokenAccounting {
+  readonly estimatedTokensBefore: number;
+  readonly estimatedTokensAfter: number;
+  readonly targetTokens: number;
+}
+
+/** Durable context compaction decision. Item content stays in modelItem records. */
+export interface CompactionCheckpoint {
+  readonly checkpointId: string;
+  readonly previousCheckpointId: string | null;
+  readonly reason: CompactionReason;
+  readonly phase: CompactionPhase;
+  readonly sourceRecordSequence: number;
+  readonly retainedItemIds: readonly ModelItemId[];
+  readonly droppedItemIds: readonly ModelItemId[];
+  readonly baselineHash: string;
+  readonly strategy: CompactionStrategy;
+  readonly summaryItem: ModelItem | null;
+  readonly tokenAccounting: CompactionTokenAccounting;
+}
+
 export interface ThreadState {
   readonly thread: Thread;
   readonly turns: readonly Turn[];
@@ -224,6 +249,7 @@ export interface ThreadState {
   readonly toolExecutions: readonly ToolExecution[];
   readonly artifactReferences: readonly ArtifactReference[];
   readonly approvals: readonly ApprovalProjection[];
+  readonly checkpoints: readonly CompactionCheckpoint[];
 }
 
 export class DomainRecordError extends Error {

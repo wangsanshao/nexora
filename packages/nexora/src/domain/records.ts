@@ -6,6 +6,7 @@ import type { JsonValue } from "./json-value.js";
 import type {
   ActiveTurnStatus,
   AgentItem,
+  CompactionCheckpoint,
   AgentItemId,
   ApprovalId,
   DomainFailure,
@@ -158,6 +159,7 @@ export type ThreadRecordPayload =
   | { readonly type: "modelItem.appended"; readonly item: ModelItemRecordData }
   | { readonly type: "agentItem.appended"; readonly item: AgentItemRecordData }
   | { readonly type: "artifact.referenced"; readonly reference: ArtifactReference }
+  | { readonly type: "context.compacted"; readonly checkpoint: CompactionCheckpoint }
   | {
       readonly type: "approval.requested";
       readonly turnId: TurnId;
