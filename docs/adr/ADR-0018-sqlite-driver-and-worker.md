@@ -144,9 +144,10 @@ Production adapter 在阶段 4 还必须增加：
 - `application/projection/thread-projection-sync`：启动时先按 journal barrier ack 计算 confirmed prefix，再按 watermark 补齐或重建；commit 后只把已确认记录投影一次。projection 失败不回滚 journal，由 `ThreadActor.projectionFailure` 暴露，下次启动自动追平。
 - `createProductionThreadStorage` 接受可选 `projectionStore` 并返回 `projectionSync`；`openProductionThreadProjection` 在 state 目录打开 `projection.sqlite`。CLI 默认启用投影，worker 无法启动时打印一条 `Projection: unavailable` 并以 journal-only 模式继续，关闭时先停 Actor 再关闭 worker。
 - `ProjectionStore.listThreads({ limit })` 返回有界 Thread 摘要（watermark、lifecycle、activeTurnId、createdAt、archivedAt、updatedAtMs），不包含模型内容。CLI 提供 `nexora thread list` 与 `nexora thread show <threadId>`；`show` 在投影缺失时通过 `ThreadProjectionSync` 从 journal 重建该 Thread。
+- `nexora thread resume <threadId>` 以 fenced lock 重新打开持久化 Thread，启动 `ThreadActor` 完成 uncertain tool 恢复与投影追平，输出 `recoveryApplied`、watermark 与 lifecycle；archived Thread 拒绝 resume，锁被其他进程持有时 fail closed。
 - 测试：core transaction/rollback、watermark 不领先 journal barrier、删除 DB/WAL/SHM 后从 journal 重建、协议版本不匹配、worker crash/exit、队列上限和 clean shutdown；真实 worker 集成测试在 `dist` 存在时运行。
 
-仍未完成：`thread resume/archive`、projection 的 migration golden fixture、corruption backup、ACL/symlink 与 retention、全文搜索查询面。
+仍未完成：`thread archive` 与 retention/删除策略、projection 的 migration golden fixture、corruption backup、ACL/symlink 与 retention、全文搜索查询面。
 
 ## 复审条件
 

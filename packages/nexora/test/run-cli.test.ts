@@ -390,7 +390,11 @@ describe("runCli", () => {
 
     const unknown = createIo();
     expect(await runCli(["thread", "unknown"], unknown.io, "0.0.0")).toBe(2);
-    expect(unknown.stderr()).toContain("thread requires list or show");
+    expect(unknown.stderr()).toContain("thread requires list, show or resume");
+
+    const resumeWithoutId = createIo();
+    expect(await runCli(["thread", "resume"], resumeWithoutId.io, "0.0.0")).toBe(2);
+    expect(resumeWithoutId.stderr()).toContain("thread resume requires a thread ID");
   });
 
   it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("lists and shows a projected Thread", async () => {
@@ -448,6 +452,64 @@ describe("runCli", () => {
       process.env.NEXORA_STATE_DIR = previousState;
       rmSync(stateRoot, { recursive: true, force: true });
     }
+  });
+
+  it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("resumes a persisted Thread through the fenced journal", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-thread-resume-"));
+    const previousState = process.env.NEXORA_STATE_DIR;
+    process.env.NEXORA_STATE_DIR = stateRoot;
+    try {
+      const exec = createIo();
+      expect(await runCli(["exec", "--fake", "hello"], exec.io, "0.0.0")).toBe(0);
+      const id = (JSON.parse(exec.stdout()) as { threadId: string }).threadId;
+
+      const resume = createIo();
+      expect(await runCli(["thread", "resume", id], resume.io, "0.0.0")).toBe(0);
+      const resumed = JSON.parse(resume.stdout()) as {
+        type: string;
+        thread: { threadId: string; watermark: number; lifecycle: string };
+        recoveryApplied: boolean;
+      };
+      expect(resumed).toMatchObject({
+        type: "thread.resume",
+        thread: { threadId: id, lifecycle: "active" },
+        recoveryApplied: false,
+      });
+      expect(resumed.thread.watermark).toBeGreaterThan(0);
+      expect(resume.stderr()).toBe("");
+    } finally {
+      process.env.NEXORA_STATE_DIR = previousState;
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("reports a busy Thread when the lock is held", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-thread-busy-"));
+    const previousState = process.env.NEXORA_STATE_DIR;
+    process.env.NEXORA_STATE_DIR = stateRoot;
+    try {
+      const exec = createIo();
+      expect(await runCli(["exec", "--fake", "hello"], exec.io, "0.0.0")).toBe(0);
+      const id = (JSON.parse(exec.stdout()) as { threadId: string }).threadId;
+      mkdirSync(path.join(stateRoot, "threads", encodeURIComponent(id), ".nexora-lock"), { recursive: true, mode: 0o700 });
+
+      const resume = createIo();
+      expect(await runCli(["thread", "resume", id], resume.io, "0.0.0")).toBe(1);
+      expect(resume.stdout()).toBe("");
+      expect(resume.stderr()).toContain("Thread lock is already held");
+    } finally {
+      process.env.NEXORA_STATE_DIR = previousState;
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("reports thread_not_found when resuming an unknown Thread", async () => {
+    const missing = path.join(mkdtempSync(path.join(tmpdir(), "nexora-thread-resume-missing-")), "state");
+    const output = createIo();
+
+    expect(await runCli(["thread", "resume", "thread-does-not-exist", "--state-dir", missing], output.io, "0.0.0")).toBe(1);
+    expect(output.stdout()).toBe("");
+    expect(output.stderr()).toContain("thread_not_found");
   });
 
   it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("reports thread_not_found for an unknown Thread", async () => {

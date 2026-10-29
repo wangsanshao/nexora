@@ -21,6 +21,7 @@ import { PolicyEngine } from "../application/tools/policy-engine.js";
 import { ProductionSideEffectSafetyGate } from "../application/tools/side-effect-safety-gate.js";
 import { ToolRegistry } from "../application/tools/tool-registry.js";
 import type { StepSnapshotMaterialSource } from "../application/actor/step-snapshot-capture.js";
+import type { StepSnapshotLimits } from "../domain/step-snapshot.js";
 import { ThreadActor } from "../application/actor/thread-actor.js";
 import { cloneJsonValue, type JsonValue } from "../domain/json-value.js";
 import { assertNoCredentialFields } from "../domain/credential-fields.js";
@@ -63,6 +64,7 @@ Commands:
   exec            Run scripted read-only workspace exec preview (not a live model)
   thread list     List projected Threads [--state-dir <path>] [--limit <n>]
   thread show     Show one projected Thread summary <threadId> [--state-dir <path>]
+  thread resume   Reopen a persisted Thread, recover uncertain work and report its state <threadId> [--state-dir <path>]
   --allow-apply-patch with --scripted-tool-call previews apply_patch and fails closed without verified durability
 
 File policy is not an OS sandbox. Host process execution is not exposed.
@@ -86,6 +88,13 @@ const requestLimits: ModelRequestLimits = {
   maxReasoningSummaryBytes: 2_048, maxToolCalls: 8, maxToolArgumentsBytes: 2_048,
   maxOpaqueStateItems: 4, maxOpaqueStateBytes: 4_096, maxTotalOpaqueStateBytes: 8_192,
 };
+
+const cliStepSnapshotLimits: StepSnapshotLimits = Object.freeze({
+  maxTools: 8, maxContextItems: 64, maxContextFragments: 8, maxFragmentBytes: 4_096,
+  maxTotalFragmentBytes: 8_192, maxParametersBytes: 1_024, maxToolSchemaBytes: 4_096,
+  maxTotalToolSchemaBytes: 8_192, maxEstimatedTokens: 100_000,
+  jsonValue: Object.freeze({ ...requestLimits.inputJson, maxArrayItems: 64, maxObjectEntries: 64, maxStringBytes: 4_096, maxTotalBytes: 8_192, maxNodes: 512 }),
+});
 
 export async function runCli(args: readonly string[], io: CliIo, version: string, options: CliRunOptions = {}): Promise<number> {
   if (args.length > 256 || args.reduce((bytes, arg) => bytes + Buffer.byteLength(arg, "utf8"), 0) > 64 * 1024) {
@@ -124,7 +133,7 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
 }
 
 interface ThreadCommandArgs {
-  readonly command: "list" | "show";
+  readonly command: "list" | "show" | "resume";
   readonly threadId: string | null;
   readonly stateRoot: string;
   readonly limit: number;
@@ -136,8 +145,8 @@ const maxShownTurns = 100;
 
 function parseThreadArgs(args: readonly string[]): ThreadCommandArgs | { readonly error: string } {
   const [command, ...rest] = args;
-  if (command !== "list" && command !== "show") {
-    return { error: "thread requires list or show" };
+  if (command !== "list" && command !== "show" && command !== "resume") {
+    return { error: "thread requires list, show or resume" };
   }
   let stateRoot = process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), "nexora-stage2-state");
   let limit = defaultThreadListLimit;
@@ -155,13 +164,13 @@ function parseThreadArgs(args: readonly string[]): ThreadCommandArgs | { readonl
         return { error: `--limit must be an integer between 1 and ${maxThreadListLimit}` };
       }
       limit = parsed;
-    } else if (!arg.startsWith("--") && command === "show" && requestedThreadId === null) {
+    } else if (!arg.startsWith("--") && command !== "list" && requestedThreadId === null) {
       requestedThreadId = arg;
     } else {
       return { error: "Unknown thread option" };
     }
   }
-  if (command === "show" && requestedThreadId === null) return { error: "thread show requires a thread ID" };
+  if (command !== "list" && requestedThreadId === null) return { error: `thread ${command} requires a thread ID` };
   if (requestedThreadId !== null && (requestedThreadId.length > 512 || requestedThreadId.includes("\0") || requestedThreadId === "." || requestedThreadId === "..")) {
     return { error: "thread ID is invalid" };
   }
@@ -204,6 +213,11 @@ async function runThreadCommand(args: readonly string[], io: CliIo, options: Cli
       return 0;
     }
     const id = threadId(parsed.threadId!);
+    if (parsed.command === "resume") {
+      await projection.close().catch(() => undefined);
+      projection = null;
+      return await resumeThreadCommand(parsed.stateRoot, id, io, options);
+    }
     let snapshot = await projection.readThread(id);
     snapshot ??= await rebuildThreadProjection(projection, parsed.stateRoot, id);
     if (!snapshot) {
@@ -216,8 +230,96 @@ async function runThreadCommand(args: readonly string[], io: CliIo, options: Cli
     io.stderr.write(`${formatCliError(error)}\n`);
     return 1;
   } finally {
-    await projection.close().catch(() => undefined);
+    await projection?.close().catch(() => undefined);
   }
+}
+
+async function resumeThreadCommand(
+  stateRoot: string,
+  id: ReturnType<typeof threadId>,
+  io: CliIo,
+  options: CliRunOptions,
+): Promise<number> {
+  if (!existsSync(threadJournalManifestPath(stateRoot, id)) && !existsSync(threadJournalPath(stateRoot, id))) {
+    io.stderr.write("thread_not_found\n");
+    return 1;
+  }
+  let projection: SqliteProjectionStore | null = null;
+  try {
+    projection = await openProductionThreadProjection({
+      stateRoot,
+      ...(options.projection?.workerUrl ? { workerUrl: options.projection.workerUrl } : {}),
+    });
+  } catch {
+    io.stderr.write("Projection: unavailable (sqlite_projection_unavailable)\n");
+  }
+  const storage = createProductionThreadStorage({
+    threadId: id,
+    stateRoot,
+    ownerLabel: `nexora-cli-resume:${process.pid}`,
+    ...(projection ? { projectionStore: projection } : {}),
+  });
+  let actor: ThreadActor | null = null;
+  try {
+    const beforeWatermark = (await storage.journal.readAll()).length;
+    actor = new ThreadActor({
+      threadId: id,
+      mailboxCapacity: 8,
+      completedResultCapacity: 8,
+      journal: storage.journal,
+      ...(storage.projectionSync ? { projectionSync: storage.projectionSync } : {}),
+      clock: fixedClock,
+      recordIds: new CliIdSource("record"),
+      internalCommandIds: new CliIdSource("internal-command"),
+      stepSnapshotMaterialSource: unsupportedMaterialSource,
+      stepSnapshotLimits: cliStepSnapshotLimits,
+      maxPendingSteerItems: 8,
+      maxPendingSteerBytes: 4_096,
+      maxSteerItemBytes: 4_096,
+    });
+    await actor.start();
+    const state = actor.state();
+    if (!state) {
+      io.stderr.write("thread_not_found\n");
+      return 1;
+    }
+    if (state.thread.lifecycle === "archived") {
+      io.stderr.write("thread_archived\n");
+      return 1;
+    }
+    writeThreadResume(io, id, state.thread.lastRecordSequence, state.thread.lifecycle, state.thread.activeTurnId, state.thread.createdAt, state.thread.archivedAt, state.thread.lastRecordSequence > beforeWatermark);
+    return 0;
+  } catch (error) {
+    io.stderr.write(`${formatCliError(error)}\n`);
+    return 1;
+  } finally {
+    try { await actor?.stop(); } catch { /* shutdown is best-effort after failures */ }
+    try { await storage.journal.close(); } catch { /* already terminal */ }
+    try { await projection?.close(); } catch { /* worker shutdown is best-effort */ }
+  }
+}
+
+const unsupportedMaterialSource: StepSnapshotMaterialSource = () => {
+  throw new Error("CLI resume does not capture sampling material");
+};
+
+function writeThreadResume(
+  io: CliIo,
+  threadIdValue: ReturnType<typeof threadId>,
+  watermark: number,
+  lifecycle: string,
+  activeTurnId: string | null,
+  createdAt: string,
+  archivedAt: string | null,
+  recoveryApplied: boolean,
+): void {
+  io.stdout.write(`${JSON.stringify({
+    protocol: "nexora.public.draft",
+    version: 0,
+    type: "thread.resume",
+    thread: { threadId: threadIdValue, watermark, lifecycle, activeTurnId, createdAt, archivedAt },
+    recoveryApplied,
+  })}\n`);
 }
 
 async function rebuildThreadProjection(
@@ -400,11 +502,7 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
       ...(storage.projectionSync ? { projectionSync: storage.projectionSync } : {}),
       clock: fixedClock, recordIds: new CliIdSource("record"), internalCommandIds: new CliIdSource("internal-command"),
       stepSnapshotMaterialSource: createMaterialSource(router, { provider: "scripted", model: `${kind}-exec-model`, cwd, workspaceRoots: [workspaceRoot] }),
-      stepSnapshotLimits: {
-        maxTools: 8, maxContextItems: 64, maxContextFragments: 8, maxFragmentBytes: 4_096,
-        maxTotalFragmentBytes: 8_192, maxParametersBytes: 1_024, maxToolSchemaBytes: 4_096,
-        maxTotalToolSchemaBytes: 8_192, maxEstimatedTokens: 100_000, jsonValue: requestLimits.inputJson,
-      },
+      stepSnapshotLimits: cliStepSnapshotLimits,
       maxPendingSteerItems: 8, maxPendingSteerBytes: 4_096, maxSteerItemBytes: 4_096,
     });
     lifecycle.attach(actor, { commandId: commandId("cli-user-interrupt"), turnId: turn, reason: "user", correlationId: correlation });
