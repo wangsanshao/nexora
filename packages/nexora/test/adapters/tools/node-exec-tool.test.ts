@@ -132,7 +132,7 @@ describe("createNodeExecTool", () => {
   it("binds and revalidates cwd without stdout or stderr", async () => {
     const root = workspace();
     const tool = createNodeExecTool({ workspaceRoot: root, backend: new FakeProcessBackend() });
-    const binding = await Promise.resolve(tool.prepareIntentBinding?.({ program: "node", argv: [], cwd: "src", timeoutMs: 1000 }, { signal: new AbortController().signal }));
+    const binding = await Promise.resolve(tool.prepareIntentBinding?.({ program: process.execPath, argv: [], cwd: "src", timeoutMs: 1000 }, { signal: new AbortController().signal }));
 
     expect(binding?.preconditions).toMatchObject({
       kind: "process_exec_cwd",
@@ -183,7 +183,7 @@ describe("createNodeExecTool", () => {
     const tool = createNodeExecTool({ workspaceRoot: root, backend });
 
     await expect(executeToolWithEnvelope({
-      input: { program: "node", argv: [], cwd: ".", timeoutMs: 1000 },
+      input: { program: process.execPath, argv: [], cwd: ".", timeoutMs: 1000 },
       execute: tool.execute,
       signal: new AbortController().signal,
     })).resolves.toMatchObject({
@@ -208,7 +208,7 @@ describe("createNodeExecTool", () => {
     const tool = createNodeExecTool({ workspaceRoot: root, backend });
 
     await expect(executeToolWithEnvelope({
-      input: { program: "node", argv: [], cwd: ".", timeoutMs: 1000 },
+      input: { program: process.execPath, argv: [], cwd: ".", timeoutMs: 1000 },
       execute: tool.execute,
       signal: new AbortController().signal,
     })).resolves.toMatchObject({

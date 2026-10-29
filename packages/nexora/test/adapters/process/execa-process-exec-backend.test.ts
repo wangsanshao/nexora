@@ -177,7 +177,10 @@ describe("ExecaProcessExecBackend", () => {
     await expect(backend.execute(request({
       argv: ["-e", "setTimeout(() => {}, 500)"],
       timeoutMs: 1,
-    }))).resolves.toMatchObject({ status: "uncertain", reasonCode: "descendant_process_survived" });
+    }))).resolves.toMatchObject({
+      status: "uncertain",
+      reasonCode: process.platform === "win32" ? "timeout_process_tree_unconfirmed" : "descendant_process_survived",
+    });
   });
 
   it("confirms POSIX process-group termination and keeps Windows best-effort uncertain", async () => {

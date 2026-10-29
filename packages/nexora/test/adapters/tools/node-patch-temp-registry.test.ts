@@ -44,7 +44,8 @@ function crashAt(root: string, operationId: string, window: string) {
   expect(child.status, child.stderr).toBe(91);
 }
 
-describe("NodePatchTempRegistry", () => {
+// ADR-0021: recovery windows depend on POSIX metadata and directory fsync.
+describe.runIf(process.platform !== "win32")("NodePatchTempRegistry", () => {
   it.each([
     ["record-temp", "already_recovered"],
     ["reserved", "reservation_removed"],

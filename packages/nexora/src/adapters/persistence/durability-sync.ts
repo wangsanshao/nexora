@@ -11,12 +11,30 @@ export function syncFileStrict(filePath: string, hooks: DurabilitySyncHooks = {}
     hooks.syncFile(filePath);
     return;
   }
-  const fd = openSync(filePath, "r");
+  // Windows FlushFileBuffers (fsync) requires a write-capable handle; a read-only
+  // descriptor fails with EPERM even for a file this process just wrote.
+  const fd = openForFileSync(filePath);
   try {
     fsyncSync(fd);
   } finally {
     closeSync(fd);
   }
+}
+
+function openForFileSync(filePath: string): number {
+  try {
+    return openSync(filePath, "r+");
+  } catch (error) {
+    if (!isPermissionDenied(error)) {
+      throw error;
+    }
+    return openSync(filePath, "r");
+  }
+}
+
+function isPermissionDenied(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error &&
+    ["EACCES", "EPERM"].includes(String(error.code));
 }
 
 export function syncDirectoryStrict(directoryPath: string, hooks: DurabilitySyncHooks = {}): void {

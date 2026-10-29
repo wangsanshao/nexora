@@ -265,7 +265,7 @@ function assertPrivateOwnership(
 }
 
 function assertWindowsAclHook(hooks: StateDirectoryPlatformHooks): void {
-  if (hooks.platform === "win32" && typeof hooks.ensureWindowsAcl !== "function") {
+  if ((hooks.platform ?? process.platform) === "win32" && typeof hooks.ensureWindowsAcl !== "function") {
     throw new Error("Windows state storage requires a verified private ACL hook");
   }
 }

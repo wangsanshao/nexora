@@ -282,7 +282,10 @@ function assertPathIdentity(current: ResolvedWorkspaceDirectory, snapshot: Resol
 }
 
 function assertSameIdentity(current: WorkspaceFileIdentity, expected: WorkspaceFileIdentity): void {
-  if (current.device !== expected.device || current.inode !== expected.inode) {
+  // Node on Windows may report device 0 from a path stat while the handle stat
+  // reports the volume serial. The inode (file index) is still authoritative.
+  const deviceComparable = current.device !== "0" && expected.device !== "0";
+  if ((deviceComparable && current.device !== expected.device) || current.inode !== expected.inode) {
     throw new WorkspacePathResolutionError("file_identity_changed", "workspace file identity changed");
   }
   if (current.mode !== expected.mode || current.uid !== expected.uid || current.gid !== expected.gid) {

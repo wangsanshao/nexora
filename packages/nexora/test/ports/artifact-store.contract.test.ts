@@ -8,7 +8,7 @@ import { FilesystemArtifactStore } from "../../src/adapters/persistence/filesyst
 import { threadId } from "../../src/domain/model.js";
 import type { ArtifactStore } from "../../src/ports/artifact-store.js";
 
-import { testStateDirectoryHooks } from "../adapters/persistence/test-state-directory-hooks.js";
+import { testDurabilityHooks, testStateDirectoryHooks } from "../adapters/persistence/test-state-directory-hooks.js";
 
 const THREAD_ID = threadId("thread-1");
 
@@ -30,6 +30,7 @@ function tempRoot(): string {
 function store(root = tempRoot()): ArtifactStore {
   return new FilesystemArtifactStore({
     stateRoot: root,
+    hooks: testDurabilityHooks,
     stateDirectoryHooks: testStateDirectoryHooks,
     maxArtifactBytes: 1024,
     maxTotalArtifactBytes: 4096,

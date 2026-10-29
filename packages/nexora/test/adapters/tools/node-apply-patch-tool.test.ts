@@ -32,7 +32,9 @@ function change(relativePath: string, expectedSha256: `sha256:${string}`, find =
   return { changes: [{ relativePath, expectedSha256, find, replace }] };
 }
 
-describe("createNodeApplyPatchTool", () => {
+// ADR-0021: the patch backend preserves exact POSIX mode/ownership and fails closed
+// before the first rename when directory sync or POSIX metadata is unavailable.
+describe.runIf(process.platform !== "win32")("createNodeApplyPatchTool", () => {
   it("applies a single LF replacement patch", async () => {
     const root = workspace();
     const tool = createNodeApplyPatchTool({ workspaceRoot: root, cwd: "src" });

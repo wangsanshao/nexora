@@ -123,7 +123,7 @@ describe("runCli", () => {
     expect(output.stdout()).toBe("1.2.3\n");
   });
 
-  it("runs the side-effect-free fake exec preview", async () => {
+  it.skipIf(process.platform === "win32")("runs the side-effect-free fake exec preview", async () => {
     const output = createIo();
 
     expect(await runCli(["exec", "--fake", "hello"], output.io, "0.0.0")).toBe(0);
@@ -137,7 +137,15 @@ describe("runCli", () => {
     expect(output.stderr()).toBe("");
   });
 
-  it("fails closed when the fake exec thread lock is already held", async () => {
+  it.runIf(process.platform === "win32")("fails closed before persistence without a verified Windows ACL hook", async () => {
+    const output = createIo();
+
+    expect(await runCli(["exec", "--fake", "hello"], output.io, "0.0.0")).toBe(1);
+    expect(output.stdout()).toBe("");
+    expect(output.stderr()).toContain("Windows state storage requires a verified private ACL hook");
+  });
+
+  it.skipIf(process.platform === "win32")("fails closed when the fake exec thread lock is already held", async () => {
     const previousState = process.env.NEXORA_STATE_DIR;
     const previousThread = process.env.NEXORA_FAKE_THREAD_ID;
     const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-cli-lock-"));
@@ -159,7 +167,7 @@ describe("runCli", () => {
     }
   });
 
-  it("runs the read-only workspace exec preview", async () => {
+  it.skipIf(process.platform === "win32")("runs the read-only workspace exec preview", async () => {
     const output = createIo();
     const root = mkdtempSync(path.join(tmpdir(), "nexora-cli-readonly-"));
     const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-cli-readonly-state-"));
@@ -188,7 +196,7 @@ describe("runCli", () => {
     expect(output.stderr()).toContain("--scripted-tool-call requires --allow-apply-patch");
   });
 
-  it("runs an explicitly authorized scripted apply_patch call", async () => {
+  it.skipIf(process.platform === "win32")("runs an explicitly authorized scripted apply_patch call", async () => {
     const output = createIo();
     const root = mkdtempSync(path.join(tmpdir(), "nexora-cli-patch-"));
     const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-cli-patch-state-"));
@@ -211,7 +219,7 @@ describe("runCli", () => {
     expect(output.stderr()).toContain("production_durability_unverified");
   });
 
-  it("runs an explicitly authorized scripted multi-file apply_patch call", async () => {
+  it.skipIf(process.platform === "win32")("runs an explicitly authorized scripted multi-file apply_patch call", async () => {
     const output = createIo();
     const root = mkdtempSync(path.join(tmpdir(), "nexora-cli-patch-multi-"));
     const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-cli-patch-multi-state-"));
@@ -246,7 +254,7 @@ describe("runCli", () => {
     expect(output.stderr()).toContain("production_durability_unverified");
   });
 
-  it("does not write when scripted apply_patch preimage mismatches", async () => {
+  it.skipIf(process.platform === "win32")("does not write when scripted apply_patch preimage mismatches", async () => {
     const output = createIo();
     const root = mkdtempSync(path.join(tmpdir(), "nexora-cli-patch-mismatch-"));
     const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-cli-patch-mismatch-state-"));

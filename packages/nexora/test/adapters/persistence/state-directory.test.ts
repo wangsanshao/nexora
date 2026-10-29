@@ -11,6 +11,7 @@ import {
   ensureThreadDirectory,
 } from "../../../src/adapters/persistence/state-directory.js";
 import { syncDirectoryIfSupported } from "../../../src/adapters/persistence/durability-sync.js";
+import { testStateDirectoryHooks } from "./test-state-directory-hooks.js";
 
 vi.mock("node:fs", async (importOriginal) => {
   const original = await importOriginal<typeof import("node:fs")>();
@@ -50,7 +51,7 @@ describe("private state directory boundaries", () => {
     const verified: string[] = [];
     // Test-only verification hook; this does not prove a real Windows ACL is safe.
     const fakeAclVerifier = (target: string): void => { verified.push(target); };
-    const directory = ensureThreadDirectory(state, "thread-1", { platform: "win32", ensureWindowsAcl: fakeAclVerifier });
+    const directory = ensureThreadDirectory(state, "thread-1", { platform: "win32", ensureWindowsAcl: fakeAclVerifier, syncDirectory() {} });
     expect(verified).toContain(state);
     expect(verified).toContain(path.join(state, "threads"));
     expect(verified).toContain(directory);
@@ -60,10 +61,10 @@ describe("private state directory boundaries", () => {
     const parent = root();
     const synced: string[] = [];
     const state = path.join(parent, "a", "state");
-    const hooks = { syncDirectory: (directory: string) => { synced.push(directory); } };
+    const hooks = { ...testStateDirectoryHooks, syncDirectory: (directory: string) => { synced.push(directory); } };
     const thread = ensureThreadDirectory(ensureStateDirectory(state, hooks).path, "thread-1", hooks);
     expect(synced).toEqual([parent, path.join(parent, "a"), state, path.join(state, "threads")]);
-    expect(fs.statSync(thread).mode & 0o077).toBe(0);
+    if (process.platform !== "win32") expect(fs.statSync(thread).mode & 0o077).toBe(0);
   });
 
   it("rejects user-controlled ancestor symlinks before creating state", () => {
@@ -71,7 +72,7 @@ describe("private state directory boundaries", () => {
     const outside = root();
     const alias = path.join(parent, "alias");
     fs.symlinkSync(outside, alias, "dir");
-    expect(() => ensureStateDirectory(path.join(alias, "state"))).toThrow("ancestors must not contain symlinks");
+    expect(() => ensureStateDirectory(path.join(alias, "state"), testStateDirectoryHooks)).toThrow("ancestors must not contain symlinks");
     expect(fs.existsSync(path.join(outside, "state"))).toBe(false);
   });
 

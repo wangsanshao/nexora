@@ -36,7 +36,8 @@ describe("production persistence fault injection", () => {
     const root = tempRoot();
     const harness = createProductionFaultHarness({ operation: "syncDirectory", timing: "before" });
     const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, path.join(root, "journal.jsonl"), {
-      durabilityHooks: harness.hooks,
+      durabilityHooks: { ...testDurabilityHooks, ...harness.hooks },
+      stateDirectoryHooks: testStateDirectoryHooks,
     });
     const record = createRecordFactory().record({ type: "thread.created", configRevision: "config-1" });
 

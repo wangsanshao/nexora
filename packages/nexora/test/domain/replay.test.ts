@@ -125,7 +125,7 @@ describe("Thread replay", () => {
       }),
       { numRuns: 250, seed: 20_260_101 },
     );
-  });
+  }, 30_000);
 
   it("keeps every generated legal record prefix valid", () => {
     fc.assert(
@@ -138,7 +138,7 @@ describe("Thread replay", () => {
       }),
       { numRuns: 100, seed: 20_260_105 },
     );
-  });
+  }, 30_000);
 
   it("rejects a generated sequence gap", () => {
     fc.assert(

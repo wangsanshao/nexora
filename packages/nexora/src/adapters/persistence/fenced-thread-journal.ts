@@ -203,6 +203,7 @@ export function createFencedJsonlThreadJournal({
     lockManager: lockManager ?? new DirectoryThreadLockManager(directoryHooks),
     createJournal: () => new JsonlThreadJournal(threadId, threadJournalPath(resolvedStateRoot, threadId), {
       ...(durabilityHooks ? { durabilityHooks } : {}),
+      ...(stateDirectoryHooks ? { stateDirectoryHooks } : {}),
     }),
   });
 }

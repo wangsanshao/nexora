@@ -4,7 +4,7 @@ import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { JsonlThreadJournal } from "../../../src/adapters/persistence/jsonl-thread-journal.js";
+import { JsonlThreadJournal, type JsonlThreadJournalOptions } from "../../../src/adapters/persistence/jsonl-thread-journal.js";
 import { assertNoCredentialFields, isCredentialFieldName, redactCredentialFields } from "../../../src/domain/credential-fields.js";
 import { hashCanonicalJson } from "../../../src/domain/canonical-hash.js";
 import { replayThread } from "../../../src/domain/reducer.js";
@@ -18,13 +18,22 @@ import {
 } from "../../../src/adapters/persistence/state-directory.js";
 import { modelItemId, samplingStepId, threadId, toolCallId, turnId } from "../../../src/domain/model.js";
 import { createRecordFactory, FIXTURE_THREAD_ID } from "../../domain/record-fixture.js";
+import { testDurabilityHooks, testStateDirectoryHooks } from "./test-state-directory-hooks.js";
+
+function openJournal(file: string, options: JsonlThreadJournalOptions = {}): JsonlThreadJournal {
+  return new JsonlThreadJournal(FIXTURE_THREAD_ID, file, {
+    ...options,
+    durabilityHooks: { ...testDurabilityHooks, ...options.durabilityHooks },
+    stateDirectoryHooks: { ...testStateDirectoryHooks, ...options.stateDirectoryHooks },
+  });
+}
 
 describe("JsonlThreadJournal", () => {
   it("appends records as JSONL and replays them on construction", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "nexora-jsonl-"));
     const file = path.join(dir, "thread.jsonl");
     const factory = createRecordFactory();
-    const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, file);
+    const journal = openJournal(file);
     const created = factory.record({ type: "thread.created", configRevision: "config-1" });
     const queued = factory.record({ type: "turn.queued", turnId: "turn-1" as never });
     expect(journal.append(created)).toEqual({ recordSequence: 1 });
@@ -33,14 +42,14 @@ describe("JsonlThreadJournal", () => {
     expect(journal.barrier({ throughRecordSequence: 2 })).toEqual({ highestDurableRecordSequence: 2 });
 
     expect(readFileSync(file, "utf8").trim().split("\n")).toHaveLength(2);
-    expect(new JsonlThreadJournal(FIXTURE_THREAD_ID, file).readAll()).toHaveLength(2);
+    expect(openJournal(file).readAll()).toHaveLength(2);
   });
 
   it("rejects duplicate command IDs and keeps existing records", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "nexora-jsonl-"));
     const file = path.join(dir, "thread.jsonl");
     const factory = createRecordFactory();
-    const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, file);
+    const journal = openJournal(file);
     const first = factory.record({ type: "thread.created", configRevision: "config-1" });
     journal.append(first);
 
@@ -56,7 +65,7 @@ describe("JsonlThreadJournal", () => {
   it("turns invalid barrier requests into sticky terminal failures", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "nexora-jsonl-"));
     const file = path.join(dir, "thread.jsonl");
-    const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, file);
+    const journal = openJournal(file);
 
     expect(() => journal.barrier({ throughRecordSequence: 1 })).toThrow(
       "JSONL journal barrier exceeds appended records",
@@ -67,7 +76,7 @@ describe("JsonlThreadJournal", () => {
   it("fails closed when parent directory sync fails during barrier", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "nexora-jsonl-"));
     const file = path.join(dir, "thread.jsonl");
-    const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, file, {
+    const journal = openJournal(file, {
       durabilityHooks: {
         syncDirectory() {
           throw new Error("directory sync failed");
@@ -91,7 +100,7 @@ describe("JsonlThreadJournal", () => {
     const third = factory.record({ type: "thread.archived" });
     writeFileSync(file, `${JSON.stringify(first)}\n${JSON.stringify(second)}\n${JSON.stringify(third).slice(0, 12)}`, { mode: 0o600 });
 
-    const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, file);
+    const journal = openJournal(file);
 
     expect(journal.readAll()).toEqual([first, second]);
     expect(readFileSync(file, "utf8")).toBe(`${JSON.stringify(first)}\n${JSON.stringify(second)}\n`);
@@ -104,7 +113,7 @@ describe("JsonlThreadJournal", () => {
     const first = createRecordFactory().record({ type: "thread.created", configRevision: "config-1" });
     writeFileSync(file, `${JSON.stringify(first)}\nnot-json\n`);
 
-    expect(() => new JsonlThreadJournal(FIXTURE_THREAD_ID, file)).toThrow("JSONL journal failed to load");
+    expect(() => openJournal(file)).toThrow("JSONL journal failed to load");
   });
 
   it("fails closed on corrupted middle lines", () => {
@@ -115,7 +124,7 @@ describe("JsonlThreadJournal", () => {
     const third = factory.record({ type: "thread.archived" });
     writeFileSync(file, `${JSON.stringify(first)}\nnot-json\n${JSON.stringify(third)}\n`);
 
-    expect(() => new JsonlThreadJournal(FIXTURE_THREAD_ID, file)).toThrow("JSONL journal failed to load");
+    expect(() => openJournal(file)).toThrow("JSONL journal failed to load");
   });
 
   it("fails closed on sequence gaps during recovery", () => {
@@ -125,7 +134,7 @@ describe("JsonlThreadJournal", () => {
     const gap = { ...createRecordFactory().record({ type: "thread.archived" }), recordSequence: 3 };
     writeFileSync(file, `${JSON.stringify(first)}\n${JSON.stringify(gap)}\n`);
 
-    expect(() => new JsonlThreadJournal(FIXTURE_THREAD_ID, file)).toThrow("JSONL journal failed to load");
+    expect(() => openJournal(file)).toThrow("JSONL journal failed to load");
   });
 
   it("fails closed on corrupted journal contents", () => {
@@ -133,7 +142,7 @@ describe("JsonlThreadJournal", () => {
     const file = path.join(dir, "thread.jsonl");
     writeFileSync(file, '{"not":"a valid thread record"}\nnot-json\n');
 
-    expect(() => new JsonlThreadJournal(FIXTURE_THREAD_ID, file)).toThrow(
+    expect(() => openJournal(file)).toThrow(
       "JSONL journal failed to load",
     );
   });
@@ -145,10 +154,10 @@ describe("JsonlThreadJournal", () => {
     writeFileSync(target, "");
     symlinkSync(target, link);
 
-    expect(() => new JsonlThreadJournal(FIXTURE_THREAD_ID, link)).toThrow("JSONL journal failed to load");
+    expect(() => openJournal(link)).toThrow("JSONL journal failed to load");
 
     rmSync(link);
-    const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, link);
+    const journal = openJournal(link);
     const record = createRecordFactory().record({ type: "thread.created", configRevision: "config-1" });
     writeFileSync(target, "");
     symlinkSync(target, link);
@@ -161,7 +170,7 @@ describe("JsonlThreadJournal", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "nexora-jsonl-"));
     const file = path.join(dir, "thread.jsonl");
     const target = path.join(dir, "target.jsonl");
-    const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, file);
+    const journal = openJournal(file);
     const record = createRecordFactory().record({ type: "thread.created", configRevision: "config-1" });
     journal.append(record);
     rmSync(file);
@@ -197,10 +206,10 @@ describe("JsonlThreadJournal", () => {
         factory.record({ type: "turn.phaseChanged", turnId: turn, from: "preparing", to: "sampling" }),
         factory.record({ type: "samplingStep.started", turnId: turn, stepId: step, ordinal: 1, snapshot, consumedSteerItemIds: [] }),
       ];
-      const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, file);
+      const journal = openJournal(file);
       records.forEach((record) => journal.append(record));
       journal.barrier({ throughRecordSequence: records.length });
-      const reopened = new JsonlThreadJournal(FIXTURE_THREAD_ID, file);
+      const reopened = openJournal(file);
       expect(reopened.readAll()).toEqual(journal.readAll());
       expect(replayThread(reopened.readAll()).samplingSteps[0]?.snapshot.context.estimatedTokens).toBe(42);
       expect(readFileSync(file, "utf8")).not.toContain("[REDACTED]");
@@ -212,7 +221,7 @@ describe("JsonlThreadJournal", () => {
     try {
       const file = path.join(dir, "thread.jsonl");
       const factory = createRecordFactory();
-      const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, file);
+      const journal = openJournal(file);
       journal.append(factory.record({ type: "thread.created", configRevision: "config-1" }));
       const secretArguments = { nested: { apiKey: "DO_NOT_PERSIST" } };
       const record = factory.record({ type: "modelItem.appended", item: {
@@ -232,11 +241,11 @@ describe("state directory helpers", () => {
   it("creates a private state directory and rejects symlinks", () => {
     const parent = mkdtempSync(path.join(tmpdir(), "nexora-state-"));
     const state = path.join(parent, "state");
-    expect(ensureStateDirectory(state).path).toBe(state);
+    expect(ensureStateDirectory(state, testStateDirectoryHooks).path).toBe(state);
 
     const link = path.join(parent, "link");
     symlinkSync(state, link);
-    expect(() => ensureStateDirectory(link)).toThrow(/symlink/);
+    expect(() => ensureStateDirectory(link, testStateDirectoryHooks)).toThrow(/symlink/);
   });
 
   it("invokes the Windows ACL hook instead of Unix mode checks", () => {
@@ -247,6 +256,7 @@ describe("state directory helpers", () => {
     expect(
       ensureStateDirectory(state, {
         platform: "win32",
+        syncDirectory() {},
         ensureWindowsAcl: (target) => {
           aclPath = target;
         },
@@ -263,16 +273,16 @@ describe("state directory helpers", () => {
     mkdirSync(path.join(outside, "thread-1"));
     writeFileSync(path.join(outside, "thread-1", "marker"), "keep");
 
-    expect(() => ensureThreadDirectory(state, "thread-1")).toThrow("Thread root must not be a symlink");
-    expect(() => pruneThreadDirectories(state, 0)).toThrow("Thread root must not be a symlink");
-    expect(() => deleteThreadDirectory(state, "thread-1")).toThrow("Thread root must not be a symlink");
+    expect(() => ensureThreadDirectory(state, "thread-1", testStateDirectoryHooks)).toThrow("Thread root must not be a symlink");
+    expect(() => pruneThreadDirectories(state, 0, testStateDirectoryHooks)).toThrow("Thread root must not be a symlink");
+    expect(() => deleteThreadDirectory(state, "thread-1", testStateDirectoryHooks)).toThrow("Thread root must not be a symlink");
     expect(existsSync(path.join(outside, "thread-1", "marker"))).toBe(true);
   });
 
   it("rejects unsafe thread directory names", () => {
     const state = mkdtempSync(path.join(tmpdir(), "nexora-state-"));
-    expect(() => ensureThreadDirectory(state, "..")).toThrow("Thread ID cannot be represented");
-    expect(() => deleteThreadDirectory(state, "..")).toThrow("Thread ID cannot be represented");
+    expect(() => ensureThreadDirectory(state, "..", testStateDirectoryHooks)).toThrow("Thread ID cannot be represented");
+    expect(() => deleteThreadDirectory(state, "..", testStateDirectoryHooks)).toThrow("Thread ID cannot be represented");
     expect(() => threadJournalPath(state, "..")).toThrow("Thread ID cannot be represented");
     expect(existsSync(state)).toBe(true);
   });
@@ -280,25 +290,25 @@ describe("state directory helpers", () => {
   it("rejects symlink thread directories", () => {
     const state = mkdtempSync(path.join(tmpdir(), "nexora-state-"));
     const outside = mkdtempSync(path.join(tmpdir(), "nexora-outside-"));
-    ensureThreadDirectory(state, "existing");
+    ensureThreadDirectory(state, "existing", testStateDirectoryHooks);
     symlinkSync(outside, path.join(state, "threads", "thread-1"), "dir");
 
-    expect(() => ensureThreadDirectory(state, "thread-1")).toThrow("Thread directory must not be a symlink");
+    expect(() => ensureThreadDirectory(state, "thread-1", testStateDirectoryHooks)).toThrow("Thread directory must not be a symlink");
   });
 
   it("creates, prunes, and deletes per-thread state directories", () => {
     const state = mkdtempSync(path.join(tmpdir(), "nexora-state-"));
-    const first = ensureThreadDirectory(state, "thread-1");
-    const second = ensureThreadDirectory(state, "thread-2");
+    const first = ensureThreadDirectory(state, "thread-1", testStateDirectoryHooks);
+    const second = ensureThreadDirectory(state, "thread-2", testStateDirectoryHooks);
     writeFileSync(path.join(first, "marker"), "old");
     writeFileSync(path.join(second, "marker"), "new");
 
     expect(threadJournalPath(state, "thread-1")).toBe(path.join(first, "journal.jsonl"));
-    expect(pruneThreadDirectories(state, 1)).toEqual(["thread-1"]);
+    expect(pruneThreadDirectories(state, 1, testStateDirectoryHooks)).toEqual(["thread-1"]);
     expect(existsSync(first)).toBe(false);
     expect(existsSync(second)).toBe(true);
 
-    deleteThreadDirectory(state, "thread-2");
+    deleteThreadDirectory(state, "thread-2", testStateDirectoryHooks);
     expect(existsSync(second)).toBe(false);
   });
 });

@@ -61,7 +61,7 @@ describe("ArtifactValidatingThreadJournal", () => {
       journal.barrier({ throughRecordSequence: record.recordSequence });
     }
     const reloaded = new ArtifactValidatingThreadJournal(
-      new JsonlThreadJournal(THREAD_ID, path.join(root, "thread.jsonl")),
+      new JsonlThreadJournal(THREAD_ID, path.join(root, "thread.jsonl"), { durabilityHooks: testDurabilityHooks, stateDirectoryHooks: testStateDirectoryHooks }),
       store,
       THREAD_ID,
     );

@@ -107,9 +107,12 @@ describe("WorkspacePathResolver", () => {
     writeFileSync(path.join(root, "replacement"), "hello");
     renameSync(path.join(root, "replacement"), path.join(root, "src", "a.txt"));
     expect(() => resolver.revalidateResolvedFile(before)).toThrow("identity changed");
-    const after = resolver.snapshotResolvedFile("src/a.txt");
-    chmodSync(path.join(root, "src", "a.txt"), 0o600);
-    expect(() => resolver.revalidateResolvedFile(after)).toThrow("metadata changed");
+    // Windows chmod only toggles the read-only attribute, so POSIX mode is not observable there.
+    if (process.platform !== "win32") {
+      const after = resolver.snapshotResolvedFile("src/a.txt");
+      chmodSync(path.join(root, "src", "a.txt"), 0o600);
+      expect(() => resolver.revalidateResolvedFile(after)).toThrow("metadata changed");
+    }
   });
 
   it("allows names beginning with two dots but rejects actual traversal", () => {
@@ -122,13 +125,14 @@ describe("WorkspacePathResolver", () => {
 
   it("yields during bounded enumeration so cancellation stops the scan", async () => {
     const root = workspace();
-    for (let index = 0; index < 200; index++) writeFileSync(path.join(root, "src", `entry-${index}`), "x");
+    // Two batches of the 32-entry yield interval; Windows runners write far slower.
+    for (let index = 0; index < 64; index++) writeFileSync(path.join(root, "src", `entry-${index}`), "x");
     const controller = new AbortController();
     const resolver = new WorkspacePathResolver({ workspaceRoot: root, maxFileBytes: 1024 });
     const scan = resolver.listDirectory("src", { maxDepth: 1, maxEntries: 512, maxScanBytes: 64 * 1024 }, controller.signal);
     setImmediate(() => controller.abort(new Error("scan cancelled")));
     await expect(scan).rejects.toThrow("scan cancelled");
-  });
+  }, 20_000);
 
   it("enforces the byte cap again when a file grows after resolution", () => {
     const root = workspace();

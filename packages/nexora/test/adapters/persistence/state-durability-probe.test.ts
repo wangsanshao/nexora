@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { probeStateDurabilityCapability } from "../../../src/adapters/persistence/state-durability-probe.js";
+import { testDurabilityHooks, testStateDirectoryHooks } from "./test-state-directory-hooks.js";
 
 let tempRoots: string[] = [];
 
@@ -23,7 +24,11 @@ function tempRoot(): string {
 
 describe("probeStateDurabilityCapability", () => {
   it("records successful primitive probes without enabling production durability", () => {
-    const capability = probeStateDurabilityCapability({ stateRoot: tempRoot() });
+    const capability = probeStateDurabilityCapability({
+      stateRoot: tempRoot(),
+      hooks: testDurabilityHooks,
+      stateDirectoryHooks: testStateDirectoryHooks,
+    });
 
     expect(capability).toMatchObject({
       verified: false,
@@ -40,7 +45,9 @@ describe("probeStateDurabilityCapability", () => {
   it("fails closed when directory sync is unverified", () => {
     const capability = probeStateDurabilityCapability({
       stateRoot: tempRoot(),
+      stateDirectoryHooks: testStateDirectoryHooks,
       hooks: {
+        ...testDurabilityHooks,
         syncDirectory() {
           throw new Error("directory sync failed");
         },

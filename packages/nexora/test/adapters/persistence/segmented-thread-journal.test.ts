@@ -4,10 +4,11 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { SegmentedThreadJournal } from "../../../src/adapters/persistence/segmented-thread-journal.js";
+import { SegmentedThreadJournal, type SegmentedThreadJournalOptions } from "../../../src/adapters/persistence/segmented-thread-journal.js";
 import { threadJournalManifestPath, threadJournalSegmentPath, threadJournalSegmentsDirectoryPath } from "../../../src/adapters/persistence/state-directory.js";
 import { ThreadJournalTerminalFailureError } from "../../../src/ports/thread-journal.js";
 import { createRecordFactory, FIXTURE_THREAD_ID } from "../../domain/record-fixture.js";
+import { testDurabilityHooks, testStateDirectoryHooks } from "./test-state-directory-hooks.js";
 
 let tempRoots: string[] = [];
 
@@ -22,10 +23,18 @@ function tempRoot(): string {
   return root;
 }
 
+function openJournal(root: string, options: SegmentedThreadJournalOptions = {}): SegmentedThreadJournal {
+  return new SegmentedThreadJournal(FIXTURE_THREAD_ID, root, {
+    ...options,
+    durabilityHooks: { ...testDurabilityHooks, ...options.durabilityHooks },
+    stateDirectoryHooks: { ...testStateDirectoryHooks, ...options.stateDirectoryHooks },
+  });
+}
+
 describe("SegmentedThreadJournal", () => {
   it("creates manifest and first segment for a new thread", () => {
     const root = tempRoot();
-    const journal = new SegmentedThreadJournal(FIXTURE_THREAD_ID, root);
+    const journal = openJournal(root);
 
     expect(journal.readAll()).toEqual([]);
     expect(existsSync(threadJournalManifestPath(root, FIXTURE_THREAD_ID))).toBe(true);
@@ -37,13 +46,13 @@ describe("SegmentedThreadJournal", () => {
     const factory = createRecordFactory();
     const first = factory.record({ type: "thread.created", configRevision: "config-1" });
     const second = factory.record({ type: "turn.queued", turnId: "turn-1" as never });
-    const journal = new SegmentedThreadJournal(FIXTURE_THREAD_ID, root, { maxSegmentRecords: 1 });
+    const journal = openJournal(root, { maxSegmentRecords: 1 });
 
     expect(journal.append(first)).toEqual({ recordSequence: 1 });
     expect(journal.append(second)).toEqual({ recordSequence: 2 });
     expect(journal.barrier({ throughRecordSequence: 2 })).toEqual({ highestDurableRecordSequence: 2 });
 
-    const reloaded = new SegmentedThreadJournal(FIXTURE_THREAD_ID, root, { maxSegmentRecords: 1 });
+    const reloaded = openJournal(root, { maxSegmentRecords: 1 });
     expect(reloaded.readAll()).toEqual([first, second]);
     expect(reloaded.findByRecordId(first.recordId)).toEqual(first);
     expect(reloaded.findByCommandId(second.causationId.type === "command" ? second.causationId.id : "" as never)).toEqual(second);
@@ -54,7 +63,7 @@ describe("SegmentedThreadJournal", () => {
     const root = tempRoot();
     const syncFiles: string[] = [];
     const factory = createRecordFactory();
-    const journal = new SegmentedThreadJournal(FIXTURE_THREAD_ID, root, {
+    const journal = openJournal(root, {
       durabilityHooks: {
         syncDirectory() {},
         syncFile(filePath) { syncFiles.push(path.basename(filePath)); },
@@ -74,16 +83,16 @@ describe("SegmentedThreadJournal", () => {
   it("recovers empty unpublished orphan segments but rejects non-empty ones", () => {
     const root = tempRoot();
     const factory = createRecordFactory();
-    new SegmentedThreadJournal(FIXTURE_THREAD_ID, root, { maxSegmentRecords: 1 });
+    openJournal(root, { maxSegmentRecords: 1 });
     writeFileSync(threadJournalSegmentPath(root, FIXTURE_THREAD_ID, "0000000000000002"), "", { mode: 0o600 });
-    const journal = new SegmentedThreadJournal(FIXTURE_THREAD_ID, root, { maxSegmentRecords: 1 });
+    const journal = openJournal(root, { maxSegmentRecords: 1 });
     journal.append(factory.record({ type: "thread.created", configRevision: "config-1" }));
     expect(() => journal.append(factory.record({ type: "thread.archived" }))).not.toThrow();
 
     const root2 = tempRoot();
-    new SegmentedThreadJournal(FIXTURE_THREAD_ID, root2, { maxSegmentRecords: 1 });
+    openJournal(root2, { maxSegmentRecords: 1 });
     writeFileSync(threadJournalSegmentPath(root2, FIXTURE_THREAD_ID, "0000000000000002"), "orphan\n", { mode: 0o600 });
-    const failed = new SegmentedThreadJournal(FIXTURE_THREAD_ID, root2, { maxSegmentRecords: 1 });
+    const failed = openJournal(root2, { maxSegmentRecords: 1 });
     const failedFactory = createRecordFactory();
     failed.append(failedFactory.record({ type: "thread.created", configRevision: "config-1" }));
     expect(() => failed.append(failedFactory.record({ type: "thread.archived" }))).toThrow(ThreadJournalTerminalFailureError);
@@ -91,18 +100,18 @@ describe("SegmentedThreadJournal", () => {
 
   it("fails closed when manifest durable watermark exceeds recovered records", () => {
     const root = tempRoot();
-    new SegmentedThreadJournal(FIXTURE_THREAD_ID, root);
+    openJournal(root);
     const manifestPath = threadJournalManifestPath(root, FIXTURE_THREAD_ID);
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
     writeFileSync(manifestPath, JSON.stringify({ ...manifest, highestDurableRecordSequence: 1 }));
 
-    expect(() => new SegmentedThreadJournal(FIXTURE_THREAD_ID, root)).toThrow(ThreadJournalTerminalFailureError);
+    expect(() => openJournal(root)).toThrow(ThreadJournalTerminalFailureError);
   });
 
   it("rotates when the active segment exceeds the byte limit", () => {
     const root = tempRoot();
     const factory = createRecordFactory();
-    const journal = new SegmentedThreadJournal(FIXTURE_THREAD_ID, root, { maxSegmentBytes: 10 });
+    const journal = openJournal(root, { maxSegmentBytes: 10 });
 
     journal.append(factory.record({ type: "thread.created", configRevision: "config-1" }));
     journal.append(factory.record({ type: "thread.archived" }));
@@ -115,11 +124,11 @@ describe("SegmentedThreadJournal", () => {
     const factory = createRecordFactory();
     const first = factory.record({ type: "thread.created", configRevision: "config-1" });
     const second = factory.record({ type: "thread.archived" });
-    const journal = new SegmentedThreadJournal(FIXTURE_THREAD_ID, root);
+    const journal = openJournal(root);
     journal.append(first);
     writeFileSync(threadJournalSegmentPath(root, FIXTURE_THREAD_ID, "0000000000000001"), `${JSON.stringify(first)}\n${JSON.stringify(second).slice(0, 8)}`);
 
-    const reloaded = new SegmentedThreadJournal(FIXTURE_THREAD_ID, root);
+    const reloaded = openJournal(root);
 
     expect(reloaded.readAll()).toEqual([first]);
     expect(readFileSync(threadJournalSegmentPath(root, FIXTURE_THREAD_ID, "0000000000000001"), "utf8")).toBe(`${JSON.stringify(first)}\n`);
@@ -128,23 +137,23 @@ describe("SegmentedThreadJournal", () => {
   it("fails closed on closed segment tails and corrupt manifests", () => {
     const root = tempRoot();
     const factory = createRecordFactory();
-    const journal = new SegmentedThreadJournal(FIXTURE_THREAD_ID, root, { maxSegmentRecords: 1 });
+    const journal = openJournal(root, { maxSegmentRecords: 1 });
     journal.append(factory.record({ type: "thread.created", configRevision: "config-1" }));
     journal.append(factory.record({ type: "thread.archived" }));
     writeFileSync(threadJournalSegmentPath(root, FIXTURE_THREAD_ID, "0000000000000001"), "{bad");
-    expect(() => new SegmentedThreadJournal(FIXTURE_THREAD_ID, root, { maxSegmentRecords: 1 })).toThrow(ThreadJournalTerminalFailureError);
+    expect(() => openJournal(root, { maxSegmentRecords: 1 })).toThrow(ThreadJournalTerminalFailureError);
 
     const root2 = tempRoot();
-    new SegmentedThreadJournal(FIXTURE_THREAD_ID, root2);
+    openJournal(root2);
     writeFileSync(threadJournalManifestPath(root2, FIXTURE_THREAD_ID), "not-json");
-    expect(() => new SegmentedThreadJournal(FIXTURE_THREAD_ID, root2)).toThrow(ThreadJournalTerminalFailureError);
+    expect(() => openJournal(root2)).toThrow(ThreadJournalTerminalFailureError);
   });
 
   it("rejects segment symlinks and sticky-fails on barrier faults", () => {
     const root = tempRoot();
     const factory = createRecordFactory();
     let syncDirectoryCalls = 0;
-    const journal = new SegmentedThreadJournal(FIXTURE_THREAD_ID, root, {
+    const journal = openJournal(root, {
       durabilityHooks: { syncDirectory() { if (++syncDirectoryCalls > 2) throw new Error("sync failed"); } },
     });
     const record = factory.record({ type: "thread.created", configRevision: "config-1" });
@@ -153,9 +162,9 @@ describe("SegmentedThreadJournal", () => {
     expect(() => journal.readAll()).toThrow(ThreadJournalTerminalFailureError);
 
     const root2 = tempRoot();
-    new SegmentedThreadJournal(FIXTURE_THREAD_ID, root2);
+    openJournal(root2);
     rmSync(threadJournalSegmentsDirectoryPath(root2, FIXTURE_THREAD_ID), { recursive: true, force: true });
     symlinkSync(tempRoot(), threadJournalSegmentsDirectoryPath(root2, FIXTURE_THREAD_ID), "dir");
-    expect(() => new SegmentedThreadJournal(FIXTURE_THREAD_ID, root2)).toThrow(ThreadJournalTerminalFailureError);
+    expect(() => openJournal(root2)).toThrow(ThreadJournalTerminalFailureError);
   });
 });

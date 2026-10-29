@@ -222,7 +222,7 @@ export class SegmentedThreadJournal implements ThreadJournal {
 
   #initializeEmptyManifest(): void {
     mkdirSync(this.#segmentsDirectory, { recursive: true, mode: 0o700 });
-    assertNonSymlinkDirectory(this.#segmentsDirectory, "Journal segments directory");
+    assertNonSymlinkDirectory(this.#segmentsDirectory, "Journal segments directory", this.#stateDirectoryHooks);
     const first = segmentId(1);
     this.#ensureEmptyUnpublishedSegment(first);
     const manifest: ThreadJournalManifestV1 = {
@@ -238,7 +238,7 @@ export class SegmentedThreadJournal implements ThreadJournal {
   }
 
   #loadManifest(): ThreadJournalManifestV1 {
-    assertRegularFileIfExists(this.#manifestPath, "Journal manifest");
+    assertRegularFileIfExists(this.#manifestPath, "Journal manifest", this.#stateDirectoryHooks);
     const parsed = JSON.parse(readFileSync(this.#manifestPath, "utf8")) as ThreadJournalManifestV1;
     validateManifest(parsed, this.#threadId);
     return parsed;
@@ -246,9 +246,9 @@ export class SegmentedThreadJournal implements ThreadJournal {
 
   #loadSegments(): void {
     mkdirSync(this.#segmentsDirectory, { recursive: true, mode: 0o700 });
-    assertNonSymlinkDirectory(this.#segmentsDirectory, "Journal segments directory");
+    assertNonSymlinkDirectory(this.#segmentsDirectory, "Journal segments directory", this.#stateDirectoryHooks);
     for (const segment of this.#manifest.segments) {
-      const loaded = loadSegment(this.#segmentPath(segment.segmentId), segment.closed);
+      const loaded = loadSegment(this.#segmentPath(segment.segmentId), segment.closed, this.#stateDirectoryHooks);
       if (segment.closed && loaded.truncatedTail) throw new Error("Closed journal segment has an unterminated tail line");
       if (segment.closed && segment.lastRecordSequence !== segment.firstRecordSequence + loaded.count - 1) {
         throw new Error("Closed journal segment record count does not match manifest range");
@@ -303,7 +303,7 @@ export class SegmentedThreadJournal implements ThreadJournal {
   #ensureEmptyUnpublishedSegment(id: string): void {
     const segmentPath = this.#segmentPath(id);
     if (existsSync(segmentPath)) {
-      assertRegularFileIfExists(segmentPath, "Journal segment");
+      assertRegularFileIfExists(segmentPath, "Journal segment", this.#stateDirectoryHooks);
       if (statSync(segmentPath).size !== 0) {
         throw new Error("Unpublished journal segment is not empty");
       }
@@ -363,8 +363,8 @@ function assertStoredCredentialSafety(record: ThreadRecord): void {
   }
 }
 
-function loadSegment(filePath: string, closed: boolean): LoadedSegment {
-  assertRegularFileIfExists(filePath, "Journal segment");
+function loadSegment(filePath: string, closed: boolean, hooks: StateDirectoryPlatformHooks): LoadedSegment {
+  assertRegularFileIfExists(filePath, "Journal segment", hooks);
   const content = readFileSync(filePath);
   if (content.byteLength === 0) return { bytes: 0, count: 0, lines: [], truncatedTail: false, validPrefixBytes: 0 };
   const lastNewline = content.lastIndexOf(0x0a);
