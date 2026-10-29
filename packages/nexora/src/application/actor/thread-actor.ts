@@ -40,6 +40,7 @@ import {
   type ThreadCommand,
   type ThreadCommandSubmission,
 } from "./thread-command.js";
+import type { ThreadProjectionSync } from "../projection/thread-projection-sync.js";
 import { planUncertainToolRecovery } from "./uncertain-tool-recovery.js";
 import type { TurnTaskOutcome, TurnTaskRunner } from "./turn-task.js";
 
@@ -73,6 +74,8 @@ export interface ThreadActorOptions {
   readonly maxPendingSteerItems: number;
   readonly maxPendingSteerBytes: number;
   readonly maxSteerItemBytes: number;
+  /** Keeps the optional projection store aligned with barrier-confirmed records. */
+  readonly projectionSync?: ThreadProjectionSync;
 }
 
 export class ThreadActorLoadingError extends Error {
@@ -285,6 +288,7 @@ export class ThreadActor {
   readonly #maxPendingSteerItems: number;
   readonly #maxPendingSteerBytes: number;
   readonly #maxSteerItemBytes: number;
+  readonly #projectionSync: ThreadProjectionSync | null;
   readonly #pendingCommands = new Map<CommandId, PendingCommand>();
   readonly #completedCommands = new Map<CommandId, CompletedCommand>();
   readonly #operationAbort = new AbortController();
@@ -304,6 +308,7 @@ export class ThreadActor {
   #loopPromise: Promise<void> | null = null;
   #stopPromise: Promise<void> | null = null;
   #stopping = false;
+  #projectionFailure: Error | null = null;
 
   constructor(options: ThreadActorOptions) {
     const capacities = [
@@ -340,6 +345,7 @@ export class ThreadActor {
     this.#maxPendingSteerItems = options.maxPendingSteerItems;
     this.#maxPendingSteerBytes = options.maxPendingSteerBytes;
     this.#maxSteerItemBytes = options.maxSteerItemBytes;
+    this.#projectionSync = options.projectionSync ?? null;
   }
 
   get runtimeState(): ThreadActorRuntimeState {
@@ -352,6 +358,11 @@ export class ThreadActor {
 
   get mailboxSize(): number {
     return this.#mailbox.size;
+  }
+
+  /** Last best-effort projection failure; the journal remains the source of truth. */
+  get projectionFailure(): Error | null {
+    return this.#projectionFailure;
   }
 
   state(): ThreadState | null {
@@ -555,6 +566,7 @@ export class ThreadActor {
       this.#reducer = reducer;
       this.#lastRecordSequence = state?.thread.lastRecordSequence ?? 0;
       this.#lastActivitySequence = this.#lastRecordSequence;
+      await this.#syncProjection();
       await this.#recoverUncertainToolExecutions();
       this.#refreshAvailableRuntimeState();
       this.#loopPromise = this.#runLoop();
@@ -1209,6 +1221,7 @@ export class ThreadActor {
       return;
     }
 
+    let durableThrough = 0;
     try {
       const appendAck = await awaitWithAbort(
         this.#journal.append(record, this.#operationAbort.signal),
@@ -1227,6 +1240,7 @@ export class ThreadActor {
       if (barrierAck.highestDurableRecordSequence < record.recordSequence) {
         throw new Error("Journal barrier did not cover the appended record");
       }
+      durableThrough = barrierAck.highestDurableRecordSequence;
     } catch (error) {
       this.#commitInProgress = false;
       this.#reducer = null;
@@ -1242,6 +1256,7 @@ export class ThreadActor {
     this.#lastRecordSequence = record.recordSequence;
     this.#commitInProgress = false;
     this.#refreshAvailableRuntimeState();
+    await this.#projectCommittedRecords(record, durableThrough);
     const result = Object.freeze({
       status: "committed" as const,
       commandId: envelope.commandId,
@@ -1252,6 +1267,32 @@ export class ThreadActor {
     this.#pendingCommands.delete(envelope.commandId);
     this.#cacheCompleted(submission, result);
     queued.resolve(result);
+  }
+
+  async #syncProjection(): Promise<void> {
+    if (!this.#projectionSync) {
+      return;
+    }
+    try {
+      await this.#projectionSync.sync(this.#threadId, this.#operationAbort.signal);
+    } catch (error) {
+      this.#recordProjectionFailure(error);
+    }
+  }
+
+  async #projectCommittedRecords(record: ThreadRecord, confirmedThrough: number): Promise<void> {
+    if (!this.#projectionSync) {
+      return;
+    }
+    try {
+      await this.#projectionSync.applyCommitted(record, confirmedThrough);
+    } catch (error) {
+      this.#recordProjectionFailure(error);
+    }
+  }
+
+  #recordProjectionFailure(error: unknown): void {
+    this.#projectionFailure = error instanceof Error ? error : new Error(String(error));
   }
 
   #assertSteerCapacity(command: ThreadCommand): void {

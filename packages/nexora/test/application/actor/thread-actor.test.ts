@@ -24,7 +24,9 @@ import type {
   ThreadCommand,
   ThreadCommandSubmission,
 } from "../../../src/application/actor/thread-command.js";
+import { InMemoryProjectionStore } from "../../../src/adapters/persistence/in-memory-projection-store.js";
 import { InMemoryThreadJournal } from "../../../src/adapters/persistence/in-memory-thread-journal.js";
+import { ThreadProjectionSync } from "../../../src/application/projection/thread-projection-sync.js";
 import { hashCanonicalJson } from "../../../src/domain/canonical-hash.js";
 import {
   commandId,
@@ -116,6 +118,7 @@ function createActor(
     maxPendingSteerItems?: number;
     maxPendingSteerBytes?: number;
     maxSteerItemBytes?: number;
+    projectionSync?: ThreadProjectionSync;
   } = {},
 ): ThreadActor {
   return new ThreadActor({
@@ -131,6 +134,7 @@ function createActor(
     maxPendingSteerItems: options.maxPendingSteerItems ?? 4,
     maxPendingSteerBytes: options.maxPendingSteerBytes ?? 1024,
     maxSteerItemBytes: options.maxSteerItemBytes ?? 256,
+    ...(options.projectionSync === undefined ? {} : { projectionSync: options.projectionSync }),
   });
 }
 
@@ -2221,6 +2225,52 @@ describe("ThreadActor", () => {
     await actor.waitForTurnTask();
 
     expect(actor.state()?.samplingSteps).toHaveLength(1);
+    await actor.stop();
+  });
+
+  it("projects barrier-confirmed commits and catches up a lost projection on restart", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const projection = new InMemoryProjectionStore();
+    const actor = createActor(journal, {
+      projectionSync: new ThreadProjectionSync({ journal, projectionStore: projection }),
+    });
+
+    await actor.start();
+    await actor.submit(submission("projection-create", { type: "thread.create", configRevision: "config-1" }));
+
+    expect(projection.getWatermark(THREAD_ID)).toBe(1);
+    expect(projection.readThread(THREAD_ID)?.state.thread.id).toBe(THREAD_ID);
+    expect(actor.projectionFailure).toBeNull();
+    await actor.stop();
+
+    const freshProjection = new InMemoryProjectionStore();
+    const restarted = createActor(journal, {
+      projectionSync: new ThreadProjectionSync({ journal, projectionStore: freshProjection }),
+    });
+    await restarted.start();
+
+    expect(freshProjection.getWatermark(THREAD_ID)).toBe(1);
+    expect(freshProjection.readThread(THREAD_ID)?.state.thread.configRevision).toBe("config-1");
+    await restarted.stop();
+  });
+
+  it("keeps journal commits successful when the projection write fails", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const failingProjection = new InMemoryProjectionStore();
+    failingProjection.applyConfirmed = () => {
+      throw new Error("projection write failed");
+    };
+    const actor = createActor(journal, {
+      projectionSync: new ThreadProjectionSync({ journal, projectionStore: failingProjection }),
+    });
+
+    await actor.start();
+    await expect(
+      actor.submit(submission("projection-failure", { type: "thread.create", configRevision: "config-1" })),
+    ).resolves.toMatchObject({ status: "committed" });
+
+    expect(journal.readAll()).toHaveLength(1);
+    expect(actor.projectionFailure?.message).toBe("projection write failed");
     await actor.stop();
   });
 });

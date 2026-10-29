@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { JsonlThreadJournal } from "../../../src/adapters/persistence/jsonl-thread-journal.js";
 import { SqliteProjectionStore } from "../../../src/adapters/persistence/sqlite-projection-store.js";
+import { ThreadProjectionSync } from "../../../src/application/projection/thread-projection-sync.js";
 import { replayThread } from "../../../src/domain/reducer.js";
 import { turnId } from "../../../src/domain/model.js";
 import { createRecordFactory, FIXTURE_THREAD_ID } from "../../domain/record-fixture.js";
@@ -90,6 +91,33 @@ describe.runIf(workerBuilt)("SqliteProjectionStore worker boundary", () => {
       await store.applyConfirmed(batch, confirmed);
       expect(await store.getWatermark(FIXTURE_THREAD_ID)).toBe(3);
       expect(await store.readThread(FIXTURE_THREAD_ID)).toMatchObject({ watermark: 3 });
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("catches a journal lagging projection up through ThreadProjectionSync", async () => {
+    const root = tempRoot();
+    const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, path.join(root, "journal.jsonl"), {
+      durabilityHooks: testDurabilityHooks,
+      stateDirectoryHooks: testStateDirectoryHooks,
+    });
+    const batch = records();
+    for (const record of batch.slice(0, 2)) {
+      journal.append(record);
+    }
+    journal.barrier({ throughRecordSequence: 2 });
+
+    const store = await SqliteProjectionStore.open({ databasePath: path.join(root, "projection.sqlite"), workerUrl, shutdownTimeoutMs: 1_000 });
+    try {
+      const sync = new ThreadProjectionSync({ journal, projectionStore: store });
+      await expect(sync.sync(FIXTURE_THREAD_ID)).resolves.toEqual({ outcome: "applied", watermark: 2, appliedRecords: 2 });
+      await expect(sync.sync(FIXTURE_THREAD_ID)).resolves.toEqual({ outcome: "current", watermark: 2, appliedRecords: 0 });
+
+      journal.append(batch[2]!);
+      journal.barrier({ throughRecordSequence: 3 });
+      await expect(sync.sync(FIXTURE_THREAD_ID)).resolves.toEqual({ outcome: "applied", watermark: 3, appliedRecords: 1 });
+      expect((await store.readThread(FIXTURE_THREAD_ID))?.state.thread.lastRecordSequence).toBe(3);
     } finally {
       await store.close();
     }
