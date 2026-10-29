@@ -1,6 +1,6 @@
 import type { ThreadId } from "../../domain/model.js";
 import type { ThreadRecord } from "../../domain/records.js";
-import type { ThreadProjectionSnapshot } from "../../ports/projection-store.js";
+import type { ThreadProjectionSnapshot, ThreadProjectionSummary } from "../../ports/projection-store.js";
 import {
   ProjectionIntegrityError,
   type SqliteProjectionCore,
@@ -27,6 +27,7 @@ export type ProjectionWorkerRequest =
   | { readonly id: number; readonly type: "read"; readonly threadId: ThreadId }
   | { readonly id: number; readonly type: "watermark"; readonly threadId: ThreadId }
   | { readonly id: number; readonly type: "rebuild"; readonly threadId: ThreadId; readonly records: readonly ThreadRecord[] }
+  | { readonly id: number; readonly type: "list"; readonly limit?: number }
   | { readonly id: number; readonly type: "diagnostics" }
   | { readonly id: number; readonly type: "close" };
 
@@ -43,6 +44,7 @@ export type ProjectionWorkerResult =
   | { readonly watermark: number }
   | { readonly snapshot: ThreadProjectionSnapshot | null }
   | { readonly watermarkValue: number }
+  | { readonly summaries: readonly ThreadProjectionSummary[] }
   | { readonly diagnostics: SqliteProjectionDiagnostics }
   | { readonly closed: true };
 
@@ -70,6 +72,8 @@ export function parseProjectionWorkerRequest(value: unknown): ProjectionWorkerRe
       return { id, type: "read", threadId: readThreadId(message.threadId) };
     case "watermark":
       return { id, type: "watermark", threadId: readThreadId(message.threadId) };
+    case "list":
+      return { id, type: "list", ...(message.limit === undefined ? {} : { limit: readListLimit(message.limit) }) };
     case "diagnostics":
       return { id, type: "diagnostics" };
     case "close":
@@ -94,6 +98,8 @@ export function handleProjectionWorkerRequest(
       return { watermarkValue: core.getWatermark(request.threadId) };
     case "read":
       return { snapshot: core.readThread(request.threadId) };
+    case "list":
+      return { summaries: core.listThreads(request.limit === undefined ? {} : { limit: request.limit }) };
     case "diagnostics":
       return { diagnostics: core.diagnostics() };
     case "close":
@@ -124,6 +130,13 @@ function readRecords(value: unknown): readonly ThreadRecord[] {
     throw new ProjectionIntegrityError("projection_records_invalid", "Projection records must be a bounded array");
   }
   return value as readonly ThreadRecord[];
+}
+
+function readListLimit(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0 || value > 500) {
+    throw new ProjectionIntegrityError("projection_list_limit_invalid", "Projection list limit must be between 1 and 500");
+  }
+  return value;
 }
 
 function readNonNegativeInteger(value: unknown): number {

@@ -15,6 +15,7 @@ interface RecordedMessage {
   readonly threadId?: string;
   readonly records?: readonly unknown[];
   readonly confirmedThrough?: number;
+  readonly limit?: number;
 }
 
 class FakeProjectionWorker implements ProjectionWorkerHandle {
@@ -183,6 +184,29 @@ describe("SqliteProjectionStore", () => {
 
     await store.applyConfirmed([], 0);
     expect(worker.messages).toHaveLength(0);
+    await store.close();
+  });
+
+  it("forwards the list limit and returns worker summaries", async () => {
+    const worker = new FakeProjectionWorker();
+    const summary = {
+      threadId: "thread-1",
+      watermark: 3,
+      updatedAtMs: 5,
+      lifecycle: "active",
+      activeTurnId: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      archivedAt: null,
+    };
+    worker.onPost = (message) => {
+      if (message.type === "list") {
+        worker.emit({ id: message.id, ok: true, result: { summaries: [summary] } });
+      }
+    };
+    const store = await openWith(worker);
+
+    await expect(store.listThreads({ limit: 5 })).resolves.toEqual([summary]);
+    expect(worker.messages[0]).toMatchObject({ type: "list", limit: 5 });
     await store.close();
   });
 

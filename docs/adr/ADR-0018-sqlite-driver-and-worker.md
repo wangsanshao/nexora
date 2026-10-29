@@ -143,9 +143,10 @@ Production adapter 在阶段 4 还必须增加：
 - `sqlite-projection-store`：单 worker facade，有界队列、sticky fatal、shutdown ack + terminate 兜底，主线程不创建 SQLite 连接。
 - `application/projection/thread-projection-sync`：启动时先按 journal barrier ack 计算 confirmed prefix，再按 watermark 补齐或重建；commit 后只把已确认记录投影一次。projection 失败不回滚 journal，由 `ThreadActor.projectionFailure` 暴露，下次启动自动追平。
 - `createProductionThreadStorage` 接受可选 `projectionStore` 并返回 `projectionSync`；`openProductionThreadProjection` 在 state 目录打开 `projection.sqlite`。CLI 默认启用投影，worker 无法启动时打印一条 `Projection: unavailable` 并以 journal-only 模式继续，关闭时先停 Actor 再关闭 worker。
+- `ProjectionStore.listThreads({ limit })` 返回有界 Thread 摘要（watermark、lifecycle、activeTurnId、createdAt、archivedAt、updatedAtMs），不包含模型内容。CLI 提供 `nexora thread list` 与 `nexora thread show <threadId>`；`show` 在投影缺失时通过 `ThreadProjectionSync` 从 journal 重建该 Thread。
 - 测试：core transaction/rollback、watermark 不领先 journal barrier、删除 DB/WAL/SHM 后从 journal 重建、协议版本不匹配、worker crash/exit、队列上限和 clean shutdown；真实 worker 集成测试在 `dist` 存在时运行。
 
-仍未完成：projection 的 migration golden fixture、corruption backup、ACL/symlink 与 retention，以及 thread list/search 查询面。
+仍未完成：`thread resume/archive`、projection 的 migration golden fixture、corruption backup、ACL/symlink 与 retention、全文搜索查询面。
 
 ## 复审条件
 

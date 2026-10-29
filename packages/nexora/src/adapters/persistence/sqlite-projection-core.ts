@@ -3,7 +3,11 @@ import { chmodSync, existsSync } from "node:fs";
 import type { ThreadId } from "../../domain/model.js";
 import type { ThreadRecord } from "../../domain/records.js";
 import { cloneThreadState, ThreadRecordReducer } from "../../domain/reducer.js";
-import type { ThreadProjectionSnapshot } from "../../ports/projection-store.js";
+import type {
+  ListThreadsOptions,
+  ThreadProjectionSnapshot,
+  ThreadProjectionSummary,
+} from "../../ports/projection-store.js";
 
 export interface SqliteStatement {
   run(...parameters: readonly unknown[]): unknown;
@@ -31,6 +35,8 @@ export interface SqliteProjectionDiagnostics {
 }
 
 const schemaVersion = 1;
+const defaultListLimit = 100;
+const maxListLimit = 500;
 const defaultBusyTimeoutMs = 5_000;
 const maxBatchRecords = 4_096;
 const maxRecordBytes = 1024 * 1024;
@@ -172,6 +178,39 @@ export class SqliteProjectionCore {
     }
     // Rehydrate validated StepSnapshot identity instead of trusting parsed JSON.
     return { threadId, watermark, state: cloneThreadState(state as ThreadProjectionSnapshot["state"]) };
+  }
+
+  listThreads(options: ListThreadsOptions = {}): readonly ThreadProjectionSummary[] {
+    this.#assertOpen();
+    const limit = options.limit ?? defaultListLimit;
+    if (!Number.isSafeInteger(limit) || limit <= 0 || limit > maxListLimit) {
+      throw new ProjectionIntegrityError("projection_list_limit_invalid", `limit must be a positive safe integer no greater than ${maxListLimit}`);
+    }
+    const rows = this.#database
+      .prepare("SELECT thread_id, watermark, updated_at_ms, state_json FROM projection_thread ORDER BY updated_at_ms DESC, thread_id ASC LIMIT ?")
+      .all(limit);
+    return rows.map((row) => {
+      const stateJson = readString(row, "state_json", "projection_state_invalid");
+      let state: unknown;
+      try {
+        state = JSON.parse(stateJson);
+      } catch (error) {
+        throw new ProjectionIntegrityError("projection_state_invalid", "Projection state is not valid JSON", { cause: error });
+      }
+      const thread = (state as ThreadProjectionSnapshot["state"] | null)?.thread;
+      if (!thread || typeof thread !== "object") {
+        throw new ProjectionIntegrityError("projection_state_invalid", "Projection state has no Thread metadata");
+      }
+      return {
+        threadId: readString(row, "thread_id", "projection_state_invalid") as ThreadId,
+        watermark: readSafeInteger(row, "watermark", "projection_watermark_invalid"),
+        updatedAtMs: readSafeInteger(row, "updated_at_ms", "projection_updated_at_invalid"),
+        lifecycle: thread.lifecycle,
+        activeTurnId: thread.activeTurnId,
+        createdAt: thread.createdAt,
+        archivedAt: thread.archivedAt,
+      };
+    });
   }
 
   diagnostics(): SqliteProjectionDiagnostics {

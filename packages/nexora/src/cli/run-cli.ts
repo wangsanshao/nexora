@@ -1,7 +1,11 @@
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 
+import { JsonlThreadJournal } from "../adapters/persistence/jsonl-thread-journal.js";
 import { createProductionThreadStorage, openProductionThreadProjection } from "../adapters/persistence/production-thread-storage.js";
+import { SegmentedThreadJournal } from "../adapters/persistence/segmented-thread-journal.js";
+import { assertStateDirectory, threadJournalManifestPath, threadJournalPath } from "../adapters/persistence/state-directory.js";
 import type { SqliteProjectionStore } from "../adapters/persistence/sqlite-projection-store.js";
 import { ensureStateDirectory } from "../adapters/persistence/state-directory.js";
 import { createNodeApplyPatchTool } from "../adapters/tools/node-apply-patch-tool.js";
@@ -23,6 +27,8 @@ import { assertNoCredentialFields } from "../domain/credential-fields.js";
 import { commandId, correlationId, modelItemId, threadId, turnId, type ModelItem } from "../domain/model.js";
 import type { ModelRequest, ModelRequestLimits, ModelStreamEvent, ModelProvider, ResolvedModel } from "../ports/model-provider.js";
 import type { ThreadCommand } from "../application/actor/thread-command.js";
+import { ThreadProjectionSync } from "../application/projection/thread-projection-sync.js";
+import type { ThreadProjectionSnapshot, ThreadProjectionSummary } from "../ports/projection-store.js";
 import { CliInterruptedError, CliInterruptCoordinator, type CliSignalSource } from "./interrupt-coordinator.js";
 
 export interface CliIo {
@@ -55,6 +61,8 @@ Options:
 Commands:
   exec --fake     Run the side-effect-free fake exec preview
   exec            Run scripted read-only workspace exec preview (not a live model)
+  thread list     List projected Threads [--state-dir <path>] [--limit <n>]
+  thread show     Show one projected Thread summary <threadId> [--state-dir <path>]
   --allow-apply-patch with --scripted-tool-call previews apply_patch and fails closed without verified durability
 
 File policy is not an OS sandbox. Host process execution is not exposed.
@@ -92,6 +100,9 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
     io.stdout.write(`${version}\n`);
     return 0;
   }
+  if (args[0] === "thread") {
+    return runThreadCommand(args.slice(1), io, options);
+  }
   if (args[0] !== "exec") {
     io.stderr.write("Unknown argument. Run 'nexora --help' for usage.\n");
     return 2;
@@ -110,6 +121,158 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
     return 2;
   }
   return runExecPreview(parsed.prompt, parsed, io, options);
+}
+
+interface ThreadCommandArgs {
+  readonly command: "list" | "show";
+  readonly threadId: string | null;
+  readonly stateRoot: string;
+  readonly limit: number;
+}
+
+const defaultThreadListLimit = 50;
+const maxThreadListLimit = 500;
+const maxShownTurns = 100;
+
+function parseThreadArgs(args: readonly string[]): ThreadCommandArgs | { readonly error: string } {
+  const [command, ...rest] = args;
+  if (command !== "list" && command !== "show") {
+    return { error: "thread requires list or show" };
+  }
+  let stateRoot = process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), "nexora-stage2-state");
+  let limit = defaultThreadListLimit;
+  let requestedThreadId: string | null = null;
+  for (let index = 0; index < rest.length; index += 1) {
+    const arg = rest[index]!;
+    if (arg === "--state-dir") {
+      const value = rest[++index];
+      if (!value || value.includes("\0")) return { error: "--state-dir requires a valid path" };
+      stateRoot = path.resolve(value);
+    } else if (arg === "--limit" && command === "list") {
+      const value = rest[++index];
+      const parsed = value === undefined ? Number.NaN : Number(value);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > maxThreadListLimit) {
+        return { error: `--limit must be an integer between 1 and ${maxThreadListLimit}` };
+      }
+      limit = parsed;
+    } else if (!arg.startsWith("--") && command === "show" && requestedThreadId === null) {
+      requestedThreadId = arg;
+    } else {
+      return { error: "Unknown thread option" };
+    }
+  }
+  if (command === "show" && requestedThreadId === null) return { error: "thread show requires a thread ID" };
+  if (requestedThreadId !== null && (requestedThreadId.length > 512 || requestedThreadId.includes("\0") || requestedThreadId === "." || requestedThreadId === "..")) {
+    return { error: "thread ID is invalid" };
+  }
+  return { command, threadId: requestedThreadId, stateRoot, limit };
+}
+
+async function runThreadCommand(args: readonly string[], io: CliIo, options: CliRunOptions): Promise<number> {
+  const parsed = parseThreadArgs(args);
+  if ("error" in parsed) {
+    io.stderr.write(`${parsed.error}\n`);
+    return 2;
+  }
+  if (!existsSync(parsed.stateRoot)) {
+    if (parsed.command === "list") {
+      writeThreadList(io, []);
+      return 0;
+    }
+    io.stderr.write("thread_not_found\n");
+    return 1;
+  }
+  try {
+    assertStateDirectory(parsed.stateRoot);
+  } catch (error) {
+    io.stderr.write(`${formatCliError(error)}\n`);
+    return 1;
+  }
+  let projection: SqliteProjectionStore | null = null;
+  try {
+    projection = await openProductionThreadProjection({
+      stateRoot: parsed.stateRoot,
+      ...(options.projection?.workerUrl ? { workerUrl: options.projection.workerUrl } : {}),
+    });
+  } catch {
+    io.stderr.write("Projection: unavailable (sqlite_projection_unavailable)\n");
+    return 1;
+  }
+  try {
+    if (parsed.command === "list") {
+      writeThreadList(io, await projection.listThreads({ limit: parsed.limit }));
+      return 0;
+    }
+    const id = threadId(parsed.threadId!);
+    let snapshot = await projection.readThread(id);
+    snapshot ??= await rebuildThreadProjection(projection, parsed.stateRoot, id);
+    if (!snapshot) {
+      io.stderr.write("thread_not_found\n");
+      return 1;
+    }
+    writeThreadSnapshot(io, snapshot);
+    return 0;
+  } catch (error) {
+    io.stderr.write(`${formatCliError(error)}\n`);
+    return 1;
+  } finally {
+    await projection.close().catch(() => undefined);
+  }
+}
+
+async function rebuildThreadProjection(
+  projection: SqliteProjectionStore,
+  stateRoot: string,
+  id: ReturnType<typeof threadId>,
+): Promise<ThreadProjectionSnapshot | null> {
+  const journal = openThreadJournalForRead(stateRoot, id);
+  if (!journal) {
+    return null;
+  }
+  await new ThreadProjectionSync({ journal, projectionStore: projection }).sync(id);
+  return projection.readThread(id);
+}
+
+function openThreadJournalForRead(
+  stateRoot: string,
+  id: ReturnType<typeof threadId>,
+): JsonlThreadJournal | SegmentedThreadJournal | null {
+  if (existsSync(threadJournalManifestPath(stateRoot, id))) {
+    return new SegmentedThreadJournal(id, stateRoot);
+  }
+  if (existsSync(threadJournalPath(stateRoot, id))) {
+    return new JsonlThreadJournal(id, threadJournalPath(stateRoot, id));
+  }
+  return null;
+}
+
+function writeThreadList(io: CliIo, threads: readonly ThreadProjectionSummary[]): void {
+  io.stdout.write(`${JSON.stringify({
+    protocol: "nexora.public.draft",
+    version: 0,
+    type: "thread.list",
+    threads: threads.map((thread) => ({ ...thread })),
+  })}\n`);
+}
+
+function writeThreadSnapshot(io: CliIo, snapshot: ThreadProjectionSnapshot): void {
+  const turns = snapshot.state.turns;
+  io.stdout.write(`${JSON.stringify({
+    protocol: "nexora.public.draft",
+    version: 0,
+    type: "thread",
+    thread: {
+      threadId: snapshot.threadId,
+      watermark: snapshot.watermark,
+      lifecycle: snapshot.state.thread.lifecycle,
+      activeTurnId: snapshot.state.thread.activeTurnId,
+      createdAt: snapshot.state.thread.createdAt,
+      archivedAt: snapshot.state.thread.archivedAt,
+    },
+    turnCount: turns.length,
+    turnsTruncated: turns.length > maxShownTurns,
+    turns: turns.slice(0, maxShownTurns).map((turn) => ({ id: turn.id, status: turn.status, updatedAt: turn.updatedAt })),
+  })}\n`);
 }
 
 interface ScriptedToolCall {

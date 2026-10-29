@@ -3,7 +3,12 @@ import { Worker } from "node:worker_threads";
 
 import type { ThreadId } from "../../domain/model.js";
 import type { ThreadRecord } from "../../domain/records.js";
-import type { ProjectionStore, ThreadProjectionSnapshot } from "../../ports/projection-store.js";
+import type {
+  ListThreadsOptions,
+  ProjectionStore,
+  ThreadProjectionSnapshot,
+  ThreadProjectionSummary,
+} from "../../ports/projection-store.js";
 import {
   projectionWorkerProtocolVersion,
   type ProjectionWorkerResponse,
@@ -154,6 +159,16 @@ export class SqliteProjectionStore implements ProjectionStore {
     return this.#enqueue(async () => {
       const result = await this.#request({ type: "read", threadId });
       return "snapshot" in result ? result.snapshot : null;
+    });
+  }
+
+  listThreads(options: ListThreadsOptions = {}): Promise<readonly ThreadProjectionSummary[]> {
+    return this.#enqueue(async () => {
+      const result = await this.#request({ type: "list", ...(options.limit === undefined ? {} : { limit: options.limit }) });
+      if (!("summaries" in result)) {
+        throw new ProjectionStoreTerminalFailureError("Projection worker returned an unexpected list result");
+      }
+      return result.summaries;
     });
   }
 
@@ -348,6 +363,7 @@ type ProjectionRequestInput =
   | { readonly type: "rebuild"; readonly threadId: ThreadId; readonly records: readonly ThreadRecord[] }
   | { readonly type: "watermark"; readonly threadId: ThreadId }
   | { readonly type: "read"; readonly threadId: ThreadId }
+  | { readonly type: "list"; readonly limit?: number }
   | { readonly type: "diagnostics" }
   | { readonly type: "close" };
 

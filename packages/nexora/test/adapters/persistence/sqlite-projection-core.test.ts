@@ -97,6 +97,33 @@ describe("SqliteProjectionCore", () => {
     }
   });
 
+  it("lists projected Threads newest first within the limit", async () => {
+    let now = 1_000;
+    const core = await SqliteProjectionCore.open({ databasePath: databasePath(), now: () => now });
+    const first = createRecordFactory({ thread: threadId("thread-a") }).record({ type: "thread.created", configRevision: "config-1" });
+    const second = createRecordFactory({ thread: threadId("thread-b") }).record({ type: "thread.created", configRevision: "config-1" });
+    try {
+      core.applyConfirmed([first], 1);
+      now = 2_000;
+      core.applyConfirmed([second], 1);
+
+      expect(core.listThreads().map((thread) => thread.threadId)).toEqual(["thread-b", "thread-a"]);
+      expect(core.listThreads({ limit: 1 }).map((thread) => thread.threadId)).toEqual(["thread-b"]);
+      expect(core.listThreads()[0]).toMatchObject({
+        threadId: "thread-b",
+        watermark: 1,
+        updatedAtMs: 2_000,
+        lifecycle: "active",
+        activeTurnId: null,
+        archivedAt: null,
+      });
+      expect(() => core.listThreads({ limit: 0 })).toThrow("limit");
+      expect(() => core.listThreads({ limit: 501 })).toThrow("limit");
+    } finally {
+      core.close();
+    }
+  });
+
   it("rejects unconfirmed records without mutating the projection", async () => {
     const core = await SqliteProjectionCore.open({ databasePath: databasePath() });
     const [first, second] = records(2);

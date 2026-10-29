@@ -1,4 +1,10 @@
-import type { ThreadId, ThreadState } from "../domain/model.js";
+import type {
+  IsoTimestamp,
+  ThreadId,
+  ThreadLifecycle,
+  ThreadState,
+  TurnId,
+} from "../domain/model.js";
 import type { ThreadRecord } from "../domain/records.js";
 import type { Awaitable } from "./thread-journal.js";
 
@@ -6,6 +12,21 @@ export interface ThreadProjectionSnapshot {
   readonly threadId: ThreadId;
   readonly watermark: number;
   readonly state: ThreadState;
+}
+
+/** Bounded Thread metadata for list surfaces; never includes model content. */
+export interface ThreadProjectionSummary {
+  readonly threadId: ThreadId;
+  readonly watermark: number;
+  readonly updatedAtMs: number;
+  readonly lifecycle: ThreadLifecycle;
+  readonly activeTurnId: TurnId | null;
+  readonly createdAt: IsoTimestamp;
+  readonly archivedAt: IsoTimestamp | null;
+}
+
+export interface ListThreadsOptions {
+  readonly limit?: number;
 }
 
 export interface ProjectionStore {
@@ -20,4 +41,5 @@ export interface ProjectionStore {
    */
   rebuild(threadId: ThreadId, records: readonly ThreadRecord[]): Awaitable<void>;
   readThread(threadId: ThreadId): Awaitable<ThreadProjectionSnapshot | null>;
+  listThreads(options?: ListThreadsOptions): Awaitable<readonly ThreadProjectionSummary[]>;
 }

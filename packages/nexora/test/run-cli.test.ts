@@ -369,4 +369,96 @@ describe("runCli", () => {
     expect(output.stdout()).toBe("");
     expect(output.stderr()).toContain("Unknown argument");
   });
+
+  it("lists no Threads for a missing state directory", async () => {
+    const output = createIo();
+    const missing = path.join(mkdtempSync(path.join(tmpdir(), "nexora-thread-missing-")), "state");
+
+    expect(await runCli(["thread", "list", "--state-dir", missing], output.io, "0.0.0")).toBe(0);
+    expect(JSON.parse(output.stdout())).toMatchObject({ type: "thread.list", threads: [] });
+    expect(output.stderr()).toBe("");
+  });
+
+  it("rejects malformed thread commands", async () => {
+    const missingShow = createIo();
+    expect(await runCli(["thread", "show"], missingShow.io, "0.0.0")).toBe(2);
+    expect(missingShow.stderr()).toContain("thread show requires a thread ID");
+
+    const badLimit = createIo();
+    expect(await runCli(["thread", "list", "--limit", "0"], badLimit.io, "0.0.0")).toBe(2);
+    expect(badLimit.stderr()).toContain("--limit");
+
+    const unknown = createIo();
+    expect(await runCli(["thread", "unknown"], unknown.io, "0.0.0")).toBe(2);
+    expect(unknown.stderr()).toContain("thread requires list or show");
+  });
+
+  it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("lists and shows a projected Thread", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-thread-cli-"));
+    const previousState = process.env.NEXORA_STATE_DIR;
+    process.env.NEXORA_STATE_DIR = stateRoot;
+    try {
+      const exec = createIo();
+      expect(await runCli(["exec", "--fake", "hello"], exec.io, "0.0.0")).toBe(0);
+      const id = (JSON.parse(exec.stdout()) as { threadId: string }).threadId;
+
+      const list = createIo();
+      expect(await runCli(["thread", "list"], list.io, "0.0.0")).toBe(0);
+      expect(JSON.parse(list.stdout())).toMatchObject({
+        type: "thread.list",
+        threads: [{ threadId: id, lifecycle: "active", watermark: expect.any(Number) }],
+      });
+
+      const show = createIo();
+      expect(await runCli(["thread", "show", id], show.io, "0.0.0")).toBe(0);
+      expect(JSON.parse(show.stdout())).toMatchObject({
+        type: "thread",
+        thread: { threadId: id, lifecycle: "active" },
+        turnCount: 1,
+        turnsTruncated: false,
+        turns: [{ id: expect.any(String), status: "completed" }],
+      });
+      expect(show.stderr()).toBe("");
+    } finally {
+      process.env.NEXORA_STATE_DIR = previousState;
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("rebuilds a deleted projection when showing a Thread", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-thread-rebuild-"));
+    const previousState = process.env.NEXORA_STATE_DIR;
+    process.env.NEXORA_STATE_DIR = stateRoot;
+    try {
+      const exec = createIo();
+      expect(await runCli(["exec", "--fake", "hello"], exec.io, "0.0.0")).toBe(0);
+      const id = (JSON.parse(exec.stdout()) as { threadId: string }).threadId;
+      for (const suffix of ["", "-wal", "-shm"]) {
+        rmSync(`${projectionDatabasePath(stateRoot)}${suffix}`, { force: true });
+      }
+
+      const show = createIo();
+      expect(await runCli(["thread", "show", id], show.io, "0.0.0")).toBe(0);
+      expect(JSON.parse(show.stdout())).toMatchObject({ type: "thread", thread: { threadId: id } });
+
+      const list = createIo();
+      expect(await runCli(["thread", "list"], list.io, "0.0.0")).toBe(0);
+      expect((JSON.parse(list.stdout()) as { threads: { threadId: string }[] }).threads.map((thread) => thread.threadId)).toEqual([id]);
+    } finally {
+      process.env.NEXORA_STATE_DIR = previousState;
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("reports thread_not_found for an unknown Thread", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-thread-unknown-"));
+    try {
+      const output = createIo();
+      expect(await runCli(["thread", "show", "thread-does-not-exist", "--state-dir", stateRoot], output.io, "0.0.0")).toBe(1);
+      expect(output.stdout()).toBe("");
+      expect(output.stderr()).toContain("thread_not_found");
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
 });

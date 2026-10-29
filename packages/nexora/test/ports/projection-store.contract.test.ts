@@ -233,6 +233,29 @@ describe("ProjectionStore port", () => {
     expect(() => store.rebuild(FIXTURE_THREAD_ID, [other])).toThrow("must belong to the requested Thread");
   });
 
+  it("lists Thread summaries newest first within a bounded limit", () => {
+    let now = 1_000;
+    const store = new InMemoryProjectionStore({ now: () => now });
+    const first = createRecordFactory({ thread: threadId("thread-a") }).record({ type: "thread.created", configRevision: "config-1" });
+    const second = createRecordFactory({ thread: threadId("thread-b") }).record({ type: "thread.created", configRevision: "config-1" });
+    store.applyConfirmed([first], 1);
+    now = 2_000;
+    store.applyConfirmed([second], 1);
+
+    expect(store.listThreads().map((thread) => thread.threadId)).toEqual(["thread-b", "thread-a"]);
+    expect(store.listThreads({ limit: 1 })).toHaveLength(1);
+    expect(store.listThreads()[0]).toMatchObject({
+      threadId: "thread-b",
+      watermark: 1,
+      lifecycle: "active",
+      activeTurnId: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      archivedAt: null,
+    });
+    expect(() => store.listThreads({ limit: 0 })).toThrow(RangeError);
+    expect(() => store.listThreads({ limit: 501 })).toThrow(RangeError);
+  });
+
   it("returns detached snapshots", () => {
     const store = new InMemoryProjectionStore();
     const factory = createRecordFactory();
