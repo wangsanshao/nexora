@@ -16,19 +16,10 @@ function digest(text: string) { return `sha256:${createHash("sha256").update(tex
 function preimage(root: string) { return new WorkspacePathResolver({ workspaceRoot: root, maxFileBytes: 1024 }).snapshotPatchPreimage("a.txt"); }
 
 function crashAt(root: string, operationId: string, window: string) {
-  const source = new URL("../../../src/adapters/tools/node-patch-temp-registry.ts", import.meta.url).href;
-  const resolver = new URL("../../../src/adapters/tools/workspace-path-resolver.ts", import.meta.url).href;
-  const child = spawnSync(process.execPath, ["--experimental-transform-types", "--input-type=module", "-e", `
-    import { registerHooks } from 'node:module';
-    import { existsSync, renameSync } from 'node:fs';
-    import { fileURLToPath } from 'node:url';
-    registerHooks({ resolve(specifier, context, nextResolve) {
-      if (specifier.endsWith('.js') && context.parentURL) {
-        const ts = new URL(specifier.slice(0, -3) + '.ts', context.parentURL);
-        if (existsSync(fileURLToPath(ts))) return nextResolve(ts.href, context);
-      }
-      return nextResolve(specifier, context);
-    }});
+  const source = new URL("../../../dist/adapters/tools/node-patch-temp-registry.js", import.meta.url).href;
+  const resolver = new URL("../../../dist/adapters/tools/workspace-path-resolver.js", import.meta.url).href;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { renameSync } from 'node:fs';
     const { NodePatchTempRegistry, syncPatchDirectory } = await import(${JSON.stringify(source)});
     const { WorkspacePathResolver } = await import(${JSON.stringify(resolver)});
     const root = ${JSON.stringify(root)};
