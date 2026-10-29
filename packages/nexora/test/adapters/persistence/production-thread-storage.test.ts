@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
+import { InMemoryProjectionStore } from "../../../src/adapters/persistence/in-memory-projection-store.js";
 import { createProductionThreadStorage, type ProductionThreadStorageOptions } from "../../../src/adapters/persistence/production-thread-storage.js";
 import { threadId } from "../../../src/domain/model.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "./test-state-directory-hooks.js";
@@ -46,6 +47,33 @@ describe("createProductionThreadStorage", () => {
       threadId: THREAD_ID,
       sizeBytes: 5,
     });
+  });
+
+  it("wires an optional projection store into a projection sync", async () => {
+    const projectionStore = new InMemoryProjectionStore();
+    const storage = createStorage({
+      threadId: THREAD_ID,
+      stateRoot: tempRoot(),
+      ownerLabel: "test-owner",
+      artifactLimits: { minFreeBytes: 0 },
+      projectionStore,
+    });
+    expect(storage.projectionStore).toBe(projectionStore);
+    expect(storage.projectionSync).not.toBeNull();
+
+    await expect(storage.projectionSync!.sync(THREAD_ID)).resolves.toEqual({ outcome: "current", watermark: 0, appliedRecords: 0 });
+  });
+
+  it("leaves projection sync disabled when no store is supplied", () => {
+    const storage = createStorage({
+      threadId: THREAD_ID,
+      stateRoot: tempRoot(),
+      ownerLabel: "test-owner",
+      artifactLimits: { minFreeBytes: 0 },
+    });
+
+    expect(storage.projectionStore).toBeNull();
+    expect(storage.projectionSync).toBeNull();
   });
 
   it("exposes state path durability probe results without enabling production durability", () => {

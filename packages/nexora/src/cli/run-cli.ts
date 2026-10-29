@@ -1,7 +1,8 @@
 import path from "node:path";
 import { tmpdir } from "node:os";
 
-import { createProductionThreadStorage } from "../adapters/persistence/production-thread-storage.js";
+import { createProductionThreadStorage, openProductionThreadProjection } from "../adapters/persistence/production-thread-storage.js";
+import type { SqliteProjectionStore } from "../adapters/persistence/sqlite-projection-store.js";
 import { ensureStateDirectory } from "../adapters/persistence/state-directory.js";
 import { createNodeApplyPatchTool } from "../adapters/tools/node-apply-patch-tool.js";
 import { createNodeListFilesTool } from "../adapters/tools/node-list-files-tool.js";
@@ -32,6 +33,11 @@ export interface CliIo {
 export interface CliRunOptions {
   readonly signals?: CliSignalSource;
   readonly shutdownTimeoutMs?: number;
+  /** SQLite projection is rebuildable; disabling it keeps the journal-only path. */
+  readonly projection?: {
+    readonly enabled?: boolean;
+    readonly workerUrl?: URL;
+  };
 }
 
 const HELP_TEXT = `Nexora Code
@@ -182,6 +188,7 @@ function parseScriptedToolCall(value: string): { readonly ok: true; readonly cal
 async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, io: CliIo, runOptions: CliRunOptions): Promise<number> {
   const lifecycle = new CliInterruptCoordinator(runOptions.signals, io.stderr, runOptions.shutdownTimeoutMs);
   let actor: ThreadActor | null = null;
+  let projectionStore: SqliteProjectionStore | null = null;
   let cleanupError: unknown;
   let exitCode = 1;
   let summary: { status: string; threadId: string; turnId: string } | null = null;
@@ -207,10 +214,27 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
     const router = registry.snapshot();
     const stateRoot = options?.stateRoot ?? process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), options ? "nexora-readonly-state" : "nexora-stage2-state");
     ensureStateDirectory(stateRoot);
+    if (runOptions.projection?.enabled !== false) {
+      try {
+        projectionStore = await openProductionThreadProjection({
+          stateRoot,
+          ...(runOptions.projection?.workerUrl ? { workerUrl: runOptions.projection.workerUrl } : {}),
+        });
+      } catch {
+        // The projection is rebuildable; the journal remains the only source of truth.
+        io.stderr.write("Projection: unavailable (sqlite_projection_unavailable)\n");
+      }
+    }
     // Retention/deletion belongs to an explicit session lifecycle, not startup of an unrelated Turn.
-    const storage = createProductionThreadStorage({ threadId: thread, stateRoot, ownerLabel: `nexora-cli:${process.pid}` });
+    const storage = createProductionThreadStorage({
+      threadId: thread,
+      stateRoot,
+      ownerLabel: `nexora-cli:${process.pid}`,
+      ...(projectionStore ? { projectionStore } : {}),
+    });
     actor = new ThreadActor({
       threadId: thread, mailboxCapacity: 64, completedResultCapacity: 64, journal: storage.journal,
+      ...(storage.projectionSync ? { projectionSync: storage.projectionSync } : {}),
       clock: fixedClock, recordIds: new CliIdSource("record"), internalCommandIds: new CliIdSource("internal-command"),
       stepSnapshotMaterialSource: createMaterialSource(router, { provider: "scripted", model: `${kind}-exec-model`, cwd, workspaceRoots: [workspaceRoot] }),
       stepSnapshotLimits: {
@@ -264,6 +288,8 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
   } finally {
     try { await lifecycle.stop(); }
     catch (error) { cleanupError = error; }
+    try { await projectionStore?.close(); }
+    catch (error) { cleanupError ??= error; }
     lifecycle.dispose();
   }
   if (cleanupError) {

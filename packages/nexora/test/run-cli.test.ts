@@ -1,16 +1,19 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import { runCli, type CliIo } from "../src/cli/run-cli.js";
-import { createProductionThreadStorage } from "../src/adapters/persistence/production-thread-storage.js";
+import { createProductionThreadStorage, openProductionThreadProjection } from "../src/adapters/persistence/production-thread-storage.js";
+import { projectionDatabasePath } from "../src/adapters/persistence/state-directory.js";
 import { ThreadActor } from "../src/application/actor/thread-actor.js";
 import { threadId } from "../src/domain/model.js";
 import { DeterministicIdSource, FakeClock } from "@nexora-codeworks/testkit";
 import { createCaptureMaterial, TEST_STEP_SNAPSHOT_LIMITS } from "./fixtures/step-snapshot-fixture.js";
+
+const projectionWorkerBuilt = existsSync(new URL("../dist/adapters/persistence/sqlite-projection-worker.js", import.meta.url));
 
 function digest(filePath: string): `sha256:${string}` {
   return `sha256:${createHash("sha256").update(readFileSync(filePath)).digest("hex")}`;
@@ -164,6 +167,45 @@ describe("runCli", () => {
     } finally {
       process.env.NEXORA_STATE_DIR = previousState;
       process.env.NEXORA_FAKE_THREAD_ID = previousThread;
+    }
+  });
+
+  it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("projects the completed CLI turn into the state root database", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-cli-projection-state-"));
+    const previousState = process.env.NEXORA_STATE_DIR;
+    process.env.NEXORA_STATE_DIR = stateRoot;
+    try {
+      const output = createIo();
+      expect(await runCli(["exec", "--fake", "hello"], output.io, "0.0.0")).toBe(0);
+      const summary = JSON.parse(output.stdout()) as { threadId: string };
+      expect(existsSync(projectionDatabasePath(stateRoot))).toBe(true);
+
+      const projection = await openProductionThreadProjection({ stateRoot });
+      try {
+        const snapshot = await projection.readThread(threadId(summary.threadId));
+        expect(snapshot?.watermark).toBeGreaterThan(0);
+        expect(snapshot?.state.thread.id).toBe(summary.threadId);
+      } finally {
+        await projection.close();
+      }
+    } finally {
+      process.env.NEXORA_STATE_DIR = previousState;
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("keeps the journal-only path when the projection is disabled", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-cli-projection-off-"));
+    const previousState = process.env.NEXORA_STATE_DIR;
+    process.env.NEXORA_STATE_DIR = stateRoot;
+    try {
+      const output = createIo();
+      expect(await runCli(["exec", "--fake", "hello"], output.io, "0.0.0", { projection: { enabled: false } })).toBe(0);
+      expect(output.stderr()).toBe("");
+      expect(existsSync(projectionDatabasePath(stateRoot))).toBe(false);
+    } finally {
+      process.env.NEXORA_STATE_DIR = previousState;
+      rmSync(stateRoot, { recursive: true, force: true });
     }
   });
 

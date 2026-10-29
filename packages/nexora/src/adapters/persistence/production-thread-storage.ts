@@ -1,13 +1,16 @@
 import { existsSync } from "node:fs";
 
 import { type ThreadId } from "../../domain/model.js";
+import { ThreadProjectionSync } from "../../application/projection/thread-projection-sync.js";
 import type { ArtifactStore } from "../../ports/artifact-store.js";
+import type { ProjectionStore } from "../../ports/projection-store.js";
 import type { ThreadJournal } from "../../ports/thread-journal.js";
 import { ArtifactValidatingThreadJournal } from "./artifact-validating-thread-journal.js";
 import type { DurabilitySyncHooks } from "./durability-sync.js";
 import { createFencedJsonlThreadJournal, createFencedSegmentedThreadJournal, type CreateFencedJsonlThreadJournalOptions } from "./fenced-thread-journal.js";
 import { FilesystemArtifactStore, type FilesystemArtifactStoreOptions } from "./filesystem-artifact-store.js";
-import { threadJournalManifestPath, threadJournalPath } from "./state-directory.js";
+import { projectionDatabasePath, threadJournalManifestPath, threadJournalPath } from "./state-directory.js";
+import { SqliteProjectionStore } from "./sqlite-projection-store.js";
 import { SingleWriterThreadJournal } from "./single-writer-thread-journal.js";
 import { probeStateDurabilityCapability, type StateDurabilityCapability } from "./state-durability-probe.js";
 
@@ -25,12 +28,16 @@ export interface ProductionThreadStorageOptions {
     readonly maxSegmentRecords?: number;
   };
   readonly journalWriterQueueCapacity?: number;
+  /** Optional projection store owned by the caller; enables projectionSync when provided. */
+  readonly projectionStore?: ProjectionStore;
 }
 
 export interface ProductionThreadStorage {
   readonly journal: ThreadJournal;
   readonly artifactStore: ArtifactStore;
   readonly durability: StateDurabilityCapability;
+  readonly projectionStore: ProjectionStore | null;
+  readonly projectionSync: ThreadProjectionSync | null;
 }
 
 const defaultArtifactLimits = Object.freeze({
@@ -82,9 +89,34 @@ export function createProductionThreadStorage(options: ProductionThreadStorageOp
         ...(options.durabilityHooks ? { durabilityHooks: options.durabilityHooks } : {}),
       });
   const validatingJournal = new ArtifactValidatingThreadJournal(fencedJournal, artifactStore, options.threadId);
+  const journal = new SingleWriterThreadJournal(validatingJournal, { capacity: options.journalWriterQueueCapacity ?? 1024 });
+  const projectionStore = options.projectionStore ?? null;
   return {
     artifactStore,
     durability,
-    journal: new SingleWriterThreadJournal(validatingJournal, { capacity: options.journalWriterQueueCapacity ?? 1024 }),
+    journal,
+    projectionStore,
+    projectionSync: projectionStore ? new ThreadProjectionSync({ journal, projectionStore }) : null,
   };
+}
+
+export interface OpenProductionThreadProjectionOptions {
+  readonly stateRoot: string;
+  readonly workerUrl?: URL;
+  readonly busyTimeoutMs?: number;
+  readonly queueCapacity?: number;
+  readonly startupTimeoutMs?: number;
+  readonly shutdownTimeoutMs?: number;
+}
+
+/** Opens the rebuildable SQLite projection that lives beside the journal. */
+export function openProductionThreadProjection(options: OpenProductionThreadProjectionOptions): Promise<SqliteProjectionStore> {
+  return SqliteProjectionStore.open({
+    databasePath: projectionDatabasePath(options.stateRoot),
+    ...(options.workerUrl ? { workerUrl: options.workerUrl } : {}),
+    ...(options.busyTimeoutMs === undefined ? {} : { busyTimeoutMs: options.busyTimeoutMs }),
+    ...(options.queueCapacity === undefined ? {} : { queueCapacity: options.queueCapacity }),
+    ...(options.startupTimeoutMs === undefined ? {} : { startupTimeoutMs: options.startupTimeoutMs }),
+    ...(options.shutdownTimeoutMs === undefined ? {} : { shutdownTimeoutMs: options.shutdownTimeoutMs }),
+  });
 }

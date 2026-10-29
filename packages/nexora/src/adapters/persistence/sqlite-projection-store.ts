@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 
 import type { ThreadId } from "../../domain/model.js";
@@ -50,6 +51,18 @@ export class ProjectionStoreTerminalFailureError extends Error {
   }
 }
 
+/**
+ * Resolves the compiled worker next to this module, falling back to the package
+ * dist build when the adapter runs from TypeScript source (tests, tsx, dev).
+ */
+export function resolveProjectionWorkerUrl(moduleUrl: string | URL = import.meta.url): URL {
+  const sibling = new URL("./sqlite-projection-worker.js", moduleUrl);
+  if (existsSync(sibling)) {
+    return sibling;
+  }
+  return new URL("../../../dist/adapters/persistence/sqlite-projection-worker.js", moduleUrl);
+}
+
 const defaultBusyTimeoutMs = 5_000;
 const defaultQueueCapacity = 64;
 const defaultStartupTimeoutMs = 10_000;
@@ -96,7 +109,7 @@ export class SqliteProjectionStore implements ProjectionStore {
     this.#queueCapacity = options.queueCapacity ?? defaultQueueCapacity;
     this.#startupTimeoutMs = options.startupTimeoutMs ?? defaultStartupTimeoutMs;
     this.#shutdownTimeoutMs = options.shutdownTimeoutMs ?? defaultShutdownTimeoutMs;
-    this.#workerUrl = options.workerUrl ?? new URL("./sqlite-projection-worker.js", import.meta.url);
+    this.#workerUrl = options.workerUrl ?? resolveProjectionWorkerUrl();
     this.#workerFactory = options.workerFactory ?? createThreadWorker;
   }
 
