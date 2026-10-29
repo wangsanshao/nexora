@@ -234,6 +234,7 @@ export function assertStepSnapshotMatchesThreadState(
   snapshot: StepSnapshot,
   state: ThreadState,
   targetTurnId: TurnId,
+  startedRecordSequence?: number,
 ): void {
   const contextIds = snapshot.context.itemIds;
   if (new Set(contextIds).size !== contextIds.length) {
@@ -246,6 +247,11 @@ export function assertStepSnapshotMatchesThreadState(
       throw new DomainRecordError(`ThreadState contains duplicate ModelItem ID: ${item.id}`);
     }
     modelItemIndexes.set(item.id, index);
+  }
+
+  const checkpointProblem = describeStepSnapshotCheckpointProblem(snapshot, state, startedRecordSequence);
+  if (checkpointProblem) {
+    throw new DomainRecordError(checkpointProblem);
   }
 
   let previousIndex = -1;
@@ -287,6 +293,34 @@ export function assertStepSnapshotMatchesThreadState(
       "StepSnapshot must consume all pending steer input in FIFO order",
     );
   }
+}
+
+/**
+ * A snapshot may only reference a checkpoint recorded before it, and the
+ * context window must be exactly the checkpoint's retained window.
+ */
+export function describeStepSnapshotCheckpointProblem(
+  snapshot: Pick<StepSnapshot, "context">,
+  state: Pick<ThreadState, "checkpoints">,
+  startedRecordSequence?: number,
+): string | null {
+  const checkpointId = snapshot.context.compactionCheckpointId;
+  if (checkpointId === null) {
+    return null;
+  }
+  const checkpoint = state.checkpoints.find((candidate) => candidate.checkpointId === checkpointId);
+  if (!checkpoint) {
+    return `StepSnapshot references unknown compaction checkpoint: ${checkpointId}`;
+  }
+  const retained = checkpoint.retainedItemIds;
+  const contextIds = snapshot.context.itemIds;
+  if (retained.length !== contextIds.length || retained.some((id, index) => id !== contextIds[index])) {
+    return "StepSnapshot context must match its compaction checkpoint retained items";
+  }
+  if (startedRecordSequence !== undefined && checkpoint.sourceRecordSequence >= startedRecordSequence) {
+    return "StepSnapshot must reference a compaction checkpoint recorded before the step";
+  }
+  return null;
 }
 
 function parseModel(value: JsonValue | undefined): StepSnapshot["model"] {

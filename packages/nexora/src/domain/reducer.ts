@@ -525,7 +525,7 @@ export class ThreadRecordReducer {
     if (!sameIds(payload.consumedSteerItemIds, pendingIds)) {
       throw new DomainRecordError("SamplingStep must consume all pending steer input in FIFO order");
     }
-    assertStepSnapshotMatchesThreadState(snapshot, state, turn.id);
+    assertStepSnapshotMatchesThreadState(snapshot, state, turn.id, recordSequence);
     const modelItemsById = new Map(state.modelItems.map((item) => [item.id, item]));
     for (const itemId of snapshot.context.itemIds) {
       const item = modelItemsById.get(itemId);

@@ -12,7 +12,7 @@ import {
   type SamplingStep,
   type ThreadState,
 } from "./model.js";
-import { isValidatedStepSnapshot } from "./step-snapshot.js";
+import { describeStepSnapshotCheckpointProblem, isValidatedStepSnapshot } from "./step-snapshot.js";
 
 export interface InvariantViolation {
   readonly code: string;
@@ -168,6 +168,14 @@ export function checkThreadInvariants(state: ThreadState): readonly InvariantVio
         }
         previousContextIndex = itemIndex;
         previousContextSequence = item.appendedRecordSequence;
+      }
+      const checkpointProblem = describeStepSnapshotCheckpointProblem(
+        step.snapshot,
+        state,
+        step.startedRecordSequence,
+      );
+      if (checkpointProblem) {
+        add("step.snapshotCheckpointMismatch", checkpointProblem);
       }
     }
     for (const itemId of step.consumedSteerItemIds) {

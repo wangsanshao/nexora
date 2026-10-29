@@ -106,7 +106,9 @@ interface CompactionCheckpoint {
 - durable record `context.compacted`：reducer 校验 strategy（首版仅 `drop_oldest`）、phase（仅 `pre_turn`）、来源 sequence 必须早于当前记录、checkpoint 链、划分完整性、保留顺序与两个 hash；`checkThreadInvariants` 在 replay 时重复同样校验；
 - CoreEvent `context.compacted` 仅暴露计数与 token 统计，不暴露 item 内容；public draft 暂不投影。
 
-未落地：`StepSnapshot.context.compactionCheckpointId` 的引用校验、capture 前自动触发压缩与 barrier、以及 mid-turn/summarized 路径。
+- `StepSnapshot.context.compactionCheckpointId` 引用校验：capture 与 replay 共用 `describeStepSnapshotCheckpointProblem`，要求 checkpoint 已存在、`context.itemIds` 与 `retainedItemIds` 完全一致、且 checkpoint 来源 sequence 早于 step；`checkThreadInvariants` 对最终状态重复校验。
+
+未落地：capture 前自动触发压缩与 barrier、`context.compacted` 的 command/审批入口，以及 mid-turn/summarized 路径。
 
 ## 复审条件
 
