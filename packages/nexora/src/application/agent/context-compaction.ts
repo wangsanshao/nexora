@@ -1,0 +1,76 @@
+import type { ModelItem, ModelItemId } from "../../domain/model.js";
+import type { TokenEstimator } from "../../ports/token-estimator.js";
+
+export interface ContextCompactionInput {
+  readonly items: readonly ModelItem[];
+  /** Token budget for the retained context. */
+  readonly targetTokens: number;
+  readonly estimator: TokenEstimator;
+  /** Newest items that are always retained, even when they exceed the target. */
+  readonly keepLatestItems?: number;
+}
+
+export interface ContextCompactionPlan {
+  readonly strategy: "drop_oldest";
+  readonly retainedItemIds: readonly ModelItemId[];
+  readonly droppedItemIds: readonly ModelItemId[];
+  readonly estimatedTokens: number;
+}
+
+const defaultKeepLatestItems = 2;
+
+/**
+ * Deterministic head-drop compaction. It never splits a tool call from its output
+ * and always keeps the newest items, so a plan is valid input for a durable
+ * checkpoint record rather than an in-memory-only view.
+ */
+export function planContextCompaction(input: ContextCompactionInput): ContextCompactionPlan | null {
+  if (!Number.isSafeInteger(input.targetTokens) || input.targetTokens < 0) {
+    throw new RangeError("targetTokens must be a non-negative safe integer");
+  }
+  const keepLatestItems = input.keepLatestItems ?? defaultKeepLatestItems;
+  if (!Number.isSafeInteger(keepLatestItems) || keepLatestItems < 0) {
+    throw new RangeError("keepLatestItems must be a non-negative safe integer");
+  }
+  const items = input.items;
+  if (items.length === 0) {
+    return null;
+  }
+  const minimumRetained = Math.max(1, keepLatestItems);
+  const callsByCallId = new Map<string, ModelItem>();
+  for (const item of items) {
+    if (item.type === "tool_call") {
+      callsByCallId.set(item.callId, item);
+    }
+  }
+
+  const retained = new Set<ModelItemId>();
+  let estimatedTokens = 0;
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index]!;
+    if (retained.has(item.id)) {
+      continue;
+    }
+    const call = item.type === "tool_output" ? callsByCallId.get(item.callId) : undefined;
+    const dependency = call && !retained.has(call.id) ? call : undefined;
+    const cost = input.estimator.estimateItem(item) + (dependency ? input.estimator.estimateItem(dependency) : 0);
+    const mustRetain = items.length - index <= minimumRetained;
+    if (!mustRetain && estimatedTokens + cost > input.targetTokens) {
+      break;
+    }
+    retained.add(item.id);
+    estimatedTokens += cost;
+    if (dependency) {
+      retained.add(dependency.id);
+    }
+  }
+  if (retained.size === items.length) {
+    return null;
+  }
+  return {
+    strategy: "drop_oldest",
+    retainedItemIds: items.filter((item) => retained.has(item.id)).map((item) => item.id),
+    droppedItemIds: items.filter((item) => !retained.has(item.id)).map((item) => item.id),
+    estimatedTokens,
+  };
+}

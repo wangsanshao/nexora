@@ -8,6 +8,7 @@ import { SegmentedThreadJournal } from "../adapters/persistence/segmented-thread
 import { assertStateDirectory, threadJournalManifestPath, threadJournalPath } from "../adapters/persistence/state-directory.js";
 import type { SqliteProjectionStore } from "../adapters/persistence/sqlite-projection-store.js";
 import { ensureStateDirectory } from "../adapters/persistence/state-directory.js";
+import { HeuristicTokenEstimator } from "../adapters/model/heuristic-token-estimator.js";
 import { createNodeApplyPatchTool } from "../adapters/tools/node-apply-patch-tool.js";
 import { createNodeListFilesTool } from "../adapters/tools/node-list-files-tool.js";
 import { createNodeReadFileTool } from "../adapters/tools/node-read-file-tool.js";
@@ -79,6 +80,7 @@ class CliIdSource {
 }
 
 const fixedClock = { now: () => new Date("2026-01-01T00:00:00.000Z") };
+const tokenEstimator = new HeuristicTokenEstimator();
 const requestLimits: ModelRequestLimits = {
   maxInputItems: 32,
   maxInputBytes: 16_384,
@@ -615,7 +617,13 @@ function createMaterialSource(router: ReturnType<ToolRegistry["snapshot"]>, envi
     },
     tools: { catalogRevision: router.catalogRevision, visibleSpecsHash: router.visibleSpecsHash, entries: router.entries, visibleSpecs: router.visibleSpecs },
     environment: { cwd: environment.cwd, workspaceRoots: environment.workspaceRoots, platform: process.platform, shell: process.env.SHELL ?? "sh", gitHead: null },
-    context: { windowId: `window-${stepId}`, itemIds: state.modelItems.map(({ id }) => id), fragments: [], estimatedTokens: 0, compactionCheckpointId: null },
+    context: {
+      windowId: `window-${stepId}`,
+      itemIds: state.modelItems.map(({ id }) => id),
+      fragments: [],
+      estimatedTokens: tokenEstimator.estimateItems(state.modelItems),
+      compactionCheckpointId: null,
+    },
     policyRevision: "policy-1",
   });
 }

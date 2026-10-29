@@ -63,7 +63,7 @@ describe("runCli", () => {
       });
       await actor.start();
       expect(actor.state()?.turns.at(-1)?.status).toBe("completed");
-      expect(actor.state()?.samplingSteps[0]?.snapshot.context.estimatedTokens).toBe(0);
+      expect(actor.state()?.samplingSteps[0]?.snapshot.context.estimatedTokens).toBeGreaterThan(0);
       expect(actor.state()?.modelItems.some((item) => item.type === "tool_output" && item.status === "ok")).toBe(true);
       expect(output.stdout()).not.toContain("canonical content");
     } finally {

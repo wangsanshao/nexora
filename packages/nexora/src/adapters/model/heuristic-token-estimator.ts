@@ -1,0 +1,83 @@
+import type { ModelItem } from "../../domain/model.js";
+import type { TokenEstimator } from "../../ports/token-estimator.js";
+
+export interface HeuristicTokenEstimatorOptions {
+  /** UTF-8 bytes per token; 4 is a conservative default for mixed prose. */
+  readonly bytesPerToken?: number;
+  /** Fixed per-item framing cost (role markers, separators). */
+  readonly itemOverheadTokens?: number;
+  /** Fixed per-tool-call framing cost for name/call identifiers. */
+  readonly toolCallOverheadTokens?: number;
+}
+
+const defaultBytesPerToken = 4;
+const defaultItemOverheadTokens = 4;
+const defaultToolCallOverheadTokens = 8;
+
+/**
+ * Conservative, deterministic estimator. It intentionally overestimates CJK and
+ * structured JSON rather than under-reporting a context window.
+ */
+export class HeuristicTokenEstimator implements TokenEstimator {
+  readonly #bytesPerToken: number;
+  readonly #itemOverheadTokens: number;
+  readonly #toolCallOverheadTokens: number;
+
+  constructor(options: HeuristicTokenEstimatorOptions = {}) {
+    this.#bytesPerToken = positiveInteger(options.bytesPerToken ?? defaultBytesPerToken, "bytesPerToken");
+    this.#itemOverheadTokens = nonNegativeInteger(options.itemOverheadTokens ?? defaultItemOverheadTokens, "itemOverheadTokens");
+    this.#toolCallOverheadTokens = nonNegativeInteger(options.toolCallOverheadTokens ?? defaultToolCallOverheadTokens, "toolCallOverheadTokens");
+  }
+
+  estimateText(text: string): number {
+    if (text.length === 0) {
+      return 0;
+    }
+    return Math.max(1, Math.ceil(Buffer.byteLength(text, "utf8") / this.#bytesPerToken));
+  }
+
+  estimateItem(item: ModelItem): number {
+    const body = (() => {
+      switch (item.type) {
+        case "user_message":
+        case "assistant_message":
+        case "reasoning_summary":
+          return this.estimateText(item.text);
+        case "tool_call":
+          return this.estimateText(item.argumentsJson) + this.estimateText(item.name) + this.#toolCallOverheadTokens;
+        case "tool_output":
+          return this.estimateText(JSON.stringify(item.output));
+        case "provider_opaque_state":
+          return this.estimateText(JSON.stringify(item.payload));
+      }
+    })();
+    return saturatingAdd(body, this.#itemOverheadTokens);
+  }
+
+  estimateItems(items: readonly ModelItem[]): number {
+    let total = 0;
+    for (const item of items) {
+      total = saturatingAdd(total, this.estimateItem(item));
+    }
+    return total;
+  }
+}
+
+function saturatingAdd(left: number, right: number): number {
+  const sum = left + right;
+  return sum > Number.MAX_SAFE_INTEGER ? Number.MAX_SAFE_INTEGER : sum;
+}
+
+function positiveInteger(value: number, label: string): number {
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new RangeError(`${label} must be a positive safe integer`);
+  }
+  return value;
+}
+
+function nonNegativeInteger(value: number, label: string): number {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`${label} must be a non-negative safe integer`);
+  }
+  return value;
+}
