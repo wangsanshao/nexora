@@ -15,8 +15,9 @@ GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/
 - `app.tsx`：Ink 组件渲染 header、transcript、composer、状态行与常驻 degraded sandbox 提示；Ctrl+C 两阶段语义（运行中 interrupt，空闲时退出 130）；Enter 发送、Backspace 编辑。
 - `index.ts`：`nexora tui` 要求 TTY；Ink/React 动态加载，运行时缺失时 fail closed（`tui_runtime_missing`），因此发布包的 `dependencies` 仍为空。
 - CLI 使用 scripted echo provider（无网络、无工具副作用），并支持 `--workspace/--cwd/--state-dir/--thread`。
+- token 级 delta：`session.ts` 订阅 `transport.onDelta`，按 `turnId|stepId|providerItemId` 累积成一条 pending 条目；durable agent item 或 turn 终态到达时立即丢弃对应 partial，所以流式文本永远只是 durable 内容的预览。文本上限 8000 字、并发 partial 上限 8，超限丢弃最旧条目。
 
-未落地：token 级 delta 流、approval modal、diff/command cards、resume picker、usage/context 面板、80/120 列真实 PTY 快照与 OS resize、慢订阅者合并，以及 ink/react 的发布分发方案。
+未落地：approval modal、diff/command cards、resume picker、usage/context 面板、80/120 列真实 PTY 快照与 OS resize、delta 帧级合并与限速，以及 ink/react 的发布分发方案。
 
 ## 背景
 

@@ -7,6 +7,8 @@ export interface TuiEntry {
   readonly kind: TuiEntryKind;
   readonly title: string;
   readonly text: string;
+  /** True while the text is an uncommitted stream delta. */
+  readonly pending?: boolean;
 }
 
 export interface TranscriptOptions {

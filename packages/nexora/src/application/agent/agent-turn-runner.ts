@@ -10,6 +10,7 @@ import type { SideEffectSafetyGate } from "../tools/side-effect-safety-gate.js";
 import type { ToolExecutionContext, ToolRouterSnapshot } from "../tools/tool-registry.js";
 import type { ContextManager } from "./context-manager.js";
 import { collectCompletedModelResponse } from "./model-response-collector.js";
+import { streamDeltaFromProviderEvent, type AgentStreamDelta } from "./stream-delta.js";
 import { normalizeCompletedModelResponse, type ModelResponseNormalizerIds, type NormalizedToolCall } from "./model-response-normalizer.js";
 
 export interface AgentTurnRunnerActorPort {
@@ -34,6 +35,8 @@ export interface AgentTurnRunnerOptions {
   };
   readonly correlationId: CorrelationId;
   readonly maxSamplingSteps: number;
+  /** Advisory stream text for interactive surfaces; never persisted. */
+  readonly onDelta?: (delta: AgentStreamDelta) => void;
 }
 
 export class AgentTurnRunner implements TurnTaskRunner {
@@ -57,7 +60,25 @@ export class AgentTurnRunner implements TurnTaskRunner {
         const state = this.#options.actor.state();
         if (!state) throw new Error("Thread state is unavailable");
         const request = this.#options.contextManager.buildModelRequest({ snapshot, modelItems: state.modelItems });
-        const response = await collectCompletedModelResponse({ provider: this.#options.provider, request, signal: context.signal });
+        const onDelta = this.#options.onDelta;
+        const response = await collectCompletedModelResponse({
+          provider: this.#options.provider,
+          request,
+          signal: context.signal,
+          ...(onDelta
+            ? {
+                onDelta: (event) => {
+                  const delta = streamDeltaFromProviderEvent({ turnId: context.turnId, stepId, event });
+                  if (!delta) return;
+                  try {
+                    onDelta(delta);
+                  } catch {
+                    // Deltas are advisory; a surface must not fail the Turn.
+                  }
+                },
+              }
+            : {}),
+        });
         const normalized = normalizeCompletedModelResponse({ threadId: this.#options.threadId, turnId: context.turnId, stepId, response, ids: this.#options.ids });
         for (const command of normalized.modelItemCommands) {
           if (context.signal.aborted) break;

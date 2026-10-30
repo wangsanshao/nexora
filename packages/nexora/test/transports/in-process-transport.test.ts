@@ -143,6 +143,23 @@ describe("InProcessTransport", () => {
     }
   }, 30_000);
 
+  it("forwards advisory deltas only while a subscriber exists", async () => {
+    const client = await AgentClient.open(options(tempRoot()));
+    const transport = new InProcessTransport(client);
+    const deltas: string[] = [];
+    const unsubscribe = transport.onDelta((delta) => deltas.push(delta.delta));
+    try {
+      await transport.runTurn("hi");
+      expect(deltas.join("")).toBe("hello from transport");
+
+      unsubscribe();
+      await transport.runTurn("again");
+      expect(deltas.join("")).toBe("hello from transport");
+    } finally {
+      await transport.close();
+    }
+  }, 30_000);
+
   it("rejects a non-positive buffer limit", async () => {
     const client = await AgentClient.open(options(tempRoot()));
     try {

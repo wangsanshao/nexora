@@ -1,4 +1,5 @@
 import type { AgentClient, AgentClientTurnOptions, AgentClientTurnResult } from "../../application/client/agent-client.js";
+import type { AgentStreamDelta } from "../../application/agent/stream-delta.js";
 import type { PublicDraftEvent } from "../../application/projection/public-draft-events.js";
 import type { TurnInterruptionReason } from "../../domain/model.js";
 
@@ -37,6 +38,8 @@ export class InProcessTransport {
   readonly #maxBufferedEvents: number;
   readonly #buffer: TransportEvent[] = [];
   readonly #unsubscribe: () => void;
+  readonly #deltaListeners = new Set<(delta: AgentStreamDelta) => void>();
+  #deltaUnsubscribe: (() => void) | null = null;
   #sequence = 0;
   #waiter: (() => void) | null = null;
   #faulted: TransportFaultCode | null = null;
@@ -84,6 +87,19 @@ export class InProcessTransport {
     };
   }
 
+  /**
+   * Advisory stream text. Deltas carry no sequence number, are not buffered and
+   * may be dropped; the committed agent item is the authoritative content.
+   * Listeners run synchronously and must stay O(1).
+   */
+  onDelta(listener: (delta: AgentStreamDelta) => void): () => void {
+    this.#deltaListeners.add(listener);
+    this.#deltaUnsubscribe ??= this.#client.onDelta((delta) => this.#forwardDelta(delta));
+    return () => {
+      this.#deltaListeners.delete(listener);
+    };
+  }
+
   runTurn(prompt: string, options: AgentClientTurnOptions = {}): Promise<AgentClientTurnResult> {
     return this.#client.runTurn(prompt, options);
   }
@@ -100,9 +116,22 @@ export class InProcessTransport {
     if (this.#closed) return;
     this.#closed = true;
     this.#unsubscribe();
+    this.#deltaUnsubscribe?.();
+    this.#deltaUnsubscribe = null;
+    this.#deltaListeners.clear();
     this.#ended = true;
     this.#wake();
     await this.#client.close();
+  }
+
+  #forwardDelta(delta: AgentStreamDelta): void {
+    for (const listener of this.#deltaListeners) {
+      try {
+        listener(delta);
+      } catch {
+        // Stream text is advisory.
+      }
+    }
   }
 
   #push(event: PublicDraftEvent): void {

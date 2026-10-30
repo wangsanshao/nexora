@@ -37,7 +37,11 @@ client.close(): Promise<void>
 
 - `onEvent` 只发送 **PublicDraftEvent**：由 `projectThreadRecordToCoreEvent` + `projectCoreEventToPublicDraft` 从已 durable commit 的 record 派生，因此事件不会领先 journal。
 - 观察者抛错不影响 commit；事件监听是 advisory，不是持久化路径。
-- 不发送 ephemeral delta（TUI 的 token 流在后续批次通过 provider 流直接获得，不写入 durable 通道）。
+- **durable 通道**只发送 PublicDraftEvent，由 `projectThreadRecordToCoreEvent` + `projectCoreEventToPublicDraft` 从已 durable commit 的 record 派生，因此事件不会领先 journal。
+- **delta 通道**（`onDelta`）只承载 advisory 的 `text` / `reasoning` 文本：由 `AgentTurnRunner` 在 collector 的 `onDelta` 回调里注入 `turnId`/`stepId` 后直接交给 surface，不写入 journal、不进入 reducer、不占 activitySequence，也不进入 `jsonl/v1`。
+- 只有 collector 的三个 delta 类型中的 `output_text.delta` 与 `reasoning_summary.delta` 会转成 `AgentStreamDelta`；`tool_call.arguments_delta` 被丢弃，因为它在审批前就可能包含文件路径与内容。
+- delta 回调同步执行、必须 O(1)，异常被吞掉；surface 自行按 item 累积文本（TUI 每个 step 最多一条 pending 条目、8000 字上限），durable item 一到就丢弃对应 partial。因此慢 UI 不会反压核心，delta 允许丢失，最终内容始终以 durable item 为准。
+- 这里有意不经过 actor mailbox：token 流没有 durable 语义、不可重放，也不需要 activitySequence；走 actor 会为纯展示数据增加提交路径负载。
 
 ### ID 与多实例
 

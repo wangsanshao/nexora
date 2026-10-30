@@ -58,6 +58,25 @@ function textProvider(text: string, seen: ModelRequest[] = []): ModelProvider {
   };
 }
 
+function deltaTextProvider(chunks: readonly string[]): ModelProvider {
+  return {
+    id: "scripted",
+    async resolveModel() {
+      return resolvedModel;
+    },
+    sample(): AsyncIterable<ModelStreamEvent> {
+      const text = chunks.join("");
+      const events: ModelStreamEvent[] = [
+        { type: "response.started", responseId: "response-1", requestId: "request-1" },
+        ...chunks.map((delta): ModelStreamEvent => ({ type: "output_text.delta", providerItemId: "provider-text-1", delta })),
+        { type: "output_text.done", providerItemId: "provider-text-1", text },
+        { type: "response.completed", responseId: "response-1" },
+      ];
+      return { async *[Symbol.asyncIterator]() { for (const event of events) yield event; } };
+    },
+  };
+}
+
 function options(stateRoot: string, provider: ModelProvider): AgentClientOptions {
   return {
     stateRoot,
@@ -123,6 +142,43 @@ describe("AgentClient", () => {
       expect(secondInput.some((item) => item.type === "user_message" && "text" in item && item.text === "first prompt")).toBe(true);
       expect(secondInput.some((item) => item.type === "assistant_message" && "text" in item && item.text === "reply")).toBe(true);
     } finally {
+      await client.close();
+    }
+  }, 30_000);
+
+  it("streams advisory text deltas without persisting them", async () => {
+    const stateRoot = tempRoot();
+    const deltas: string[] = [];
+    const client = await AgentClient.open(options(stateRoot, deltaTextProvider(["Hel", "lo ", "world"])));
+    const unsubscribe = client.onDelta((delta) => {
+      expect(delta.kind).toBe("text");
+      deltas.push(delta.delta);
+    });
+    try {
+      const result = await client.runTurn("hi");
+      expect(result.status).toBe("completed");
+      expect(deltas.join("")).toBe("Hello world");
+      const state = client.snapshot()!;
+      const assistant = state.modelItems.find((item) => item.type === "assistant_message");
+      expect(assistant?.type === "assistant_message" ? assistant.text : null).toBe("Hello world");
+      expect(state.agentItems.find((item) => item.type === "agentMessage")?.text).toBe("Hello world");
+    } finally {
+      unsubscribe();
+      await client.close();
+    }
+  }, 30_000);
+
+  it("ignores delta observers that throw", async () => {
+    const stateRoot = tempRoot();
+    const client = await AgentClient.open(options(stateRoot, deltaTextProvider(["a", "b"])));
+    const unsubscribe = client.onDelta(() => {
+      throw new Error("observer failed");
+    });
+    try {
+      const result = await client.runTurn("hi");
+      expect(result.status).toBe("completed");
+    } finally {
+      unsubscribe();
       await client.close();
     }
   }, 30_000);

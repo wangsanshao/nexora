@@ -1,4 +1,6 @@
 import type { AgentClient } from "../application/client/agent-client.js";
+import type { AgentStreamDelta } from "../application/agent/stream-delta.js";
+import type { PublicDraftEvent } from "../application/projection/public-draft-events.js";
 import type { TurnStatus } from "../domain/model.js";
 import { InProcessTransport } from "../transports/in-process/in-process-transport.js";
 import { buildTranscript, type TuiEntry } from "./transcript.js";
@@ -31,6 +33,15 @@ const activeStatuses: ReadonlySet<TurnStatus> = new Set<TurnStatus>([
   "compacting",
 ]);
 
+const maxPartialChars = 8_000;
+const maxPartials = 8;
+
+interface PartialEntry {
+  readonly turnId: string;
+  readonly kind: "text" | "reasoning";
+  text: string;
+}
+
 /**
  * Surface controller for the TUI: owns the transport, turns transport
  * notifications into view refreshes, and derives the transcript from the
@@ -41,14 +52,17 @@ export class TuiSession {
   readonly #transport: InProcessTransport;
   readonly #options: TuiSessionOptions;
   readonly #listeners = new Set<() => void>();
+  readonly #partials = new Map<string, PartialEntry>();
   #notice: string | null = null;
   #closed = false;
   #pump: Promise<void> | null = null;
+  #deltaUnsubscribe: (() => void) | null = null;
 
   constructor(client: AgentClient, options: TuiSessionOptions) {
     this.#client = client;
     this.#transport = new InProcessTransport(client);
     this.#options = options;
+    this.#deltaUnsubscribe = this.#transport.onDelta((delta) => this.#applyDelta(delta));
     this.#pump = this.#consume();
   }
 
@@ -65,10 +79,13 @@ export class TuiSession {
       threadId: this.#client.threadId,
       status,
       running: turn ? activeStatuses.has(turn.status) : false,
-      entries: buildTranscript(state, {
-        ...(this.#options.maxEntries === undefined ? {} : { maxEntries: this.#options.maxEntries }),
-        ...(this.#options.maxTextChars === undefined ? {} : { maxTextChars: this.#options.maxTextChars }),
-      }),
+      entries: [
+        ...buildTranscript(state, {
+          ...(this.#options.maxEntries === undefined ? {} : { maxEntries: this.#options.maxEntries }),
+          ...(this.#options.maxTextChars === undefined ? {} : { maxTextChars: this.#options.maxTextChars }),
+        }),
+        ...this.#partialEntries(),
+      ],
       notice: this.#notice,
       projection: this.#options.projection,
       durabilityVerified: durability.verified,
@@ -120,6 +137,9 @@ export class TuiSession {
     if (this.#closed) return;
     this.#closed = true;
     this.#listeners.clear();
+    this.#deltaUnsubscribe?.();
+    this.#deltaUnsubscribe = null;
+    this.#partials.clear();
     await this.#transport.close();
     await this.#pump?.catch(() => undefined);
   }
@@ -128,9 +148,59 @@ export class TuiSession {
     for await (const item of this.#transport.events()) {
       if (item.kind === "fault") {
         this.#notice = "Event stream faulted; transcript may be stale until the next Turn";
+      } else {
+        this.#prunePartials(item.event);
       }
       this.#notify();
     }
+  }
+
+  #applyDelta(delta: AgentStreamDelta): void {
+    const key = `${delta.turnId}|${delta.stepId}|${delta.providerItemId}`;
+    const existing = this.#partials.get(key);
+    if (!existing && this.#partials.size >= maxPartials) {
+      const oldest = this.#partials.keys().next().value;
+      if (oldest !== undefined) this.#partials.delete(oldest);
+    }
+    const text = `${existing?.text ?? ""}${delta.delta}`;
+    this.#partials.set(key, {
+      turnId: delta.turnId,
+      kind: delta.kind,
+      text: text.length > maxPartialChars ? `${text.slice(0, maxPartialChars)}…` : text,
+    });
+    this.#notify();
+  }
+
+  /**
+   * Durable items win over stream text: drop the partial as soon as the
+   * committed counterpart (or the Turn terminal) is observed.
+   */
+  #prunePartials(event: PublicDraftEvent): void {
+    if (event.type === "model_item" && event.textHash !== undefined) {
+      const kind = event.itemType === "agentMessage" ? "text" : event.itemType === "reasoningSummary" ? "reasoning" : null;
+      if (!kind) return;
+      this.#dropPartials((partial, key) => partial.turnId === event.turnId && partial.kind === kind && key.startsWith(`${event.turnId}|`));
+      return;
+    }
+    if (event.type === "turn" && (event.status === "turn.completed" || event.status === "turn.failed" || event.status === "turn.interrupted" || event.status === "turn.recoverable")) {
+      this.#dropPartials((partial) => partial.turnId === event.turnId);
+    }
+  }
+
+  #dropPartials(predicate: (partial: PartialEntry, key: string) => boolean): void {
+    for (const [key, partial] of this.#partials) {
+      if (predicate(partial, key)) this.#partials.delete(key);
+    }
+  }
+
+  #partialEntries(): readonly TuiEntry[] {
+    const entries: TuiEntry[] = [];
+    for (const [key, partial] of this.#partials) {
+      if (partial.text.length === 0) continue;
+      const kind = partial.kind === "text" ? "agent" : "reasoning";
+      entries.push({ id: `pending:${key}`, kind, title: kind, text: partial.text, pending: true });
+    }
+    return entries;
   }
 
   #notify(): void {

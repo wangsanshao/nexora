@@ -41,6 +41,7 @@ import type { ToolExecutionContext } from "../tools/tool-registry.js";
 import type { ModelProvider, ModelRequestLimits } from "../../ports/model-provider.js";
 import type { IdSource } from "../../ports/id-source.js";
 import type { CommittedCommandResult } from "../actor/thread-actor.js";
+import type { AgentStreamDelta } from "../agent/stream-delta.js";
 
 export interface AgentClientOptions {
   readonly stateRoot: string;
@@ -136,6 +137,7 @@ export class AgentClient {
   readonly #instanceId = randomUUID();
   readonly #artifacts: ArtifactReferenceProtocol;
   readonly #listeners = new Set<(event: PublicDraftEvent) => void>();
+  readonly #deltaListeners = new Set<(delta: AgentStreamDelta) => void>();
   #activitySequence = 0;
   #turnCounter = 0;
   #activeTurn: { readonly turnId: TurnId; readonly correlationId: CorrelationId } | null = null;
@@ -228,6 +230,17 @@ export class AgentClient {
     };
   }
 
+  /**
+   * Advisory, non-durable stream text. Subscribers must not throw and must
+   * stay O(1); the committed agent item remains the authoritative content.
+   */
+  onDelta(listener: (delta: AgentStreamDelta) => void): () => void {
+    this.#deltaListeners.add(listener);
+    return () => {
+      this.#deltaListeners.delete(listener);
+    };
+  }
+
   async runTurn(prompt: string, options: AgentClientTurnOptions = {}): Promise<AgentClientTurnResult> {
     if (this.#closed) {
       throw new Error("AgentClient is closed");
@@ -292,6 +305,7 @@ export class AgentClient {
         },
         correlationId: correlation,
         maxSamplingSteps: this.#options.maxSamplingSteps ?? 8,
+        onDelta: (delta) => this.#emitDelta(delta),
       }));
       await this.#actor.waitForTurnTask();
       const state = this.#actor.state();
@@ -339,6 +353,7 @@ export class AgentClient {
     }
     this.#closed = true;
     this.#listeners.clear();
+    this.#deltaListeners.clear();
     try {
       await this.#actor.stop();
     } finally {
@@ -425,6 +440,16 @@ export class AgentClient {
       correlationId: correlation,
       command,
     });
+  }
+
+  #emitDelta(delta: AgentStreamDelta): void {
+    for (const listener of this.#deltaListeners) {
+      try {
+        listener(delta);
+      } catch {
+        // Observers are advisory.
+      }
+    }
   }
 
   #emit(record: ThreadRecord): void {

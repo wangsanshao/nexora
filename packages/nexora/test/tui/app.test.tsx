@@ -76,6 +76,7 @@ describe("TuiApp", () => {
           { id: "agent-1", kind: "agent", title: "agent", text: "Echo: 你好 world" },
           { id: "call-1", kind: "tool_call", title: "read_file", text: "#0 call-1" },
           { id: "out-1", kind: "tool_output", title: "ok", text: "call-1" },
+          { id: "pending:1", kind: "agent", title: "agent", text: "streaming…", pending: true },
         ],
         status: "completed",
       }),
@@ -88,6 +89,7 @@ describe("TuiApp", () => {
     expect(frame).toContain("Echo: 你好 world");
     expect(frame).toContain("$ read_file #0 call-1");
     expect(frame).toContain("= ok call-1");
+    expect(frame).toContain("  streaming…");
     expect(frame).toContain("ready · Enter sends");
     expect(frame).toContain("status: completed · projection: on · durability: unverified");
     expect(frame).toContain("OS isolation: unavailable");
