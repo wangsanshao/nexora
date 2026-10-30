@@ -2,9 +2,9 @@
 
 ## 状态
 
-Proposed
+Accepted
 
-已实现 `jsonl/v1` DTO/encoder、`InProcessTransport` 与 `nexora exec --jsonl` 接入，并有 golden fixture 与传输层测试；六格 CI 证据补齐后转 Accepted。
+`jsonl/v1` DTO/encoder、`InProcessTransport` 与 `nexora exec --jsonl` 已接入；golden fixture、allowlist、backpressure fault 与 CLI 流式输出均已测试，六格 CI 通过（run `41023837759`）。
 
 ## 背景
 
