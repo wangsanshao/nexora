@@ -185,7 +185,10 @@ nexora gc [--dry-run] [--state-dir <path>]
 
 - `ProjectionStore.deleteThread`：in-memory、SQLite core（单事务删除 + 行级 change 计数 + `wal_checkpoint(TRUNCATE)` + reducer cache 失效）、worker 协议与 store facade 全链路；`deleteThreadStorage` 已通过真实 worker 验证 projection 清空。
 
-未落地：`thread archive/delete/export` CLI、journal 缺失 reconcile（`gc` 内实现）、`gc` sweep 预算、export 过滤与限额、backup 与 lock evidence TTL。
+- `nexora thread archive <threadId>`：fenced lock + Actor 追加 `thread.archived` 并 barrier，projection 通过 `ThreadProjectionSync` 同步 lifecycle；重复 archive 返回 `already_archived`，archived 后 `resume` 返回 `thread_archived`。
+- archive/resume 的 CLI Actor 使用独立 record/command id 前缀（`archive-*` / `resume-*`），避免与既有 `record-N` 冲突触发 fault。
+
+未落地：`thread delete` / `thread export` CLI、journal 缺失 reconcile（`gc` 内实现）、`gc` sweep 预算、export 过滤与限额、backup 与 lock evidence TTL。
 
 ## 复审条件
 

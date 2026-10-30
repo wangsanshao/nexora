@@ -66,6 +66,7 @@ Commands:
   thread list     List projected Threads [--state-dir <path>] [--limit <n>]
   thread show     Show one projected Thread summary <threadId> [--state-dir <path>]
   thread resume   Reopen a persisted Thread, recover uncertain work and report its state <threadId> [--state-dir <path>]
+  thread archive  Mark a persisted Thread archived so it only accepts reads <threadId> [--state-dir <path>]
   --allow-apply-patch with --scripted-tool-call previews apply_patch and fails closed without verified durability
 
 File policy is not an OS sandbox. Host process execution is not exposed.
@@ -142,7 +143,7 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
 }
 
 interface ThreadCommandArgs {
-  readonly command: "list" | "show" | "resume";
+  readonly command: "list" | "show" | "resume" | "archive";
   readonly threadId: string | null;
   readonly stateRoot: string;
   readonly limit: number;
@@ -154,8 +155,8 @@ const maxShownTurns = 100;
 
 function parseThreadArgs(args: readonly string[]): ThreadCommandArgs | { readonly error: string } {
   const [command, ...rest] = args;
-  if (command !== "list" && command !== "show" && command !== "resume") {
-    return { error: "thread requires list, show or resume" };
+  if (command !== "list" && command !== "show" && command !== "resume" && command !== "archive") {
+    return { error: "thread requires list, show, resume or archive" };
   }
   let stateRoot = process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), "nexora-stage2-state");
   let limit = defaultThreadListLimit;
@@ -206,6 +207,9 @@ async function runThreadCommand(args: readonly string[], io: CliIo, options: Cli
     io.stderr.write(`${formatCliError(error)}\n`);
     return 1;
   }
+  if (parsed.command === "archive") {
+    return archiveThreadCommand(parsed.stateRoot, threadId(parsed.threadId!), io, options);
+  }
   let projection: SqliteProjectionStore | null = null;
   try {
     projection = await openProductionThreadProjection({
@@ -243,6 +247,101 @@ async function runThreadCommand(args: readonly string[], io: CliIo, options: Cli
   }
 }
 
+async function archiveThreadCommand(
+  stateRoot: string,
+  id: ReturnType<typeof threadId>,
+  io: CliIo,
+  options: CliRunOptions,
+): Promise<number> {
+  if (!existsSync(threadJournalManifestPath(stateRoot, id)) && !existsSync(threadJournalPath(stateRoot, id))) {
+    io.stderr.write("thread_not_found\n");
+    return 1;
+  }
+  let projection: SqliteProjectionStore | null = null;
+  try {
+    projection = await openProductionThreadProjection({
+      stateRoot,
+      ...(options.projection?.workerUrl ? { workerUrl: options.projection.workerUrl } : {}),
+    });
+  } catch {
+    io.stderr.write("Projection: unavailable (sqlite_projection_unavailable)\n");
+  }
+  if (projection) {
+    const existing = await projection.readThread(id).catch(() => null);
+    if (existing?.state.thread.lifecycle === "archived") {
+      writeThreadArchive(io, id, existing.state.thread.archivedAt, existing.watermark, "already_archived");
+      await projection.close().catch(() => undefined);
+      return 0;
+    }
+  }
+  const storage = createProductionThreadStorage({
+    threadId: id,
+    stateRoot,
+    ownerLabel: `nexora-cli-archive:${process.pid}`,
+    ...(projection ? { projectionStore: projection } : {}),
+  });
+  let actor: ThreadActor | null = null;
+  try {
+    actor = new ThreadActor({
+      threadId: id,
+      mailboxCapacity: 8,
+      completedResultCapacity: 8,
+      journal: storage.journal,
+      ...(storage.projectionSync ? { projectionSync: storage.projectionSync } : {}),
+      clock: fixedClock,
+      recordIds: new CliIdSource("archive-record"),
+      internalCommandIds: new CliIdSource("archive-internal-command"),
+      stepSnapshotMaterialSource: unsupportedMaterialSource,
+      stepSnapshotLimits: cliStepSnapshotLimits,
+      maxPendingSteerItems: 8,
+      maxPendingSteerBytes: 4_096,
+      maxSteerItemBytes: 4_096,
+    });
+    await actor.start();
+    const before = actor.state();
+    if (!before) {
+      io.stderr.write("thread_not_found\n");
+      return 1;
+    }
+    if (before.thread.lifecycle === "archived") {
+      writeThreadArchive(io, id, before.thread.archivedAt, before.thread.lastRecordSequence, "already_archived");
+      return 0;
+    }
+    await actor.submit({
+      commandId: commandId("cli-thread-archive"),
+      causationId: null,
+      correlationId: correlationId("cli-thread-archive"),
+      command: { type: "thread.archive" },
+    });
+    const archived = actor.state();
+    writeThreadArchive(io, id, archived?.thread.archivedAt ?? null, archived?.thread.lastRecordSequence ?? 0, "archived");
+    return 0;
+  } catch (error) {
+    io.stderr.write(`${formatCliError(error)}\n`);
+    return 1;
+  } finally {
+    try { await actor?.stop(); } catch { /* shutdown is best-effort after failures */ }
+    try { await storage.journal.close(); } catch { /* already terminal */ }
+    try { await projection?.close(); } catch { /* worker shutdown is best-effort */ }
+  }
+}
+
+function writeThreadArchive(
+  io: CliIo,
+  threadIdValue: ReturnType<typeof threadId>,
+  archivedAt: string | null,
+  watermark: number,
+  status: "archived" | "already_archived",
+): void {
+  io.stdout.write(`${JSON.stringify({
+    protocol: "nexora.public.draft",
+    version: 0,
+    type: "thread.archive",
+    status,
+    thread: { threadId: threadIdValue, lifecycle: "archived", archivedAt, watermark },
+  })}\n`);
+}
+
 async function resumeThreadCommand(
   stateRoot: string,
   id: ReturnType<typeof threadId>,
@@ -278,8 +377,8 @@ async function resumeThreadCommand(
       journal: storage.journal,
       ...(storage.projectionSync ? { projectionSync: storage.projectionSync } : {}),
       clock: fixedClock,
-      recordIds: new CliIdSource("record"),
-      internalCommandIds: new CliIdSource("internal-command"),
+      recordIds: new CliIdSource("resume-record"),
+      internalCommandIds: new CliIdSource("resume-internal-command"),
       stepSnapshotMaterialSource: unsupportedMaterialSource,
       stepSnapshotLimits: cliStepSnapshotLimits,
       maxPendingSteerItems: 8,

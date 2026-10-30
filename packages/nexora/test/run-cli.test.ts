@@ -390,11 +390,15 @@ describe("runCli", () => {
 
     const unknown = createIo();
     expect(await runCli(["thread", "unknown"], unknown.io, "0.0.0")).toBe(2);
-    expect(unknown.stderr()).toContain("thread requires list, show or resume");
+    expect(unknown.stderr()).toContain("thread requires list, show, resume or archive");
 
     const resumeWithoutId = createIo();
     expect(await runCli(["thread", "resume"], resumeWithoutId.io, "0.0.0")).toBe(2);
     expect(resumeWithoutId.stderr()).toContain("thread resume requires a thread ID");
+
+    const archiveWithoutId = createIo();
+    expect(await runCli(["thread", "archive"], archiveWithoutId.io, "0.0.0")).toBe(2);
+    expect(archiveWithoutId.stderr()).toContain("thread archive requires a thread ID");
   });
 
   it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("lists and shows a projected Thread", async () => {
@@ -510,6 +514,55 @@ describe("runCli", () => {
     expect(await runCli(["thread", "resume", "thread-does-not-exist", "--state-dir", missing], output.io, "0.0.0")).toBe(1);
     expect(output.stdout()).toBe("");
     expect(output.stderr()).toContain("thread_not_found");
+  });
+
+  it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("archives a persisted Thread and refuses resume afterwards", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-thread-archive-"));
+    const previousState = process.env.NEXORA_STATE_DIR;
+    process.env.NEXORA_STATE_DIR = stateRoot;
+    try {
+      const exec = createIo();
+      expect(await runCli(["exec", "--fake", "hello"], exec.io, "0.0.0")).toBe(0);
+      const id = (JSON.parse(exec.stdout()) as { threadId: string }).threadId;
+
+      const archive = createIo();
+      expect(await runCli(["thread", "archive", id], archive.io, "0.0.0")).toBe(0);
+      expect(JSON.parse(archive.stdout())).toMatchObject({
+        type: "thread.archive",
+        status: "archived",
+        thread: { threadId: id, lifecycle: "archived", archivedAt: expect.any(String) },
+      });
+      expect(archive.stderr()).toBe("");
+
+      const again = createIo();
+      expect(await runCli(["thread", "archive", id], again.io, "0.0.0")).toBe(0);
+      expect(JSON.parse(again.stdout())).toMatchObject({ type: "thread.archive", status: "already_archived" });
+
+      const list = createIo();
+      expect(await runCli(["thread", "list"], list.io, "0.0.0")).toBe(0);
+      expect(JSON.parse(list.stdout())).toMatchObject({
+        threads: [{ threadId: id, lifecycle: "archived", archivedAt: expect.any(String) }],
+      });
+
+      const resume = createIo();
+      expect(await runCli(["thread", "resume", id], resume.io, "0.0.0")).toBe(1);
+      expect(resume.stderr()).toContain("thread_archived");
+    } finally {
+      process.env.NEXORA_STATE_DIR = previousState;
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("reports thread_not_found when archiving an unknown Thread", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-thread-archive-missing-"));
+    try {
+      const output = createIo();
+      expect(await runCli(["thread", "archive", "thread-does-not-exist", "--state-dir", stateRoot], output.io, "0.0.0")).toBe(1);
+      expect(output.stdout()).toBe("");
+      expect(output.stderr()).toContain("thread_not_found");
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
   });
 
   it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("reports thread_not_found for an unknown Thread", async () => {
