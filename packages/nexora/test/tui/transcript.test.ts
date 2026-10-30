@@ -104,6 +104,7 @@ describe("buildTranscript", () => {
     expect(entries.map((entry) => entry.kind)).toEqual(["user", "tool_call", "tool_output", "agent"]);
     expect(entries[0]?.text).toBe("read the prompt");
     expect(entries[1]).toMatchObject({ kind: "tool_call", title: "read_file" });
+    expect(entries[1]?.details).toBeUndefined();
     expect(entries[2]).toMatchObject({ kind: "tool_output", title: "ok" });
     expect(entries[3]?.text).toBe("final answer");
   }, 30_000);

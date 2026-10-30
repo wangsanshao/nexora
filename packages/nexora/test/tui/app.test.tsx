@@ -97,7 +97,13 @@ describe("TuiApp", () => {
         entries: [
           { id: "user-1", kind: "user", title: "user", text: "你好 world" },
           { id: "agent-1", kind: "agent", title: "agent", text: "Echo: 你好 world" },
-          { id: "call-1", kind: "tool_call", title: "read_file", text: "#0 call-1" },
+          {
+            id: "call-1",
+            kind: "tool_call",
+            title: "apply_patch",
+            text: "#0 call-1",
+            details: ["src/a.ts", "- world", "+ nexora"],
+          },
           { id: "out-1", kind: "tool_output", title: "ok", text: "call-1" },
           { id: "pending:1", kind: "agent", title: "agent", text: "streaming…", pending: true },
         ],
@@ -110,7 +116,10 @@ describe("TuiApp", () => {
     expect(frame).toContain("nexora · thread-tui-1");
     expect(frame).toContain("> 你好 world");
     expect(frame).toContain("Echo: 你好 world");
-    expect(frame).toContain("$ read_file #0 call-1");
+    expect(frame).toContain("$ apply_patch #0 call-1");
+    expect(frame).toContain("    src/a.ts");
+    expect(frame).toContain("    - world");
+    expect(frame).toContain("    + nexora");
     expect(frame).toContain("= ok call-1");
     expect(frame).toContain("  streaming…");
     expect(frame).toContain("ready · Enter sends");

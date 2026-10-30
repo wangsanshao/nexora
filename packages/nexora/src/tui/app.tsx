@@ -76,9 +76,14 @@ export function TuiApp({ session, onExit }: TuiAppProps) {
       <Text>{`nexora · ${view.threadId}`}</Text>
       <Text>{"-".repeat(40)}</Text>
       {view.entries.map((entry) => (
-        <Text key={entry.id}>
-          {`${entryPrefixes[entry.kind]}${entry.kind === "tool_call" || entry.kind === "tool_output" ? `${entry.title} ${entry.text}` : entry.text}`}
-        </Text>
+        <Box key={entry.id} flexDirection="column">
+          <Text>
+            {`${entryPrefixes[entry.kind]}${entry.kind === "tool_call" || entry.kind === "tool_output" ? `${entry.title} ${entry.text}` : entry.text}`}
+          </Text>
+          {(entry.details ?? []).map((line, index) => (
+            <Text key={`${entry.id}-detail-${index}`}>{`    ${line}`}</Text>
+          ))}
+        </Box>
       ))}
       {view.notice === null ? null : <Text>{`! ${view.notice}`}</Text>}
       <Text>{"-".repeat(40)}</Text>

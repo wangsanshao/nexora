@@ -1,4 +1,5 @@
 import type { ThreadState } from "../domain/model.js";
+import { buildToolCard } from "./cards.js";
 
 export type TuiEntryKind = "user" | "agent" | "reasoning" | "tool_call" | "tool_output";
 
@@ -7,6 +8,8 @@ export interface TuiEntry {
   readonly kind: TuiEntryKind;
   readonly title: string;
   readonly text: string;
+  /** Extra card body lines (patch diff, command) rendered under the entry. */
+  readonly details?: readonly string[];
   /** True while the text is an uncommitted stream delta. */
   readonly pending?: boolean;
 }
@@ -40,9 +43,16 @@ export function buildTranscript(state: ThreadState | null, options: TranscriptOp
         entry: { id: item.id, kind: "user", title: "user", text: truncate(item.text, maxTextChars) },
       });
     } else if (item.type === "tool_call") {
+      const details = buildToolCard(item.name, item.argumentsJson);
       entries.push({
         sequence: item.appendedRecordSequence,
-        entry: { id: item.id, kind: "tool_call", title: item.name, text: `#${item.callIndex} ${item.callId}` },
+        entry: {
+          id: item.id,
+          kind: "tool_call",
+          title: item.name,
+          text: `#${item.callIndex} ${item.callId}`,
+          ...(details.length === 0 ? {} : { details }),
+        },
       });
     } else if (item.type === "tool_output") {
       entries.push({

@@ -1,11 +1,14 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
 import { AgentClient } from "../../src/application/client/agent-client.js";
+import { PolicyEngine } from "../../src/application/tools/policy-engine.js";
 import { ToolRegistry } from "../../src/application/tools/tool-registry.js";
+import { createNodeApplyPatchTool } from "../../src/adapters/tools/node-apply-patch-tool.js";
 import { createScriptedChatProvider } from "../../src/cli/scripted-chat-provider.js";
 import { threadId } from "../../src/domain/model.js";
 import { InProcessApprovalController } from "../../src/tui/approval-controller.js";
@@ -13,6 +16,35 @@ import { TuiSession } from "../../src/tui/session.js";
 import type { ModelProvider, ModelRequest, ModelStreamEvent, ResolvedModel } from "../../src/ports/model-provider.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "../adapters/persistence/test-state-directory-hooks.js";
 import { approvalResolverInput } from "./approval-fixture.js";
+
+function patchProvider(argumentsJson: string): ModelProvider {
+  let call = 0;
+  return {
+    id: "scripted",
+    async resolveModel() {
+      return {
+        ...streamedModel,
+        capabilities: { ...streamedModel.capabilities, toolCalls: true },
+      };
+    },
+    sample(_request: ModelRequest): AsyncIterable<ModelStreamEvent> {
+      call += 1;
+      const events: ModelStreamEvent[] = call === 1
+        ? [
+            { type: "response.started", responseId: "response-patch-1", requestId: "request-patch-1" },
+            { type: "tool_call.started", providerItemId: "provider-tool-patch", providerCallId: "provider-call-patch", providerOutputIndex: 0, name: "apply_patch" },
+            { type: "tool_call.done", providerItemId: "provider-tool-patch", providerCallId: "provider-call-patch", providerOutputIndex: 0, name: "apply_patch", argumentsJson },
+            { type: "response.completed", responseId: "response-patch-1" },
+          ]
+        : [
+            { type: "response.started", responseId: "response-patch-2", requestId: "request-patch-2" },
+            { type: "output_text.done", providerItemId: "text-patch", text: "patched" },
+            { type: "response.completed", responseId: "response-patch-2" },
+          ];
+      return { async *[Symbol.asyncIterator]() { for (const event of events) yield event; } };
+    },
+  };
+}
 
 const roots: string[] = [];
 
@@ -48,6 +80,20 @@ function deferred(): { readonly promise: Promise<void>; readonly release: () => 
     release = () => resolve();
   });
   return { promise, release: () => release() };
+}
+
+async function waitForApprovalOrTurnEnd(session: TuiSession, turn: Promise<void>): Promise<"approval" | "done"> {
+  let ended = false;
+  void turn.then(() => {
+    ended = true;
+  });
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    if (session.view().approval) return "approval";
+    if (ended) return "done";
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("timed out waiting for an approval or the end of the Turn");
 }
 
 async function until(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
@@ -199,6 +245,56 @@ describe("TuiSession", () => {
 
     await session.close();
     await expect(pending).resolves.toEqual({ status: "cancelled", reason: "tui_closed" });
+  }, 30_000);
+
+  it("renders a diff card for an approved apply_patch call", async () => {
+    const workspace = tempRoot();
+    const target = path.join(workspace, "a.txt");
+    writeFileSync(target, "hello\nworld\n");
+    const expectedSha256 = `sha256:${createHash("sha256").update(readFileSync(target)).digest("hex")}`;
+    const controller = new InProcessApprovalController();
+    const tools = new ToolRegistry();
+    tools.register(createNodeApplyPatchTool({ workspaceRoot: workspace }));
+    const client = await AgentClient.open({
+      stateRoot: tempRoot(),
+      threadId: threadId("thread-tui-patch"),
+      workspaceRoot: workspace,
+      provider: patchProvider(JSON.stringify({
+        changes: [{ relativePath: "a.txt", expectedSha256, find: "world", replace: "nexora" }],
+      })),
+      tools,
+      toolPolicy: new PolicyEngine({ policyRevision: "policy-1", permissionProfile: "workspace-write", approvalMode: "on-risk" }),
+      approvalResolver: controller.resolver,
+      sideEffectSafetyGate: { decide: () => ({ outcome: "allow" }) },
+      stateDirectoryHooks: testStateDirectoryHooks,
+      durabilityHooks: testDurabilityHooks,
+      enableProjection: false,
+      idPrefix: "tui-patch",
+    });
+    const session = new TuiSession(client, { projection: false, approval: controller });
+    try {
+      const submitted = session.submit("patch it");
+      const purposes: Array<string | null> = [];
+      for (let index = 0; index < 5; index += 1) {
+        const outcome = await waitForApprovalOrTurnEnd(session, submitted);
+        if (outcome === "done") break;
+        const approval = session.view().approval;
+        purposes.push(approval?.purpose ?? null);
+        if (purposes.length === 1) {
+          expect(approval).toMatchObject({ toolName: "apply_patch", risk: "write", target: "a.txt" });
+        }
+        expect(session.approve()).toBe(true);
+      }
+      await submitted;
+      expect(purposes).toContain("execution");
+
+      const call = session.view().entries.find((entry) => entry.kind === "tool_call");
+      expect(call?.title).toBe("apply_patch");
+      expect(call?.details).toEqual(["a.txt", "- world", "+ nexora"]);
+      expect(readFileSync(target, "utf8")).toBe("hello\nnexora\n");
+    } finally {
+      await session.close();
+    }
   }, 30_000);
 
   it("reports when a Turn is already running", async () => {

@@ -29,7 +29,10 @@ describe("InProcessApprovalController", () => {
     const controller = new InProcessApprovalController();
     const pending = controller.resolver.resolve(approvalResolverInput({ purpose: "metadata-loss" }));
 
-    expect(controller.current()).toMatchObject({ purpose: "metadata-loss" });
+    expect(controller.current()).toMatchObject({
+      purpose: "metadata-loss",
+      title: "approval · apply_patch (write, metadata-loss)",
+    });
     expect(controller.respond("denied")).toBe(true);
     await expect(pending).resolves.toEqual({ status: "denied", reason: "user_denied" });
     controller.close();
@@ -88,6 +91,17 @@ describe("InProcessApprovalController", () => {
     unsubscribe();
     controller.resolver.resolve(approvalResolverInput({ approvalId: "approval-3" }));
     expect(notifications).toBe(2);
+    controller.close();
+  });
+
+  it("derives the target from the first structured patch change", async () => {
+    const controller = new InProcessApprovalController();
+    const pending = controller.resolver.resolve(
+      approvalResolverInput({ arguments: { changes: [{ relativePath: "src/b.ts", find: "a", replace: "b" }] } }),
+    );
+    expect(controller.current()?.target).toBe("src/b.ts");
+    controller.respond("approved");
+    await pending;
     controller.close();
   });
 

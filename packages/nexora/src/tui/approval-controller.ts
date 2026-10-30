@@ -136,12 +136,14 @@ export class InProcessApprovalController implements TuiApprovalController {
 }
 
 export function toApprovalRequest(input: ApprovalResolverInput): TuiApprovalRequest {
+  const purpose = input.purpose ?? null;
+  const qualifier = purpose && purpose !== "execution" ? `${input.decision.risk}, ${purpose}` : input.decision.risk;
   return {
     approvalId: input.approvalId,
     toolName: input.intent.tool.name,
     risk: input.decision.risk,
-    purpose: input.purpose ?? null,
-    title: `approval · ${input.intent.tool.name} (${input.decision.risk})`,
+    purpose,
+    title: `approval · ${input.intent.tool.name} (${qualifier})`,
     target: extractTarget(input.intent.arguments),
     argumentsHash: input.intent.argumentsHash,
   };
@@ -157,6 +159,18 @@ function extractTarget(argumentsJson: JsonValue): string | null {
   for (const key of ["relativePath", "path", "cwd", "query"]) {
     const value = argumentsObject[key];
     if (typeof value === "string" && value.length > 0) return sanitize(value);
+  }
+  // Structured patches carry the path inside the first change.
+  const changes = argumentsObject["changes"];
+  if (Array.isArray(changes)) {
+    const first = changes[0];
+    if (typeof first === "object" && first !== null && !Array.isArray(first)) {
+      const change = first as { readonly [key: string]: JsonValue };
+      for (const key of ["relativePath", "path"]) {
+        const value = change[key];
+        if (typeof value === "string" && value.length > 0) return sanitize(value);
+      }
+    }
   }
   return null;
 }
