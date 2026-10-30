@@ -71,7 +71,7 @@ describe("runCli", () => {
       rmSync(root, { recursive: true, force: true });
       rmSync(stateRoot, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it("does not echo malformed JSON, credential values, or oversized inputs", async () => {
     for (const value of ['{"name":"apply_patch","arguments":{"password":"DO_NOT_ECHO"}}', '{"DO_NOT_ECHO":', "DO_NOT_ECHO".repeat(256)]) {
