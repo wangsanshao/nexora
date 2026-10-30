@@ -54,6 +54,27 @@ describe("planContextCompaction", () => {
     expect(plan?.estimatedTokens).toBe(3);
   });
 
+  it("keeps required items even when they fall outside the newest window", () => {
+    const items = [
+      userMessageFixture("one"),
+      userMessageFixture("two"),
+      userMessageFixture("three"),
+      userMessageFixture("four"),
+    ];
+
+    const plan = planContextCompaction({
+      items,
+      targetTokens: 1,
+      estimator: unitEstimator,
+      keepLatestItems: 1,
+      requiredItemIds: [items[1]!.id],
+    });
+
+    expect(plan?.retainedItemIds).toEqual([items[1]!.id, items[3]!.id]);
+    expect(plan?.droppedItemIds).toEqual([items[0]!.id, items[2]!.id]);
+    expect(plan?.estimatedTokens).toBe(2);
+  });
+
   it("returns null when nothing can be dropped", () => {
     const single = [userMessageFixture("only")];
     expect(planContextCompaction({ items: single, targetTokens: 1, estimator: unitEstimator })).toBeNull();

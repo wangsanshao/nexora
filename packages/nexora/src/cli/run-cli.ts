@@ -81,6 +81,13 @@ class CliIdSource {
 
 const fixedClock = { now: () => new Date("2026-01-01T00:00:00.000Z") };
 const tokenEstimator = new HeuristicTokenEstimator();
+// The scripted preview has no provider window metadata; keep a conservative budget.
+const cliContextBudget = Object.freeze({
+  estimator: tokenEstimator,
+  contextWindowTokens: 128_000,
+  reserveOutputTokens: 8_192,
+  compactAtRatio: 0.8,
+});
 const requestLimits: ModelRequestLimits = {
   maxInputItems: 32,
   maxInputBytes: 16_384,
@@ -504,6 +511,7 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
       ...(storage.projectionSync ? { projectionSync: storage.projectionSync } : {}),
       clock: fixedClock, recordIds: new CliIdSource("record"), internalCommandIds: new CliIdSource("internal-command"),
       stepSnapshotMaterialSource: createMaterialSource(router, { provider: "scripted", model: `${kind}-exec-model`, cwd, workspaceRoots: [workspaceRoot] }),
+      contextBudget: cliContextBudget,
       stepSnapshotLimits: cliStepSnapshotLimits,
       maxPendingSteerItems: 8, maxPendingSteerBytes: 4_096, maxSteerItemBytes: 4_096,
     });
@@ -621,7 +629,7 @@ function createMaterialSource(router: ReturnType<ToolRegistry["snapshot"]>, envi
       windowId: `window-${stepId}`,
       itemIds: state.modelItems.map(({ id }) => id),
       fragments: [],
-      estimatedTokens: tokenEstimator.estimateItems(state.modelItems),
+      estimatedTokens: 0,
       compactionCheckpointId: null,
     },
     policyRevision: "policy-1",

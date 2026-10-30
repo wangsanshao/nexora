@@ -17,6 +17,7 @@ import {
   type TurnInterruptionReason,
 } from "../../domain/model.js";
 import { deepFreeze } from "../../domain/json-value.js";
+import { createCompactionCheckpoint, isCompactionCheckpointId } from "../../domain/compaction.js";
 import { ThreadRecordReducer } from "../../domain/reducer.js";
 import type { ThreadRecord } from "../../domain/records.js";
 import { assertStepSnapshotLimitsFitStorage } from "../../domain/step-snapshot.js";
@@ -34,12 +35,18 @@ import {
   type StepSnapshotMaterialSourceRequest,
 } from "./step-snapshot-capture.js";
 import {
-  isSamplingStepLifecycleCommand,
+  isThreadActorInternalCommand,
   threadCommandToRecordPayload,
   threadCommandTurnId,
   type ThreadCommand,
   type ThreadCommandSubmission,
 } from "./thread-command.js";
+import {
+  assertContextBudgetPolicy,
+  decideContextBudget,
+  type ThreadContextBudgetPolicy,
+} from "../agent/context-budget.js";
+import { planContextCompaction } from "../agent/context-compaction.js";
 import type { ThreadProjectionSync } from "../projection/thread-projection-sync.js";
 import { planUncertainToolRecovery } from "./uncertain-tool-recovery.js";
 import type { TurnTaskOutcome, TurnTaskRunner } from "./turn-task.js";
@@ -76,6 +83,8 @@ export interface ThreadActorOptions {
   readonly maxSteerItemBytes: number;
   /** Keeps the optional projection store aligned with barrier-confirmed records. */
   readonly projectionSync?: ThreadProjectionSync;
+  /** Enables automatic pre-turn compaction when the context window is exceeded. */
+  readonly contextBudget?: ThreadContextBudgetPolicy;
 }
 
 export class ThreadActorLoadingError extends Error {
@@ -289,6 +298,7 @@ export class ThreadActor {
   readonly #maxPendingSteerBytes: number;
   readonly #maxSteerItemBytes: number;
   readonly #projectionSync: ThreadProjectionSync | null;
+  readonly #contextBudget: ThreadContextBudgetPolicy | null;
   readonly #pendingCommands = new Map<CommandId, PendingCommand>();
   readonly #completedCommands = new Map<CommandId, CompletedCommand>();
   readonly #operationAbort = new AbortController();
@@ -346,6 +356,10 @@ export class ThreadActor {
     this.#maxPendingSteerBytes = options.maxPendingSteerBytes;
     this.#maxSteerItemBytes = options.maxSteerItemBytes;
     this.#projectionSync = options.projectionSync ?? null;
+    this.#contextBudget = options.contextBudget ?? null;
+    if (this.#contextBudget) {
+      assertContextBudgetPolicy(this.#contextBudget);
+    }
   }
 
   get runtimeState(): ThreadActorRuntimeState {
@@ -387,7 +401,7 @@ export class ThreadActor {
   }
 
   submit(submission: ThreadCommandSubmission): Promise<CommittedCommandResult> {
-    if (isSamplingStepLifecycleCommand(submission.command)) {
+    if (isThreadActorInternalCommand(submission.command)) {
       return Promise.reject(new ThreadActorInternalCommandError(submission.command.type));
     }
     const ownedSubmission = structuredClone(submission) as ThreadCommandSubmission;
@@ -838,6 +852,13 @@ export class ThreadActor {
       return;
     }
 
+    try {
+      ({ request, material } = await this.#applyContextBudget(request, material, message.correlationId));
+    } catch (error) {
+      message.reject(error);
+      return;
+    }
+
     let snapshot: ValidatedStepSnapshot;
     try {
       snapshot = captureStepSnapshot(request, material, this.#stepSnapshotLimits);
@@ -862,6 +883,85 @@ export class ThreadActor {
     } catch (error) {
       message.reject(error);
     }
+  }
+
+  async #applyContextBudget(
+    request: StepSnapshotMaterialSourceRequest,
+    material: StepSnapshotMaterial,
+    correlationId: CorrelationId,
+  ): Promise<{ request: StepSnapshotMaterialSourceRequest; material: StepSnapshotMaterial }> {
+    const policy = this.#contextBudget;
+    if (!policy) {
+      return { request, material };
+    }
+    const itemsById = new Map(request.state.modelItems.map((item) => [item.id, item]));
+    const windowItems = [];
+    for (const id of material.context.itemIds) {
+      const item = itemsById.get(id);
+      if (!item) {
+        // Capture reports unknown item IDs itself; do not compact a phantom window.
+        return { request, material };
+      }
+      windowItems.push(item);
+    }
+    const estimatedBefore = policy.estimator.estimateItems(windowItems);
+    const decision = decideContextBudget({ estimatedTokens: estimatedBefore, budget: policy });
+    const withEstimate: StepSnapshotMaterial = {
+      ...material,
+      context: { ...material.context, estimatedTokens: estimatedBefore },
+    };
+    if (decision.outcome === "ok") {
+      return { request, material: withEstimate };
+    }
+    const targetTokens = Math.min(
+      policy.targetTokens ?? Math.max(1, Math.floor(decision.availableTokens / 2)),
+      Math.max(1, estimatedBefore),
+    );
+    const plan = planContextCompaction({
+      items: windowItems,
+      targetTokens,
+      estimator: policy.estimator,
+      keepLatestItems: policy.keepLatestItems ?? 2,
+      requiredItemIds: request.state.pendingSteers.map(({ itemId }) => itemId),
+    });
+    if (!plan) {
+      if (decision.outcome === "exceeded") {
+        throw new DomainRecordError("context_window_exceeded");
+      }
+      return { request, material: withEstimate };
+    }
+    if (plan.estimatedTokens > decision.availableTokens) {
+      throw new DomainRecordError("context_window_exceeded");
+    }
+    const checkpoint = createCompactionCheckpoint({
+      threadId: request.state.thread.id,
+      previousCheckpointId: request.state.checkpoints.at(-1)?.checkpointId ?? null,
+      reason: "context_limit",
+      phase: "pre_turn",
+      sourceRecordSequence: request.state.thread.lastRecordSequence,
+      retainedItemIds: plan.retainedItemIds,
+      droppedItemIds: plan.droppedItemIds,
+      strategy: "drop_oldest",
+      tokenAccounting: { estimatedTokensBefore: estimatedBefore, estimatedTokensAfter: plan.estimatedTokens, targetTokens },
+    });
+    // The checkpoint must be durable before any snapshot may reference it.
+    await this.#commitInternalCommand({ type: "context.compact", checkpoint }, correlationId);
+    const compactedState = this.#reducer?.state();
+    if (!compactedState) {
+      throw new DomainRecordError("Context compaction requires Thread state");
+    }
+    return {
+      request: deepFreeze({ ...request, state: deepFreeze(compactedState) }) as StepSnapshotMaterialSourceRequest,
+      material: {
+        ...withEstimate,
+        context: {
+          ...withEstimate.context,
+          itemIds: plan.retainedItemIds,
+          estimatedTokens: plan.estimatedTokens,
+          compactionCheckpointId: checkpoint.checkpointId,
+        },
+      },
+    };
   }
 
   async #finishSamplingStep(
@@ -1110,7 +1210,7 @@ export class ThreadActor {
       this.#completeRejected(queued, error instanceof DomainRecordError ? error : new DomainRecordError(error instanceof Error ? error.message : String(error)));
       return;
     }
-    if (queued.source === "external" && isSamplingStepLifecycleCommand(submission.command)) {
+    if (queued.source === "external" && isThreadActorInternalCommand(submission.command)) {
       this.#completeRejected(queued, new ThreadActorInternalCommandError(submission.command.type));
       return;
     }

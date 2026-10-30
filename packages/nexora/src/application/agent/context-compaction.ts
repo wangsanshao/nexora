@@ -8,6 +8,8 @@ export interface ContextCompactionInput {
   readonly estimator: TokenEstimator;
   /** Newest items that are always retained, even when they exceed the target. */
   readonly keepLatestItems?: number;
+  /** Items that must stay in the window regardless of budget (for example pending steer). */
+  readonly requiredItemIds?: readonly ModelItemId[];
 }
 
 export interface ContextCompactionPlan {
@@ -46,6 +48,13 @@ export function planContextCompaction(input: ContextCompactionInput): ContextCom
 
   const retained = new Set<ModelItemId>();
   let estimatedTokens = 0;
+  for (const item of items) {
+    if (!input.requiredItemIds?.includes(item.id) || retained.has(item.id)) {
+      continue;
+    }
+    retained.add(item.id);
+    estimatedTokens += input.estimator.estimateItem(item);
+  }
   for (let index = items.length - 1; index >= 0; index -= 1) {
     const item = items[index]!;
     if (retained.has(item.id)) {

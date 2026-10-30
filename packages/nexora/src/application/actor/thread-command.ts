@@ -8,6 +8,7 @@ import type {
   AgentItemId,
   ApprovalId,
   CommandId,
+  CompactionCheckpoint,
   CorrelationId,
   DomainFailure,
   ModelItemId,
@@ -165,6 +166,7 @@ export type ThreadCommand =
       readonly reason?: string | null;
     }
   | { readonly type: "artifact.reference"; readonly reference: ArtifactReference }
+  | { readonly type: "context.compact"; readonly checkpoint: CompactionCheckpoint }
   | { readonly type: "modelItem.append"; readonly item: ModelItemCommandData }
   | { readonly type: "agentItem.append"; readonly item: AgentItemCommandData };
 
@@ -183,6 +185,11 @@ export function isSamplingStepLifecycleCommand(
   );
 }
 
+/** Commands only a Turn task or the Actor itself may create. */
+export function isThreadActorInternalCommand(command: ThreadCommand): boolean {
+  return isSamplingStepLifecycleCommand(command) || command.type === "context.compact";
+}
+
 export interface ThreadCommandSubmission {
   readonly commandId: CommandId;
   readonly causationId: ActivityRef | null;
@@ -195,6 +202,7 @@ export function threadCommandTurnId(command: ThreadCommand): TurnId | null {
     case "thread.create":
     case "thread.archive":
     case "artifact.reference":
+    case "context.compact":
       return null;
     case "turn.queue":
     case "turn.steer":
@@ -309,6 +317,8 @@ export function threadCommandToRecordPayload(command: ThreadCommand): ThreadReco
         ...(command.approvalId !== undefined ? { approvalId: command.approvalId } : {}),
         ...(command.metadataLossApprovalId !== undefined ? { metadataLossApprovalId: command.metadataLossApprovalId } : {}),
       };
+    case "context.compact":
+      return { type: "context.compacted", checkpoint: structuredClone(command.checkpoint) as CompactionCheckpoint };
     case "approval.request":
       return {
         type: "approval.requested",

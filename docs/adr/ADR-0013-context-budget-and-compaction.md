@@ -108,7 +108,10 @@ interface CompactionCheckpoint {
 
 - `StepSnapshot.context.compactionCheckpointId` 引用校验：capture 与 replay 共用 `describeStepSnapshotCheckpointProblem`，要求 checkpoint 已存在、`context.itemIds` 与 `retainedItemIds` 完全一致、且 checkpoint 来源 sequence 早于 step；`checkThreadInvariants` 对最终状态重复校验。
 
-未落地：capture 前自动触发压缩与 barrier、`context.compacted` 的 command/审批入口，以及 mid-turn/summarized 路径。
+- 自动压缩：`ThreadActor` 可配置 `contextBudget`（estimator + window + reserve + ratio + target + keepLatestItems）。capture 前按窗口使用量判定，超阈值时生成计划、追加 `context.compacted` 并 `barrier`，确认后才用新 checkpoint 构造 snapshot；pending steer item 强制保留，目标默认取可用窗口的一半；保留项仍超窗口则 fail closed（`context_window_exceeded`）。`context.compact` 是 internal-only command，external submission 被拒绝。
+- CLI 使用 128k 窗口 / 8k 输出预留的保守预算；material source 不再自行估算，统一由 actor 写入 `estimatedTokens`。
+
+未落地：mid-turn 压缩、`"summarized"` 模型摘要、模型切换 reason 与 Provider context-limit 错误映射。
 
 ## 复审条件
 

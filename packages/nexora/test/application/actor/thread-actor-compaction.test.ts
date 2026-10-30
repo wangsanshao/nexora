@@ -1,0 +1,261 @@
+import { DeterministicIdSource, FakeClock } from "@nexora-codeworks/testkit";
+import { describe, expect, it } from "vitest";
+
+import { ThreadActor } from "../../../src/application/actor/thread-actor.js";
+import type { StepSnapshotMaterialSource } from "../../../src/application/actor/step-snapshot-capture.js";
+import type { TurnTaskContext } from "../../../src/application/actor/turn-task.js";
+import type { ThreadCommandSubmission } from "../../../src/application/actor/thread-command.js";
+import { InMemoryThreadJournal } from "../../../src/adapters/persistence/in-memory-thread-journal.js";
+import { hashCanonicalJson } from "../../../src/domain/canonical-hash.js";
+import {
+  commandId,
+  correlationId,
+  modelItemId,
+  samplingStepId,
+  threadId,
+  turnId,
+} from "../../../src/domain/model.js";
+import { STORED_STEP_SNAPSHOT_LIMITS } from "../../../src/domain/step-snapshot.js";
+import type { ThreadRecord } from "../../../src/domain/records.js";
+import type { TokenEstimator } from "../../../src/ports/token-estimator.js";
+import type {
+  Awaitable,
+  JournalAppendAck,
+  JournalBarrierAck,
+  JournalBarrierRequest,
+  JournalCloseAck,
+  ThreadJournal,
+} from "../../../src/ports/thread-journal.js";
+
+const THREAD_ID = threadId("thread-1");
+const TURN_ID = turnId("turn-1");
+const STEP_ONE = samplingStepId("step-1");
+const STEP_TWO = samplingStepId("step-2");
+const CORRELATION = correlationId("correlation-1");
+
+/** 100 tokens per item keeps the budget assertions structural. */
+const estimator: TokenEstimator = {
+  estimateText: () => 0,
+  estimateItem: () => 100,
+  estimateItems: (items) => items.length * 100,
+};
+
+const materialSource: StepSnapshotMaterialSource = ({ state, stepId }) => ({
+  model: {
+    provider: "test-provider",
+    model: "test-model",
+    capabilities: {
+      toolCalls: false,
+      parallelToolCalls: false,
+      reasoningSummaries: false,
+      providerOpaqueState: false,
+      structuredOutput: false,
+    },
+    opaqueStateCompatibilityKey: null,
+    parameters: {},
+    outputSchema: null,
+  },
+  tools: {
+    catalogRevision: "tools-1",
+    visibleSpecsHash: hashCanonicalJson([]),
+    entries: [],
+    visibleSpecs: [],
+  },
+  environment: {
+    cwd: "/workspace",
+    workspaceRoots: ["/workspace"],
+    platform: "linux",
+    shell: "/bin/sh",
+    gitHead: null,
+  },
+  context: {
+    windowId: `window-${stepId}`,
+    itemIds: state.modelItems.map(({ id }) => id),
+    fragments: [],
+    estimatedTokens: 0,
+    compactionCheckpointId: null,
+  },
+  policyRevision: "policy-1",
+});
+
+function submission(id: string, command: ThreadCommandSubmission["command"]): ThreadCommandSubmission {
+  return { commandId: commandId(id), causationId: null, correlationId: CORRELATION, command };
+}
+
+function createActor(
+  journal: ThreadJournal,
+  contextWindowTokens?: number,
+  extraBudget: { readonly keepLatestItems?: number } = {},
+): ThreadActor {
+  return new ThreadActor({
+    threadId: THREAD_ID,
+    mailboxCapacity: 16,
+    completedResultCapacity: 16,
+    journal,
+    clock: new FakeClock("2026-01-01T00:00:00.000Z"),
+    recordIds: new DeterministicIdSource("record", 1),
+    internalCommandIds: new DeterministicIdSource("internal-command", 1),
+    stepSnapshotMaterialSource: materialSource,
+    stepSnapshotLimits: STORED_STEP_SNAPSHOT_LIMITS,
+    maxPendingSteerItems: 4,
+    maxPendingSteerBytes: 1024,
+    maxSteerItemBytes: 256,
+    ...(contextWindowTokens === undefined
+      ? {}
+      : {
+          contextBudget: {
+            estimator,
+            contextWindowTokens,
+            reserveOutputTokens: 0,
+            compactAtRatio: 0.8,
+            ...(extraBudget.keepLatestItems === undefined ? {} : { keepLatestItems: extraBudget.keepLatestItems }),
+          },
+        }),
+  });
+}
+
+async function prepareTurn(actor: ThreadActor): Promise<void> {
+  await actor.start();
+  await actor.submit(submission("create", { type: "thread.create", configRevision: "config-1" }));
+  await actor.submit(submission("queue", { type: "turn.queue", turnId: TURN_ID }));
+  for (const index of [1, 2]) {
+    await actor.submit(
+      submission(`steer-${index}`, {
+        type: "turn.steer",
+        turnId: TURN_ID,
+        item: {
+          itemType: "user_message",
+          itemId: modelItemId(`steer-${index}`),
+          threadId: THREAD_ID,
+          turnId: TURN_ID,
+          text: `steer ${index}`,
+        },
+      }),
+    );
+  }
+  await actor.submit(submission("prepare", { type: "turn.changePhase", turnId: TURN_ID, from: "queued", to: "preparing" }));
+  await actor.submit(submission("sampling", { type: "turn.changePhase", turnId: TURN_ID, from: "preparing", to: "sampling" }));
+}
+
+async function runTurn(actor: ThreadActor): Promise<void> {
+  await actor.startTurnTask(TURN_ID, CORRELATION, {
+    run: async ({ startSamplingStep, completeSamplingStep, commandSink }: TurnTaskContext) => {
+      await startSamplingStep(STEP_ONE, 1);
+      for (const index of [1, 2]) {
+        await commandSink.submit({
+          commandId: commandId(`append-reply-${index}`),
+          causationId: null,
+          correlationId: CORRELATION,
+          command: {
+            type: "modelItem.append",
+            item: {
+              itemType: "assistant_message",
+              itemId: modelItemId(`assistant-${index}`),
+              threadId: THREAD_ID,
+              turnId: TURN_ID,
+              stepId: STEP_ONE,
+              text: `reply ${index}`,
+            },
+          },
+        });
+      }
+      await completeSamplingStep(STEP_ONE);
+      await startSamplingStep(STEP_TWO, 2);
+      return { type: "failed", failure: { code: "done", message: "fixture complete" } };
+    },
+  });
+  await actor.waitForTurnTask();
+}
+
+describe("ThreadActor pre-turn compaction", () => {
+  it("compacts before a sampling step and records a durable checkpoint", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const actor = createActor(journal, 250);
+    await prepareTurn(actor);
+    await runTurn(actor);
+
+    const records = journal.readAll();
+    const checkpoints = records.filter((record) => record.payload.type === "context.compacted");
+    expect(checkpoints).toHaveLength(1);
+    const checkpoint = checkpoints[0]!.payload.type === "context.compacted" ? checkpoints[0]!.payload.checkpoint : null;
+    expect(checkpoint).not.toBeNull();
+    expect(checkpoint!.retainedItemIds).toEqual([modelItemId("assistant-1"), modelItemId("assistant-2")]);
+    expect(checkpoint!.droppedItemIds).toEqual([modelItemId("steer-1"), modelItemId("steer-2")]);
+
+    const state = actor.state()!;
+    expect(state.samplingSteps[1]?.snapshot.context.compactionCheckpointId).toBe(checkpoint!.checkpointId);
+    expect(state.samplingSteps[1]?.snapshot.context.itemIds).toEqual(checkpoint!.retainedItemIds);
+    expect(state.checkpoints).toHaveLength(1);
+    await actor.stop();
+  });
+
+  it("does not compact while the context fits the soft threshold", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const actor = createActor(journal, 1_000);
+    await prepareTurn(actor);
+    await runTurn(actor);
+
+    expect(journal.readAll().some((record) => record.payload.type === "context.compacted")).toBe(false);
+    expect(actor.state()?.samplingSteps[1]?.snapshot.context.compactionCheckpointId).toBeNull();
+    await actor.stop();
+  });
+
+  it("fails closed when the window cannot hold the retained items", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const actor = createActor(journal, 250, { keepLatestItems: 3 });
+    await prepareTurn(actor);
+    await runTurn(actor);
+
+    expect(journal.readAll().some((record) => record.payload.type === "context.compacted")).toBe(false);
+    expect(actor.state()?.turns.at(-1)?.status).toBe("failed");
+    expect(actor.state()?.samplingSteps).toHaveLength(1);
+    await actor.stop();
+  });
+
+  it("never uses a checkpoint whose barrier failed", async () => {
+    const journal = new BarrierFailingCheckpointJournal(new InMemoryThreadJournal(THREAD_ID));
+    const actor = createActor(journal, 250);
+    await prepareTurn(actor);
+    await runTurn(actor);
+
+    const records = journal.delegate.readAll();
+    expect(records.some((record) => record.payload.type === "context.compacted")).toBe(true);
+    expect(records.some((record) => record.payload.type === "samplingStep.started" && record.payload.stepId === STEP_TWO)).toBe(false);
+    expect(actor.runtimeState).toBe("faulted");
+  });
+});
+
+/** Reports a durable prefix but fails the barrier after a checkpoint append. */
+class BarrierFailingCheckpointJournal implements ThreadJournal {
+  #lastPayloadType: string | null = null;
+
+  constructor(readonly delegate: InMemoryThreadJournal) {}
+
+  readAll(signal?: AbortSignal): Awaitable<readonly ThreadRecord[]> {
+    return this.delegate.readAll(signal);
+  }
+
+  append(record: ThreadRecord, signal?: AbortSignal): Awaitable<JournalAppendAck> {
+    this.#lastPayloadType = record.payload.type;
+    return this.delegate.append(record, signal);
+  }
+
+  barrier(request: JournalBarrierRequest): Awaitable<JournalBarrierAck> {
+    if (this.#lastPayloadType === "context.compacted") {
+      throw new Error("barrier failed");
+    }
+    return this.delegate.barrier(request);
+  }
+
+  findByRecordId(id: Parameters<ThreadJournal["findByRecordId"]>[0], signal?: AbortSignal): Awaitable<ThreadRecord | null> {
+    return this.delegate.findByRecordId(id, signal);
+  }
+
+  findByCommandId(id: Parameters<ThreadJournal["findByCommandId"]>[0], signal?: AbortSignal): Awaitable<ThreadRecord | null> {
+    return this.delegate.findByCommandId(id, signal);
+  }
+
+  close(): Awaitable<JournalCloseAck> {
+    return this.delegate.close();
+  }
+}

@@ -5,7 +5,7 @@ import {
   type ThreadActor,
 } from "./thread-actor.js";
 import {
-  isSamplingStepLifecycleCommand,
+  isThreadActorInternalCommand,
   type ThreadCommandSubmission,
 } from "./thread-command.js";
 
@@ -91,7 +91,7 @@ export class ThreadSupervisor {
     threadId: ThreadId,
     submission: ThreadCommandSubmission,
   ): Promise<CommittedCommandResult> {
-    if (isSamplingStepLifecycleCommand(submission.command)) {
+    if (isThreadActorInternalCommand(submission.command)) {
       throw new ThreadActorInternalCommandError(submission.command.type);
     }
     const actor = await this.load(threadId);

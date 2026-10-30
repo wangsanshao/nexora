@@ -1,3 +1,14 @@
+import type { TokenEstimator } from "../../ports/token-estimator.js";
+
+/** Window and estimator configuration for automatic pre-turn compaction. */
+export interface ThreadContextBudgetPolicy extends ContextWindowBudget {
+  readonly estimator: TokenEstimator;
+  /** Retained-context budget after compaction; defaults to half the available window. */
+  readonly targetTokens?: number;
+  /** Newest items always retained by a compaction plan. */
+  readonly keepLatestItems?: number;
+}
+
 export interface ContextWindowBudget {
   /** Total model context window in tokens. */
   readonly contextWindowTokens: number;
@@ -28,6 +39,21 @@ export type ContextBudgetDecision =
     };
 
 const defaultCompactAtRatio = 0.8;
+
+export function assertContextBudgetPolicy(policy: ThreadContextBudgetPolicy): void {
+  const decision = decideContextBudget({ estimatedTokens: 0, budget: policy });
+  if (policy.targetTokens !== undefined) {
+    if (!Number.isSafeInteger(policy.targetTokens) || policy.targetTokens <= 0) {
+      throw new RangeError("targetTokens must be a positive safe integer");
+    }
+    if (policy.targetTokens > decision.availableTokens) {
+      throw new RangeError("targetTokens must fit the available context window");
+    }
+  }
+  if (policy.keepLatestItems !== undefined && (!Number.isSafeInteger(policy.keepLatestItems) || policy.keepLatestItems < 0)) {
+    throw new RangeError("keepLatestItems must be a non-negative safe integer");
+  }
+}
 
 export function decideContextBudget(input: {
   readonly estimatedTokens: number;
