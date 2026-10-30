@@ -10,10 +10,12 @@ import type { DurabilitySyncHooks } from "./durability-sync.js";
 import { createFencedJsonlThreadJournal, createFencedSegmentedThreadJournal, type CreateFencedJsonlThreadJournalOptions } from "./fenced-thread-journal.js";
 import { FilesystemArtifactStore, type FilesystemArtifactStoreOptions } from "./filesystem-artifact-store.js";
 import {
+  assertStateDirectory,
   projectionBackupDirectoryPath,
   projectionDatabasePath,
   threadJournalManifestPath,
   threadJournalPath,
+  type StateDirectoryPlatformHooks,
 } from "./state-directory.js";
 import {
   backupProjectionDatabase,
@@ -122,6 +124,8 @@ export interface OpenProductionThreadProjectionOptions {
   readonly backupDirectory?: string;
   readonly maxBackups?: number;
   readonly onRecovered?: (info: ProjectionBackupInfo) => void;
+  /** Windows ACL and POSIX mode/ownership verification for the state directory. */
+  readonly stateDirectoryHooks?: StateDirectoryPlatformHooks;
 }
 
 /**
@@ -132,6 +136,8 @@ export interface OpenProductionThreadProjectionOptions {
  * including a newer schema, still fails closed.
  */
 export async function openProductionThreadProjection(options: OpenProductionThreadProjectionOptions): Promise<SqliteProjectionStore> {
+  // The projection lives inside the state directory and inherits its privacy boundary.
+  assertStateDirectory(options.stateRoot, options.stateDirectoryHooks ?? {});
   const databasePath = projectionDatabasePath(options.stateRoot);
   const open = () =>
     SqliteProjectionStore.open({

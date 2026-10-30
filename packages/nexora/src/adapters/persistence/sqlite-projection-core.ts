@@ -1,4 +1,4 @@
-import { chmodSync, existsSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync } from "node:fs";
 
 import type { ThreadId } from "../../domain/model.js";
 import type { ThreadRecord } from "../../domain/records.js";
@@ -72,6 +72,7 @@ export class SqliteProjectionCore {
     if (!Number.isSafeInteger(busyTimeoutMs) || busyTimeoutMs <= 0) {
       throw new RangeError("busyTimeoutMs must be a positive safe integer");
     }
+    assertProjectionPathSafe(options.databasePath);
     const { DatabaseSync } = await import("node:sqlite");
     const database = new DatabaseSync(options.databasePath) as unknown as SqliteDatabase;
     const core = new SqliteProjectionCore(database, options.databasePath, options.now ?? Date.now);
@@ -384,6 +385,23 @@ export class SqliteProjectionCore {
   #assertOpen(): void {
     if (this.#closed) {
       throw new ProjectionIntegrityError("projection_closed", "SQLite projection is closed");
+    }
+  }
+}
+
+/** Refuses a database path that is a symlink or a non-regular existing file. */
+export function assertProjectionPathSafe(databasePath: string): void {
+  for (const suffix of ["", "-wal", "-shm"]) {
+    const filePath = `${databasePath}${suffix}`;
+    if (!existsSync(filePath)) {
+      continue;
+    }
+    const stat = lstatSync(filePath);
+    if (stat.isSymbolicLink()) {
+      throw new ProjectionIntegrityError("projection_symlink_not_allowed", "Projection database path must not be a symlink");
+    }
+    if (!stat.isFile()) {
+      throw new ProjectionIntegrityError("projection_path_invalid", "Projection database path must be a regular file");
     }
   }
 }

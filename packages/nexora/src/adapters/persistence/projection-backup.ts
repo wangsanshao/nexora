@@ -4,6 +4,7 @@ import {
   copyFileSync,
   existsSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -42,6 +43,9 @@ export function backupProjectionDatabase(options: BackupProjectionDatabaseOption
     throw new RangeError("maxBackups must be a positive safe integer");
   }
   const now = options.now ?? Date.now;
+  if (existsSync(options.backupDirectory) && lstatSync(options.backupDirectory).isSymbolicLink()) {
+    throw new Error("Projection backup directory must not be a symlink");
+  }
   mkdirSync(options.backupDirectory, { recursive: true, mode: 0o700 });
   chmodSync(options.backupDirectory, 0o700);
   const stamp = new Date(now()).toISOString().replaceAll(":", "-").replaceAll(".", "-");
