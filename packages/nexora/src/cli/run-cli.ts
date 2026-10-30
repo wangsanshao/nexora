@@ -16,13 +16,11 @@ import { createNodeApplyPatchTool } from "../adapters/tools/node-apply-patch-too
 import { createNodeListFilesTool } from "../adapters/tools/node-list-files-tool.js";
 import { createNodeReadFileTool } from "../adapters/tools/node-read-file-tool.js";
 import { createNodeSearchTextTool } from "../adapters/tools/node-search-text-tool.js";
-import { AgentTurnRunner } from "../application/agent/agent-turn-runner.js";
-import { ContextManager } from "../application/agent/context-manager.js";
-import { ArtifactReferenceProtocol } from "../application/artifacts/artifact-reference-protocol.js";
 import type { ApprovalResolver } from "../application/tools/approval-resolver.js";
 import { createFakeReadFileTool } from "../application/tools/fake-tools.js";
 import { PolicyEngine } from "../application/tools/policy-engine.js";
-import { ProductionSideEffectSafetyGate } from "../application/tools/side-effect-safety-gate.js";
+import { AgentClient } from "../application/client/agent-client.js";
+import { ProductionSideEffectSafetyGate, type ProductionDurabilityCapability } from "../application/tools/side-effect-safety-gate.js";
 import { ToolRegistry } from "../application/tools/tool-registry.js";
 import type { StepSnapshotMaterialSource } from "../application/actor/step-snapshot-capture.js";
 import type { StepSnapshotLimits } from "../domain/step-snapshot.js";
@@ -773,8 +771,7 @@ function parseScriptedToolCall(value: string): { readonly ok: true; readonly cal
 
 async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, io: CliIo, runOptions: CliRunOptions): Promise<number> {
   const lifecycle = new CliInterruptCoordinator(runOptions.signals, io.stderr, runOptions.shutdownTimeoutMs);
-  let actor: ThreadActor | null = null;
-  let projectionStore: SqliteProjectionStore | null = null;
+  let client: AgentClient | null = null;
   let cleanupError: unknown;
   let exitCode = 1;
   let summary: { status: string; threadId: string; turnId: string } | null = null;
@@ -786,7 +783,6 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
     const turn = turnId(`turn-${kind}-exec-${runId}`);
     const correlation = correlationId(`correlation-${kind}-exec-${runId}`);
     const workspaceRoot = options?.workspaceRoot ?? "/fake";
-    const cwd = options ? path.resolve(workspaceRoot, options.cwd) : "/fake";
     const registry = new ToolRegistry();
     if (options) {
       registry.register(createNodeReadFileTool({ workspaceRoot, cwd: options.cwd }));
@@ -797,78 +793,44 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
     } else {
       registry.register(createFakeReadFileTool({ files: { "prompt.txt": prompt } }));
     }
-    const router = registry.snapshot();
     const stateRoot = options?.stateRoot ?? process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), options ? "nexora-readonly-state" : "nexora-stage2-state");
-    ensureStateDirectory(stateRoot);
-    if (runOptions.projection?.enabled !== false) {
-      try {
-        projectionStore = await openCliProjection(stateRoot, io, runOptions);
-      } catch {
-        // The projection is rebuildable; the journal remains the only source of truth.
-        io.stderr.write("Projection: unavailable (sqlite_projection_unavailable)\n");
-      }
-    }
-    // Retention/deletion belongs to an explicit session lifecycle, not startup of an unrelated Turn.
-    const storage = createProductionThreadStorage({
-      threadId: thread,
+    client = await AgentClient.open({
       stateRoot,
-      ownerLabel: `nexora-cli:${process.pid}`,
-      ...(projectionStore ? { projectionStore } : {}),
-    });
-    actor = new ThreadActor({
-      threadId: thread, mailboxCapacity: 64, completedResultCapacity: 64, journal: storage.journal,
-      ...(storage.projectionSync ? { projectionSync: storage.projectionSync } : {}),
-      clock: fixedClock, recordIds: new CliIdSource("record"), internalCommandIds: new CliIdSource("internal-command"),
-      stepSnapshotMaterialSource: createMaterialSource(router, { provider: "scripted", model: `${kind}-exec-model`, cwd, workspaceRoots: [workspaceRoot] }),
-      contextBudget: cliContextBudget,
-      stepSnapshotLimits: cliStepSnapshotLimits,
-      maxPendingSteerItems: 8, maxPendingSteerBytes: 4_096, maxSteerItemBytes: 4_096,
-    });
-    lifecycle.attach(actor, { commandId: commandId("cli-user-interrupt"), turnId: turn, reason: "user", correlationId: correlation });
-    await actor.start();
-    const send = async (id: string, command: ThreadCommand) => {
-      lifecycle.throwIfInterrupted();
-      await actor!.submit({ commandId: commandId(id), causationId: null, correlationId: correlation, command });
-    };
-    await send("create", { type: "thread.create", configRevision: "config-1" });
-    await send("queue", { type: "turn.queue", turnId: turn });
-    await send("steer", { type: "turn.steer", turnId: turn, item: { itemType: "user_message", itemId: modelItemId("user-1"), threadId: thread, turnId: turn, text: prompt } });
-    await send("prepare", { type: "turn.changePhase", turnId: turn, from: "queued", to: "preparing" });
-    await send("sampling", { type: "turn.changePhase", turnId: turn, from: "preparing", to: "sampling" });
-    lifecycle.throwIfInterrupted();
-    const artifacts = new ArtifactReferenceProtocol({ actor, artifactStore: storage.artifactStore });
-    const artifactIds = new CliIdSource("artifact-command");
-    await actor.startTurnTask(turn, correlation, new AgentTurnRunner({
-      threadId: thread, actor,
+      threadId: thread,
+      workspaceRoot,
+      ...(options ? { cwd: options.cwd } : {}),
       provider: createFakeExecProvider(options ? prompt : "prompt.txt", options?.scriptedToolCall ?? null),
-      contextManager: new ContextManager({ limits: requestLimits }), toolRouter: router,
+      tools: registry,
+      modelName: `${kind}-exec-model`,
+      configRevision: "config-1",
+      contextBudget: cliContextBudget,
+      requestLimits,
+      maxSamplingSteps: 4,
+      mailboxCapacity: 64,
+      idPrefix: `cli-${kind}`,
+      enableProjection: runOptions.projection?.enabled !== false,
+      onProjectionUnavailable: () => io.stderr.write("Projection: unavailable (sqlite_projection_unavailable)\n"),
       ...(options ? {
         toolPolicy: new PolicyEngine({ policyRevision: "policy-1", permissionProfile: options.allowApplyPatch ? "workspace-write" : "untrusted", approvalMode: "on-risk" }),
         approvalResolver: createCliApprovalResolver({ allowApplyPatch: options.allowApplyPatch }),
-        sideEffectSafetyGate: new ProductionSideEffectSafetyGate({ durability: storage.durability, allowedWriteTools: ["apply_patch"] }),
+        sideEffectSafetyGate: (durability: ProductionDurabilityCapability) => new ProductionSideEffectSafetyGate({ durability, allowedWriteTools: ["apply_patch"] }),
       } : {}),
-      commitArtifact: async (content, signal) => (await artifacts.commit({ threadId: thread, content, commandId: commandId(artifactIds.next()), correlationId: correlation, signal })).reference,
-      ids: {
-        samplingStepIds: new CliIdSource("step"), commandIds: new CliIdSource("command"), modelItemIds: new CliIdSource("model"),
-        agentItemIds: new CliIdSource("agent"), toolCallIds: new CliIdSource("call"), approvalIds: new CliIdSource("approval"),
-      },
-      correlationId: correlation, maxSamplingSteps: 4,
-    }));
+    });
+    lifecycle.attach(client.interruptTarget(), { commandId: commandId("cli-user-interrupt"), turnId: turn, reason: "user", correlationId: correlation });
     lifecycle.markRunning();
-    await actor.waitForTurnTask();
-    const state = actor.state();
-    const status = state?.turns.at(-1)?.status ?? "unknown";
-    summary = { status, threadId: thread, turnId: turn };
+    const result = await client.runTurn(prompt, { turnId: turn, correlationId: correlation });
+    const state = client.snapshot();
     const failure = findToolOutputFailure(state?.modelItems ?? []);
     if (failure) io.stderr.write(`${failure}\n`);
-    exitCode = status === "interrupted" && lifecycle.interrupted ? 130 : status === "completed" && !failure ? 0 : 1;
+    summary = { status: result.status, threadId: thread, turnId: turn };
+    exitCode = result.status === "interrupted" && lifecycle.interrupted ? 130 : result.status === "completed" && !failure ? 0 : 1;
   } catch (error) {
     if (error instanceof CliInterruptedError) exitCode = 130;
     else io.stderr.write(`${formatCliError(error)}\n`);
   } finally {
     try { await lifecycle.stop(); }
     catch (error) { cleanupError = error; }
-    try { await projectionStore?.close(); }
+    try { await client?.close(); }
     catch (error) { cleanupError ??= error; }
     lifecycle.dispose();
   }
@@ -923,26 +885,6 @@ function formatCliError(error: unknown): string {
     current = current.cause;
   }
   return messages.length ? messages.join(": ") : "CLI execution failed; no sensitive error content was emitted";
-}
-
-function createMaterialSource(router: ReturnType<ToolRegistry["snapshot"]>, environment: { readonly provider: string; readonly model: string; readonly cwd: string; readonly workspaceRoots: readonly string[] }): StepSnapshotMaterialSource {
-  return ({ state, stepId }) => ({
-    model: {
-      provider: environment.provider, model: environment.model,
-      capabilities: { toolCalls: true, parallelToolCalls: true, reasoningSummaries: true, providerOpaqueState: false, structuredOutput: false },
-      opaqueStateCompatibilityKey: null, parameters: {}, outputSchema: null,
-    },
-    tools: { catalogRevision: router.catalogRevision, visibleSpecsHash: router.visibleSpecsHash, entries: router.entries, visibleSpecs: router.visibleSpecs },
-    environment: { cwd: environment.cwd, workspaceRoots: environment.workspaceRoots, platform: process.platform, shell: process.env.SHELL ?? "sh", gitHead: null },
-    context: {
-      windowId: `window-${stepId}`,
-      itemIds: state.modelItems.map(({ id }) => id),
-      fragments: [],
-      estimatedTokens: 0,
-      compactionCheckpointId: null,
-    },
-    policyRevision: "policy-1",
-  });
 }
 
 function createFakeExecProvider(toolPath = "prompt.txt", scriptedToolCall: ScriptedToolCall | null = null): ModelProvider {

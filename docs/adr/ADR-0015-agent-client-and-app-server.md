@@ -4,7 +4,7 @@
 
 Proposed
 
-`AgentClient` 已实现并有测试；stdio app-server 尚未实现。TUI / headless 的接入属于阶段 5 后续批次。
+`AgentClient` 已实现并有测试，CLI `exec` 已改为复用该门面（含 interrupt、artifact commit 与 projection 降级）；stdio app-server 与 TUI/headless 的独立 surface 尚未实现。
 
 ## 背景
 
@@ -70,6 +70,14 @@ client.close(): Promise<void>
 - AgentClient 成为阶段 5 的稳定边界，后续多 Thread 调度需要在其上再加 supervisor，而不是修改 surface；
 - 事件仅覆盖 durable 语义，token 级流式输出需要独立通道；
 - app-server 协议面仍需单独设计与测试。
+
+## 实现进度
+
+- `AgentClient.open/runTurn/onEvent/interrupt/interruptTarget/close` 已实现；`runTurn` 支持调用方指定 turnId 与 correlationId，便于 CLI 保留确定性 ID。
+- CLI `exec` 已切换到 AgentClient：tool registry、policy/approval、production side-effect gate（经 durability 工厂注入）与 projection 诊断都由调用方提供，AgentClient 负责 storage/actor/turn loop/artifact commit/关闭顺序。
+- 已移除 CLI 内部重复的 storage/actor/runner 组装与 `createMaterialSource`。
+
+未落地：TUI、headless JSONL、stdio app-server 三个 surface。
 
 ## 验证
 

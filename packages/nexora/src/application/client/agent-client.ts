@@ -24,6 +24,7 @@ import type { ThreadContextBudgetPolicy } from "../agent/context-budget.js";
 import type { ContextSummarizer } from "../agent/context-summarizer.js";
 import { projectCoreEventToPublicDraft, type PublicDraftEvent } from "../projection/public-draft-events.js";
 import { ThreadActor, type ThreadActorOptions } from "../actor/thread-actor.js";
+import { ArtifactReferenceProtocol } from "../artifacts/artifact-reference-protocol.js";
 import { ensureStateDirectory, type StateDirectoryPlatformHooks } from "../../adapters/persistence/state-directory.js";
 import {
   createProductionThreadStorage,
@@ -52,11 +53,13 @@ export interface AgentClientOptions {
   readonly tools: ToolRegistry;
   readonly toolPolicy?: PolicyEngine;
   readonly approvalResolver?: ApprovalResolver;
-  readonly sideEffectSafetyGate?: SideEffectSafetyGate;
+  readonly sideEffectSafetyGate?: SideEffectSafetyGate | ((durability: ProductionThreadStorage["durability"]) => SideEffectSafetyGate);
   readonly commitArtifact?: ToolExecutionContext["commitArtifact"];
   readonly contextBudget?: ThreadContextBudgetPolicy;
   readonly contextSummarizer?: ContextSummarizer;
   readonly enableProjection?: boolean;
+  /** Called when the projection cannot start; the client continues journal-only. */
+  readonly onProjectionUnavailable?: () => void;
   readonly stateDirectoryHooks?: StateDirectoryPlatformHooks;
   readonly durabilityHooks?: DurabilitySyncHooks;
   readonly artifactLimits?: { readonly maxArtifactBytes?: number; readonly maxTotalArtifactBytes?: number; readonly minFreeBytes?: number };
@@ -75,6 +78,8 @@ export interface AgentClientTurnResult {
 
 export interface AgentClientTurnOptions {
   readonly correlationId?: CorrelationId;
+  /** Caller-chosen Turn ID; defaults to a per-client unique ID. */
+  readonly turnId?: TurnId;
 }
 
 const defaultRequestLimits: ModelRequestLimits = Object.freeze({
@@ -129,6 +134,7 @@ export class AgentClient {
     readonly eventIds: CounterIdSource;
   };
   readonly #instanceId = randomUUID();
+  readonly #artifacts: ArtifactReferenceProtocol;
   readonly #listeners = new Set<(event: PublicDraftEvent) => void>();
   #activitySequence = 0;
   #turnCounter = 0;
@@ -161,6 +167,7 @@ export class AgentClient {
       eventIds: new CounterIdSource(`${prefix}-event`),
     };
     this.#actor = this.#createActor();
+    this.#artifacts = new ArtifactReferenceProtocol({ actor: this.#actor, artifactStore: storage.artifactStore });
   }
 
   static async open(options: AgentClientOptions): Promise<AgentClient> {
@@ -178,6 +185,7 @@ export class AgentClient {
         });
       } catch {
         // The journal remains authoritative; projection is optional.
+        options.onProjectionUnavailable?.();
         projection = null;
       }
     }
@@ -209,6 +217,10 @@ export class AgentClient {
     return this.#actor.state();
   }
 
+  get durability(): ProductionThreadStorage["durability"] {
+    return this.#storage.durability;
+  }
+
   onEvent(listener: (event: PublicDraftEvent) => void): () => void {
     this.#listeners.add(listener);
     return () => {
@@ -227,7 +239,7 @@ export class AgentClient {
       throw new TypeError("prompt must not be empty");
     }
     this.#turnCounter += 1;
-    const currentTurn = turnId(`${this.#threadId}-turn-${this.#instanceId.slice(0, 8)}-${this.#turnCounter}`);
+    const currentTurn = options.turnId ?? turnId(`${this.#threadId}-turn-${this.#instanceId.slice(0, 8)}-${this.#turnCounter}`);
     const correlation = options.correlationId ?? correlationId(`${currentTurn}-correlation`);
     this.#activeTurn = { turnId: currentTurn, correlationId: correlation };
     try {
@@ -255,8 +267,21 @@ export class AgentClient {
         toolRouter: router,
         ...(this.#options.toolPolicy ? { toolPolicy: this.#options.toolPolicy } : {}),
         ...(this.#options.approvalResolver ? { approvalResolver: this.#options.approvalResolver } : {}),
-        ...(this.#options.sideEffectSafetyGate ? { sideEffectSafetyGate: this.#options.sideEffectSafetyGate } : {}),
-        ...(this.#options.commitArtifact ? { commitArtifact: this.#options.commitArtifact } : {}),
+        ...(typeof this.#options.sideEffectSafetyGate === "function"
+          ? { sideEffectSafetyGate: this.#options.sideEffectSafetyGate(this.#storage.durability) }
+          : this.#options.sideEffectSafetyGate
+            ? { sideEffectSafetyGate: this.#options.sideEffectSafetyGate }
+            : {}),
+        commitArtifact: this.#options.commitArtifact ?? (async (content, signal) => {
+          const reference = await this.#artifacts.commit({
+            threadId: this.#threadId,
+            content,
+            commandId: commandId(this.#ids.commandIds.next()),
+            correlationId: this.#activeTurn?.correlationId ?? correlationId("agent-client-artifact"),
+            signal,
+          });
+          return reference.reference;
+        }),
         ids: {
           samplingStepIds: this.#ids.samplingStepIds,
           commandIds: this.#ids.commandIds,
@@ -280,6 +305,19 @@ export class AgentClient {
     } finally {
       this.#activeTurn = null;
     }
+  }
+
+  /** Adapter for CliInterruptCoordinator; keeps actor internals private. */
+  interruptTarget(): {
+    interruptTurn(request: Parameters<ThreadActor["interruptTurn"]>[0]): Promise<void>;
+    stop(): Promise<void>;
+    abort(cause?: unknown): void;
+  } {
+    return {
+      interruptTurn: (request) => this.#actor.interruptTurn(request),
+      stop: () => this.#actor.stop(),
+      abort: (cause) => this.#actor.abort(cause),
+    };
   }
 
   async interrupt(reason: TurnInterruptionReason = "user"): Promise<void> {
