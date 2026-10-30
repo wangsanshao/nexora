@@ -1,7 +1,7 @@
 import type { CorrelationId, DomainFailure, SamplingStepId, ThreadId } from "../../domain/model.js";
 import { commandId, samplingStepId } from "../../domain/model.js";
 import type { IdSource } from "../../ports/id-source.js";
-import { ModelProviderError, type ModelProvider } from "../../ports/model-provider.js";
+import { ModelProviderError, classifyModelProviderFailure, type ModelProvider } from "../../ports/model-provider.js";
 import type { CommittedCommandResult } from "../actor/thread-actor.js";
 import type { ThreadCommand, ThreadCommandSubmission } from "../actor/thread-command.js";
 import type { TurnTaskContext, TurnTaskOutcome, TurnTaskRunner } from "../actor/turn-task.js";
@@ -129,6 +129,13 @@ export class AgentTurnRunner implements TurnTaskRunner {
 
 function nextSamplingStepId(source: IdSource): SamplingStepId { return samplingStepId(source.next()); }
 function failureFromError(error: unknown): DomainFailure {
-  if (error instanceof ModelProviderError) return { code: `model_${error.failure.kind}`, message: error.message };
+  if (error instanceof ModelProviderError) return domainFailureFromProviderError(error);
   return { code: "turn_task_failed", message: error instanceof Error ? error.message : "Turn task failed" };
+}
+
+export function domainFailureFromProviderError(error: ModelProviderError): DomainFailure {
+  if (classifyModelProviderFailure(error.failure) === "context_limit") {
+    return { code: "context_window_exceeded", message: "Model provider rejected the request as exceeding its context window" };
+  }
+  return { code: `model_${error.failure.kind}`, message: error.message };
 }

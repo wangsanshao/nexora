@@ -139,6 +139,8 @@ export type ModelProviderFailure =
       readonly status: number;
       readonly retryable: boolean;
       readonly requestId: string | null;
+      /** Provider-specific error code when the transport can extract one. */
+      readonly providerCode?: string | null;
     }
   | {
       readonly kind: "stream_failed";
@@ -165,6 +167,33 @@ export type ModelProviderFailure =
       readonly code: string;
       readonly requestId: string | null;
     };
+
+const contextLimitPattern = /context[ _-]?(length|window)|maximum context|too many tokens|prompt is too long/i;
+
+/**
+ * Classifies a provider failure as a context-window rejection. Matching is
+ * limited to stable provider codes/reasons, never free-form messages.
+ */
+export function classifyModelProviderFailure(failure: ModelProviderFailure): "context_limit" | "other" {
+  switch (failure.kind) {
+    case "http":
+      return failure.status === 413 || (typeof failure.providerCode === "string" && contextLimitPattern.test(failure.providerCode))
+        ? "context_limit"
+        : "other";
+    case "stream_failed":
+      return typeof failure.providerCode === "string" && contextLimitPattern.test(failure.providerCode)
+        ? "context_limit"
+        : "other";
+    case "protocol":
+      return contextLimitPattern.test(failure.code) ? "context_limit" : "other";
+    case "incomplete":
+      return typeof failure.reason === "string" && contextLimitPattern.test(failure.reason)
+        ? "context_limit"
+        : "other";
+    default:
+      return "other";
+  }
+}
 
 export class ModelProviderError extends Error {
   readonly failure: ModelProviderFailure;

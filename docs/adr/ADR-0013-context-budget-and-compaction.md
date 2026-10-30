@@ -4,7 +4,7 @@
 
 Proposed
 
-`drop_oldest` 与 `summarized` 两条链路（估算、预算、计划、durable checkpoint、snapshot 引用/fragment 校验、pre/mid-turn、`model_switch`、摘要失败回退）均已实现；Provider context-limit 错误映射尚未实现，因此本条仍是草案。
+`drop_oldest` 与 `summarized` 两条链路（估算、预算、计划、durable checkpoint、snapshot 引用/fragment 校验、pre/mid-turn、`model_switch`、摘要失败回退）以及 Provider context-limit 错误映射均已实现并测试，等待六格 CI 证据后转为 Accepted。
 
 ## 背景
 
@@ -158,7 +158,7 @@ interface CompactionCheckpoint {
 
 - `summarized`：`CompactionSummary`（text/sha256/estimatedTokens/sourceItemIds）替换 `summaryItem`；hash 派生纳入摘要；`ContextSummarizer` 由 Actor 注入，输入只含被丢弃条目的脱敏文本（tool output/opaque 排除、凭据样式脱敏、16 KiB 上限），输出 ≤4 KiB 且拒绝空/超限；摘要 fragment 注入并参与 snapshot 校验；失败时回退 head-drop，放不下则 `context_window_exceeded`。
 
-未落地：Provider context-limit 错误映射。
+- Provider context-limit 映射：`classifyModelProviderFailure` 只匹配稳定 code/reason（`context_length_exceeded`、`maximum_context_length`、413、`too many tokens` 等），命中后 `AgentTurnRunner` 返回 `{ code: "context_window_exceeded" }`，不自动重试、不改写原 Provider 错误内容；其它失败保持 `model_<kind>`。
 
 ## 复审条件
 
