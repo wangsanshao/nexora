@@ -2,9 +2,11 @@
 
 ## 状态
 
-Proposed
+Accepted（2026-10-30）
 
-`thread archive` / `thread delete` / `thread export` / `gc` 与存储层 marker、projection purge、reconcile、lock evidence TTL 均已实现；backup 尚未实现，因此仍是草案。数据边界与安全约束继承 [ADR-0032](./ADR-0032-session-data-privacy.md)，durability 语义继承 [ADR-0031](./ADR-0031-durability-contract.md)。
+GitHub Actions run `41008050971` 已在 macOS / Linux / Windows × Node 22.13.1 / 24.20.0 通过 `thread archive`、`thread delete`、`thread export`、`gc` 与存储层 marker / projection purge / reconcile 的 contract。数据边界与安全约束继承 [ADR-0032](./ADR-0032-session-data-privacy.md)，durability 语义继承 [ADR-0031](./ADR-0031-durability-contract.md)。
+
+Backup 未实现，按本条明确排除在验收范围外；引入任何 backup 或跨设备副本时，必须同时实现对该副本的 delete/retention 继承，并补充对应测试。
 
 ## 背景
 
@@ -194,7 +196,7 @@ nexora gc [--dry-run] [--state-dir <path>]
 
 - `application/maintenance/thread-gc.ts` + `nexora gc [--dry-run]`：projection 中 journal 缺失的行 reconcile、未完成的 marker 删除续跑、archived TTL、orphan artifact grace、lock repair evidence TTL，受 `maxThreadsPerSweep` / `maxBytesPerSweep` 预算限制并报告 `truncated`；`--dry-run` 不产生任何写入。
 
-未落地：backup 继承策略、`thread resume` 上的 retention 交互（archived 已拒绝）。
+验收范围外：backup 继承策略。`thread resume` 对 archived Thread 已 fail closed（`thread_archived`）。
 
 ## 复审条件
 
