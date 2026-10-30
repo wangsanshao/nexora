@@ -17,6 +17,7 @@ import {
   projectionBackupDirectoryPath,
   projectionDatabasePath,
 } from "../../../src/adapters/persistence/state-directory.js";
+import { testStateDirectoryHooks } from "./test-state-directory-hooks.js";
 
 const projectionWorkerUrl = new URL("../../../dist/adapters/persistence/sqlite-projection-worker.js", import.meta.url);
 const projectionWorkerBuilt = existsSync(projectionWorkerUrl);
@@ -119,7 +120,12 @@ describe.runIf(projectionWorkerBuilt)("projection corruption recovery", () => {
     writeFileSync(projectionDatabasePath(stateRoot), "not a sqlite database", { mode: 0o600 });
     const onRecovered = vi.fn();
 
-    const store = await openProductionThreadProjection({ stateRoot, workerUrl: projectionWorkerUrl, onRecovered });
+    const store = await openProductionThreadProjection({
+      stateRoot,
+      workerUrl: projectionWorkerUrl,
+      stateDirectoryHooks: testStateDirectoryHooks,
+      onRecovered,
+    });
     try {
       await expect(store.listThreads()).resolves.toEqual([]);
     } finally {
@@ -138,7 +144,12 @@ describe.runIf(projectionWorkerBuilt)("projection corruption recovery", () => {
     writeFileSync(projectionDatabasePath(stateRoot), "not a sqlite database", { mode: 0o600 });
 
     await expect(
-      openProductionThreadProjection({ stateRoot, workerUrl: projectionWorkerUrl, recoverCorrupt: false }),
+      openProductionThreadProjection({
+        stateRoot,
+        workerUrl: projectionWorkerUrl,
+        stateDirectoryHooks: testStateDirectoryHooks,
+        recoverCorrupt: false,
+      }),
     ).rejects.toThrow("not a database");
     expect(existsSync(projectionBackupDirectoryPath(stateRoot))).toBe(false);
   });
@@ -151,7 +162,11 @@ describe.runIf(projectionWorkerBuilt)("projection corruption recovery", () => {
     database.close();
 
     await expect(
-      openProductionThreadProjection({ stateRoot, workerUrl: projectionWorkerUrl }),
+      openProductionThreadProjection({
+        stateRoot,
+        workerUrl: projectionWorkerUrl,
+        stateDirectoryHooks: testStateDirectoryHooks,
+      }),
     ).rejects.toThrow("newer than this runtime");
     expect(existsSync(projectionBackupDirectoryPath(stateRoot))).toBe(false);
   });
