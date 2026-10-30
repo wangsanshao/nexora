@@ -393,7 +393,7 @@ describe("runCli", () => {
 
     const unknown = createIo();
     expect(await runCli(["thread", "unknown"], unknown.io, "0.0.0")).toBe(2);
-    expect(unknown.stderr()).toContain("thread requires list, show, resume, archive, delete or export");
+    expect(unknown.stderr()).toContain("thread requires list, show, search, resume, archive, delete or export");
 
     const resumeWithoutId = createIo();
     expect(await runCli(["thread", "resume"], resumeWithoutId.io, "0.0.0")).toBe(2);
@@ -410,6 +410,10 @@ describe("runCli", () => {
     const deleteWithoutId = createIo();
     expect(await runCli(["thread", "delete", "--yes"], deleteWithoutId.io, "0.0.0")).toBe(2);
     expect(deleteWithoutId.stderr()).toContain("thread delete requires a thread ID");
+
+    const searchWithoutQuery = createIo();
+    expect(await runCli(["thread", "search"], searchWithoutQuery.io, "0.0.0")).toBe(2);
+    expect(searchWithoutQuery.stderr()).toContain("thread search requires a query");
 
     const exportWithoutOut = createIo();
     expect(await runCli(["thread", "export", "thread-1"], exportWithoutOut.io, "0.0.0")).toBe(2);
@@ -707,6 +711,45 @@ describe("runCli", () => {
       const again = createIo();
       expect(await runCli(["thread", "delete", id, "--yes"], again.io, "0.0.0")).toBe(0);
       expect(JSON.parse(again.stdout())).toMatchObject({ type: "thread.delete", status: "already_deleted" });
+    } finally {
+      process.env.NEXORA_STATE_DIR = previousState;
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("returns empty search results for a missing state directory", async () => {
+    const output = createIo();
+    const missing = path.join(mkdtempSync(path.join(tmpdir(), "nexora-search-missing-")), "state");
+
+    expect(await runCli(["thread", "search", "hello", "--state-dir", missing], output.io, "0.0.0")).toBe(0);
+    expect(JSON.parse(output.stdout())).toMatchObject({ type: "thread.search", query: "hello", results: [], truncated: false });
+    expect(output.stderr()).toBe("");
+  });
+
+  it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("searches a projected Thread by text", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-thread-search-"));
+    const previousState = process.env.NEXORA_STATE_DIR;
+    process.env.NEXORA_STATE_DIR = stateRoot;
+    try {
+      const exec = createIo();
+      expect(await runCli(["exec", "--fake", "hello searchable world"], exec.io, "0.0.0")).toBe(0);
+      const id = (JSON.parse(exec.stdout()) as { threadId: string }).threadId;
+
+      const found = createIo();
+      expect(await runCli(["thread", "search", "SEARCHABLE"], found.io, "0.0.0")).toBe(0);
+      const response = JSON.parse(found.stdout()) as {
+        type: string;
+        truncated: boolean;
+        results: { threadId: string; matches: { snippet: string }[] }[];
+      };
+      expect(response).toMatchObject({ type: "thread.search", truncated: false });
+      expect(response.results[0]?.threadId).toBe(id);
+      expect(response.results[0]?.matches[0]?.snippet).toContain("searchable");
+      expect(found.stderr()).toBe("");
+
+      const empty = createIo();
+      expect(await runCli(["thread", "search", "no-such-term"], empty.io, "0.0.0")).toBe(0);
+      expect(JSON.parse(empty.stdout())).toMatchObject({ type: "thread.search", results: [] });
     } finally {
       process.env.NEXORA_STATE_DIR = previousState;
       rmSync(stateRoot, { recursive: true, force: true });

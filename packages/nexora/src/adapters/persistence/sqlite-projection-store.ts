@@ -6,8 +6,10 @@ import type { ThreadRecord } from "../../domain/records.js";
 import type {
   ListThreadsOptions,
   ProjectionStore,
+  SearchThreadsOptions,
   ThreadProjectionSnapshot,
   ThreadProjectionSummary,
+  ThreadSearchResponse,
 } from "../../ports/projection-store.js";
 import {
   projectionWorkerProtocolVersion,
@@ -152,6 +154,21 @@ export class SqliteProjectionStore implements ProjectionStore {
   rebuild(threadId: ThreadId, records: readonly ThreadRecord[]): Promise<void> {
     return this.#enqueue(async () => {
       await this.#request({ type: "rebuild", threadId, records });
+    });
+  }
+
+  searchThreads(options: SearchThreadsOptions): Promise<ThreadSearchResponse> {
+    return this.#enqueue(async () => {
+      const result = await this.#request({
+        type: "search",
+        query: options.query,
+        limit: options.limit ?? 20,
+        maxMatchesPerThread: options.maxMatchesPerThread ?? 5,
+      });
+      if (!("search" in result)) {
+        throw new ProjectionStoreTerminalFailureError("Projection worker returned an unexpected search result");
+      }
+      return result.search;
     });
   }
 
@@ -375,6 +392,7 @@ type ProjectionRequestInput =
   | { readonly type: "read"; readonly threadId: ThreadId }
   | { readonly type: "list"; readonly limit?: number }
   | { readonly type: "delete"; readonly threadId: ThreadId }
+  | { readonly type: "search"; readonly query: string; readonly limit: number; readonly maxMatchesPerThread: number }
   | { readonly type: "diagnostics" }
   | { readonly type: "close" };
 

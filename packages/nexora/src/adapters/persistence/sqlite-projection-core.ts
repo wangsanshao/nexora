@@ -5,9 +5,12 @@ import type { ThreadRecord } from "../../domain/records.js";
 import { cloneThreadState, ThreadRecordReducer } from "../../domain/reducer.js";
 import type {
   ListThreadsOptions,
+  SearchThreadsOptions,
   ThreadProjectionSnapshot,
   ThreadProjectionSummary,
+  ThreadSearchResponse,
 } from "../../ports/projection-store.js";
+import { normalizeSearchOptions, searchThreadState } from "../../application/projection/thread-search.js";
 
 export interface SqliteStatement {
   run(...parameters: readonly unknown[]): unknown;
@@ -190,6 +193,39 @@ export class SqliteProjectionCore {
     // Keep WAL/SHM from retaining deleted rows after the transaction commits.
     this.#database.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
     return removed > 0;
+  }
+
+  searchThreads(options: SearchThreadsOptions): ThreadSearchResponse {
+    this.#assertOpen();
+    const { query, limit, maxMatchesPerThread } = normalizeSearchOptions(options);
+    const scanLimit = 1_000;
+    const rows = this.#database
+      .prepare("SELECT thread_id, watermark, state_json FROM projection_thread ORDER BY updated_at_ms DESC, thread_id ASC LIMIT ?")
+      .all(scanLimit);
+    const results = [];
+    for (const row of rows) {
+      let state: ThreadProjectionSnapshot["state"];
+      try {
+        state = JSON.parse(readString(row, "state_json", "projection_state_invalid")) as ThreadProjectionSnapshot["state"];
+      } catch (error) {
+        if (error instanceof ProjectionIntegrityError) throw error;
+        throw new ProjectionIntegrityError("projection_state_invalid", "Projection state is not valid JSON", { cause: error });
+      }
+      const matches = searchThreadState(state, query, maxMatchesPerThread);
+      if (matches.length === 0) {
+        continue;
+      }
+      results.push({
+        threadId: readString(row, "thread_id", "projection_state_invalid") as ThreadId,
+        watermark: readSafeInteger(row, "watermark", "projection_watermark_invalid"),
+        matchCount: matches.length,
+        matches,
+      });
+      if (results.length >= limit) {
+        return { results, truncated: true };
+      }
+    }
+    return { results, truncated: rows.length >= scanLimit };
   }
 
   listThreads(options: ListThreadsOptions = {}): readonly ThreadProjectionSummary[] {

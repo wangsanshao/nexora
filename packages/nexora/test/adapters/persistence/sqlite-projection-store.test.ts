@@ -187,6 +187,21 @@ describe("SqliteProjectionStore", () => {
     await store.close();
   });
 
+  it("forwards search options and returns worker results", async () => {
+    const worker = new FakeProjectionWorker();
+    const response = { results: [], truncated: false };
+    worker.onPost = (message) => {
+      if (message.type === "search") {
+        worker.emit({ id: message.id, ok: true, result: { search: response } });
+      }
+    };
+    const store = await openWith(worker);
+
+    await expect(store.searchThreads({ query: "hello", limit: 3, maxMatchesPerThread: 2 })).resolves.toEqual(response);
+    expect(worker.messages[0]).toMatchObject({ type: "search", query: "hello", limit: 3, maxMatchesPerThread: 2 });
+    await store.close();
+  });
+
   it("forwards Thread deletion and returns the worker result", async () => {
     const worker = new FakeProjectionWorker();
     worker.onPost = (message) => {

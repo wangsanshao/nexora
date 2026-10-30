@@ -268,6 +268,43 @@ describe("ProjectionStore port", () => {
     expect(store.deleteThread(FIXTURE_THREAD_ID)).toBe(false);
   });
 
+  it("searches Thread text newest first with a bounded result set", () => {
+    let now = 1_000;
+    const store = new InMemoryProjectionStore({ now: () => now });
+    const firstFactory = createRecordFactory({ thread: threadId("thread-a") });
+    const secondFactory = createRecordFactory({ thread: threadId("thread-b") });
+    const first = [
+      firstFactory.record({ type: "thread.created", configRevision: "config-1" }),
+      firstFactory.record({ type: "turn.queued", turnId: turnId("turn-1") }),
+      firstFactory.record({
+        type: "modelItem.appended",
+        item: { itemType: "user_message", itemId: modelItemId("a-1"), threadId: threadId("thread-a"), turnId: turnId("turn-1"), text: "Hello alpha" },
+      }),
+    ];
+    const second = [
+      secondFactory.record({ type: "thread.created", configRevision: "config-1" }),
+      secondFactory.record({ type: "turn.queued", turnId: turnId("turn-1") }),
+      secondFactory.record({
+        type: "modelItem.appended",
+        item: { itemType: "user_message", itemId: modelItemId("b-1"), threadId: threadId("thread-b"), turnId: turnId("turn-1"), text: "hello beta" },
+      }),
+    ];
+    store.applyConfirmed(first, first.length);
+    now = 2_000;
+    store.applyConfirmed(second, second.length);
+
+    const response = store.searchThreads({ query: "HELLO" });
+
+    expect(response.truncated).toBe(false);
+    expect(response.results.map((result) => result.threadId)).toEqual(["thread-b", "thread-a"]);
+    expect(response.results[0]?.matches[0]?.snippet).toBe("hello beta");
+
+    const bounded = store.searchThreads({ query: "hello", limit: 1 });
+    expect(bounded.results).toHaveLength(1);
+    expect(bounded.truncated).toBe(true);
+    expect(store.searchThreads({ query: "missing" }).results).toEqual([]);
+  });
+
   it("returns detached snapshots", () => {
     const store = new InMemoryProjectionStore();
     const factory = createRecordFactory();

@@ -1,5 +1,6 @@
 import type {
   IsoTimestamp,
+  ModelItemId,
   ThreadId,
   ThreadLifecycle,
   ThreadState,
@@ -29,6 +30,31 @@ export interface ListThreadsOptions {
   readonly limit?: number;
 }
 
+export interface ThreadSearchMatch {
+  readonly itemId: ModelItemId;
+  readonly itemType: string;
+  readonly turnId: TurnId;
+  readonly snippet: string;
+}
+
+export interface ThreadSearchResult {
+  readonly threadId: ThreadId;
+  readonly watermark: number;
+  readonly matchCount: number;
+  readonly matches: readonly ThreadSearchMatch[];
+}
+
+export interface SearchThreadsOptions {
+  readonly query: string;
+  readonly limit?: number;
+  readonly maxMatchesPerThread?: number;
+}
+
+export interface ThreadSearchResponse {
+  readonly results: readonly ThreadSearchResult[];
+  readonly truncated: boolean;
+}
+
 export interface ProjectionStore {
   getWatermark(threadId: ThreadId): Awaitable<number>;
   applyConfirmed(
@@ -44,4 +70,5 @@ export interface ProjectionStore {
   /** Removes every projection row for the Thread; returns true when rows existed. */
   deleteThread(threadId: ThreadId): Awaitable<boolean>;
   listThreads(options?: ListThreadsOptions): Awaitable<readonly ThreadProjectionSummary[]>;
+  searchThreads(options: SearchThreadsOptions): Awaitable<ThreadSearchResponse>;
 }

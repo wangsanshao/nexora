@@ -4,9 +4,12 @@ import type { ThreadRecord } from "../../domain/records.js";
 import type {
   ListThreadsOptions,
   ProjectionStore,
+  SearchThreadsOptions,
   ThreadProjectionSnapshot,
   ThreadProjectionSummary,
+  ThreadSearchResponse,
 } from "../../ports/projection-store.js";
+import { normalizeSearchOptions, searchThreadState } from "../../application/projection/thread-search.js";
 
 interface ProjectionEntry {
   readonly records: readonly ThreadRecord[];
@@ -93,6 +96,25 @@ export class InMemoryProjectionStore implements ProjectionStore {
 
   deleteThread(threadId: ThreadId): boolean {
     return this.#entries.delete(threadId);
+  }
+
+  searchThreads(options: SearchThreadsOptions): ThreadSearchResponse {
+    const { query, limit, maxMatchesPerThread } = normalizeSearchOptions(options);
+    const ordered = [...this.#entries.entries()].sort(
+      ([leftId, left], [rightId, right]) => right.updatedAtMs - left.updatedAtMs || leftId.localeCompare(rightId),
+    );
+    const results = [];
+    for (const [threadId, entry] of ordered) {
+      const matches = searchThreadState(entry.snapshot.state, query, maxMatchesPerThread);
+      if (matches.length === 0) {
+        continue;
+      }
+      results.push({ threadId, watermark: entry.snapshot.watermark, matchCount: matches.length, matches });
+      if (results.length >= limit) {
+        return { results, truncated: true };
+      }
+    }
+    return { results, truncated: false };
   }
 
   listThreads(options: ListThreadsOptions = {}): readonly ThreadProjectionSummary[] {

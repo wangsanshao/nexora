@@ -1,6 +1,10 @@
 import type { ThreadId } from "../../domain/model.js";
 import type { ThreadRecord } from "../../domain/records.js";
-import type { ThreadProjectionSnapshot, ThreadProjectionSummary } from "../../ports/projection-store.js";
+import type {
+  ThreadProjectionSnapshot,
+  ThreadProjectionSummary,
+  ThreadSearchResponse,
+} from "../../ports/projection-store.js";
 import {
   ProjectionIntegrityError,
   type SqliteProjectionCore,
@@ -29,6 +33,13 @@ export type ProjectionWorkerRequest =
   | { readonly id: number; readonly type: "rebuild"; readonly threadId: ThreadId; readonly records: readonly ThreadRecord[] }
   | { readonly id: number; readonly type: "list"; readonly limit?: number }
   | { readonly id: number; readonly type: "delete"; readonly threadId: ThreadId }
+  | {
+      readonly id: number;
+      readonly type: "search";
+      readonly query: string;
+      readonly limit: number;
+      readonly maxMatchesPerThread: number;
+    }
   | { readonly id: number; readonly type: "diagnostics" }
   | { readonly id: number; readonly type: "close" };
 
@@ -47,6 +58,7 @@ export type ProjectionWorkerResult =
   | { readonly watermarkValue: number }
   | { readonly summaries: readonly ThreadProjectionSummary[] }
   | { readonly deleted: boolean }
+  | { readonly search: ThreadSearchResponse }
   | { readonly diagnostics: SqliteProjectionDiagnostics }
   | { readonly closed: true };
 
@@ -78,6 +90,14 @@ export function parseProjectionWorkerRequest(value: unknown): ProjectionWorkerRe
       return { id, type: "list", ...(message.limit === undefined ? {} : { limit: readListLimit(message.limit) }) };
     case "delete":
       return { id, type: "delete", threadId: readThreadId(message.threadId) };
+    case "search":
+      return {
+        id,
+        type: "search",
+        query: readSearchQuery(message.query),
+        limit: readListLimit(message.limit),
+        maxMatchesPerThread: readListLimit(message.maxMatchesPerThread),
+      };
     case "diagnostics":
       return { id, type: "diagnostics" };
     case "close":
@@ -106,6 +126,14 @@ export function handleProjectionWorkerRequest(
       return { summaries: core.listThreads(request.limit === undefined ? {} : { limit: request.limit }) };
     case "delete":
       return { deleted: core.deleteThread(request.threadId) };
+    case "search":
+      return {
+        search: core.searchThreads({
+          query: request.query,
+          limit: request.limit,
+          maxMatchesPerThread: request.maxMatchesPerThread,
+        }),
+      };
     case "diagnostics":
       return { diagnostics: core.diagnostics() };
     case "close":
@@ -141,6 +169,13 @@ function readRecords(value: unknown): readonly ThreadRecord[] {
 function readListLimit(value: unknown): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0 || value > 500) {
     throw new ProjectionIntegrityError("projection_list_limit_invalid", "Projection list limit must be between 1 and 500");
+  }
+  return value;
+}
+
+function readSearchQuery(value: unknown): string {
+  if (typeof value !== "string" || value.length === 0 || value.length > 256 || value.includes("\0")) {
+    throw new ProjectionIntegrityError("projection_search_query_invalid", "Projection search query is invalid");
   }
   return value;
 }

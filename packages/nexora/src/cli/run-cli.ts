@@ -67,6 +67,7 @@ Commands:
   exec --fake     Run the side-effect-free fake exec preview
   exec            Run scripted read-only workspace exec preview (not a live model)
   thread list     List projected Threads [--state-dir <path>] [--limit <n>]
+  thread search   Search projected Thread text and tool names <query> [--state-dir <path>] [--limit <n>]
   thread show     Show one projected Thread summary <threadId> [--state-dir <path>]
   thread resume   Reopen a persisted Thread, recover uncertain work and report its state <threadId> [--state-dir <path>]
   thread archive  Mark a persisted Thread archived so it only accepts reads <threadId> [--state-dir <path>]
@@ -227,7 +228,8 @@ function gcReport(report: {
 }
 
 interface ThreadCommandArgs {
-  readonly command: "list" | "show" | "resume" | "archive" | "delete" | "export";
+  readonly command: "list" | "show" | "resume" | "archive" | "delete" | "export" | "search";
+  readonly query: string | null;
   readonly threadId: string | null;
   readonly stateRoot: string;
   readonly limit: number;
@@ -242,8 +244,8 @@ const maxShownTurns = 100;
 
 function parseThreadArgs(args: readonly string[]): ThreadCommandArgs | { readonly error: string } {
   const [command, ...rest] = args;
-  if (command !== "list" && command !== "show" && command !== "resume" && command !== "archive" && command !== "delete" && command !== "export") {
-    return { error: "thread requires list, show, resume, archive, delete or export" };
+  if (command !== "list" && command !== "show" && command !== "resume" && command !== "archive" && command !== "delete" && command !== "export" && command !== "search") {
+    return { error: "thread requires list, show, search, resume, archive, delete or export" };
   }
   let stateRoot = process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), "nexora-stage2-state");
   let limit = defaultThreadListLimit;
@@ -251,13 +253,14 @@ function parseThreadArgs(args: readonly string[]): ThreadCommandArgs | { readonl
   let confirmed = false;
   let outPath: string | null = null;
   let includeArtifacts = false;
+  let query: string | null = null;
   for (let index = 0; index < rest.length; index += 1) {
     const arg = rest[index]!;
     if (arg === "--state-dir") {
       const value = rest[++index];
       if (!value || value.includes("\0")) return { error: "--state-dir requires a valid path" };
       stateRoot = path.resolve(value);
-    } else if (arg === "--limit" && command === "list") {
+    } else if (arg === "--limit" && (command === "list" || command === "search")) {
       const value = rest[++index];
       const parsed = value === undefined ? Number.NaN : Number(value);
       if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > maxThreadListLimit) {
@@ -272,19 +275,24 @@ function parseThreadArgs(args: readonly string[]): ThreadCommandArgs | { readonl
       outPath = path.resolve(value);
     } else if (arg === "--include-artifacts" && command === "export") {
       includeArtifacts = true;
-    } else if (!arg.startsWith("--") && command !== "list" && requestedThreadId === null) {
+    } else if (!arg.startsWith("--") && command === "search" && query === null) {
+      query = arg;
+    } else if (!arg.startsWith("--") && command !== "list" && command !== "search" && requestedThreadId === null) {
       requestedThreadId = arg;
     } else {
       return { error: "Unknown thread option" };
     }
   }
-  if (command !== "list" && requestedThreadId === null) return { error: `thread ${command} requires a thread ID` };
+  if (command !== "list" && command !== "search" && requestedThreadId === null) return { error: `thread ${command} requires a thread ID` };
+  if (command === "search" && (query === null || query.length > 256 || query.includes("\0"))) {
+    return { error: "thread search requires a query of at most 256 characters" };
+  }
   if (command === "delete" && !confirmed) return { error: "thread delete requires --yes" };
   if (command === "export" && outPath === null) return { error: "thread export requires --out" };
   if (requestedThreadId !== null && (requestedThreadId.length > 512 || requestedThreadId.includes("\0") || requestedThreadId === "." || requestedThreadId === "..")) {
     return { error: "thread ID is invalid" };
   }
-  return { command, threadId: requestedThreadId, stateRoot, limit, confirmed, outPath, includeArtifacts };
+  return { command, query, threadId: requestedThreadId, stateRoot, limit, confirmed, outPath, includeArtifacts };
 }
 
 async function runThreadCommand(args: readonly string[], io: CliIo, options: CliRunOptions): Promise<number> {
@@ -296,6 +304,10 @@ async function runThreadCommand(args: readonly string[], io: CliIo, options: Cli
   if (!existsSync(parsed.stateRoot)) {
     if (parsed.command === "list") {
       writeThreadList(io, []);
+      return 0;
+    }
+    if (parsed.command === "search") {
+      writeThreadSearch(io, parsed.query!, { results: [], truncated: false });
       return 0;
     }
     io.stderr.write("thread_not_found\n");
@@ -326,6 +338,11 @@ async function runThreadCommand(args: readonly string[], io: CliIo, options: Cli
   try {
     if (parsed.command === "list") {
       writeThreadList(io, await projection.listThreads({ limit: parsed.limit }));
+      return 0;
+    }
+    if (parsed.command === "search") {
+      const response = await projection.searchThreads({ query: parsed.query!, limit: parsed.limit });
+      writeThreadSearch(io, parsed.query!, response);
       return 0;
     }
     const id = threadId(parsed.threadId!);
@@ -635,6 +652,21 @@ function openThreadJournalForRead(
     return new JsonlThreadJournal(id, threadJournalPath(stateRoot, id));
   }
   return null;
+}
+
+function writeThreadSearch(
+  io: CliIo,
+  query: string,
+  response: { readonly results: readonly unknown[]; readonly truncated: boolean },
+): void {
+  io.stdout.write(`${JSON.stringify({
+    protocol: "nexora.public.draft",
+    version: 0,
+    type: "thread.search",
+    query,
+    truncated: response.truncated,
+    results: response.results,
+  })}\n`);
 }
 
 function writeThreadList(io: CliIo, threads: readonly ThreadProjectionSummary[]): void {

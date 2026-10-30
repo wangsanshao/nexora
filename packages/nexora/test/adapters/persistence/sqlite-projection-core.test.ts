@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { SqliteProjectionCore } from "../../../src/adapters/persistence/sqlite-projection-core.js";
 import { replayThread } from "../../../src/domain/reducer.js";
-import { recordId, samplingStepId, threadId, turnId } from "../../../src/domain/model.js";
+import { modelItemId, recordId, samplingStepId, threadId, turnId } from "../../../src/domain/model.js";
 import { isValidatedStepSnapshot } from "../../../src/domain/step-snapshot.js";
 import type { ThreadRecord } from "../../../src/domain/records.js";
 import { createRecordFactory, FIXTURE_THREAD_ID } from "../../domain/record-fixture.js";
@@ -114,6 +114,44 @@ describe("SqliteProjectionCore", () => {
       // A fresh sequence restarts at 1 for the deleted Thread.
       core.applyConfirmed([{ ...first, recordId: recordId("fresh-a"), recordSequence: 1 }], 1);
       expect(core.getWatermark(threadId("thread-a"))).toBe(1);
+    } finally {
+      core.close();
+    }
+  });
+
+  it("searches projected Thread text case-insensitively", async () => {
+    let now = 1_000;
+    const core = await SqliteProjectionCore.open({ databasePath: databasePath(), now: () => now });
+    const firstFactory = createRecordFactory({ thread: threadId("thread-a") });
+    const secondFactory = createRecordFactory({ thread: threadId("thread-b") });
+    const first = [
+      firstFactory.record({ type: "thread.created", configRevision: "config-1" }),
+      firstFactory.record({ type: "turn.queued", turnId: turnId("turn-1") }),
+      firstFactory.record({
+        type: "modelItem.appended",
+        item: { itemType: "user_message", itemId: modelItemId("a-1"), threadId: threadId("thread-a"), turnId: turnId("turn-1"), text: "Hello alpha" },
+      }),
+    ];
+    const second = [
+      secondFactory.record({ type: "thread.created", configRevision: "config-1" }),
+      secondFactory.record({ type: "turn.queued", turnId: turnId("turn-1") }),
+      secondFactory.record({
+        type: "modelItem.appended",
+        item: { itemType: "user_message", itemId: modelItemId("b-1"), threadId: threadId("thread-b"), turnId: turnId("turn-1"), text: "hello beta" },
+      }),
+    ];
+    try {
+      core.applyConfirmed(first, first.length);
+      now = 2_000;
+      core.applyConfirmed(second, second.length);
+
+      const response = core.searchThreads({ query: "HELLO" });
+
+      expect(response.truncated).toBe(false);
+      expect(response.results.map((result) => result.threadId)).toEqual(["thread-b", "thread-a"]);
+      expect(response.results[0]?.matches[0]?.snippet).toBe("hello beta");
+      expect(core.searchThreads({ query: "missing" }).results).toEqual([]);
+      expect(() => core.searchThreads({ query: "" })).toThrow("Search query");
     } finally {
       core.close();
     }
