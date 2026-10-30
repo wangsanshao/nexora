@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 
 import { deleteThreadStorage } from "../adapters/persistence/delete-thread-storage.js";
 import { exportThreadStorage } from "../adapters/persistence/export-thread-storage.js";
+import { runThreadGc } from "../application/maintenance/thread-gc.js";
 import { JsonlThreadJournal } from "../adapters/persistence/jsonl-thread-journal.js";
 import { createProductionThreadStorage, openProductionThreadProjection } from "../adapters/persistence/production-thread-storage.js";
 import { SegmentedThreadJournal } from "../adapters/persistence/segmented-thread-journal.js";
@@ -71,6 +72,7 @@ Commands:
   thread archive  Mark a persisted Thread archived so it only accepts reads <threadId> [--state-dir <path>]
   thread delete   Permanently remove a Thread, its artifacts and projection <threadId> [--state-dir <path>] --yes
   thread export   Export one Thread snapshot <threadId> --out <path> [--include-artifacts] [--state-dir <path>]
+  gc              Run the bounded retention sweep [--dry-run] [--state-dir <path>]
   --allow-apply-patch with --scripted-tool-call previews apply_patch and fails closed without verified durability
 
 File policy is not an OS sandbox. Host process execution is not exposed.
@@ -126,6 +128,9 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
   if (args[0] === "thread") {
     return runThreadCommand(args.slice(1), io, options);
   }
+  if (args[0] === "gc") {
+    return runGcCommand(args.slice(1), io, options);
+  }
   if (args[0] !== "exec") {
     io.stderr.write("Unknown argument. Run 'nexora --help' for usage.\n");
     return 2;
@@ -144,6 +149,76 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
     return 2;
   }
   return runExecPreview(parsed.prompt, parsed, io, options);
+}
+
+async function runGcCommand(args: readonly string[], io: CliIo, options: CliRunOptions): Promise<number> {
+  let stateRoot = process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), "nexora-stage2-state");
+  let dryRun = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === "--dry-run") {
+      dryRun = true;
+    } else if (arg === "--state-dir") {
+      const value = args[++index];
+      if (!value || value.includes("\0")) {
+        io.stderr.write("--state-dir requires a valid path\n");
+        return 2;
+      }
+      stateRoot = path.resolve(value);
+    } else {
+      io.stderr.write("Unknown gc option\n");
+      return 2;
+    }
+  }
+  if (!existsSync(stateRoot)) {
+    io.stdout.write(`${gcReport({ dryRun, truncated: false, threadsScanned: 0, threadsDeleted: [], projectionRowsReconciled: 0, skippedLocked: [], artifactsDeleted: 0, artifactBytesReclaimed: 0, lockEvidenceRemoved: 0 })}\n`);
+    return 0;
+  }
+  try {
+    assertStateDirectory(stateRoot);
+  } catch (error) {
+    io.stderr.write(`${formatCliError(error)}\n`);
+    return 1;
+  }
+  let projection: SqliteProjectionStore | null = null;
+  try {
+    projection = await openProductionThreadProjection({
+      stateRoot,
+      ...(options.projection?.workerUrl ? { workerUrl: options.projection.workerUrl } : {}),
+    });
+  } catch {
+    io.stderr.write("Projection: unavailable (sqlite_projection_unavailable)\n");
+    return 1;
+  }
+  try {
+    const report = await runThreadGc({ stateRoot, projectionStore: projection, dryRun });
+    io.stdout.write(`${gcReport(report)}\n`);
+    return 0;
+  } catch (error) {
+    io.stderr.write(`${formatCliError(error)}\n`);
+    return 1;
+  } finally {
+    await projection.close().catch(() => undefined);
+  }
+}
+
+function gcReport(report: {
+  readonly dryRun: boolean;
+  readonly truncated: boolean;
+  readonly threadsScanned: number;
+  readonly threadsDeleted: readonly string[];
+  readonly projectionRowsReconciled: number;
+  readonly skippedLocked: readonly string[];
+  readonly artifactsDeleted: number;
+  readonly artifactBytesReclaimed: number;
+  readonly lockEvidenceRemoved: number;
+}): string {
+  return JSON.stringify({
+    protocol: "nexora.public.draft",
+    version: 0,
+    type: "gc",
+    ...report,
+  });
 }
 
 interface ThreadCommandArgs {

@@ -22,6 +22,14 @@ afterEach(() => {
   }
 });
 
+function exportThread(options: Parameters<typeof exportThreadStorage>[0]) {
+  return exportThreadStorage({
+    stateDirectoryHooks: testStateDirectoryHooks,
+    durabilityHooks: testDurabilityHooks,
+    ...options,
+  });
+}
+
 function tempRoot(): string {
   const root = mkdtempSync(path.join(tmpdir(), "nexora-export-"));
   roots.push(root);
@@ -102,7 +110,7 @@ describe("exportThreadStorage", () => {
   it("writes records and a manifest for the confirmed prefix", async () => {
     const { stateRoot, outPath, records } = await seedThread();
 
-    const result = await exportThreadStorage({ stateRoot, threadId: THREAD_ID, outDirectory: outPath });
+    const result = await exportThread({ stateRoot, threadId: THREAD_ID, outDirectory: outPath });
 
     expect(result).toMatchObject({
       recordCount: 1,
@@ -135,7 +143,7 @@ describe("exportThreadStorage", () => {
   it("filters provider opaque state and marks the export non-canonical", async () => {
     const { stateRoot, outPath } = await seedThread({ opaque: true });
 
-    const result = await exportThreadStorage({ stateRoot, threadId: THREAD_ID, outDirectory: outPath });
+    const result = await exportThread({ stateRoot, threadId: THREAD_ID, outDirectory: outPath });
 
     expect(result).toMatchObject({ recordCount: 5, filteredRecords: 1, canonical: false });
     expect(readFileSync(path.join(outPath, "records.jsonl"), "utf8")).not.toContain("provider_opaque_state");
@@ -148,12 +156,12 @@ describe("exportThreadStorage", () => {
   it("copies referenced artifacts only when requested", async () => {
     const { stateRoot, outPath } = await seedThread({ artifact: true });
 
-    const withoutArtifacts = await exportThreadStorage({ stateRoot, threadId: THREAD_ID, outDirectory: outPath });
+    const withoutArtifacts = await exportThread({ stateRoot, threadId: THREAD_ID, outDirectory: outPath });
     expect(withoutArtifacts.artifactCount).toBe(0);
     expect(existsSync(path.join(outPath, "artifacts"))).toBe(false);
 
     const withArtifactsPath = path.join(tempRoot(), "export-with-artifacts");
-    const withArtifacts = await exportThreadStorage({
+    const withArtifacts = await exportThread({
       stateRoot,
       threadId: THREAD_ID,
       outDirectory: withArtifactsPath,
@@ -169,9 +177,9 @@ describe("exportThreadStorage", () => {
 
   it("refuses to overwrite an existing target", async () => {
     const { stateRoot, outPath } = await seedThread();
-    await exportThreadStorage({ stateRoot, threadId: THREAD_ID, outDirectory: outPath });
+    await exportThread({ stateRoot, threadId: THREAD_ID, outDirectory: outPath });
 
-    await expect(exportThreadStorage({ stateRoot, threadId: THREAD_ID, outDirectory: outPath })).rejects.toThrow(
+    await expect(exportThread({ stateRoot, threadId: THREAD_ID, outDirectory: outPath })).rejects.toThrow(
       "Export target already exists",
     );
   });
@@ -180,7 +188,7 @@ describe("exportThreadStorage", () => {
     const { stateRoot, outPath } = await seedThread();
 
     await expect(
-      exportThreadStorage({ stateRoot, threadId: THREAD_ID, outDirectory: outPath, maxExportBytes: 10 }),
+      exportThread({ stateRoot, threadId: THREAD_ID, outDirectory: outPath, maxExportBytes: 10 }),
     ).rejects.toThrow("Export exceeds the configured byte limit");
     expect(existsSync(outPath)).toBe(false);
   });
@@ -190,7 +198,7 @@ describe("exportThreadStorage", () => {
     rmSync(path.join(threadDirectoryPath(stateRoot, THREAD_ID), "artifacts"), { recursive: true, force: true });
 
     await expect(
-      exportThreadStorage({ stateRoot, threadId: THREAD_ID, outDirectory: path.join(tempRoot(), "out"), includeArtifacts: true }),
+      exportThread({ stateRoot, threadId: THREAD_ID, outDirectory: path.join(tempRoot(), "out"), includeArtifacts: true }),
     ).rejects.toThrow("Export artifact is missing");
   });
 });

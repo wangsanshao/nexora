@@ -4,7 +4,7 @@
 
 Proposed
 
-`thread archive` / `thread delete` / `thread export` 与存储层 marker、projection purge 已实现；`gc`、projection reconcile 与 backup/lock evidence TTL 尚未落地，因此仍是草案。数据边界与安全约束继承 [ADR-0032](./ADR-0032-session-data-privacy.md)，durability 语义继承 [ADR-0031](./ADR-0031-durability-contract.md)。
+`thread archive` / `thread delete` / `thread export` / `gc` 与存储层 marker、projection purge、reconcile、lock evidence TTL 均已实现；backup 尚未实现，因此仍是草案。数据边界与安全约束继承 [ADR-0032](./ADR-0032-session-data-privacy.md)，durability 语义继承 [ADR-0031](./ADR-0031-durability-contract.md)。
 
 ## 背景
 
@@ -192,7 +192,9 @@ nexora gc [--dry-run] [--state-dir <path>]
 
 - `export-thread-storage.ts` + `nexora thread export <threadId> --out <path> [--include-artifacts]`：barrier 后取 confirmed prefix、默认过滤 `provider_opaque_state`（manifest `canonical:false` + `filtered`）、artifact 数量/字节上限、临时目录 + rename、0600/0700 权限、目标已存在或超限时整体失败且无半成品。
 
-未落地：`gc` + journal 缺失 reconcile + 预算、lock evidence TTL、backup。
+- `application/maintenance/thread-gc.ts` + `nexora gc [--dry-run]`：projection 中 journal 缺失的行 reconcile、未完成的 marker 删除续跑、archived TTL、orphan artifact grace、lock repair evidence TTL，受 `maxThreadsPerSweep` / `maxBytesPerSweep` 预算限制并报告 `truncated`；`--dry-run` 不产生任何写入。
+
+未落地：backup 继承策略、`thread resume` 上的 retention 交互（archived 已拒绝）。
 
 ## 复审条件
 
