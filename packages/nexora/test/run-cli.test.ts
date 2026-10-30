@@ -7,11 +7,14 @@ import { describe, expect, it } from "vitest";
 
 import { runCli, type CliIo } from "../src/cli/run-cli.js";
 import { createProductionThreadStorage, openProductionThreadProjection } from "../src/adapters/persistence/production-thread-storage.js";
+import { hashCanonicalJson } from "../src/domain/canonical-hash.js";
 import { projectionDatabasePath } from "../src/adapters/persistence/state-directory.js";
 import { ThreadActor } from "../src/application/actor/thread-actor.js";
-import { threadId } from "../src/domain/model.js";
+import { modelItemId, samplingStepId, threadId, toolCallId, turnId } from "../src/domain/model.js";
 import { DeterministicIdSource, FakeClock } from "@nexora-codeworks/testkit";
-import { createCaptureMaterial, TEST_STEP_SNAPSHOT_LIMITS } from "./fixtures/step-snapshot-fixture.js";
+import { createCaptureMaterial, createStepSnapshotInput, TEST_STEP_SNAPSHOT_LIMITS } from "./fixtures/step-snapshot-fixture.js";
+import { createRecordFactory } from "./domain/record-fixture.js";
+import { testDurabilityHooks, testStateDirectoryHooks } from "./adapters/persistence/test-state-directory-hooks.js";
 
 const projectionWorkerBuilt = existsSync(new URL("../dist/adapters/persistence/sqlite-projection-worker.js", import.meta.url));
 
@@ -495,6 +498,114 @@ describe("runCli", () => {
       expect(resume.stderr()).toBe("");
     } finally {
       process.env.NEXORA_STATE_DIR = previousState;
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("recovers an interrupted tool execution on resume", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-thread-recovery-"));
+    const id = threadId("thread-recovery");
+    const turn = turnId("turn-1");
+    const step = samplingStepId("step-1");
+    const call = toolCallId("call-1");
+    const argumentsValue = { path: "a.txt" };
+    const argumentsJson = JSON.stringify(argumentsValue);
+    const argumentsHash = hashCanonicalJson(argumentsValue);
+    const factory = createRecordFactory({ thread: id });
+    const history = [
+      factory.record({ type: "thread.created", configRevision: "config-1" }),
+      factory.record({ type: "turn.queued", turnId: turn }),
+      factory.record({ type: "turn.phaseChanged", turnId: turn, from: "queued", to: "preparing" }),
+      factory.record({ type: "turn.phaseChanged", turnId: turn, from: "preparing", to: "sampling" }),
+      factory.record({
+        type: "samplingStep.started",
+        turnId: turn,
+        stepId: step,
+        ordinal: 1,
+        consumedSteerItemIds: [],
+        snapshot: createStepSnapshotInput({ stepId: step }),
+      }),
+      factory.record({
+        type: "modelItem.appended",
+        item: {
+          itemType: "tool_call",
+          itemId: modelItemId("call-item-1"),
+          threadId: id,
+          turnId: turn,
+          stepId: step,
+          callId: call,
+          callIndex: 0,
+          name: "read_file",
+          argumentsJson,
+          argumentsHash,
+          providerItemId: "provider-item-1",
+          providerCallId: "provider-call-1",
+          providerOutputIndex: 0,
+        },
+      }),
+      factory.record({ type: "samplingStep.completed", turnId: turn, stepId: step }),
+      factory.record({ type: "turn.phaseChanged", turnId: turn, from: "sampling", to: "executingTools" }),
+      factory.record({
+        type: "toolExecution.started",
+        turnId: turn,
+        stepId: step,
+        callId: call,
+        callIndex: 0,
+        name: "read_file",
+        toolRevision: "tool-1",
+        argumentsHash,
+      }),
+    ];
+    const storage = createProductionThreadStorage({
+      threadId: id,
+      stateRoot,
+      ownerLabel: "seed",
+      journalLayout: "legacy-jsonl",
+      durabilityHooks: testDurabilityHooks,
+      stateDirectoryHooks: testStateDirectoryHooks,
+      artifactLimits: { minFreeBytes: 0 },
+    });
+    try {
+      for (const record of history) {
+        await storage.journal.append(record);
+      }
+      await storage.journal.barrier({ throughRecordSequence: history.length });
+    } finally {
+      await storage.journal.close();
+    }
+
+    const previousState = process.env.NEXORA_STATE_DIR;
+    process.env.NEXORA_STATE_DIR = stateRoot;
+    try {
+      const resume = createIo();
+      expect(await runCli(["thread", "resume", id], resume.io, "0.0.0")).toBe(0);
+      const result = JSON.parse(resume.stdout()) as { recoveryApplied: boolean; thread: { watermark: number } };
+      expect(result.recoveryApplied).toBe(true);
+      expect(result.thread.watermark).toBeGreaterThan(history.length);
+      expect(resume.stderr()).toBe("");
+    } finally {
+      process.env.NEXORA_STATE_DIR = previousState;
+    }
+
+    const reopened = createProductionThreadStorage({
+      threadId: id,
+      stateRoot,
+      ownerLabel: "verify",
+      journalLayout: "legacy-jsonl",
+      durabilityHooks: testDurabilityHooks,
+      stateDirectoryHooks: testStateDirectoryHooks,
+      artifactLimits: { minFreeBytes: 0 },
+    });
+    try {
+      const records = await reopened.journal.readAll();
+      const outputs = records.filter(
+        (record) => record.payload.type === "modelItem.appended" && record.payload.item.itemType === "tool_output",
+      );
+      expect(outputs).toHaveLength(1);
+      expect(outputs[0]!.payload).toMatchObject({ item: { status: "uncertain" } });
+      expect(records.at(-1)?.payload.type).toBe("turn.recoverable");
+    } finally {
+      await reopened.journal.close();
       rmSync(stateRoot, { recursive: true, force: true });
     }
   });
