@@ -421,6 +421,8 @@ queued → preparing → sampling
 
 ## 阶段 5：产品 Surface
 
+> 当前实施状态：进行中。`AgentClient` 门面与 CLI `exec` 复用已完成，headless 首版以 `nexora exec --jsonl` 落地（事件来自 durable commit，stdout 只有协议行）；Ink TUI、stdio app-server、独立 `jsonl/v1` 版本空间与 golden fixture 尚未实现。
+
 ### 目标
 
 在同一 AgentClient 上建立交互、自动化和外部协议三种入口。

@@ -4,7 +4,7 @@
 
 Proposed
 
-`AgentClient` 已实现并有测试，CLI `exec` 已改为复用该门面（含 interrupt、artifact commit 与 projection 降级）；stdio app-server 与 TUI/headless 的独立 surface 尚未实现。
+`AgentClient` 已实现并有测试，CLI `exec` 已改为复用该门面（含 interrupt、artifact commit 与 projection 降级）；headless 以 `exec --jsonl` 形式先行落地（事件来自 durable record，stdout 只有协议行）；stdio app-server 与 Ink TUI 尚未实现。
 
 ## 背景
 
@@ -76,8 +76,10 @@ client.close(): Promise<void>
 - `AgentClient.open/runTurn/onEvent/interrupt/interruptTarget/close` 已实现；`runTurn` 支持调用方指定 turnId 与 correlationId，便于 CLI 保留确定性 ID。
 - CLI `exec` 已切换到 AgentClient：tool registry、policy/approval、production side-effect gate（经 durability 工厂注入）与 projection 诊断都由调用方提供，AgentClient 负责 storage/actor/turn loop/artifact commit/关闭顺序。
 - 已移除 CLI 内部重复的 storage/actor/runner 组装与 `createMaterialSource`。
+- headless 首版以 `nexora exec --jsonl <prompt>` 落地：`onEvent` 的 PublicDraftEvent 逐行写入 stdout，最后一行仍是既有的 turn 结果摘要；stderr 只承载诊断与错误。事件顺序即 durable commit 顺序，退出码沿用 exec 语义。
+- `--jsonl` 是 flag，不是新命令；与 `--fake`、`--workspace`/`--state-dir` 等现有参数可组合。
 
-未落地：TUI、headless JSONL、stdio app-server 三个 surface。
+未落地：Ink TUI、stdio app-server；`jsonl/v1` 独立版本空间与 golden fixture 待 headless 正式化批次补齐。
 
 ## 验证
 
@@ -85,7 +87,8 @@ client.close(): Promise<void>
 - 并发 `runTurn` 被拒绝；`close` 后调用报错且 lock 已释放；
 - `onEvent` 只收到 durable record 派生的事件，且 observer 抛错不影响提交；
 - 第二次 Turn 的模型请求包含第一次的 user/assistant 历史；
-- AgentClient 的 CLI/headless 接入不绕过 policy、approval 与 side-effect gate。
+- AgentClient 的 CLI/headless 接入不绕过 policy、approval 与 side-effect gate；
+- `exec --jsonl` 的 stdout 每行都是合法 public draft 协议对象，末行为 turn 摘要，且不包含 prompt 明文。
 
 ## 复审条件
 

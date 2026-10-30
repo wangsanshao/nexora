@@ -62,6 +62,7 @@ Options:
   -v, --version   Show version
 
 Commands:
+  exec --jsonl    Stream durable public draft events as JSONL before the final summary
   exec --fake     Run the side-effect-free fake exec preview
   exec            Run scripted read-only workspace exec preview (not a live model)
   thread list     List projected Threads [--state-dir <path>] [--limit <n>]
@@ -134,20 +135,22 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
     io.stderr.write("Unknown argument. Run 'nexora --help' for usage.\n");
     return 2;
   }
-  if (args[1] === "--fake" && typeof args[2] === "string" && args[2].length > 0) {
-    const prompt = args.slice(2).join(" ");
+  const jsonlRequested = args[0] === "exec" && args.includes("--jsonl");
+  const commandArgs = jsonlRequested ? args.filter((arg) => arg !== "--jsonl") : args;
+  if (commandArgs[1] === "--fake" && typeof commandArgs[2] === "string" && commandArgs[2].length > 0) {
+    const prompt = commandArgs.slice(2).join(" ");
     if (Buffer.byteLength(prompt) > requestLimits.maxTextBytes) {
       io.stderr.write("Fake prompt exceeds the configured byte limit\n");
       return 2;
     }
-    return runExecPreview(prompt, null, io, options);
+    return runExecPreview(prompt, null, io, options, jsonlRequested);
   }
-  const parsed = parseReadonlyExecArgs(args.slice(1));
+  const parsed = parseReadonlyExecArgs(commandArgs.slice(1));
   if (!parsed.ok) {
     io.stderr.write(`${parsed.error}\n`);
     return 2;
   }
-  return runExecPreview(parsed.prompt, parsed, io, options);
+  return runExecPreview(parsed.prompt, parsed, io, options, jsonlRequested);
 }
 
 function openCliProjection(stateRoot: string, io: CliIo, options: CliRunOptions): Promise<SqliteProjectionStore> {
@@ -769,7 +772,7 @@ function parseScriptedToolCall(value: string): { readonly ok: true; readonly cal
   }
 }
 
-async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, io: CliIo, runOptions: CliRunOptions): Promise<number> {
+async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, io: CliIo, runOptions: CliRunOptions, jsonl = false): Promise<number> {
   const lifecycle = new CliInterruptCoordinator(runOptions.signals, io.stderr, runOptions.shutdownTimeoutMs);
   let client: AgentClient | null = null;
   let cleanupError: unknown;
@@ -816,6 +819,9 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
         sideEffectSafetyGate: (durability: ProductionDurabilityCapability) => new ProductionSideEffectSafetyGate({ durability, allowedWriteTools: ["apply_patch"] }),
       } : {}),
     });
+    if (jsonl) {
+      client.onEvent((event) => io.stdout.write(`${JSON.stringify(event)}\n`));
+    }
     lifecycle.attach(client.interruptTarget(), { commandId: commandId("cli-user-interrupt"), turnId: turn, reason: "user", correlationId: correlation });
     lifecycle.markRunning();
     const result = await client.runTurn(prompt, { turnId: turn, correlationId: correlation });
