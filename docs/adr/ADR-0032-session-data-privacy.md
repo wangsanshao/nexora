@@ -52,6 +52,7 @@ Nexora 为恢复 Thread 和继续执行，需要持久化用户提示、模型�
 - export 是新的敏感副本。导出前必须说明范围和目标路径，导出文件应使用用户独享权限，并明确告知其后续 retention/delete 由用户或接收系统负责。
 - Thread delete 和 retention 到期必须覆盖 journal、SQLite 行、WAL/SHM 中可管理的相关状态、artifact、backup 中受该策略管理的副本以及 Provider opaque state。实现必须定义崩溃恢复和重试语义，避免部分删除长期残留。
 - 删除表示 Nexora 不再保留或提供该数据，不承诺对 SSD、文件系统日志、swap、系统备份、快照或法证恢复执行物理安全擦除。
+- 具体的 retention 参数、删除顺序、崩溃收敛与导出格式由 [ADR-0038](./ADR-0038-session-retention-and-deletion.md) 定义。
 
 ### 非 canonical audience 的输出规则
 

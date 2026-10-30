@@ -51,6 +51,7 @@
 | ADR-0035 | Canonical Intent Protocol | 已确定 | 3 | 版本化 canonical bytes、跨平台路径/环境规范和 SHA-256，approval 绑定该 hash |
 | ADR-0036 | Process Cancellation Outcome | 已确定 | 3 | 仅确认进程树停止时标 cancelled；无法确认时标 uncertain 且不重试 |
 | [ADR-0037](./adr/ADR-0037-token-estimation.md) | Token Estimate 与 Exact Usage 分离 | Accepted | 0/4 | 请求前 estimate 与 Provider exact usage 分离；未知 encoding 的 byte heuristic 不宣称绝对上界 |
+| [ADR-0038](./adr/ADR-0038-session-retention-and-deletion.md) | Session Retention、删除与导出 | Proposed | 4 | marker-first 可重入删除；显式 gc；导出默认排除 opaque state |
 
 ## 阶段 2 当前实施状态
 
