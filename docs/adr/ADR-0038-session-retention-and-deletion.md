@@ -4,7 +4,7 @@
 
 Proposed
 
-本条只定义设计与命令面；实现（`thread archive/delete/export`、`gc`、projection reconcile）尚未落地。数据边界与安全约束继承 [ADR-0032](./ADR-0032-session-data-privacy.md)，durability 语义继承 [ADR-0031](./ADR-0031-durability-contract.md)。
+`thread archive` / `thread delete` / `thread export` 与存储层 marker、projection purge 已实现；`gc`、projection reconcile 与 backup/lock evidence TTL 尚未落地，因此仍是草案。数据边界与安全约束继承 [ADR-0032](./ADR-0032-session-data-privacy.md)，durability 语义继承 [ADR-0031](./ADR-0031-durability-contract.md)。
 
 ## 背景
 
@@ -190,7 +190,11 @@ nexora gc [--dry-run] [--state-dir <path>]
 
 - `nexora thread delete <threadId> --yes`：缺 `--yes` 时 exit 2；通过 `deleteThreadStorage` 删除 journal/artifact/marker 并调用 `ProjectionStore.deleteThread`；输出 `status/resumed/removedArtifacts/removedBytes/scanTruncated`；已删除 Thread 幂等返回 `already_deleted`；锁被占用 fail closed。
 
-未落地：`thread export` CLI、journal 缺失 reconcile（`gc` 内实现）、`gc` sweep 预算、export 过滤与限额、backup 与 lock evidence TTL。
+- `export-thread-storage.ts` + `nexora thread export <threadId> --out <path> [--include-artifacts]`：barrier 后取 confirmed prefix、默认过滤 `provider_opaque_state`（manifest `canonical:false` + `filtered`）、artifact 数量/字节上限、临时目录 + rename、0600/0700 权限、目标已存在或超限时整体失败且无半成品。
+
+未落地：`gc` + journal 缺失 reconcile + 预算、lock evidence TTL、backup。
+
+## 复审条件
 
 ## 复审条件
 

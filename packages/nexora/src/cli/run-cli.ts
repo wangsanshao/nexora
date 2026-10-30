@@ -3,6 +3,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 
 import { deleteThreadStorage } from "../adapters/persistence/delete-thread-storage.js";
+import { exportThreadStorage } from "../adapters/persistence/export-thread-storage.js";
 import { JsonlThreadJournal } from "../adapters/persistence/jsonl-thread-journal.js";
 import { createProductionThreadStorage, openProductionThreadProjection } from "../adapters/persistence/production-thread-storage.js";
 import { SegmentedThreadJournal } from "../adapters/persistence/segmented-thread-journal.js";
@@ -69,6 +70,7 @@ Commands:
   thread resume   Reopen a persisted Thread, recover uncertain work and report its state <threadId> [--state-dir <path>]
   thread archive  Mark a persisted Thread archived so it only accepts reads <threadId> [--state-dir <path>]
   thread delete   Permanently remove a Thread, its artifacts and projection <threadId> [--state-dir <path>] --yes
+  thread export   Export one Thread snapshot <threadId> --out <path> [--include-artifacts] [--state-dir <path>]
   --allow-apply-patch with --scripted-tool-call previews apply_patch and fails closed without verified durability
 
 File policy is not an OS sandbox. Host process execution is not exposed.
@@ -145,11 +147,13 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
 }
 
 interface ThreadCommandArgs {
-  readonly command: "list" | "show" | "resume" | "archive" | "delete";
+  readonly command: "list" | "show" | "resume" | "archive" | "delete" | "export";
   readonly threadId: string | null;
   readonly stateRoot: string;
   readonly limit: number;
   readonly confirmed: boolean;
+  readonly outPath: string | null;
+  readonly includeArtifacts: boolean;
 }
 
 const defaultThreadListLimit = 50;
@@ -158,13 +162,15 @@ const maxShownTurns = 100;
 
 function parseThreadArgs(args: readonly string[]): ThreadCommandArgs | { readonly error: string } {
   const [command, ...rest] = args;
-  if (command !== "list" && command !== "show" && command !== "resume" && command !== "archive" && command !== "delete") {
-    return { error: "thread requires list, show, resume, archive or delete" };
+  if (command !== "list" && command !== "show" && command !== "resume" && command !== "archive" && command !== "delete" && command !== "export") {
+    return { error: "thread requires list, show, resume, archive, delete or export" };
   }
   let stateRoot = process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), "nexora-stage2-state");
   let limit = defaultThreadListLimit;
   let requestedThreadId: string | null = null;
   let confirmed = false;
+  let outPath: string | null = null;
+  let includeArtifacts = false;
   for (let index = 0; index < rest.length; index += 1) {
     const arg = rest[index]!;
     if (arg === "--state-dir") {
@@ -180,6 +186,12 @@ function parseThreadArgs(args: readonly string[]): ThreadCommandArgs | { readonl
       limit = parsed;
     } else if (arg === "--yes" && command === "delete") {
       confirmed = true;
+    } else if (arg === "--out" && command === "export") {
+      const value = rest[++index];
+      if (!value || value.includes("\0")) return { error: "--out requires a valid path" };
+      outPath = path.resolve(value);
+    } else if (arg === "--include-artifacts" && command === "export") {
+      includeArtifacts = true;
     } else if (!arg.startsWith("--") && command !== "list" && requestedThreadId === null) {
       requestedThreadId = arg;
     } else {
@@ -188,10 +200,11 @@ function parseThreadArgs(args: readonly string[]): ThreadCommandArgs | { readonl
   }
   if (command !== "list" && requestedThreadId === null) return { error: `thread ${command} requires a thread ID` };
   if (command === "delete" && !confirmed) return { error: "thread delete requires --yes" };
+  if (command === "export" && outPath === null) return { error: "thread export requires --out" };
   if (requestedThreadId !== null && (requestedThreadId.length > 512 || requestedThreadId.includes("\0") || requestedThreadId === "." || requestedThreadId === "..")) {
     return { error: "thread ID is invalid" };
   }
-  return { command, threadId: requestedThreadId, stateRoot, limit, confirmed };
+  return { command, threadId: requestedThreadId, stateRoot, limit, confirmed, outPath, includeArtifacts };
 }
 
 async function runThreadCommand(args: readonly string[], io: CliIo, options: CliRunOptions): Promise<number> {
@@ -219,6 +232,9 @@ async function runThreadCommand(args: readonly string[], io: CliIo, options: Cli
   }
   if (parsed.command === "delete") {
     return deleteThreadCommand(parsed.stateRoot, threadId(parsed.threadId!), io, options);
+  }
+  if (parsed.command === "export") {
+    return exportThreadCommand(parsed.stateRoot, threadId(parsed.threadId!), parsed.outPath!, parsed.includeArtifacts, io);
   }
   let projection: SqliteProjectionStore | null = null;
   try {
@@ -254,6 +270,44 @@ async function runThreadCommand(args: readonly string[], io: CliIo, options: Cli
     return 1;
   } finally {
     await projection?.close().catch(() => undefined);
+  }
+}
+
+async function exportThreadCommand(
+  stateRoot: string,
+  id: ReturnType<typeof threadId>,
+  outPath: string,
+  includeArtifacts: boolean,
+  io: CliIo,
+): Promise<number> {
+  if (!existsSync(threadJournalManifestPath(stateRoot, id)) && !existsSync(threadJournalPath(stateRoot, id))) {
+    io.stderr.write("thread_not_found\n");
+    return 1;
+  }
+  try {
+    const result = await exportThreadStorage({
+      stateRoot,
+      threadId: id,
+      outDirectory: outPath,
+      includeArtifacts,
+    });
+    io.stdout.write(`${JSON.stringify({
+      protocol: "nexora.public.draft",
+      version: 0,
+      type: "thread.export",
+      status: "exported",
+      threadId: result.threadId,
+      out: result.outDirectory,
+      recordCount: result.recordCount,
+      filteredRecords: result.filteredRecords,
+      canonical: result.canonical,
+      artifactCount: result.artifactCount,
+      artifactBytes: result.artifactBytes,
+    })}\n`);
+    return 0;
+  } catch (error) {
+    io.stderr.write(`${formatCliError(error)}\n`);
+    return 1;
   }
 }
 
@@ -768,7 +822,7 @@ function formatCliError(error: unknown): string {
     seen.add(current);
     const message = current.message.replaceAll(/[\x00-\x1f\x7f]/g, " ").slice(0, 256);
     // Only boundary-owned messages are diagnostic content; arbitrary tool/SDK errors are not copied.
-    if (/^(State |Thread |JSONL |Journal |Artifact |CLI |shutdown_|production_|tool_|Workspace |Windows |POSIX )/.test(message)) messages.push(message);
+    if (/^(State |Thread |JSONL |Journal |Artifact |Export |CLI |shutdown_|production_|tool_|Workspace |Windows |POSIX )/.test(message)) messages.push(message);
     current = current.cause;
   }
   return messages.length ? messages.join(": ") : "CLI execution failed; no sensitive error content was emitted";

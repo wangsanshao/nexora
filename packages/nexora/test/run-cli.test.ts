@@ -390,7 +390,7 @@ describe("runCli", () => {
 
     const unknown = createIo();
     expect(await runCli(["thread", "unknown"], unknown.io, "0.0.0")).toBe(2);
-    expect(unknown.stderr()).toContain("thread requires list, show, resume, archive or delete");
+    expect(unknown.stderr()).toContain("thread requires list, show, resume, archive, delete or export");
 
     const resumeWithoutId = createIo();
     expect(await runCli(["thread", "resume"], resumeWithoutId.io, "0.0.0")).toBe(2);
@@ -407,6 +407,10 @@ describe("runCli", () => {
     const deleteWithoutId = createIo();
     expect(await runCli(["thread", "delete", "--yes"], deleteWithoutId.io, "0.0.0")).toBe(2);
     expect(deleteWithoutId.stderr()).toContain("thread delete requires a thread ID");
+
+    const exportWithoutOut = createIo();
+    expect(await runCli(["thread", "export", "thread-1"], exportWithoutOut.io, "0.0.0")).toBe(2);
+    expect(exportWithoutOut.stderr()).toContain("thread export requires --out");
   });
 
   it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("lists and shows a projected Thread", async () => {
@@ -594,6 +598,62 @@ describe("runCli", () => {
       expect(JSON.parse(again.stdout())).toMatchObject({ type: "thread.delete", status: "already_deleted" });
     } finally {
       process.env.NEXORA_STATE_DIR = previousState;
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("exports a Thread snapshot with a manifest", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-thread-export-"));
+    const outPath = path.join(mkdtempSync(path.join(tmpdir(), "nexora-thread-export-out-")), "snapshot");
+    const previousState = process.env.NEXORA_STATE_DIR;
+    process.env.NEXORA_STATE_DIR = stateRoot;
+    try {
+      const exec = createIo();
+      expect(await runCli(["exec", "--fake", "hello"], exec.io, "0.0.0")).toBe(0);
+      const id = (JSON.parse(exec.stdout()) as { threadId: string }).threadId;
+
+      const exported = createIo();
+      expect(await runCli(["thread", "export", id, "--out", outPath], exported.io, "0.0.0")).toBe(0);
+      expect(JSON.parse(exported.stdout())).toMatchObject({
+        type: "thread.export",
+        status: "exported",
+        threadId: id,
+        out: outPath,
+        canonical: true,
+        filteredRecords: 0,
+        artifactCount: 0,
+      });
+      expect(exported.stderr()).toBe("");
+      expect(existsSync(path.join(outPath, "records.jsonl"))).toBe(true);
+      const manifest = JSON.parse(readFileSync(path.join(outPath, "manifest.json"), "utf8"));
+      expect(manifest).toMatchObject({ protocol: "nexora.export", version: 1, threadId: id, canonical: true });
+
+      const again = createIo();
+      expect(await runCli(["thread", "export", id, "--out", outPath], again.io, "0.0.0")).toBe(1);
+      expect(again.stderr()).toContain("Export target already exists");
+    } finally {
+      process.env.NEXORA_STATE_DIR = previousState;
+      rmSync(stateRoot, { recursive: true, force: true });
+      rmSync(outPath, { recursive: true, force: true });
+    }
+  });
+
+  it("reports thread_not_found when exporting an unknown Thread", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-thread-export-missing-"));
+    try {
+      const output = createIo();
+      expect(await runCli([
+        "thread",
+        "export",
+        "thread-does-not-exist",
+        "--out",
+        path.join(stateRoot, "out"),
+        "--state-dir",
+        stateRoot,
+      ], output.io, "0.0.0")).toBe(1);
+      expect(output.stdout()).toBe("");
+      expect(output.stderr()).toContain("thread_not_found");
+    } finally {
       rmSync(stateRoot, { recursive: true, force: true });
     }
   });
