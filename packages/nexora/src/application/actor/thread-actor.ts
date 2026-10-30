@@ -97,6 +97,8 @@ export interface ThreadActorOptions {
   readonly contextBudget?: ThreadContextBudgetPolicy;
   /** Optional summarizer; without it a summarized policy falls back to head-drop. */
   readonly contextSummarizer?: ContextSummarizer;
+  /** Observes every durably committed record; observer failures never affect the commit. */
+  readonly onRecordCommitted?: (record: ThreadRecord) => void;
 }
 
 export class ThreadActorLoadingError extends Error {
@@ -320,6 +322,7 @@ export class ThreadActor {
   readonly #projectionSync: ThreadProjectionSync | null;
   readonly #contextBudget: ThreadContextBudgetPolicy | null;
   readonly #contextSummarizer: ContextSummarizer | null;
+  readonly #onRecordCommitted: ((record: ThreadRecord) => void) | null;
   readonly #pendingCommands = new Map<CommandId, PendingCommand>();
   readonly #completedCommands = new Map<CommandId, CompletedCommand>();
   readonly #operationAbort = new AbortController();
@@ -379,6 +382,7 @@ export class ThreadActor {
     this.#projectionSync = options.projectionSync ?? null;
     this.#contextBudget = options.contextBudget ?? null;
     this.#contextSummarizer = options.contextSummarizer ?? null;
+    this.#onRecordCommitted = options.onRecordCommitted ?? null;
     if (this.#contextBudget) {
       assertContextBudgetPolicy(this.#contextBudget);
     }
@@ -1441,6 +1445,11 @@ export class ThreadActor {
     this.#commitInProgress = false;
     this.#refreshAvailableRuntimeState();
     await this.#projectCommittedRecords(record, durableThrough);
+    try {
+      this.#onRecordCommitted?.(record);
+    } catch {
+      // Observers are advisory; a projection or UI failure must not break durability.
+    }
     const result = Object.freeze({
       status: "committed" as const,
       commandId: envelope.commandId,

@@ -1,0 +1,87 @@
+# ADR-0015：AgentClient 与 stdio app-server
+
+## 状态
+
+Proposed
+
+`AgentClient` 已实现并有测试；stdio app-server 尚未实现。TUI / headless 的接入属于阶段 5 后续批次。
+
+## 背景
+
+阶段 5 需要 TUI、headless JSONL 与 stdio app-server 三种产品面。如果每个 surface 各自组装 storage、ThreadActor、AgentTurnRunner、policy、approval 与 projection，会形成三套行为、三套错误语义和重复的取消/关闭逻辑。阶段 3/4 已经把领域、actor 与持久化边界固定下来，产品面需要一个共享的运行时门面。
+
+## 决策
+
+### 单一 AgentClient 门面
+
+`application/client/agent-client.ts` 暴露：
+
+```ts
+AgentClient.open(options): Promise<AgentClient>
+client.threadId
+client.snapshot(): ThreadState | null
+client.onEvent(listener): () => void          // PublicDraftEvent
+client.runTurn(prompt, options?): Promise<{ threadId, turnId, status, failure }>
+client.interrupt(reason?): Promise<void>
+client.close(): Promise<void>
+```
+
+- surface（TUI / headless / app-server）只依赖 **AgentClient 与 PublicDraftEvent**，不得直接访问 journal、SQLite、ThreadActor 或 AgentTurnRunner。
+- `open` 负责 state 目录隐私校验、storage（fenced journal + artifact store）、可选 projection、ThreadActor 启动与 projection 追平。
+- `runTurn` 负责 `thread.create`（仅首次）、`turn.queue`、`turn.steer`、phase 迁移、`startTurnTask` 与等待完成；同一 client 同时只允许一个 active Turn。
+- `interrupt` 走 `ThreadActor.interruptTurn`，保持"中断当前 Turn、资源收敛与 terminal record"的既有语义；不使用 `abort()` 直接 fault actor 作为常规取消路径。
+- `close` 顺序固定：actor.stop → journal.close（释放 lock）→ projection.close。
+- projection 不可用时降级为 journal-only；journal 始终是事实源。
+
+### 事件面
+
+- `onEvent` 只发送 **PublicDraftEvent**：由 `projectThreadRecordToCoreEvent` + `projectCoreEventToPublicDraft` 从已 durable commit 的 record 派生，因此事件不会领先 journal。
+- 观察者抛错不影响 commit；事件监听是 advisory，不是持久化路径。
+- 不发送 ephemeral delta（TUI 的 token 流在后续批次通过 provider 流直接获得，不写入 durable 通道）。
+
+### ID 与多实例
+
+- 每个 client 实例生成独立 instance id，record/command/turn/model item id 前缀都带该后缀，保证同一 Thread 被多个 client 顺序打开时不会复用 command/turn id。
+- 一个 client 只承载一个 Thread；多 Thread 调度由后续 `ThreadSupervisor` 集成层负责。
+
+### stdio app-server（未实现）
+
+- 首版仅 stdio JSON-RPC，不开放 TCP；协议版本与能力协商在实现批次定义。
+- app-server 复用 AgentClient 与 PublicDraftEvent，不复制领域逻辑。
+- 退出、EOF、Ctrl+C 与 client.close 的映射在实现批次固定。
+
+## 替代方案
+
+### 每个 surface 各自组装 pipeline
+
+未采用。行为、错误码和关闭顺序会漂移，测试成本随 surface 数量线性增长。
+
+### app-server 直接持有 ThreadActor 与 journal
+
+未采用。会把协议层与持久化细节耦合，无法保证事件只来自 durable commit。
+
+### 事件直接从 reducer 或内存状态推送
+
+未采用。内存事件可能领先 durable commit，崩溃后无法复现，也破坏"journal 是唯一事实源"。
+
+## 后果
+
+- 三种 surface 共享一套运行时、错误与关闭语义；
+- AgentClient 成为阶段 5 的稳定边界，后续多 Thread 调度需要在其上再加 supervisor，而不是修改 surface；
+- 事件仅覆盖 durable 语义，token 级流式输出需要独立通道；
+- app-server 协议面仍需单独设计与测试。
+
+## 验证
+
+- 同一 Thread 重新打开后 `runTurn` 追加新 Turn，不重复 `thread.created`；
+- 并发 `runTurn` 被拒绝；`close` 后调用报错且 lock 已释放；
+- `onEvent` 只收到 durable record 派生的事件，且 observer 抛错不影响提交；
+- 第二次 Turn 的模型请求包含第一次的 user/assistant 历史；
+- AgentClient 的 CLI/headless 接入不绕过 policy、approval 与 side-effect gate。
+
+## 复审条件
+
+- 需要多 Thread 并发、跨进程 app-server 或 TCP/WebSocket 传输；
+- TUI 需要 token 级流式输出与中断语义的新约束；
+- AgentClient 与 ThreadSupervisor 的职责边界需要调整；
+- 事件协议需要版本化或引入 ephemeral 事件。
