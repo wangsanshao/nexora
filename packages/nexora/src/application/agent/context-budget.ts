@@ -9,6 +9,9 @@ export interface ThreadContextBudgetPolicy extends ContextWindowBudget {
   readonly keepLatestItems?: number;
   /** Compact whenever the captured model differs from the previous step, even below the soft threshold. */
   readonly compactOnModelSwitch?: boolean;
+  /** Compaction strategy; summarized falls back to head-drop on any failure. */
+  readonly strategy?: "drop_oldest" | "summarized";
+  readonly summaryLimits?: Partial<import("./context-summarizer.js").ContextSummaryLimits>;
 }
 
 export interface ContextWindowBudget {
@@ -57,6 +60,14 @@ export function assertContextBudgetPolicy(policy: ThreadContextBudgetPolicy): vo
   }
   if (policy.compactOnModelSwitch !== undefined && typeof policy.compactOnModelSwitch !== "boolean") {
     throw new RangeError("compactOnModelSwitch must be a boolean");
+  }
+  if (policy.strategy !== undefined && policy.strategy !== "drop_oldest" && policy.strategy !== "summarized") {
+    throw new RangeError("strategy must be drop_oldest or summarized");
+  }
+  for (const [label, value] of Object.entries(policy.summaryLimits ?? {})) {
+    if (!Number.isSafeInteger(value) || value <= 0) {
+      throw new RangeError(`summaryLimits.${label} must be a positive safe integer`);
+    }
   }
 }
 

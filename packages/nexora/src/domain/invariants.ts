@@ -413,6 +413,7 @@ export function checkThreadInvariants(state: ThreadState): readonly InvariantVio
         sourceRecordSequence: checkpoint.sourceRecordSequence,
         strategy: checkpoint.strategy,
         retainedItemIds: checkpoint.retainedItemIds,
+        summarySha256: checkpoint.summary?.sha256 ?? null,
       })
     ) {
       add("checkpoint.idMismatch", `Compaction checkpoint ${checkpoint.checkpointId} does not match its retained window`);
@@ -423,6 +424,7 @@ export function checkThreadInvariants(state: ThreadState): readonly InvariantVio
         sourceRecordSequence: checkpoint.sourceRecordSequence,
         retainedItemIds: checkpoint.retainedItemIds,
         droppedItemIds: checkpoint.droppedItemIds,
+        summarySha256: checkpoint.summary?.sha256 ?? null,
         tokenAccounting: checkpoint.tokenAccounting,
       })
     ) {

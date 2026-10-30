@@ -224,6 +224,14 @@ export interface CompactionTokenAccounting {
   readonly targetTokens: number;
 }
 
+/** Bounded text summary of dropped items. Never regenerated during replay. */
+export interface CompactionSummary {
+  readonly text: string;
+  readonly sha256: `sha256:${string}`;
+  readonly estimatedTokens: number;
+  readonly sourceItemIds: readonly ModelItemId[];
+}
+
 /** Durable context compaction decision. Item content stays in modelItem records. */
 export interface CompactionCheckpoint {
   readonly checkpointId: string;
@@ -235,7 +243,7 @@ export interface CompactionCheckpoint {
   readonly droppedItemIds: readonly ModelItemId[];
   readonly baselineHash: string;
   readonly strategy: CompactionStrategy;
-  readonly summaryItem: ModelItem | null;
+  readonly summary: CompactionSummary | null;
   readonly tokenAccounting: CompactionTokenAccounting;
 }
 

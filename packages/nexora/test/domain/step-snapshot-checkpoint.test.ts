@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { createCompactionSummary } from "../../src/application/agent/context-summarizer.js";
 import { createCompactionCheckpoint } from "../../src/domain/compaction.js";
 import { checkThreadInvariants } from "../../src/domain/invariants.js";
 import { replayThread } from "../../src/domain/reducer.js";
@@ -86,6 +87,55 @@ function withStep(records: readonly ThreadRecord[], snapshot: StepSnapshot): Thr
 }
 
 describe("StepSnapshot compaction checkpoint references", () => {
+  it("requires the summary fragment for a summarized checkpoint", () => {
+    const factory = createRecordFactory();
+    const itemId = modelItemId("m1");
+    const summary = createCompactionSummary("summary text", 2, [itemId]);
+    const checkpoint = createCompactionCheckpoint({
+      threadId: THREAD_ID,
+      previousCheckpointId: null,
+      reason: "context_limit",
+      phase: "pre_turn",
+      sourceRecordSequence: 3,
+      retainedItemIds: [itemId],
+      droppedItemIds: [],
+      strategy: "summarized",
+      summary,
+      tokenAccounting: { estimatedTokensBefore: 100, estimatedTokensAfter: 20, targetTokens: 50 },
+    });
+    const records: ThreadRecord[] = [
+      factory.record({ type: "thread.created", configRevision: "config-1" }),
+      factory.record({ type: "turn.queued", turnId: TURN_ID }),
+      factory.record({
+        type: "modelItem.appended",
+        item: { itemType: "user_message", itemId, threadId: THREAD_ID, turnId: TURN_ID, text: "kept" },
+      }),
+      factory.record({ type: "context.compacted", checkpoint }),
+      factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "queued", to: "preparing" }),
+      factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "preparing", to: "sampling" }),
+    ];
+    const withoutFragment = snapshotFor(checkpoint.checkpointId, [itemId]);
+
+    expect(() => replayThread(withStep(records, withoutFragment))).toThrow("compaction summary fragment");
+
+    const withFragment: StepSnapshot = {
+      ...withoutFragment,
+      context: {
+        ...withoutFragment.context,
+        fragments: [{
+          key: `compaction_summary:${checkpoint.checkpointId}`,
+          role: "system",
+          priority: 0,
+          content: summary.text,
+          contentHash: summary.sha256,
+        }],
+      },
+    };
+    const state = replayThread(withStep(records, withFragment));
+    expect(state.checkpoints[0]?.summary?.text).toBe("summary text");
+    expect(checkThreadInvariants(state)).toEqual([]);
+  });
+
   it("accepts a snapshot whose context equals the checkpoint retained window", () => {
     const { records, checkpoint, retainedItemId } = fixture();
     const state = replayThread(withStep(records, snapshotFor(checkpoint.checkpointId, [retainedItemId])));

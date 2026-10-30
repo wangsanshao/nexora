@@ -7,8 +7,11 @@ import {
   DomainRecordError,
   recordId,
   type CommandId,
+  type CompactionSummary,
   type CorrelationId,
   type DomainFailure,
+  type ModelItem,
+  type ModelItemId,
   type RecordId,
   type SamplingStepId,
   type ThreadId,
@@ -17,7 +20,7 @@ import {
   type TurnInterruptionReason,
 } from "../../domain/model.js";
 import { deepFreeze } from "../../domain/json-value.js";
-import { createCompactionCheckpoint, isCompactionCheckpointId } from "../../domain/compaction.js";
+import { compactionSummaryFragmentKey, createCompactionCheckpoint } from "../../domain/compaction.js";
 import { ThreadRecordReducer } from "../../domain/reducer.js";
 import type { ThreadRecord } from "../../domain/records.js";
 import { assertStepSnapshotLimitsFitStorage } from "../../domain/step-snapshot.js";
@@ -47,6 +50,13 @@ import {
   type ThreadContextBudgetPolicy,
 } from "../agent/context-budget.js";
 import { planContextCompaction } from "../agent/context-compaction.js";
+import {
+  buildSummaryTexts,
+  createCompactionSummary,
+  defaultContextSummaryLimits,
+  sanitizeSummaryText,
+  type ContextSummarizer,
+} from "../agent/context-summarizer.js";
 import type { ThreadProjectionSync } from "../projection/thread-projection-sync.js";
 import { planUncertainToolRecovery } from "./uncertain-tool-recovery.js";
 import type { TurnTaskOutcome, TurnTaskRunner } from "./turn-task.js";
@@ -85,6 +95,8 @@ export interface ThreadActorOptions {
   readonly projectionSync?: ThreadProjectionSync;
   /** Enables automatic pre-turn compaction when the context window is exceeded. */
   readonly contextBudget?: ThreadContextBudgetPolicy;
+  /** Optional summarizer; without it a summarized policy falls back to head-drop. */
+  readonly contextSummarizer?: ContextSummarizer;
 }
 
 export class ThreadActorLoadingError extends Error {
@@ -307,6 +319,7 @@ export class ThreadActor {
   readonly #maxSteerItemBytes: number;
   readonly #projectionSync: ThreadProjectionSync | null;
   readonly #contextBudget: ThreadContextBudgetPolicy | null;
+  readonly #contextSummarizer: ContextSummarizer | null;
   readonly #pendingCommands = new Map<CommandId, PendingCommand>();
   readonly #completedCommands = new Map<CommandId, CompletedCommand>();
   readonly #operationAbort = new AbortController();
@@ -365,6 +378,7 @@ export class ThreadActor {
     this.#maxSteerItemBytes = options.maxSteerItemBytes;
     this.#projectionSync = options.projectionSync ?? null;
     this.#contextBudget = options.contextBudget ?? null;
+    this.#contextSummarizer = options.contextSummarizer ?? null;
     if (this.#contextBudget) {
       assertContextBudgetPolicy(this.#contextBudget);
     }
@@ -943,6 +957,20 @@ export class ThreadActor {
     if (plan.estimatedTokens > decision.availableTokens) {
       throw new DomainRecordError("context_window_exceeded");
     }
+    const summary = await this.#summarizeDroppedItems(policy, windowItems, plan);
+    let estimatedAfter = plan.estimatedTokens + (summary?.estimatedTokens ?? 0);
+    const summaryFits =
+      summary === null ||
+      (estimatedAfter <= decision.availableTokens &&
+        estimatedAfter <= estimatedBefore &&
+        Buffer.byteLength(summary.text, "utf8") <= this.#stepSnapshotLimits.maxFragmentBytes &&
+        withEstimate.context.fragments.reduce((total, fragment) => total + Buffer.byteLength(fragment.content, "utf8"), 0) +
+          Buffer.byteLength(summary.text, "utf8") <=
+          this.#stepSnapshotLimits.maxTotalFragmentBytes);
+    const effectiveSummary = summaryFits ? summary : null;
+    if (!summaryFits) {
+      estimatedAfter = plan.estimatedTokens;
+    }
     const turnStepCount = request.state.samplingSteps.filter((step) => step.turnId === request.turnId).length;
     const checkpoint = createCompactionCheckpoint({
       threadId: request.state.thread.id,
@@ -952,8 +980,9 @@ export class ThreadActor {
       sourceRecordSequence: request.state.thread.lastRecordSequence,
       retainedItemIds: plan.retainedItemIds,
       droppedItemIds: plan.droppedItemIds,
-      strategy: "drop_oldest",
-      tokenAccounting: { estimatedTokensBefore: estimatedBefore, estimatedTokensAfter: plan.estimatedTokens, targetTokens },
+      strategy: effectiveSummary ? "summarized" : "drop_oldest",
+      summary: effectiveSummary,
+      tokenAccounting: { estimatedTokensBefore: estimatedBefore, estimatedTokensAfter: estimatedAfter, targetTokens },
     });
     // The checkpoint must be durable before any snapshot may reference it.
     await this.#commitInternalCommand({ type: "context.compact", checkpoint }, correlationId);
@@ -961,6 +990,18 @@ export class ThreadActor {
     if (!compactedState) {
       throw new DomainRecordError("Context compaction requires Thread state");
     }
+    const fragments = effectiveSummary
+      ? [
+          Object.freeze({
+            key: compactionSummaryFragmentKey(checkpoint.checkpointId),
+            role: "system" as const,
+            priority: 0,
+            content: effectiveSummary.text,
+            contentHash: effectiveSummary.sha256,
+          }),
+          ...withEstimate.context.fragments,
+        ]
+      : withEstimate.context.fragments;
     return {
       request: deepFreeze({ ...request, state: deepFreeze(compactedState) }) as StepSnapshotMaterialSourceRequest,
       material: {
@@ -968,11 +1009,43 @@ export class ThreadActor {
         context: {
           ...withEstimate.context,
           itemIds: plan.retainedItemIds,
-          estimatedTokens: plan.estimatedTokens,
+          fragments,
+          estimatedTokens: estimatedAfter,
           compactionCheckpointId: checkpoint.checkpointId,
         },
       },
     };
+  }
+
+  async #summarizeDroppedItems(
+    policy: ThreadContextBudgetPolicy,
+    windowItems: readonly ModelItem[],
+    plan: { readonly droppedItemIds: readonly ModelItemId[] },
+  ): Promise<CompactionSummary | null> {
+    const summarizer = this.#contextSummarizer;
+    if (policy.strategy !== "summarized" || !summarizer || plan.droppedItemIds.length === 0) {
+      return null;
+    }
+    const limits = { ...defaultContextSummaryLimits, ...policy.summaryLimits };
+    const dropped = new Set(plan.droppedItemIds);
+    const texts = buildSummaryTexts(windowItems.filter((item) => dropped.has(item.id)), limits.maxInputBytes);
+    if (texts.length === 0) {
+      return null;
+    }
+    try {
+      const result = await summarizer.summarize({
+        texts,
+        maxOutputBytes: limits.maxOutputBytes,
+        signal: this.#operationAbort.signal,
+      });
+      const text = sanitizeSummaryText(result.text, limits.maxOutputBytes);
+      return text
+        ? createCompactionSummary(text, policy.estimator.estimateText(text), plan.droppedItemIds)
+        : null;
+    } catch {
+      // Summarization is best-effort: the caller falls back to head-drop.
+      return null;
+    }
   }
 
   async #finishSamplingStep(

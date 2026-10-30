@@ -259,9 +259,6 @@ export class ThreadRecordReducer {
     if (problem) {
       throw new DomainRecordError(problem);
     }
-    if (checkpoint.strategy !== "drop_oldest") {
-      throw new DomainRecordError("summarized compaction is not supported yet");
-    }
     const activeTurnId = state.thread.activeTurnId;
     const turnStepCount = activeTurnId === null
       ? 0
@@ -275,11 +272,13 @@ export class ThreadRecordReducer {
     if (checkpoint.sourceRecordSequence >= recordSequence) {
       throw new DomainRecordError("Compaction checkpoint must reference earlier records");
     }
+    const summarySha256 = checkpoint.summary?.sha256 ?? null;
     const expectedId = computeCompactionCheckpointId({
       threadId: state.thread.id,
       sourceRecordSequence: checkpoint.sourceRecordSequence,
       strategy: checkpoint.strategy,
       retainedItemIds: checkpoint.retainedItemIds,
+      summarySha256,
     });
     if (checkpoint.checkpointId !== expectedId) {
       throw new DomainRecordError("Compaction checkpoint ID does not match its retained window");
@@ -288,6 +287,7 @@ export class ThreadRecordReducer {
       sourceRecordSequence: checkpoint.sourceRecordSequence,
       retainedItemIds: checkpoint.retainedItemIds,
       droppedItemIds: checkpoint.droppedItemIds,
+      summarySha256,
       tokenAccounting: checkpoint.tokenAccounting,
     });
     if (checkpoint.baselineHash !== expectedBaseline) {

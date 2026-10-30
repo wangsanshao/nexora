@@ -4,7 +4,7 @@
 
 Proposed
 
-`drop_oldest` 全链路（估算、预算、计划、durable checkpoint、snapshot 引用校验、pre/mid-turn 与 `model_switch`）已实现并通过六格 CI；`summarized` 策略只有设计、尚未实现，因此本条仍是草案。
+`drop_oldest` 与 `summarized` 两条链路（估算、预算、计划、durable checkpoint、snapshot 引用/fragment 校验、pre/mid-turn、`model_switch`、摘要失败回退）均已实现；Provider context-limit 错误映射尚未实现，因此本条仍是草案。
 
 ## 背景
 
@@ -64,7 +64,7 @@ interface CompactionSummary {
 **激活与注入**
 
 - snapshot 除 `context.itemIds === retainedItemIds` 外，还必须包含一个 `context.fragments` 条目：`kind: "compaction_summary"`、`checkpointId`、`contentHash === summary.sha256`；缺失或不匹配时 capture 与 replay 都 fail closed。
-- `ContextManager` 把摘要作为**第一条**输入注入（在 retained items 之前），受 `maxContextFragments` / `maxFragmentBytes` / `maxTotalFragmentBytes` 约束；摘要不占用 `ModelItem` 身份，也不改变 tool_call/output 配对。
+- summary 以 `context.fragments[0]`（`role: "system"`、`priority: 0`、`key: compaction_summary:<checkpointId>`）随 snapshot 进入 `ModelRequest`；Provider adapter 负责把它序列化为首条 system 消息。摘要受 `maxContextFragments` / `maxFragmentBytes` / `maxTotalFragmentBytes` 约束，不占用 `ModelItem` 身份，也不改变 tool_call/output 配对。
 - 恢复时只使用已持久化的摘要文本，**绝不重新生成**；摘要无法重新生成是确定性 replay 的前提。
 
 ### Checkpoint 载荷：引用式
@@ -156,9 +156,9 @@ interface CompactionCheckpoint {
 
 - `model_switch`：capture 时比较当前 material 的 `provider/model` 与本 Thread 最后一个 SamplingStep snapshot 的 model；不同则 checkpoint `reason` 记为 `model_switch`。policy 的 `compactOnModelSwitch` 为 true 时，即使低于软阈值也会触发压缩（仍需计划真的能丢弃内容）。
 
-`summarized` 的调用、载荷、激活与回退语义已在本 ADR 固定，但尚未实现；实现时必须先改 `CompactionSummary` 载荷与 `checkpointId`/`baselineHash` 派生，再补 fragment 注入与失败回退测试。
+- `summarized`：`CompactionSummary`（text/sha256/estimatedTokens/sourceItemIds）替换 `summaryItem`；hash 派生纳入摘要；`ContextSummarizer` 由 Actor 注入，输入只含被丢弃条目的脱敏文本（tool output/opaque 排除、凭据样式脱敏、16 KiB 上限），输出 ≤4 KiB 且拒绝空/超限；摘要 fragment 注入并参与 snapshot 校验；失败时回退 head-drop，放不下则 `context_window_exceeded`。
 
-未落地：`"summarized"` 实现、Provider context-limit 错误映射。
+未落地：Provider context-limit 错误映射。
 
 ## 复审条件
 

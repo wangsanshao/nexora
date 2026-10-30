@@ -1,11 +1,11 @@
-import { hashCanonicalJson } from "./canonical-hash.js";
+import { hashCanonicalJson, hashText } from "./canonical-hash.js";
 import type {
   CompactionCheckpoint,
   CompactionPhase,
   CompactionReason,
   CompactionStrategy,
+  CompactionSummary,
   CompactionTokenAccounting,
-  ModelItem,
   ModelItemId,
   ThreadId,
 } from "./model.js";
@@ -19,7 +19,7 @@ export interface CreateCompactionCheckpointInput {
   readonly retainedItemIds: readonly ModelItemId[];
   readonly droppedItemIds: readonly ModelItemId[];
   readonly strategy: CompactionStrategy;
-  readonly summaryItem?: ModelItem | null;
+  readonly summary?: CompactionSummary | null;
   readonly tokenAccounting: CompactionTokenAccounting;
 }
 
@@ -33,12 +33,14 @@ export function computeCompactionCheckpointId(input: {
   readonly sourceRecordSequence: number;
   readonly strategy: CompactionStrategy;
   readonly retainedItemIds: readonly ModelItemId[];
+  readonly summarySha256?: string | null;
 }): `sha256:${string}` {
   return hashCanonicalJson({
     threadId: input.threadId,
     sourceRecordSequence: input.sourceRecordSequence,
     strategy: input.strategy,
     retainedItemIds: [...input.retainedItemIds],
+    ...(input.summarySha256 ? { summarySha256: input.summarySha256 } : {}),
   });
 }
 
@@ -47,12 +49,14 @@ export function computeCompactionBaselineHash(input: {
   readonly sourceRecordSequence: number;
   readonly retainedItemIds: readonly ModelItemId[];
   readonly droppedItemIds: readonly ModelItemId[];
+  readonly summarySha256?: string | null;
   readonly tokenAccounting: CompactionTokenAccounting;
 }): `sha256:${string}` {
   return hashCanonicalJson({
     sourceRecordSequence: input.sourceRecordSequence,
     retainedItemIds: [...input.retainedItemIds],
     droppedItemIds: [...input.droppedItemIds],
+    ...(input.summarySha256 ? { summarySha256: input.summarySha256 } : {}),
     tokenAccounting: {
       estimatedTokensBefore: input.tokenAccounting.estimatedTokensBefore,
       estimatedTokensAfter: input.tokenAccounting.estimatedTokensAfter,
@@ -70,7 +74,7 @@ export function createCompactionCheckpoint(input: CreateCompactionCheckpointInpu
     retainedItemIds: input.retainedItemIds,
     droppedItemIds: input.droppedItemIds,
     strategy: input.strategy,
-    summaryItem: input.summaryItem ?? null,
+    summary: input.summary ?? null,
     tokenAccounting: input.tokenAccounting,
   });
   if (problem) {
@@ -78,13 +82,14 @@ export function createCompactionCheckpoint(input: CreateCompactionCheckpointInpu
   }
   const retainedItemIds = Object.freeze([...input.retainedItemIds]) as readonly ModelItemId[];
   const droppedItemIds = Object.freeze([...input.droppedItemIds]) as readonly ModelItemId[];
-  const summaryItem = input.summaryItem ?? null;
+  const summary = input.summary ?? null;
   return Object.freeze({
     checkpointId: computeCompactionCheckpointId({
       threadId: input.threadId,
       sourceRecordSequence: input.sourceRecordSequence,
       strategy: input.strategy,
       retainedItemIds,
+      summarySha256: summary?.sha256 ?? null,
     }),
     previousCheckpointId: input.previousCheckpointId,
     reason: input.reason,
@@ -96,10 +101,11 @@ export function createCompactionCheckpoint(input: CreateCompactionCheckpointInpu
       sourceRecordSequence: input.sourceRecordSequence,
       retainedItemIds,
       droppedItemIds,
+      summarySha256: summary?.sha256 ?? null,
       tokenAccounting: input.tokenAccounting,
     }),
     strategy: input.strategy,
-    summaryItem,
+    summary,
     tokenAccounting: Object.freeze({ ...input.tokenAccounting }),
   });
 }
@@ -113,7 +119,7 @@ export function describeCompactionCheckpointProblem(checkpoint: {
   readonly retainedItemIds: readonly ModelItemId[];
   readonly droppedItemIds: readonly ModelItemId[];
   readonly strategy: CompactionStrategy;
-  readonly summaryItem: ModelItem | null;
+  readonly summary: CompactionSummary | null;
   readonly tokenAccounting: CompactionTokenAccounting;
 }): string | null {
   if (!reasons.includes(checkpoint.reason)) {
@@ -144,11 +150,26 @@ export function describeCompactionCheckpointProblem(checkpoint: {
     }
     seen.add(id);
   }
-  if (checkpoint.strategy === "drop_oldest" && checkpoint.summaryItem !== null) {
-    return "drop_oldest checkpoint must not carry a summary item";
+  if (checkpoint.strategy === "drop_oldest" && checkpoint.summary !== null) {
+    return "drop_oldest checkpoint must not carry a summary";
   }
-  if (checkpoint.strategy === "summarized" && checkpoint.summaryItem === null) {
-    return "summarized checkpoint requires a summary item";
+  if (checkpoint.strategy === "summarized") {
+    const summary = checkpoint.summary;
+    if (summary === null) {
+      return "summarized checkpoint requires a summary";
+    }
+    if (typeof summary.text !== "string" || summary.text.length === 0) {
+      return "Compaction summary text must not be empty";
+    }
+    if (!isHash(summary.sha256) || hashText(summary.text) !== summary.sha256) {
+      return "Compaction summary hash does not match its text";
+    }
+    if (!Number.isSafeInteger(summary.estimatedTokens) || summary.estimatedTokens < 0) {
+      return "Compaction summary estimatedTokens must be a non-negative safe integer";
+    }
+    if (summary.sourceItemIds.length === 0) {
+      return "Compaction summary must reference at least one item";
+    }
   }
   const { estimatedTokensBefore, estimatedTokensAfter, targetTokens } = checkpoint.tokenAccounting;
   for (const [label, value] of [
@@ -167,6 +188,10 @@ export function describeCompactionCheckpointProblem(checkpoint: {
     return "Compaction checkpoint target exceeds the pre-compaction estimate";
   }
   return null;
+}
+
+export function compactionSummaryFragmentKey(checkpointId: string): string {
+  return `compaction_summary:${checkpointId}`;
 }
 
 export function isCompactionCheckpointId(value: string): boolean {

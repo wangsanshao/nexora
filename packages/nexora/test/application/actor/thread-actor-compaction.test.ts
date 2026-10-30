@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { ThreadActor } from "../../../src/application/actor/thread-actor.js";
 import type { StepSnapshotMaterialSource } from "../../../src/application/actor/step-snapshot-capture.js";
 import type { TurnTaskContext } from "../../../src/application/actor/turn-task.js";
+import type { ContextSummarizer } from "../../../src/application/agent/context-summarizer.js";
 import type { ThreadCommandSubmission } from "../../../src/application/actor/thread-command.js";
 import { InMemoryThreadJournal } from "../../../src/adapters/persistence/in-memory-thread-journal.js";
 import { hashCanonicalJson } from "../../../src/domain/canonical-hash.js";
@@ -85,8 +86,14 @@ function submission(id: string, command: ThreadCommandSubmission["command"]): Th
 function createActor(
   journal: ThreadJournal,
   contextWindowTokens?: number,
-  extraBudget: { readonly keepLatestItems?: number; readonly compactOnModelSwitch?: boolean; readonly targetTokens?: number } = {},
+  extraBudget: {
+    readonly keepLatestItems?: number;
+    readonly compactOnModelSwitch?: boolean;
+    readonly targetTokens?: number;
+    readonly strategy?: "drop_oldest" | "summarized";
+  } = {},
   source: StepSnapshotMaterialSource = materialSource,
+  summarizer?: ContextSummarizer,
 ): ThreadActor {
   return new ThreadActor({
     threadId: THREAD_ID,
@@ -101,6 +108,7 @@ function createActor(
     maxPendingSteerItems: 4,
     maxPendingSteerBytes: 1024,
     maxSteerItemBytes: 256,
+    ...(summarizer === undefined ? {} : { contextSummarizer: summarizer }),
     ...(contextWindowTokens === undefined
       ? {}
       : {
@@ -112,6 +120,7 @@ function createActor(
             ...(extraBudget.keepLatestItems === undefined ? {} : { keepLatestItems: extraBudget.keepLatestItems }),
             ...(extraBudget.compactOnModelSwitch === undefined ? {} : { compactOnModelSwitch: extraBudget.compactOnModelSwitch }),
             ...(extraBudget.targetTokens === undefined ? {} : { targetTokens: extraBudget.targetTokens }),
+            ...(extraBudget.strategy === undefined ? {} : { strategy: extraBudget.strategy }),
           },
         }),
   });
@@ -216,6 +225,64 @@ describe("ThreadActor pre-turn compaction", () => {
     expect(checkpoints).toHaveLength(1);
     const checkpoint = checkpoints[0]!.payload.type === "context.compacted" ? checkpoints[0]!.payload.checkpoint : null;
     expect(checkpoint).toMatchObject({ reason: "model_switch", phase: "mid_turn" });
+    await actor.stop();
+  });
+
+  it("summarizes dropped items and injects a bounded summary fragment", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const summarizer: ContextSummarizer = {
+      summarize: async ({ texts }) => ({ text: `summary of ${texts.length} items` }),
+    };
+    const actor = createActor(journal, 250, { strategy: "summarized" }, materialSource, summarizer);
+    await prepareTurn(actor);
+    await runTurn(actor);
+
+    const checkpoints = journal.readAll().filter((record) => record.payload.type === "context.compacted");
+    const checkpoint = checkpoints[0]!.payload.type === "context.compacted" ? checkpoints[0]!.payload.checkpoint : null;
+    expect(checkpoint).toMatchObject({ strategy: "summarized", summary: { text: "summary of 2 items" } });
+    const snapshot = actor.state()!.samplingSteps[1]!.snapshot;
+    const fragment = snapshot.context.fragments.find((candidate) => candidate.key === `compaction_summary:${checkpoint!.checkpointId}`);
+    expect(fragment).toMatchObject({ role: "system", content: "summary of 2 items", contentHash: checkpoint!.summary!.sha256 });
+    expect(snapshot.context.itemIds).toEqual(checkpoint!.retainedItemIds);
+    await actor.stop();
+  });
+
+  it("falls back to head-drop when the summarizer fails", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const summarizer: ContextSummarizer = {
+      summarize: async () => {
+        throw new Error("provider unavailable");
+      },
+    };
+    const actor = createActor(journal, 250, { strategy: "summarized" }, materialSource, summarizer);
+    await prepareTurn(actor);
+    await runTurn(actor);
+
+    const checkpoints = journal.readAll().filter((record) => record.payload.type === "context.compacted");
+    const checkpoint = checkpoints[0]!.payload.type === "context.compacted" ? checkpoints[0]!.payload.checkpoint : null;
+    expect(checkpoint).toMatchObject({ strategy: "drop_oldest", summary: null });
+    expect(actor.state()!.samplingSteps[1]!.snapshot.context.fragments).toEqual([]);
+    await actor.stop();
+  });
+
+  it("falls back when the summary output exceeds the output limit", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const summarizer: ContextSummarizer = {
+      summarize: async () => ({ text: "x".repeat(8_000) }),
+    };
+    const actor = createActor(
+      journal,
+      250,
+      { strategy: "summarized", targetTokens: 125 },
+      materialSource,
+      summarizer,
+    );
+    await prepareTurn(actor);
+    await runTurn(actor);
+
+    const checkpoints = journal.readAll().filter((record) => record.payload.type === "context.compacted");
+    const checkpoint = checkpoints[0]!.payload.type === "context.compacted" ? checkpoints[0]!.payload.checkpoint : null;
+    expect(checkpoint).toMatchObject({ strategy: "drop_oldest", summary: null });
     await actor.stop();
   });
 

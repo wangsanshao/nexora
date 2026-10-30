@@ -317,6 +317,13 @@ export function describeStepSnapshotCheckpointProblem(
   if (retained.length !== contextIds.length || retained.some((id, index) => id !== contextIds[index])) {
     return "StepSnapshot context must match its compaction checkpoint retained items";
   }
+  if (checkpoint.summary) {
+    const key = `compaction_summary:${checkpointId}`;
+    const fragment = snapshot.context.fragments.find((candidate) => candidate.key === key);
+    if (!fragment || fragment.role !== "system" || fragment.contentHash !== checkpoint.summary.sha256) {
+      return "StepSnapshot must carry the compaction summary fragment";
+    }
+  }
   if (startedRecordSequence !== undefined && checkpoint.sourceRecordSequence >= startedRecordSequence) {
     return "StepSnapshot must reference a compaction checkpoint recorded before the step";
   }

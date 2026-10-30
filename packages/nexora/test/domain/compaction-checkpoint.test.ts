@@ -5,6 +5,7 @@ import {
   computeCompactionCheckpointId,
   createCompactionCheckpoint,
 } from "../../src/domain/compaction.js";
+import { hashText } from "../../src/domain/canonical-hash.js";
 import { checkThreadInvariants } from "../../src/domain/invariants.js";
 import { ThreadRecordReducer, cloneThreadState, replayThread } from "../../src/domain/reducer.js";
 import { modelItemId, recordId, samplingStepId, threadId, turnId, type CompactionCheckpoint, type ModelItemId } from "../../src/domain/model.js";
@@ -270,13 +271,12 @@ describe("CompactionCheckpoint", () => {
 
   it("rejects unsupported strategies and phases", () => {
     const { records, itemIds, factory } = fixture();
-    const summary: CompactionCheckpoint["summaryItem"] = {
-      type: "user_message",
-      id: modelItemId("summary"),
-      threadId: THREAD_ID,
-      turnId: TURN_ID,
-      appendedRecordSequence: 5,
-      text: "summary",
+    const summaryText = "summary";
+    const summary: NonNullable<CompactionCheckpoint["summary"]> = {
+      text: summaryText,
+      sha256: hashText(summaryText),
+      estimatedTokens: 2,
+      sourceItemIds: [itemIds[0]!, itemIds[1]!],
     };
     const summarized = createCompactionCheckpoint({
       threadId: THREAD_ID,
@@ -287,7 +287,7 @@ describe("CompactionCheckpoint", () => {
       retainedItemIds: [itemIds[2]!],
       droppedItemIds: [itemIds[0]!, itemIds[1]!],
       strategy: "summarized",
-      summaryItem: summary,
+      summary,
       tokenAccounting: { estimatedTokensBefore: 300, estimatedTokensAfter: 120, targetTokens: 150 },
     });
     const midTurn = createCompactionCheckpoint({
@@ -302,7 +302,7 @@ describe("CompactionCheckpoint", () => {
       tokenAccounting: { estimatedTokensBefore: 300, estimatedTokensAfter: 100, targetTokens: 150 },
     });
 
-    expect(() => applyCheckpoint(records, summarized)).toThrow("summarized compaction is not supported yet");
+    expect(() => applyCheckpoint(records, summarized)).not.toThrow();
     expect(() => applyCheckpoint(records, midTurn)).toThrow("Mid-turn compaction requires a prior SamplingStep");
   });
 
