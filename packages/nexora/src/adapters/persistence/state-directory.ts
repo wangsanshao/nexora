@@ -165,6 +165,10 @@ export function projectionDatabasePath(statePath: string): string {
   return path.join(statePath, "projection.sqlite");
 }
 
+export function projectionBackupDirectoryPath(statePath: string): string {
+  return path.join(statePath, "projection-backups");
+}
+
 export function ensureThreadDirectory(
   statePath: string,
   threadId: string,

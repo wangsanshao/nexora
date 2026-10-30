@@ -151,6 +151,14 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
   return runExecPreview(parsed.prompt, parsed, io, options);
 }
 
+function openCliProjection(stateRoot: string, io: CliIo, options: CliRunOptions): Promise<SqliteProjectionStore> {
+  return openProductionThreadProjection({
+    stateRoot,
+    ...(options.projection?.workerUrl ? { workerUrl: options.projection.workerUrl } : {}),
+    onRecovered: () => io.stderr.write("Projection: recreated after corruption\n"),
+  });
+}
+
 async function runGcCommand(args: readonly string[], io: CliIo, options: CliRunOptions): Promise<number> {
   let stateRoot = process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), "nexora-stage2-state");
   let dryRun = false;
@@ -182,10 +190,7 @@ async function runGcCommand(args: readonly string[], io: CliIo, options: CliRunO
   }
   let projection: SqliteProjectionStore | null = null;
   try {
-    projection = await openProductionThreadProjection({
-      stateRoot,
-      ...(options.projection?.workerUrl ? { workerUrl: options.projection.workerUrl } : {}),
-    });
+    projection = await openCliProjection(stateRoot, io, options);
   } catch {
     io.stderr.write("Projection: unavailable (sqlite_projection_unavailable)\n");
     return 1;
@@ -313,10 +318,7 @@ async function runThreadCommand(args: readonly string[], io: CliIo, options: Cli
   }
   let projection: SqliteProjectionStore | null = null;
   try {
-    projection = await openProductionThreadProjection({
-      stateRoot: parsed.stateRoot,
-      ...(options.projection?.workerUrl ? { workerUrl: options.projection.workerUrl } : {}),
-    });
+    projection = await openCliProjection(parsed.stateRoot, io, options);
   } catch {
     io.stderr.write("Projection: unavailable (sqlite_projection_unavailable)\n");
     return 1;
@@ -394,10 +396,7 @@ async function deleteThreadCommand(
 ): Promise<number> {
   let projection: SqliteProjectionStore | null = null;
   try {
-    projection = await openProductionThreadProjection({
-      stateRoot,
-      ...(options.projection?.workerUrl ? { workerUrl: options.projection.workerUrl } : {}),
-    });
+    projection = await openCliProjection(stateRoot, io, options);
   } catch {
     io.stderr.write("Projection: unavailable (sqlite_projection_unavailable)\n");
   }
@@ -447,10 +446,7 @@ async function archiveThreadCommand(
   }
   let projection: SqliteProjectionStore | null = null;
   try {
-    projection = await openProductionThreadProjection({
-      stateRoot,
-      ...(options.projection?.workerUrl ? { workerUrl: options.projection.workerUrl } : {}),
-    });
+    projection = await openCliProjection(stateRoot, io, options);
   } catch {
     io.stderr.write("Projection: unavailable (sqlite_projection_unavailable)\n");
   }
@@ -542,10 +538,7 @@ async function resumeThreadCommand(
   }
   let projection: SqliteProjectionStore | null = null;
   try {
-    projection = await openProductionThreadProjection({
-      stateRoot,
-      ...(options.projection?.workerUrl ? { workerUrl: options.projection.workerUrl } : {}),
-    });
+    projection = await openCliProjection(stateRoot, io, options);
   } catch {
     io.stderr.write("Projection: unavailable (sqlite_projection_unavailable)\n");
   }
@@ -777,10 +770,7 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
     ensureStateDirectory(stateRoot);
     if (runOptions.projection?.enabled !== false) {
       try {
-        projectionStore = await openProductionThreadProjection({
-          stateRoot,
-          ...(runOptions.projection?.workerUrl ? { workerUrl: runOptions.projection.workerUrl } : {}),
-        });
+        projectionStore = await openCliProjection(stateRoot, io, runOptions);
       } catch {
         // The projection is rebuildable; the journal remains the only source of truth.
         io.stderr.write("Projection: unavailable (sqlite_projection_unavailable)\n");

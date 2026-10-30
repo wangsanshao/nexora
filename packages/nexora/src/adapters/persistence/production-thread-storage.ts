@@ -9,7 +9,17 @@ import { ArtifactValidatingThreadJournal } from "./artifact-validating-thread-jo
 import type { DurabilitySyncHooks } from "./durability-sync.js";
 import { createFencedJsonlThreadJournal, createFencedSegmentedThreadJournal, type CreateFencedJsonlThreadJournalOptions } from "./fenced-thread-journal.js";
 import { FilesystemArtifactStore, type FilesystemArtifactStoreOptions } from "./filesystem-artifact-store.js";
-import { projectionDatabasePath, threadJournalManifestPath, threadJournalPath } from "./state-directory.js";
+import {
+  projectionBackupDirectoryPath,
+  projectionDatabasePath,
+  threadJournalManifestPath,
+  threadJournalPath,
+} from "./state-directory.js";
+import {
+  backupProjectionDatabase,
+  removeProjectionDatabaseFiles,
+  type ProjectionBackupInfo,
+} from "./projection-backup.js";
 import { SqliteProjectionStore } from "./sqlite-projection-store.js";
 import { SingleWriterThreadJournal } from "./single-writer-thread-journal.js";
 import { probeStateDurabilityCapability, type StateDurabilityCapability } from "./state-durability-probe.js";
@@ -107,16 +117,58 @@ export interface OpenProductionThreadProjectionOptions {
   readonly queueCapacity?: number;
   readonly startupTimeoutMs?: number;
   readonly shutdownTimeoutMs?: number;
+  /** Back up and recreate a corrupt database instead of failing closed. */
+  readonly recoverCorrupt?: boolean;
+  readonly backupDirectory?: string;
+  readonly maxBackups?: number;
+  readonly onRecovered?: (info: ProjectionBackupInfo) => void;
 }
 
-/** Opens the rebuildable SQLite projection that lives beside the journal. */
-export function openProductionThreadProjection(options: OpenProductionThreadProjectionOptions): Promise<SqliteProjectionStore> {
-  return SqliteProjectionStore.open({
-    databasePath: projectionDatabasePath(options.stateRoot),
-    ...(options.workerUrl ? { workerUrl: options.workerUrl } : {}),
-    ...(options.busyTimeoutMs === undefined ? {} : { busyTimeoutMs: options.busyTimeoutMs }),
-    ...(options.queueCapacity === undefined ? {} : { queueCapacity: options.queueCapacity }),
-    ...(options.startupTimeoutMs === undefined ? {} : { startupTimeoutMs: options.startupTimeoutMs }),
-    ...(options.shutdownTimeoutMs === undefined ? {} : { shutdownTimeoutMs: options.shutdownTimeoutMs }),
-  });
+/**
+ * Opens the rebuildable SQLite projection that lives beside the journal.
+ *
+ * A corrupt database is backed up (bounded, private) and recreated from the
+ * journal by the caller's existing sync path; any other startup failure,
+ * including a newer schema, still fails closed.
+ */
+export async function openProductionThreadProjection(options: OpenProductionThreadProjectionOptions): Promise<SqliteProjectionStore> {
+  const databasePath = projectionDatabasePath(options.stateRoot);
+  const open = () =>
+    SqliteProjectionStore.open({
+      databasePath,
+      ...(options.workerUrl ? { workerUrl: options.workerUrl } : {}),
+      ...(options.busyTimeoutMs === undefined ? {} : { busyTimeoutMs: options.busyTimeoutMs }),
+      ...(options.queueCapacity === undefined ? {} : { queueCapacity: options.queueCapacity }),
+      ...(options.startupTimeoutMs === undefined ? {} : { startupTimeoutMs: options.startupTimeoutMs }),
+      ...(options.shutdownTimeoutMs === undefined ? {} : { shutdownTimeoutMs: options.shutdownTimeoutMs }),
+    });
+  try {
+    return await open();
+  } catch (error) {
+    if (options.recoverCorrupt === false || !isProjectionCorruption(error)) {
+      throw error;
+    }
+    const backup = backupProjectionDatabase({
+      databasePath,
+      backupDirectory: options.backupDirectory ?? projectionBackupDirectoryPath(options.stateRoot),
+      ...(options.maxBackups === undefined ? {} : { maxBackups: options.maxBackups }),
+    });
+    removeProjectionDatabaseFiles(databasePath);
+    const store = await open();
+    options.onRecovered?.(backup);
+    return store;
+  }
+}
+
+export function isProjectionCorruption(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current instanceof Error && !seen.has(current); depth += 1) {
+    seen.add(current);
+    if (/not a database|database disk image is malformed|SQLITE_CORRUPT|SQLITE_NOTADB/i.test(current.message)) {
+      return true;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
 }

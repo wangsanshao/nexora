@@ -1,0 +1,17 @@
+{
+  "userVersion": 1,
+  "objects": [
+    {
+      "type": "table",
+      "name": "projection_record",
+      "table": "projection_record",
+      "sql": "CREATE TABLE projection_record ( thread_id TEXT NOT NULL, record_sequence INTEGER NOT NULL CHECK (record_sequence > 0), record_json TEXT NOT NULL, PRIMARY KEY (thread_id, record_sequence), FOREIGN KEY (thread_id) REFERENCES projection_thread(thread_id) ON DELETE CASCADE )"
+    },
+    {
+      "type": "table",
+      "name": "projection_thread",
+      "table": "projection_thread",
+      "sql": "CREATE TABLE projection_thread ( thread_id TEXT PRIMARY KEY, watermark INTEGER NOT NULL CHECK (watermark >= 0), state_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL )"
+    }
+  ]
+}
