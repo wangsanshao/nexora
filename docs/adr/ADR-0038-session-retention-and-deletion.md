@@ -176,6 +176,15 @@ nexora gc [--dry-run] [--state-dir <path>]
 - 导出文件权限 `0600`，Windows 走 ACL hook；
 - 删除/导出过程中不输出会话正文。
 
+## 实现进度
+
+已落地（存储层）：
+
+- `threadDeletionMarkerPath` 与 `delete-thread-storage.ts`：durable `.nexora-deleting`（0600 + 文件/目录 sync）、`readThreadDeletionMarker`（损坏时仍视为 present 以保持收敛）、`writeThreadDeletionMarker`；
+- `deleteThreadStorage`：state 目录隐私校验 → 独占 lock → marker → best-effort journal barrier → 释放锁 → projection purge 回调 → 删除目录 → `threads/` 父目录 sync；返回 artifact 数量/字节与 `resumed`；对已删除 Thread 幂等并仍执行 projection 清理；lock 被占用时 fail closed 且不写 marker。
+
+未落地：`thread archive/delete/export` CLI、projection `deleteThread` 与 journal 缺失 reconcile、`gc` sweep 预算、export 过滤与限额、backup 与 lock evidence TTL。
+
 ## 复审条件
 
 - 需要自动 retention（定时或启动时）或按容量驱逐；

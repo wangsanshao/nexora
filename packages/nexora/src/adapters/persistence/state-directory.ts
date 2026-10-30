@@ -153,6 +153,10 @@ export function threadFencingGenerationPath(statePath: string, threadId: string)
   return path.join(threadDirectoryPath(statePath, threadId), ".nexora-fencing-generation.json");
 }
 
+export function threadDeletionMarkerPath(statePath: string, threadId: string): string {
+  return path.join(threadDirectoryPath(statePath, threadId), ".nexora-deleting");
+}
+
 export function threadLockRepairEvidenceDirectoryPath(statePath: string, threadId: string): string {
   return path.join(threadDirectoryPath(statePath, threadId), ".nexora-lock-repair-evidence");
 }
