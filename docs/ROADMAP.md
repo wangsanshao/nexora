@@ -421,7 +421,7 @@ queued → preparing → sampling
 
 ## 阶段 5：产品 Surface
 
-> 当前实施状态：进行中。`AgentClient` 门面与 CLI `exec` 复用已完成，headless 首版以 `nexora exec --jsonl` 落地（事件来自 durable commit，stdout 只有协议行）；Ink TUI、stdio app-server、独立 `jsonl/v1` 版本空间与 golden fixture 尚未实现。
+> 当前实施状态：进行中。`AgentClient` 门面、`InProcessTransport` 与 `jsonl/v1`（golden fixture、allowlist、backpressure fault）已完成，headless 通过 `nexora exec --jsonl` 输出稳定候选协议行；Ink TUI、stdio app-server、`nexora/jsonl/v1` 公开 export path 与 approval/compaction 领域事件尚未进入稳定流。
 
 ### 目标
 

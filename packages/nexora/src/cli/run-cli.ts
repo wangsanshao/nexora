@@ -33,6 +33,8 @@ import type { ThreadCommand } from "../application/actor/thread-command.js";
 import { ThreadProjectionSync } from "../application/projection/thread-projection-sync.js";
 import type { ThreadProjectionSnapshot, ThreadProjectionSummary } from "../ports/projection-store.js";
 import { CliInterruptedError, CliInterruptCoordinator, type CliSignalSource } from "./interrupt-coordinator.js";
+import { InProcessTransport } from "../transports/in-process/in-process-transport.js";
+import { createJsonlV1Result, encodeJsonlV1Event, projectTransportEventToJsonlV1 } from "../protocol/jsonl/v1/index.js";
 
 export interface CliIo {
   stdout: { write(text: string): unknown };
@@ -62,7 +64,7 @@ Options:
   -v, --version   Show version
 
 Commands:
-  exec --jsonl    Stream durable public draft events as JSONL before the final summary
+  exec --jsonl    Stream stable-candidate jsonl/v1 lines before the final result line
   exec --fake     Run the side-effect-free fake exec preview
   exec            Run scripted read-only workspace exec preview (not a live model)
   thread list     List projected Threads [--state-dir <path>] [--limit <n>]
@@ -775,6 +777,8 @@ function parseScriptedToolCall(value: string): { readonly ok: true; readonly cal
 async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, io: CliIo, runOptions: CliRunOptions, jsonl = false): Promise<number> {
   const lifecycle = new CliInterruptCoordinator(runOptions.signals, io.stderr, runOptions.shutdownTimeoutMs);
   let client: AgentClient | null = null;
+  let transport: InProcessTransport | null = null;
+  let jsonlStream: Promise<JsonlStreamOutcome> | null = null;
   let cleanupError: unknown;
   let exitCode = 1;
   let summary: { status: string; threadId: string; turnId: string } | null = null;
@@ -819,12 +823,13 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
         sideEffectSafetyGate: (durability: ProductionDurabilityCapability) => new ProductionSideEffectSafetyGate({ durability, allowedWriteTools: ["apply_patch"] }),
       } : {}),
     });
+    transport = new InProcessTransport(client);
     if (jsonl) {
-      client.onEvent((event) => io.stdout.write(`${JSON.stringify(event)}\n`));
+      jsonlStream = pumpJsonlStream(transport, io);
     }
     lifecycle.attach(client.interruptTarget(), { commandId: commandId("cli-user-interrupt"), turnId: turn, reason: "user", correlationId: correlation });
     lifecycle.markRunning();
-    const result = await client.runTurn(prompt, { turnId: turn, correlationId: correlation });
+    const result = await transport.runTurn(prompt, { turnId: turn, correlationId: correlation });
     const state = client.snapshot();
     const failure = findToolOutputFailure(state?.modelItems ?? []);
     if (failure) io.stderr.write(`${failure}\n`);
@@ -836,16 +841,62 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
   } finally {
     try { await lifecycle.stop(); }
     catch (error) { cleanupError = error; }
-    try { await client?.close(); }
-    catch (error) { cleanupError ??= error; }
+    try {
+      if (transport) await transport.close();
+      else await client?.close();
+    } catch (error) { cleanupError ??= error; }
     lifecycle.dispose();
+  }
+  let streamed: JsonlStreamOutcome | null = null;
+  if (jsonlStream) {
+    try { streamed = await jsonlStream; }
+    catch (error) {
+      io.stderr.write(`${formatCliError(error)}\n`);
+      exitCode = 1;
+    }
+  }
+  if (streamed?.faulted) {
+    io.stderr.write("JSONL stream faulted (backpressure_overflow); resync from storage before continuing\n");
+    exitCode = 1;
   }
   if (cleanupError) {
     io.stderr.write(`${formatCliError(cleanupError)}\n`);
     exitCode = 1;
   }
-  if (summary) io.stdout.write(`${JSON.stringify({ protocol: "nexora.public.draft", version: 0, type: "turn", ...summary })}\n`);
+  if (summary && jsonl && !streamed?.faulted) {
+    const result = createJsonlV1Result({
+      seq: (streamed?.sequence ?? 0) + 1,
+      status: jsonlResultStatus(summary.status),
+      threadId: summary.threadId,
+      turnId: summary.turnId,
+    });
+    io.stdout.write(`${encodeJsonlV1Event(result)}\n`);
+  } else if (summary && !jsonl) {
+    io.stdout.write(`${JSON.stringify({ protocol: "nexora.public.draft", version: 0, type: "turn", ...summary })}\n`);
+  }
   return exitCode;
+}
+
+interface JsonlStreamOutcome {
+  readonly sequence: number;
+  readonly faulted: boolean;
+}
+
+async function pumpJsonlStream(transport: InProcessTransport, io: CliIo): Promise<JsonlStreamOutcome> {
+  let sequence = 0;
+  let faulted = false;
+  for await (const item of transport.events()) {
+    const encoded = projectTransportEventToJsonlV1(item, sequence + 1);
+    if (!encoded) continue;
+    sequence += 1;
+    if (encoded.type === "fault") faulted = true;
+    io.stdout.write(`${encodeJsonlV1Event(encoded)}\n`);
+  }
+  return { sequence, faulted };
+}
+
+function jsonlResultStatus(status: string): "completed" | "interrupted" | "failed" | "unknown" {
+  return status === "completed" || status === "interrupted" || status === "failed" ? status : "unknown";
 }
 
 function createCliApprovalResolver(options: { readonly allowApplyPatch: boolean }): ApprovalResolver {

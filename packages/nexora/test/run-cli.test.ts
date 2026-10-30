@@ -235,21 +235,23 @@ describe("runCli", () => {
     expect(output.stderr()).toContain("not an OS sandbox");
   });
 
-  it.skipIf(process.platform === "win32")("streams durable public draft events with --jsonl", async () => {
+  it.skipIf(process.platform === "win32")("streams stable jsonl/v1 lines with --jsonl", async () => {
     const output = createIo();
 
     expect(await runCli(["exec", "--jsonl", "--fake", "hello"], output.io, "0.0.0")).toBe(0);
     const lines = output.stdout().trimEnd().split("\n");
     expect(lines.length).toBeGreaterThan(1);
     const events = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
-    for (const event of events) {
-      expect(event.protocol).toBe("nexora.public.draft");
-      expect(event.version).toBe(0);
+    for (const [index, event] of events.entries()) {
+      expect(event.protocol).toBe("nexora.jsonl");
+      expect(event.v).toBe(1);
+      expect(event.seq).toBe(index + 1);
     }
-    expect(events.some((event) => event.type === "model_item" && event.itemType === "assistant_message")).toBe(true);
+    expect(events.some((event) => event.type === "turn" && event.status === "queued")).toBe(true);
+    expect(events.some((event) => event.type === "agent_item" && event.itemType === "agent_message")).toBe(true);
     expect(events.some((event) => event.type === "tool_call" && event.name === "read_file")).toBe(true);
     expect(events.some((event) => event.type === "tool_output" && event.status === "ok")).toBe(true);
-    expect(events.at(-1)).toMatchObject({ type: "turn", status: "completed" });
+    expect(events.at(-1)).toMatchObject({ type: "result", status: "completed" });
     expect(output.stdout()).not.toContain("hello");
     expect(output.stderr()).toBe("");
   }, 30_000);
@@ -264,10 +266,11 @@ describe("runCli", () => {
       expect(await runCli(["exec", "--workspace", root, "--jsonl", "--state-dir", stateRoot, "prompt.txt"], output.io, "0.0.0")).toBe(0);
       const lines = output.stdout().trimEnd().split("\n");
       expect(lines.length).toBeGreaterThan(1);
-      for (const line of lines) {
+      for (const [index, line] of lines.entries()) {
         const event = JSON.parse(line) as Record<string, unknown>;
-        expect(event.protocol).toBe("nexora.public.draft");
-        expect(event.version).toBe(0);
+        expect(event.protocol).toBe("nexora.jsonl");
+        expect(event.v).toBe(1);
+        expect(event.seq).toBe(index + 1);
       }
       expect(output.stdout()).not.toContain("hello from disk");
       expect(output.stderr()).toContain("not an OS sandbox");
