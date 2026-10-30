@@ -1,6 +1,30 @@
 import { describe, expect, it } from "vitest";
 
-import { decideContextBudget } from "../../../src/application/agent/context-budget.js";
+import { assertContextBudgetPolicy, decideContextBudget } from "../../../src/application/agent/context-budget.js";
+import type { TokenEstimator } from "../../../src/ports/token-estimator.js";
+
+const estimator: TokenEstimator = {
+  estimateText: () => 0,
+  estimateItem: () => 0,
+  estimateItems: () => 0,
+};
+
+describe("assertContextBudgetPolicy", () => {
+  it("validates target, retention and switch options", () => {
+    expect(() =>
+      assertContextBudgetPolicy({ estimator, contextWindowTokens: 100, targetTokens: 101 }),
+    ).toThrow("targetTokens");
+    expect(() =>
+      assertContextBudgetPolicy({ estimator, contextWindowTokens: 100, keepLatestItems: -1 }),
+    ).toThrow("keepLatestItems");
+    expect(() =>
+      assertContextBudgetPolicy({ estimator, contextWindowTokens: 100, compactOnModelSwitch: "yes" as never }),
+    ).toThrow("compactOnModelSwitch");
+    expect(() =>
+      assertContextBudgetPolicy({ estimator, contextWindowTokens: 100, compactOnModelSwitch: true }),
+    ).not.toThrow();
+  });
+});
 
 describe("decideContextBudget", () => {
   it("distinguishes ok, compact and exceeded against the same window", () => {

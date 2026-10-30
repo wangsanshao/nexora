@@ -85,7 +85,8 @@ function submission(id: string, command: ThreadCommandSubmission["command"]): Th
 function createActor(
   journal: ThreadJournal,
   contextWindowTokens?: number,
-  extraBudget: { readonly keepLatestItems?: number } = {},
+  extraBudget: { readonly keepLatestItems?: number; readonly compactOnModelSwitch?: boolean; readonly targetTokens?: number } = {},
+  source: StepSnapshotMaterialSource = materialSource,
 ): ThreadActor {
   return new ThreadActor({
     threadId: THREAD_ID,
@@ -95,7 +96,7 @@ function createActor(
     clock: new FakeClock("2026-01-01T00:00:00.000Z"),
     recordIds: new DeterministicIdSource("record", 1),
     internalCommandIds: new DeterministicIdSource("internal-command", 1),
-    stepSnapshotMaterialSource: materialSource,
+    stepSnapshotMaterialSource: source,
     stepSnapshotLimits: STORED_STEP_SNAPSHOT_LIMITS,
     maxPendingSteerItems: 4,
     maxPendingSteerBytes: 1024,
@@ -109,6 +110,8 @@ function createActor(
             reserveOutputTokens: 0,
             compactAtRatio: 0.8,
             ...(extraBudget.keepLatestItems === undefined ? {} : { keepLatestItems: extraBudget.keepLatestItems }),
+            ...(extraBudget.compactOnModelSwitch === undefined ? {} : { compactOnModelSwitch: extraBudget.compactOnModelSwitch }),
+            ...(extraBudget.targetTokens === undefined ? {} : { targetTokens: extraBudget.targetTokens }),
           },
         }),
   });
@@ -167,6 +170,18 @@ async function runTurn(actor: ThreadActor): Promise<void> {
   await actor.waitForTurnTask();
 }
 
+/** Same window, but the model changes between step 1 and step 2. */
+const switchingMaterialSource: StepSnapshotMaterialSource = (request) => {
+  const base = materialSource(request);
+  return {
+    ...base,
+    model: {
+      ...base.model,
+      model: request.stepId === STEP_TWO ? "test-model-2" : "test-model",
+    },
+  };
+};
+
 describe("ThreadActor pre-turn compaction", () => {
   it("compacts before a sampling step and records a durable checkpoint", async () => {
     const journal = new InMemoryThreadJournal(THREAD_ID);
@@ -182,11 +197,43 @@ describe("ThreadActor pre-turn compaction", () => {
     expect(checkpoint!.retainedItemIds).toEqual([modelItemId("assistant-1"), modelItemId("assistant-2")]);
     expect(checkpoint!.droppedItemIds).toEqual([modelItemId("steer-1"), modelItemId("steer-2")]);
     expect(checkpoint!.phase).toBe("mid_turn");
+    expect(checkpoint!.reason).toBe("context_limit");
 
     const state = actor.state()!;
     expect(state.samplingSteps[1]?.snapshot.context.compactionCheckpointId).toBe(checkpoint!.checkpointId);
     expect(state.samplingSteps[1]?.snapshot.context.itemIds).toEqual(checkpoint!.retainedItemIds);
     expect(state.checkpoints).toHaveLength(1);
+    await actor.stop();
+  });
+
+  it("labels a budget-triggered compaction after a model switch", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const actor = createActor(journal, 250, {}, switchingMaterialSource);
+    await prepareTurn(actor);
+    await runTurn(actor);
+
+    const checkpoints = journal.readAll().filter((record) => record.payload.type === "context.compacted");
+    expect(checkpoints).toHaveLength(1);
+    const checkpoint = checkpoints[0]!.payload.type === "context.compacted" ? checkpoints[0]!.payload.checkpoint : null;
+    expect(checkpoint).toMatchObject({ reason: "model_switch", phase: "mid_turn" });
+    await actor.stop();
+  });
+
+  it("compacts on a model switch even below the soft threshold when configured", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const actor = createActor(journal, 10_000, { compactOnModelSwitch: true, targetTokens: 250 }, switchingMaterialSource);
+    await prepareTurn(actor);
+    await runTurn(actor);
+
+    const checkpoints = journal.readAll().filter((record) => record.payload.type === "context.compacted");
+    expect(checkpoints).toHaveLength(1);
+    const checkpoint = checkpoints[0]!.payload.type === "context.compacted" ? checkpoints[0]!.payload.checkpoint : null;
+    expect(checkpoint).toMatchObject({
+      reason: "model_switch",
+      phase: "mid_turn",
+      retainedItemIds: [modelItemId("assistant-1"), modelItemId("assistant-2")],
+    });
+    expect(actor.state()?.samplingSteps[1]?.snapshot.context.compactionCheckpointId).toBe(checkpoint!.checkpointId);
     await actor.stop();
   });
 

@@ -7,6 +7,8 @@ export interface ThreadContextBudgetPolicy extends ContextWindowBudget {
   readonly targetTokens?: number;
   /** Newest items always retained by a compaction plan. */
   readonly keepLatestItems?: number;
+  /** Compact whenever the captured model differs from the previous step, even below the soft threshold. */
+  readonly compactOnModelSwitch?: boolean;
 }
 
 export interface ContextWindowBudget {
@@ -52,6 +54,9 @@ export function assertContextBudgetPolicy(policy: ThreadContextBudgetPolicy): vo
   }
   if (policy.keepLatestItems !== undefined && (!Number.isSafeInteger(policy.keepLatestItems) || policy.keepLatestItems < 0)) {
     throw new RangeError("keepLatestItems must be a non-negative safe integer");
+  }
+  if (policy.compactOnModelSwitch !== undefined && typeof policy.compactOnModelSwitch !== "boolean") {
+    throw new RangeError("compactOnModelSwitch must be a boolean");
   }
 }
 

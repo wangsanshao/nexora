@@ -284,6 +284,14 @@ function awaitWithAbort<T>(value: T | PromiseLike<T>, signal: AbortSignal): Prom
   });
 }
 
+function isModelSwitch(state: ThreadState, material: StepSnapshotMaterial): boolean {
+  const previous = state.samplingSteps.at(-1)?.snapshot.model;
+  if (!previous) {
+    return false;
+  }
+  return previous.provider !== material.model.provider || previous.model !== material.model.model;
+}
+
 export class ThreadActor {
   readonly #threadId: ThreadId;
   readonly #journal: ThreadJournal;
@@ -910,7 +918,9 @@ export class ThreadActor {
       ...material,
       context: { ...material.context, estimatedTokens: estimatedBefore },
     };
-    if (decision.outcome === "ok") {
+    const modelSwitch = isModelSwitch(request.state, material);
+    const shouldCompact = decision.outcome !== "ok" || (modelSwitch && policy.compactOnModelSwitch === true);
+    if (!shouldCompact) {
       return { request, material: withEstimate };
     }
     const targetTokens = Math.min(
@@ -937,7 +947,7 @@ export class ThreadActor {
     const checkpoint = createCompactionCheckpoint({
       threadId: request.state.thread.id,
       previousCheckpointId: request.state.checkpoints.at(-1)?.checkpointId ?? null,
-      reason: "context_limit",
+      reason: modelSwitch ? "model_switch" : "context_limit",
       phase: turnStepCount === 0 ? "pre_turn" : "mid_turn",
       sourceRecordSequence: request.state.thread.lastRecordSequence,
       retainedItemIds: plan.retainedItemIds,

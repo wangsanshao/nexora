@@ -113,7 +113,9 @@ interface CompactionCheckpoint {
 
 - mid-turn 压缩：capture 时按当前 Turn 是否已有 SamplingStep 推导 `pre_turn` / `mid_turn`；reducer 拒绝错位的 phase（`Pre-turn compaction must precede...` / `Mid-turn compaction requires...`）。mid-turn 计划仍保留 tool_call/output 配对与 pending steer。
 
-未落地：`"summarized"` 模型摘要、`model_switch` reason、Provider context-limit 错误映射。
+- `model_switch`：capture 时比较当前 material 的 `provider/model` 与本 Thread 最后一个 SamplingStep snapshot 的 model；不同则 checkpoint `reason` 记为 `model_switch`。policy 的 `compactOnModelSwitch` 为 true 时，即使低于软阈值也会触发压缩（仍需计划真的能丢弃内容）。
+
+未落地：`"summarized"` 模型摘要、Provider context-limit 错误映射。
 
 ## 复审条件
 
