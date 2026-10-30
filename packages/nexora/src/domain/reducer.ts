@@ -262,8 +262,15 @@ export class ThreadRecordReducer {
     if (checkpoint.strategy !== "drop_oldest") {
       throw new DomainRecordError("summarized compaction is not supported yet");
     }
-    if (checkpoint.phase !== "pre_turn") {
-      throw new DomainRecordError("only pre-turn compaction is supported yet");
+    const activeTurnId = state.thread.activeTurnId;
+    const turnStepCount = activeTurnId === null
+      ? 0
+      : state.samplingSteps.filter((step) => step.turnId === activeTurnId).length;
+    if (checkpoint.phase === "pre_turn" && turnStepCount > 0) {
+      throw new DomainRecordError("Pre-turn compaction must precede the first SamplingStep of the Turn");
+    }
+    if (checkpoint.phase === "mid_turn" && turnStepCount === 0) {
+      throw new DomainRecordError("Mid-turn compaction requires a prior SamplingStep");
     }
     if (checkpoint.sourceRecordSequence >= recordSequence) {
       throw new DomainRecordError("Compaction checkpoint must reference earlier records");

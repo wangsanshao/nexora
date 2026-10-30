@@ -26,7 +26,7 @@ Proposed
 - Record 中 `strategy` 取值 `"drop_oldest"` 或 `"summarized"`，`summaryItem: ModelItem | null`。
 - 首版只实现 `"drop_oldest"`：保留最新项，按 token 目标从最旧开始丢弃，且**永不拆散 `tool_call` 与它被保留的 `tool_output`**；至少保留一条最新 item。
 - 首版不产生模型摘要，不做额外 Provider 调用。`"summarized"` 预留字段，后续实现时必须同时补齐摘要的持久化、脱敏与失败回滚。
-- 首版只支持 `phase: "pre_turn"`；mid-turn 压缩在后续批次实现。
+- `phase` 语义：`pre_turn` 必须发生在该 Turn 的第一个 SamplingStep 之前；`mid_turn` 必须发生在已有 SamplingStep 之后。reducer 在 apply 时按当前 Turn 的 step 数校验，capture 按同一规则推导 phase。
 
 ### Checkpoint 载荷：引用式
 
@@ -111,7 +111,9 @@ interface CompactionCheckpoint {
 - 自动压缩：`ThreadActor` 可配置 `contextBudget`（estimator + window + reserve + ratio + target + keepLatestItems）。capture 前按窗口使用量判定，超阈值时生成计划、追加 `context.compacted` 并 `barrier`，确认后才用新 checkpoint 构造 snapshot；pending steer item 强制保留，目标默认取可用窗口的一半；保留项仍超窗口则 fail closed（`context_window_exceeded`）。`context.compact` 是 internal-only command，external submission 被拒绝。
 - CLI 使用 128k 窗口 / 8k 输出预留的保守预算；material source 不再自行估算，统一由 actor 写入 `estimatedTokens`。
 
-未落地：mid-turn 压缩、`"summarized"` 模型摘要、模型切换 reason 与 Provider context-limit 错误映射。
+- mid-turn 压缩：capture 时按当前 Turn 是否已有 SamplingStep 推导 `pre_turn` / `mid_turn`；reducer 拒绝错位的 phase（`Pre-turn compaction must precede...` / `Mid-turn compaction requires...`）。mid-turn 计划仍保留 tool_call/output 配对与 pending steer。
+
+未落地：`"summarized"` 模型摘要、`model_switch` reason、Provider context-limit 错误映射。
 
 ## 复审条件
 

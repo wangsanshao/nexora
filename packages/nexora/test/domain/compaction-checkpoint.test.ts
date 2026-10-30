@@ -7,9 +7,10 @@ import {
 } from "../../src/domain/compaction.js";
 import { checkThreadInvariants } from "../../src/domain/invariants.js";
 import { ThreadRecordReducer, cloneThreadState, replayThread } from "../../src/domain/reducer.js";
-import { modelItemId, recordId, threadId, turnId, type CompactionCheckpoint, type ModelItemId } from "../../src/domain/model.js";
+import { modelItemId, recordId, samplingStepId, threadId, turnId, type CompactionCheckpoint, type ModelItemId } from "../../src/domain/model.js";
 import type { ThreadRecord } from "../../src/domain/records.js";
 import { createRecordFactory } from "./record-fixture.js";
+import { createStepSnapshotInput } from "../fixtures/step-snapshot-fixture.js";
 
 const THREAD_ID = threadId("thread-1");
 const TURN_ID = turnId("turn-1");
@@ -203,6 +204,70 @@ describe("CompactionCheckpoint", () => {
     expect(() => applyCheckpoint(records, { ...checkpoint, previousCheckpointId: ZERO_HASH })).toThrow("chain is broken");
   });
 
+  it("accepts mid_turn only after a SamplingStep and pre_turn only before one", () => {
+    const factory = createRecordFactory();
+    const currentStep = samplingStepId("step-1");
+    const itemId = modelItemId("m1");
+    const history: ThreadRecord[] = [
+      factory.record({ type: "thread.created", configRevision: "config-1" }),
+      factory.record({ type: "turn.queued", turnId: TURN_ID }),
+      factory.record({
+        type: "modelItem.appended",
+        item: { itemType: "user_message", itemId, threadId: THREAD_ID, turnId: TURN_ID, text: "one" },
+      }),
+      factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "queued", to: "preparing" }),
+      factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "preparing", to: "sampling" }),
+      factory.record({
+        type: "samplingStep.started",
+        turnId: TURN_ID,
+        stepId: currentStep,
+        ordinal: 1,
+        consumedSteerItemIds: [],
+        snapshot: createStepSnapshotInput({ stepId: currentStep }),
+      }),
+    ];
+
+    const midTurn = createCompactionCheckpoint({
+      threadId: THREAD_ID,
+      previousCheckpointId: null,
+      reason: "context_limit",
+      phase: "mid_turn",
+      sourceRecordSequence: 6,
+      retainedItemIds: [itemId],
+      droppedItemIds: [],
+      strategy: "drop_oldest",
+      tokenAccounting: { estimatedTokensBefore: 100, estimatedTokensAfter: 100, targetTokens: 100 },
+    });
+    expect(() => applyCheckpoint(history, midTurn)).not.toThrow();
+
+    const earlyMidTurn = createCompactionCheckpoint({
+      threadId: THREAD_ID,
+      previousCheckpointId: null,
+      reason: "context_limit",
+      phase: "mid_turn",
+      sourceRecordSequence: 5,
+      retainedItemIds: [itemId],
+      droppedItemIds: [],
+      strategy: "drop_oldest",
+      tokenAccounting: { estimatedTokensBefore: 100, estimatedTokensAfter: 100, targetTokens: 100 },
+    });
+    const withoutSteps = history.slice(0, 5);
+    expect(() => applyCheckpoint(withoutSteps, earlyMidTurn)).toThrow("Mid-turn compaction requires a prior SamplingStep");
+
+    const latePreTurn = createCompactionCheckpoint({
+      threadId: THREAD_ID,
+      previousCheckpointId: null,
+      reason: "context_limit",
+      phase: "pre_turn",
+      sourceRecordSequence: 6,
+      retainedItemIds: [itemId],
+      droppedItemIds: [],
+      strategy: "drop_oldest",
+      tokenAccounting: { estimatedTokensBefore: 100, estimatedTokensAfter: 100, targetTokens: 100 },
+    });
+    expect(() => applyCheckpoint(history, latePreTurn)).toThrow("Pre-turn compaction must precede the first SamplingStep");
+  });
+
   it("rejects unsupported strategies and phases", () => {
     const { records, itemIds, factory } = fixture();
     const summary: CompactionCheckpoint["summaryItem"] = {
@@ -238,7 +303,7 @@ describe("CompactionCheckpoint", () => {
     });
 
     expect(() => applyCheckpoint(records, summarized)).toThrow("summarized compaction is not supported yet");
-    expect(() => applyCheckpoint(records, midTurn)).toThrow("only pre-turn compaction is supported yet");
+    expect(() => applyCheckpoint(records, midTurn)).toThrow("Mid-turn compaction requires a prior SamplingStep");
   });
 
   it("rejects a source sequence that is not from earlier records", () => {

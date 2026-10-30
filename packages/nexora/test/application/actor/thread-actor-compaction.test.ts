@@ -181,6 +181,7 @@ describe("ThreadActor pre-turn compaction", () => {
     expect(checkpoint).not.toBeNull();
     expect(checkpoint!.retainedItemIds).toEqual([modelItemId("assistant-1"), modelItemId("assistant-2")]);
     expect(checkpoint!.droppedItemIds).toEqual([modelItemId("steer-1"), modelItemId("steer-2")]);
+    expect(checkpoint!.phase).toBe("mid_turn");
 
     const state = actor.state()!;
     expect(state.samplingSteps[1]?.snapshot.context.compactionCheckpointId).toBe(checkpoint!.checkpointId);

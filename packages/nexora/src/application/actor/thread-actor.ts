@@ -933,11 +933,12 @@ export class ThreadActor {
     if (plan.estimatedTokens > decision.availableTokens) {
       throw new DomainRecordError("context_window_exceeded");
     }
+    const turnStepCount = request.state.samplingSteps.filter((step) => step.turnId === request.turnId).length;
     const checkpoint = createCompactionCheckpoint({
       threadId: request.state.thread.id,
       previousCheckpointId: request.state.checkpoints.at(-1)?.checkpointId ?? null,
       reason: "context_limit",
-      phase: "pre_turn",
+      phase: turnStepCount === 0 ? "pre_turn" : "mid_turn",
       sourceRecordSequence: request.state.thread.lastRecordSequence,
       retainedItemIds: plan.retainedItemIds,
       droppedItemIds: plan.droppedItemIds,
