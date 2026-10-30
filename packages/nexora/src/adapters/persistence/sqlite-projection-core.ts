@@ -180,6 +180,18 @@ export class SqliteProjectionCore {
     return { threadId, watermark, state: cloneThreadState(state as ThreadProjectionSnapshot["state"]) };
   }
 
+  deleteThread(threadId: ThreadId): boolean {
+    this.#assertOpen();
+    const removed = this.#transaction(() => {
+      const result = this.#database.prepare("DELETE FROM projection_thread WHERE thread_id = ?").run(threadId);
+      return readChangeCount(result);
+    });
+    this.#reducers.delete(threadId);
+    // Keep WAL/SHM from retaining deleted rows after the transaction commits.
+    this.#database.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+    return removed > 0;
+  }
+
   listThreads(options: ListThreadsOptions = {}): readonly ThreadProjectionSummary[] {
     this.#assertOpen();
     const limit = options.limit ?? defaultListLimit;
@@ -344,6 +356,14 @@ function assertSafeInteger(value: unknown, label: string, code: string): asserts
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
     throw new ProjectionIntegrityError(code, `${label} must be a non-negative safe integer`);
   }
+}
+
+function readChangeCount(result: unknown): number {
+  if (typeof result !== "object" || result === null || !("changes" in result)) {
+    return 0;
+  }
+  const changes = (result as { changes?: unknown }).changes;
+  return typeof changes === "number" && Number.isSafeInteger(changes) && changes >= 0 ? changes : 0;
 }
 
 function readRowField(row: unknown, field: string, code: string): unknown {

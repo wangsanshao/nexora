@@ -155,6 +155,16 @@ export class SqliteProjectionStore implements ProjectionStore {
     });
   }
 
+  deleteThread(threadId: ThreadId): Promise<boolean> {
+    return this.#enqueue(async () => {
+      const result = await this.#request({ type: "delete", threadId });
+      if (!("deleted" in result)) {
+        throw new ProjectionStoreTerminalFailureError("Projection worker returned an unexpected delete result");
+      }
+      return result.deleted;
+    });
+  }
+
   readThread(threadId: ThreadId): Promise<ThreadProjectionSnapshot | null> {
     return this.#enqueue(async () => {
       const result = await this.#request({ type: "read", threadId });
@@ -364,6 +374,7 @@ type ProjectionRequestInput =
   | { readonly type: "watermark"; readonly threadId: ThreadId }
   | { readonly type: "read"; readonly threadId: ThreadId }
   | { readonly type: "list"; readonly limit?: number }
+  | { readonly type: "delete"; readonly threadId: ThreadId }
   | { readonly type: "diagnostics" }
   | { readonly type: "close" };
 

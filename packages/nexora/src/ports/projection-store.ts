@@ -41,5 +41,7 @@ export interface ProjectionStore {
    */
   rebuild(threadId: ThreadId, records: readonly ThreadRecord[]): Awaitable<void>;
   readThread(threadId: ThreadId): Awaitable<ThreadProjectionSnapshot | null>;
+  /** Removes every projection row for the Thread; returns true when rows existed. */
+  deleteThread(threadId: ThreadId): Awaitable<boolean>;
   listThreads(options?: ListThreadsOptions): Awaitable<readonly ThreadProjectionSummary[]>;
 }

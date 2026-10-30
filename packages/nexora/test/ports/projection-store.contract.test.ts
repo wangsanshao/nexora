@@ -256,6 +256,18 @@ describe("ProjectionStore port", () => {
     expect(() => store.listThreads({ limit: 501 })).toThrow(RangeError);
   });
 
+  it("deletes a Thread projection and reports whether rows existed", () => {
+    const store = new InMemoryProjectionStore();
+    const record = createRecordFactory().record({ type: "thread.created", configRevision: "config-1" });
+    store.applyConfirmed([record], 1);
+
+    expect(store.deleteThread(FIXTURE_THREAD_ID)).toBe(true);
+    expect(store.getWatermark(FIXTURE_THREAD_ID)).toBe(0);
+    expect(store.readThread(FIXTURE_THREAD_ID)).toBeNull();
+    expect(store.listThreads()).toEqual([]);
+    expect(store.deleteThread(FIXTURE_THREAD_ID)).toBe(false);
+  });
+
   it("returns detached snapshots", () => {
     const store = new InMemoryProjectionStore();
     const factory = createRecordFactory();

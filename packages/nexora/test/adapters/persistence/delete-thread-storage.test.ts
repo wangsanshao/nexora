@@ -10,7 +10,9 @@ import {
   writeThreadDeletionMarker,
 } from "../../../src/adapters/persistence/delete-thread-storage.js";
 import { createProductionThreadStorage } from "../../../src/adapters/persistence/production-thread-storage.js";
+import { SqliteProjectionStore } from "../../../src/adapters/persistence/sqlite-projection-store.js";
 import {
+  projectionDatabasePath,
   threadDeletionMarkerPath,
   threadDirectoryPath,
 } from "../../../src/adapters/persistence/state-directory.js";
@@ -19,6 +21,8 @@ import { createRecordFactory } from "../../domain/record-fixture.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "./test-state-directory-hooks.js";
 
 const THREAD_ID = threadId("thread-1");
+const projectionWorkerUrl = new URL("../../../dist/adapters/persistence/sqlite-projection-worker.js", import.meta.url);
+const projectionWorkerBuilt = existsSync(projectionWorkerUrl);
 const roots: string[] = [];
 
 afterEach(() => {
@@ -141,6 +145,34 @@ describe("deleteThreadStorage", () => {
 
     expect((await deleteThreadStorage(deleteOptions(stateRoot))).status).toBe("deleted");
     expect((await deleteThreadStorage(deleteOptions(stateRoot))).status).toBe("already_deleted");
+  });
+
+  it.skipIf(!projectionWorkerBuilt)("purges the real SQLite projection", async () => {
+    const stateRoot = tempRoot();
+    await seedThread(stateRoot);
+    const store = await SqliteProjectionStore.open({
+      databasePath: projectionDatabasePath(stateRoot),
+      workerUrl: projectionWorkerUrl,
+    });
+    try {
+      await store.applyConfirmed(
+        [createRecordFactory({ thread: THREAD_ID }).record({ type: "thread.created", configRevision: "config-1" })],
+        1,
+      );
+      expect(await store.getWatermark(THREAD_ID)).toBe(1);
+
+      await deleteThreadStorage({
+        ...deleteOptions(stateRoot),
+        purgeProjection: async (id) => {
+          await store.deleteThread(id);
+        },
+      });
+
+      expect(await store.readThread(THREAD_ID)).toBeNull();
+      expect(await store.listThreads()).toEqual([]);
+    } finally {
+      await store.close();
+    }
   });
 
   it("reads back a marker and reports a missing one", async () => {

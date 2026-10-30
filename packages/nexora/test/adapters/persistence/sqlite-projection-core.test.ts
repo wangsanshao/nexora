@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { SqliteProjectionCore } from "../../../src/adapters/persistence/sqlite-projection-core.js";
 import { replayThread } from "../../../src/domain/reducer.js";
-import { samplingStepId, threadId, turnId } from "../../../src/domain/model.js";
+import { recordId, samplingStepId, threadId, turnId } from "../../../src/domain/model.js";
 import { isValidatedStepSnapshot } from "../../../src/domain/step-snapshot.js";
 import type { ThreadRecord } from "../../../src/domain/records.js";
 import { createRecordFactory, FIXTURE_THREAD_ID } from "../../domain/record-fixture.js";
@@ -92,6 +92,28 @@ describe("SqliteProjectionCore", () => {
 
       const snapshot = core.readThread(FIXTURE_THREAD_ID)!;
       expect(isValidatedStepSnapshot(snapshot.state.samplingSteps[0]?.snapshot)).toBe(true);
+    } finally {
+      core.close();
+    }
+  });
+
+  it("deletes one Thread projection without touching other Threads", async () => {
+    const core = await SqliteProjectionCore.open({ databasePath: databasePath() });
+    const first = createRecordFactory({ thread: threadId("thread-a") }).record({ type: "thread.created", configRevision: "config-1" });
+    const second = createRecordFactory({ thread: threadId("thread-b") }).record({ type: "thread.created", configRevision: "config-1" });
+    try {
+      core.applyConfirmed([first], 1);
+      core.applyConfirmed([second], 1);
+
+      expect(core.deleteThread(threadId("thread-a"))).toBe(true);
+      expect(core.readThread(threadId("thread-a"))).toBeNull();
+      expect(core.getWatermark(threadId("thread-a"))).toBe(0);
+      expect(core.listThreads().map((thread) => thread.threadId)).toEqual(["thread-b"]);
+      expect(core.deleteThread(threadId("thread-a"))).toBe(false);
+
+      // A fresh sequence restarts at 1 for the deleted Thread.
+      core.applyConfirmed([{ ...first, recordId: recordId("fresh-a"), recordSequence: 1 }], 1);
+      expect(core.getWatermark(threadId("thread-a"))).toBe(1);
     } finally {
       core.close();
     }

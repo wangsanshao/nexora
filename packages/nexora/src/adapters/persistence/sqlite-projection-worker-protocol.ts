@@ -28,6 +28,7 @@ export type ProjectionWorkerRequest =
   | { readonly id: number; readonly type: "watermark"; readonly threadId: ThreadId }
   | { readonly id: number; readonly type: "rebuild"; readonly threadId: ThreadId; readonly records: readonly ThreadRecord[] }
   | { readonly id: number; readonly type: "list"; readonly limit?: number }
+  | { readonly id: number; readonly type: "delete"; readonly threadId: ThreadId }
   | { readonly id: number; readonly type: "diagnostics" }
   | { readonly id: number; readonly type: "close" };
 
@@ -45,6 +46,7 @@ export type ProjectionWorkerResult =
   | { readonly snapshot: ThreadProjectionSnapshot | null }
   | { readonly watermarkValue: number }
   | { readonly summaries: readonly ThreadProjectionSummary[] }
+  | { readonly deleted: boolean }
   | { readonly diagnostics: SqliteProjectionDiagnostics }
   | { readonly closed: true };
 
@@ -74,6 +76,8 @@ export function parseProjectionWorkerRequest(value: unknown): ProjectionWorkerRe
       return { id, type: "watermark", threadId: readThreadId(message.threadId) };
     case "list":
       return { id, type: "list", ...(message.limit === undefined ? {} : { limit: readListLimit(message.limit) }) };
+    case "delete":
+      return { id, type: "delete", threadId: readThreadId(message.threadId) };
     case "diagnostics":
       return { id, type: "diagnostics" };
     case "close":
@@ -100,6 +104,8 @@ export function handleProjectionWorkerRequest(
       return { snapshot: core.readThread(request.threadId) };
     case "list":
       return { summaries: core.listThreads(request.limit === undefined ? {} : { limit: request.limit }) };
+    case "delete":
+      return { deleted: core.deleteThread(request.threadId) };
     case "diagnostics":
       return { diagnostics: core.diagnostics() };
     case "close":

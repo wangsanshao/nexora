@@ -187,6 +187,20 @@ describe("SqliteProjectionStore", () => {
     await store.close();
   });
 
+  it("forwards Thread deletion and returns the worker result", async () => {
+    const worker = new FakeProjectionWorker();
+    worker.onPost = (message) => {
+      if (message.type === "delete") {
+        worker.emit({ id: message.id, ok: true, result: { deleted: true } });
+      }
+    };
+    const store = await openWith(worker);
+
+    await expect(store.deleteThread(FIXTURE_THREAD_ID)).resolves.toBe(true);
+    expect(worker.messages[0]).toMatchObject({ type: "delete", threadId: FIXTURE_THREAD_ID });
+    await store.close();
+  });
+
   it("forwards the list limit and returns worker summaries", async () => {
     const worker = new FakeProjectionWorker();
     const summary = {

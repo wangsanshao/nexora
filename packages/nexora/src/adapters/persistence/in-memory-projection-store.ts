@@ -91,6 +91,10 @@ export class InMemoryProjectionStore implements ProjectionStore {
     return snapshot ? { ...snapshot, state: cloneThreadState(snapshot.state) } : null;
   }
 
+  deleteThread(threadId: ThreadId): boolean {
+    return this.#entries.delete(threadId);
+  }
+
   listThreads(options: ListThreadsOptions = {}): readonly ThreadProjectionSummary[] {
     const limit = options.limit ?? defaultListLimit;
     if (!Number.isSafeInteger(limit) || limit <= 0 || limit > maxListLimit) {
