@@ -26,7 +26,7 @@
 | ADR-0010 | 不确定副作用恢复 | 已确定 | 3/4 | executionStarted 后崩溃不自动重试，恢复为 uncertain |
 | [ADR-0011](./adr/ADR-0011-node-only-sandbox-boundary.md) | Node-only sandbox 边界 | Accepted | 0/3 | 首版只承诺逻辑约束和审批，不宣称 OS sandbox |
 | [ADR-0012](./adr/ADR-0012-abort-controller-cancellation-tree.md) | AbortController 取消树 | Accepted | 1/3 | 父子取消作用域；Turn task 回投 mailbox；interrupt、graceful stop 与 actor abort 分离 |
-| [ADR-0013](./adr/ADR-0013-context-budget-and-compaction.md) | Context 预算与 Compaction | Proposed | 4 | head-drop/mid-turn/model_switch/summarized 已实现；Provider context-limit 映射待补 |
+| [ADR-0013](./adr/ADR-0013-context-budget-and-compaction.md) | Context 预算与 Compaction | Accepted | 4 | 六格 contract 通过；head-drop/summarized/mid-turn/model_switch 与 context-limit 映射已实现 |
 | ADR-0014 | Public JSONL 与 Internal Journal 分离 | 已确定 | 4/5 | 对外协议是脱敏投影，不直接暴露内部存储记录 |
 | ADR-0015 | AgentClient 和 stdio app-server | 已确定 | 5 | TUI/headless 共用 AgentClient；app-server 首版仅 stdio |
 | ADR-0016 | JSONC 配置与项目 Trust | 已确定 | 6 | 项目配置不可信，不能放宽权限或设置敏感 endpoint/命令 |

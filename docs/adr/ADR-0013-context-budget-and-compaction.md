@@ -2,9 +2,9 @@
 
 ## 状态
 
-Proposed
+Accepted（2026-10-30）
 
-`drop_oldest` 与 `summarized` 两条链路（估算、预算、计划、durable checkpoint、snapshot 引用/fragment 校验、pre/mid-turn、`model_switch`、摘要失败回退）以及 Provider context-limit 错误映射均已实现并测试，等待六格 CI 证据后转为 Accepted。
+GitHub Actions run `41015734903` 已在 macOS / Linux / Windows × Node 22.13.1 / 24.20.0 通过 `drop_oldest` 与 `summarized` 两条链路（估算、预算、计划、durable checkpoint、snapshot 引用/fragment 校验、pre/mid-turn、`model_switch`、摘要失败回退）以及 Provider context-limit 映射的 contract。Provider context-limit 只做稳定错误码映射，不自动重试。
 
 ## 背景
 
