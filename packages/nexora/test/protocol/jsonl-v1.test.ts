@@ -39,7 +39,9 @@ describe("jsonl/v1", () => {
       ),
     );
 
-    const fixture = readFileSync(new URL("../fixtures/jsonl-v1-stream.jsonl", import.meta.url), "utf8").trimEnd();
+    const fixture = readFileSync(new URL("../fixtures/jsonl-v1-stream.jsonl", import.meta.url), "utf8")
+      .replace(/\r\n/g, "\n")
+      .trimEnd();
     expect(lines.join("\n")).toBe(fixture);
   });
 
