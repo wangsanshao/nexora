@@ -112,10 +112,22 @@ describe("directory synchronization capability", () => {
     expect(syncDirectoryIfSupported(state)).toBe(false);
   });
 
-  it.each(["EIO", "ENOSPC", "EACCES", "EPERM"])("propagates real %s directory fsync errors", (code) => {
+  it.each(["EIO", "ENOSPC"])("propagates real %s directory fsync errors", (code) => {
     const state = root();
     vi.mocked(fs.fsyncSync).mockImplementation(() => { throw Object.assign(new Error(code), { code }); });
     expect(() => syncDirectoryIfSupported(state)).toThrow(code);
+  });
+
+  it.runIf(process.platform !== "win32").each(["EACCES", "EPERM"])("propagates real %s directory fsync errors on POSIX", (code) => {
+    const state = root();
+    vi.mocked(fs.fsyncSync).mockImplementation(() => { throw Object.assign(new Error(code), { code }); });
+    expect(() => syncDirectoryIfSupported(state)).toThrow(code);
+  });
+
+  it.runIf(process.platform === "win32")("downgrades Windows EPERM directory fsync to unsupported", () => {
+    const state = root();
+    vi.mocked(fs.fsyncSync).mockImplementation(() => { throw Object.assign(new Error("EPERM"), { code: "EPERM" }); });
+    expect(syncDirectoryIfSupported(state)).toBe(false);
   });
 
   it("propagates missing-directory open errors", () => {

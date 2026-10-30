@@ -12,13 +12,14 @@ import {
 } from "node:fs";
 import path from "node:path";
 
-import { syncDirectoryStrict } from "./durability-sync.js";
+import { syncDirectoryIfSupported, type DurabilitySyncHooks } from "./durability-sync.js";
 
 export interface BackupProjectionDatabaseOptions {
   readonly databasePath: string;
   readonly backupDirectory: string;
   readonly maxBackups?: number;
   readonly now?: () => number;
+  readonly durabilityHooks?: DurabilitySyncHooks;
 }
 
 export interface ProjectionBackupInfo {
@@ -61,8 +62,9 @@ export function backupProjectionDatabase(options: BackupProjectionDatabaseOption
     syncFile(destination);
     files.push(path.basename(destination));
   }
-  syncDirectoryStrict(target);
-  syncDirectoryStrict(options.backupDirectory);
+  // Diagnostic backups are best-effort: Windows has no directory flush primitive.
+  syncDirectoryIfSupported(target, options.durabilityHooks ?? {});
+  syncDirectoryIfSupported(options.backupDirectory, options.durabilityHooks ?? {});
   pruneBackups(options.backupDirectory, maxBackups);
   if (files.length === 0) {
     rmSync(target, { recursive: true, force: true });
@@ -98,12 +100,12 @@ function syncFile(filePath: string): void {
   }
 }
 
-export function removeProjectionDatabaseFiles(databasePath: string): void {
+export function removeProjectionDatabaseFiles(databasePath: string, durabilityHooks: DurabilitySyncHooks = {}): void {
   for (const suffix of sidecarSuffixes) {
     rmSync(`${databasePath}${suffix}`, { force: true });
   }
   const directory = path.dirname(databasePath);
   if (existsSync(directory) && statSync(directory).isDirectory()) {
-    syncDirectoryStrict(directory);
+    syncDirectoryIfSupported(directory, durabilityHooks);
   }
 }

@@ -77,8 +77,15 @@ export function syncDirectoryIfSupported(directoryPath: string, hooks: Durabilit
 }
 
 function isUnsupportedDirectorySync(error: unknown): boolean {
-  return typeof error === "object" && error !== null && "code" in error &&
-    ["EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"].includes(String(error.code));
+  if (typeof error !== "object" || error === null || !("code" in error)) {
+    return false;
+  }
+  const code = String(error.code);
+  if (["EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"].includes(code)) {
+    return true;
+  }
+  // Windows has no directory flush primitive and reports EPERM/EACCES instead.
+  return process.platform === "win32" && ["EPERM", "EACCES"].includes(code);
 }
 
 export function renameStrict(from: string, to: string, hooks: DurabilitySyncHooks = {}): void {
