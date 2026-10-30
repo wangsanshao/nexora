@@ -1,0 +1,49 @@
+import type { AgentClient } from "../application/client/agent-client.js";
+import { TuiSession } from "./session.js";
+
+export interface RunTuiOptions {
+  readonly client: AgentClient;
+  readonly projection: boolean;
+  readonly stdin?: NodeJS.ReadStream;
+  readonly stdout?: NodeJS.WriteStream;
+  readonly stderr?: NodeJS.WriteStream;
+}
+
+/**
+ * Renders the TUI over an already-open AgentClient.
+ *
+ * Ink and React are loaded dynamically so the published CLI keeps an empty
+ * dependency set; when the optional runtime is missing the command fails
+ * closed with an actionable message instead of a module-resolution stack.
+ */
+export async function runTui(options: RunTuiOptions): Promise<number> {
+  const stdin = options.stdin ?? process.stdin;
+  const stdout = options.stdout ?? process.stdout;
+  const stderr = options.stderr ?? process.stderr;
+  if (!stdin.isTTY || !stdout.isTTY) {
+    stderr.write("tui_requires_tty: run 'nexora exec --jsonl' for non-interactive use\n");
+    return 2;
+  }
+
+  let app: typeof import("./app.js");
+  try {
+    app = await import("./app.js");
+  } catch (error) {
+    if (!isModuleResolutionFailure(error)) throw error;
+    stderr.write("tui_runtime_missing: the interactive surface requires the optional 'ink' and 'react' packages\n");
+    return 1;
+  }
+
+  const session = new TuiSession(options.client, { projection: options.projection });
+  try {
+    return await app.renderTui({ session, stdin, stdout, stderr });
+  } finally {
+    await session.close();
+  }
+}
+
+function isModuleResolutionFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as { code?: unknown }).code;
+  return code === "ERR_MODULE_NOT_FOUND" || code === "MODULE_NOT_FOUND";
+}

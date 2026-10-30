@@ -27,7 +27,7 @@ import type { StepSnapshotLimits } from "../domain/step-snapshot.js";
 import { ThreadActor } from "../application/actor/thread-actor.js";
 import { cloneJsonValue, type JsonValue } from "../domain/json-value.js";
 import { assertNoCredentialFields } from "../domain/credential-fields.js";
-import { commandId, correlationId, modelItemId, threadId, turnId, type ModelItem } from "../domain/model.js";
+import { commandId, correlationId, modelItemId, threadId, turnId, type ModelItem, type ThreadId } from "../domain/model.js";
 import type { ModelRequest, ModelRequestLimits, ModelStreamEvent, ModelProvider, ResolvedModel } from "../ports/model-provider.js";
 import type { ThreadCommand } from "../application/actor/thread-command.js";
 import { ThreadProjectionSync } from "../application/projection/thread-projection-sync.js";
@@ -35,10 +35,14 @@ import type { ThreadProjectionSnapshot, ThreadProjectionSummary } from "../ports
 import { CliInterruptedError, CliInterruptCoordinator, type CliSignalSource } from "./interrupt-coordinator.js";
 import { InProcessTransport } from "../transports/in-process/in-process-transport.js";
 import { createJsonlV1Result, encodeJsonlV1Event, projectTransportEventToJsonlV1 } from "../protocol/jsonl/v1/index.js";
+import { createScriptedChatProvider } from "./scripted-chat-provider.js";
+import { runTui } from "../tui/index.js";
 
 export interface CliIo {
   stdout: { write(text: string): unknown };
   stderr: { write(text: string): unknown };
+  /** Used by interactive surfaces; defaults to the process stdin. */
+  stdin?: NodeJS.ReadStream;
 }
 
 export interface CliRunOptions {
@@ -58,6 +62,7 @@ Usage:
   nexora exec --fake <prompt>
   nexora exec [--workspace <path>] [--cwd <path>] [--state-dir <path>] <path>
   nexora exec --allow-apply-patch --scripted-tool-call <json> [--workspace <path>] [--cwd <path>] [--state-dir <path>]
+  nexora tui [--workspace <path>] [--cwd <path>] [--state-dir <path>] [--thread <id>]
 
 Options:
   -h, --help      Show help
@@ -67,6 +72,7 @@ Commands:
   exec --jsonl    Stream stable-candidate jsonl/v1 lines before the final result line
   exec --fake     Run the side-effect-free fake exec preview
   exec            Run scripted read-only workspace exec preview (not a live model)
+  tui             Start the interactive surface (requires a TTY; scripted echo model)
   thread list     List projected Threads [--state-dir <path>] [--limit <n>]
   thread search   Search projected Thread text and tool names <query> [--state-dir <path>] [--limit <n>]
   thread show     Show one projected Thread summary <threadId> [--state-dir <path>]
@@ -132,6 +138,9 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
   }
   if (args[0] === "gc") {
     return runGcCommand(args.slice(1), io, options);
+  }
+  if (args[0] === "tui") {
+    return runTuiCommand(args.slice(1), io, options);
   }
   if (args[0] !== "exec") {
     io.stderr.write("Unknown argument. Run 'nexora --help' for usage.\n");
@@ -208,6 +217,81 @@ async function runGcCommand(args: readonly string[], io: CliIo, options: CliRunO
     return 1;
   } finally {
     await projection.close().catch(() => undefined);
+  }
+}
+
+interface TuiCommandArgs {
+  readonly workspaceRoot: string;
+  readonly cwd: string;
+  readonly stateRoot: string;
+  readonly thread: ThreadId | null;
+}
+
+function parseTuiArgs(args: readonly string[]): TuiCommandArgs | { readonly ok: false; readonly error: string } {
+  let workspaceRoot = process.cwd();
+  let cwd = ".";
+  let stateRoot = process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), "nexora-tui-state");
+  let thread: ThreadId | null = null;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === "--workspace" || arg === "--cwd" || arg === "--state-dir" || arg === "--thread") {
+      const value = args[++index];
+      if (!value || value.includes("\0")) return { ok: false, error: `${arg} requires a valid value` };
+      if (arg === "--workspace") workspaceRoot = value;
+      else if (arg === "--cwd") cwd = value;
+      else if (arg === "--state-dir") stateRoot = value;
+      else {
+        if (!/^[A-Za-z0-9._:-]{1,128}$/.test(value)) return { ok: false, error: "--thread requires a valid Thread ID" };
+        thread = threadId(value);
+      }
+    } else {
+      return { ok: false, error: "Unknown tui option" };
+    }
+  }
+  return { workspaceRoot: path.resolve(workspaceRoot), cwd, stateRoot: path.resolve(stateRoot), thread };
+}
+
+async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRunOptions): Promise<number> {
+  const parsed = parseTuiArgs(args);
+  if ("ok" in parsed) {
+    io.stderr.write(`${parsed.error}\n`);
+    return 2;
+  }
+  const stdin = io.stdin ?? process.stdin;
+  if (!stdin.isTTY) {
+    io.stderr.write("tui_requires_tty: run 'nexora exec --jsonl' for non-interactive use\n");
+    return 2;
+  }
+  const thread = parsed.thread ?? threadId(`thread-tui-${process.pid}-${Date.now()}`);
+  let projectionAvailable = options.projection?.enabled !== false;
+  let client: AgentClient | null = null;
+  try {
+    const registry = new ToolRegistry();
+    client = await AgentClient.open({
+      stateRoot: parsed.stateRoot,
+      threadId: thread,
+      workspaceRoot: parsed.workspaceRoot,
+      cwd: parsed.cwd,
+      provider: createScriptedChatProvider(),
+      tools: registry,
+      modelName: "scripted-chat",
+      configRevision: "config-1",
+      contextBudget: cliContextBudget,
+      requestLimits,
+      maxSamplingSteps: 4,
+      mailboxCapacity: 64,
+      idPrefix: "cli-tui",
+      enableProjection: options.projection?.enabled !== false,
+      onProjectionUnavailable: () => {
+        projectionAvailable = false;
+      },
+    });
+    return await runTui({ client, projection: projectionAvailable, stdin });
+  } catch (error) {
+    io.stderr.write(`${formatCliError(error)}\n`);
+    return 1;
+  } finally {
+    await client?.close().catch(() => undefined);
   }
 }
 

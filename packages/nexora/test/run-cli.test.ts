@@ -280,6 +280,24 @@ describe("runCli", () => {
     }
   }, 30_000);
 
+  it("requires a TTY for the interactive surface", async () => {
+    const output = createIo();
+
+    expect(await runCli(["tui"], { ...output.io, stdin: { isTTY: false } as unknown as NodeJS.ReadStream }, "0.0.0")).toBe(2);
+    expect(output.stderr()).toContain("tui_requires_tty");
+    expect(output.stdout()).toBe("");
+  });
+
+  it("rejects malformed tui options before opening the client", async () => {
+    const unknown = createIo();
+    expect(await runCli(["tui", "--unknown"], unknown.io, "0.0.0")).toBe(2);
+    expect(unknown.stderr()).toContain("Unknown tui option");
+
+    const badThread = createIo();
+    expect(await runCli(["tui", "--thread", "bad id"], badThread.io, "0.0.0")).toBe(2);
+    expect(badThread.stderr()).toContain("--thread requires a valid Thread ID");
+  });
+
   it("requires explicit apply_patch opt-in for scripted patch calls", async () => {
     const output = createIo();
     const root = mkdtempSync(path.join(tmpdir(), "nexora-cli-patch-denied-"));

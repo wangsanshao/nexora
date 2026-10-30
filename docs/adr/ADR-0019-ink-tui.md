@@ -6,6 +6,18 @@ Accepted
 
 GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/24.20.0 通过 CJK、无颜色、TTY-like resize 和 Ctrl+C 输入 contract。
 
+## 实施进度
+
+阶段 5 骨架已落地（`packages/nexora/src/tui`）：
+
+- `transcript.ts`：从权威 `ThreadState` 生成本地 transcript，按 `appendedRecordSequence` 排序；user 消息取自 steered model item，tool_call/tool_output 只显示工具名、调用序号与状态，正文有长度上限。
+- `session.ts`：`TuiSession` 持有 `InProcessTransport`，事件只作为“重新读取快照”的信号；submit/interrupt/close 全部经 transport，关闭顺序与 headless 一致。
+- `app.tsx`：Ink 组件渲染 header、transcript、composer、状态行与常驻 degraded sandbox 提示；Ctrl+C 两阶段语义（运行中 interrupt，空闲时退出 130）；Enter 发送、Backspace 编辑。
+- `index.ts`：`nexora tui` 要求 TTY；Ink/React 动态加载，运行时缺失时 fail closed（`tui_runtime_missing`），因此发布包的 `dependencies` 仍为空。
+- CLI 使用 scripted echo provider（无网络、无工具副作用），并支持 `--workspace/--cwd/--state-dir/--thread`。
+
+未落地：token 级 delta 流、approval modal、diff/command cards、resume picker、usage/context 面板、80/120 列真实 PTY 快照与 OS resize、慢订阅者合并，以及 ink/react 的发布分发方案。
+
 ## 背景
 
 Nexora 阶段 5 需要交互式终端界面，同时保持 headless、JSONL 和 app-server 共用 AgentClient。TUI 需要 CJK、resize、Ctrl+C、无颜色、非 TTY 和稳定快照能力，不能把这些行为留到产品实现后才验证。

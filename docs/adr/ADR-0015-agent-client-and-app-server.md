@@ -4,7 +4,7 @@
 
 Proposed
 
-`AgentClient` 已实现并有测试，CLI `exec` 已改为复用该门面（含 interrupt、artifact commit 与 projection 降级）；`InProcessTransport` 与 `jsonl/v1` 已落地，headless 通过 `exec --jsonl` 输出稳定候选协议行；stdio app-server 与 Ink TUI 尚未实现。
+`AgentClient` 已实现并有测试，CLI `exec` 已改为复用该门面（含 interrupt、artifact commit 与 projection 降级）；`InProcessTransport` 与 `jsonl/v1` 已落地，headless 通过 `exec --jsonl` 输出稳定候选协议行；Ink TUI 骨架（transcript/composer/两阶段 Ctrl+C）已接到同一 transport；stdio app-server 尚未实现。
 
 ## 背景
 
@@ -79,8 +79,9 @@ client.close(): Promise<void>
 - `InProcessTransport`（`transports/in-process`）作为 surface 入口：单消费者异步事件流、有界缓冲、过载时显式 `fault` 并要求 resync，关闭时统一走 `AgentClient.close()`。
 - headless 以 `nexora exec --jsonl <prompt>` 落地：transport 事件经 `jsonl/v1` allowlist 投影逐行写入 stdout，末行为 `result`；stderr 只承载诊断与错误。事件顺序即 durable commit 顺序，退出码沿用 exec 语义。
 - `--jsonl` 是 flag，不是新命令；与 `--fake`、`--workspace`/`--state-dir` 等现有参数可组合。
+- `nexora tui` 通过 `TuiSession` 消费同一 transport：transcript 从 `ThreadState` 派生（不读协议 payload 的正文），提交与中断都走 transport，关闭顺序一致；Ink/React 动态加载，缺依赖时 `tui_runtime_missing` fail closed。
 
-未落地：Ink TUI、stdio app-server、`nexora/jsonl/v1` 的公开 npm export path。
+未落地：stdio app-server、`nexora/jsonl/v1` 的公开 npm export path；TUI 仅骨架，delta 流、approval modal、diff/command cards、resume picker 与 PTY 集成待后续批次。
 
 ## 验证
 

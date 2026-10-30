@@ -1,0 +1,104 @@
+import { useEffect, useState } from "react";
+import { Box, Text, render, useApp, useInput } from "ink";
+
+import type { TuiEntry } from "./transcript.js";
+import type { TuiSessionView } from "./session.js";
+
+/** Structural port so render tests do not need a real AgentClient. */
+export interface TuiSessionPort {
+  view(): TuiSessionView;
+  submit(text: string): Promise<void> | void;
+  interrupt(): Promise<void> | void;
+  close(): Promise<void> | void;
+  onChange(listener: () => void): () => void;
+}
+
+export interface TuiAppProps {
+  readonly session: TuiSessionPort;
+  readonly onExit: (code: number) => void;
+}
+
+const entryPrefixes: Readonly<Record<TuiEntry["kind"], string>> = {
+  user: "> ",
+  agent: "  ",
+  reasoning: "~ ",
+  tool_call: "$ ",
+  tool_output: "= ",
+};
+
+export function TuiApp({ session, onExit }: TuiAppProps) {
+  const { exit } = useApp();
+  const [view, setView] = useState<TuiSessionView>(() => session.view());
+  const [composer, setComposer] = useState("");
+
+  useEffect(() => session.onChange(() => setView(session.view())), [session]);
+
+  useInput((input, key) => {
+    if (key.ctrl && input === "c") {
+      if (view.running) {
+        void session.interrupt();
+      } else {
+        onExit(130);
+        exit();
+      }
+      return;
+    }
+    if (key.return || input.includes("\r") || input.includes("\n")) {
+      // A paste can arrive as one chunk that ends with a newline.
+      const head = input.split(/[\r\n]/, 1)[0] ?? "";
+      const text = `${composer}${head}`.trim();
+      if (text.length === 0 || view.running) return;
+      setComposer("");
+      void session.submit(text);
+      return;
+    }
+    if (key.backspace) {
+      setComposer((value) => value.slice(0, -1));
+      return;
+    }
+    if (key.ctrl || key.meta || key.escape || key.upArrow || key.downArrow || key.leftArrow || key.rightArrow) {
+      return;
+    }
+    if (input.length > 0) {
+      setComposer((value) => value + input);
+    }
+  });
+
+  return (
+    <Box flexDirection="column">
+      <Text>{`nexora · ${view.threadId}`}</Text>
+      <Text>{"-".repeat(40)}</Text>
+      {view.entries.map((entry) => (
+        <Text key={entry.id}>
+          {`${entryPrefixes[entry.kind]}${entry.kind === "tool_call" || entry.kind === "tool_output" ? `${entry.title} ${entry.text}` : entry.text}`}
+        </Text>
+      ))}
+      {view.notice === null ? null : <Text>{`! ${view.notice}`}</Text>}
+      <Text>{"-".repeat(40)}</Text>
+      <Text>{`${view.running ? "running · Ctrl+C interrupts" : "ready · Enter sends"}`}</Text>
+      <Text>{`${"> "}${composer}`}</Text>
+      <Text>{`status: ${view.status} · projection: ${view.projection ? "on" : "off"} · durability: ${view.durabilityVerified ? "verified" : "unverified"}`}</Text>
+      <Text>Execution backend: host (readonly)</Text>
+      <Text>OS isolation: unavailable - this is not an OS sandbox</Text>
+    </Box>
+  );
+}
+
+export interface RenderTuiOptions {
+  readonly session: TuiSessionPort;
+  readonly stdin?: NodeJS.ReadStream;
+  readonly stdout?: NodeJS.WriteStream;
+  readonly stderr?: NodeJS.WriteStream;
+}
+
+export async function renderTui(options: RenderTuiOptions): Promise<number> {
+  const result = { code: 0 };
+  const instance = render(<TuiApp session={options.session} onExit={(code) => (result.code = code)} />, {
+    exitOnCtrlC: false,
+    ...(options.stdin ? { stdin: options.stdin } : {}),
+    ...(options.stdout ? { stdout: options.stdout } : {}),
+    ...(options.stderr ? { stderr: options.stderr } : {}),
+  });
+  await instance.waitUntilExit();
+  return result.code;
+}

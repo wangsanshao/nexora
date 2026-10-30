@@ -32,7 +32,7 @@
 | ADR-0016 | JSONC 配置与项目 Trust | 已确定 | 6 | 项目配置不可信，不能放宽权限或设置敏感 endpoint/命令 |
 | [ADR-0017](./adr/ADR-0017-credential-storage.md) | 凭据存储 | Accepted | 0/6 | 环境变量优先、无明文 fallback；六格 Keychain/headless 分类通过 |
 | [ADR-0018](./adr/ADR-0018-sqlite-driver-and-worker.md) | SQLite Driver 与 Worker | Accepted | 0/4 | 六格 contract/native clean-install 通过；首选 node:sqlite，未选 native 候选已移除 |
-| [ADR-0019](./adr/ADR-0019-ink-tui.md) | Ink TUI | Accepted | 0/5 | 六格 CJK、无颜色、resize、Ctrl+C contract 通过 |
+| [ADR-0019](./adr/ADR-0019-ink-tui.md) | Ink TUI | Accepted | 0/5 | 六格 CJK、无颜色、resize、Ctrl+C contract 通过；阶段 5 骨架（transcript/composer/两阶段 Ctrl+C）已接入 transport |
 | ADR-0020 | 结构化命令与 Raw Shell 分离 | 已确定 | 3 | 默认 `program + args[]`；raw shell 是独立高风险工具 |
 | [ADR-0021](./adr/ADR-0021-structured-patch.md) | 结构化 Patch 与 Partial Apply | Accepted | 0/3 | 六格预检/复检/partial contract 与 process-crash temp registry 通过；未授权 metadata loss fail closed |
 | ADR-0022 | MCP 作为 ToolRouter Adapter | 已确定 | 7 | MCP 工具复用 schema、policy、approval、journal 和 cancellation |
