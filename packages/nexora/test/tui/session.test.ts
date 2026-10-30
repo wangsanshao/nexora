@@ -8,9 +8,11 @@ import { AgentClient } from "../../src/application/client/agent-client.js";
 import { ToolRegistry } from "../../src/application/tools/tool-registry.js";
 import { createScriptedChatProvider } from "../../src/cli/scripted-chat-provider.js";
 import { threadId } from "../../src/domain/model.js";
+import { InProcessApprovalController } from "../../src/tui/approval-controller.js";
 import { TuiSession } from "../../src/tui/session.js";
 import type { ModelProvider, ModelRequest, ModelStreamEvent, ResolvedModel } from "../../src/ports/model-provider.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "../adapters/persistence/test-state-directory-hooks.js";
+import { approvalResolverInput } from "./approval-fixture.js";
 
 const roots: string[] = [];
 
@@ -164,6 +166,39 @@ describe("TuiSession", () => {
     } finally {
       await session.close();
     }
+  }, 30_000);
+
+  it("surfaces pending approvals and resolves them from the modal actions", async () => {
+    const controller = new InProcessApprovalController();
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false, approval: controller });
+    try {
+      const pending = controller.resolver.resolve(approvalResolverInput());
+      await until(() => session.view().approval !== null);
+      expect(session.view().approval).toMatchObject({
+        toolName: "apply_patch",
+        risk: "write",
+        target: "src/a.ts",
+        title: "approval · apply_patch (write)",
+      });
+
+      expect(session.approve()).toBe(true);
+      await expect(pending).resolves.toEqual({ status: "approved", reason: null });
+      expect(session.view().approval).toBeNull();
+      expect(session.deny()).toBe(false);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("cancels a pending approval when the session closes", async () => {
+    const controller = new InProcessApprovalController();
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false, approval: controller });
+    const pending = controller.resolver.resolve(approvalResolverInput());
+
+    await session.close();
+    await expect(pending).resolves.toEqual({ status: "cancelled", reason: "tui_closed" });
   }, 30_000);
 
   it("reports when a Turn is already running", async () => {

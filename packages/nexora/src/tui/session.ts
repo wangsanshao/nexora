@@ -3,6 +3,7 @@ import type { AgentStreamDelta } from "../application/agent/stream-delta.js";
 import type { PublicDraftEvent } from "../application/projection/public-draft-events.js";
 import type { TurnStatus } from "../domain/model.js";
 import { InProcessTransport } from "../transports/in-process/in-process-transport.js";
+import type { TuiApprovalController, TuiApprovalRequest } from "./approval-controller.js";
 import { buildTranscript, type TuiEntry } from "./transcript.js";
 
 export type TuiTurnStatus = TurnStatus | "idle";
@@ -13,6 +14,7 @@ export interface TuiSessionView {
   readonly running: boolean;
   readonly entries: readonly TuiEntry[];
   readonly notice: string | null;
+  readonly approval: TuiApprovalRequest | null;
   readonly projection: boolean;
   readonly durabilityVerified: boolean;
 }
@@ -20,6 +22,8 @@ export interface TuiSessionView {
 export interface TuiSessionOptions {
   /** Whether the SQLite projection opened; the TUI only reports it. */
   readonly projection: boolean;
+  /** Approval bridge; without it risky tools are denied by the resolver. */
+  readonly approval?: TuiApprovalController;
   readonly maxEntries?: number;
   readonly maxTextChars?: number;
 }
@@ -57,12 +61,14 @@ export class TuiSession {
   #closed = false;
   #pump: Promise<void> | null = null;
   #deltaUnsubscribe: (() => void) | null = null;
+  #approvalUnsubscribe: (() => void) | null = null;
 
   constructor(client: AgentClient, options: TuiSessionOptions) {
     this.#client = client;
     this.#transport = new InProcessTransport(client);
     this.#options = options;
     this.#deltaUnsubscribe = this.#transport.onDelta((delta) => this.#applyDelta(delta));
+    this.#approvalUnsubscribe = this.#options.approval?.onChange(() => this.#notify()) ?? null;
     this.#pump = this.#consume();
   }
 
@@ -87,6 +93,7 @@ export class TuiSession {
         ...this.#partialEntries(),
       ],
       notice: this.#notice,
+      approval: this.#options.approval?.current() ?? null,
       projection: this.#options.projection,
       durabilityVerified: durability.verified,
     };
@@ -122,6 +129,14 @@ export class TuiSession {
     }
   }
 
+  approve(): boolean {
+    return this.#options.approval?.respond("approved") ?? false;
+  }
+
+  deny(): boolean {
+    return this.#options.approval?.respond("denied") ?? false;
+  }
+
   async interrupt(): Promise<void> {
     if (this.#closed) return;
     try {
@@ -139,6 +154,9 @@ export class TuiSession {
     this.#listeners.clear();
     this.#deltaUnsubscribe?.();
     this.#deltaUnsubscribe = null;
+    this.#approvalUnsubscribe?.();
+    this.#approvalUnsubscribe = null;
+    this.#options.approval?.cancel("tui_closed");
     this.#partials.clear();
     await this.#transport.close();
     await this.#pump?.catch(() => undefined);

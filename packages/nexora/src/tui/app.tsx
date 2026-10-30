@@ -9,6 +9,8 @@ export interface TuiSessionPort {
   view(): TuiSessionView;
   submit(text: string): Promise<void> | void;
   interrupt(): Promise<void> | void;
+  approve(): void;
+  deny(): void;
   close(): Promise<void> | void;
   onChange(listener: () => void): () => void;
 }
@@ -43,6 +45,11 @@ export function TuiApp({ session, onExit }: TuiAppProps) {
       }
       return;
     }
+    if (view.approval) {
+      if (input === "y" || input === "Y") session.approve();
+      else if (input === "n" || input === "N" || key.escape) session.deny();
+      return;
+    }
     if (key.return || input.includes("\r") || input.includes("\n")) {
       // A paste can arrive as one chunk that ends with a newline.
       const head = input.split(/[\r\n]/, 1)[0] ?? "";
@@ -75,7 +82,20 @@ export function TuiApp({ session, onExit }: TuiAppProps) {
       ))}
       {view.notice === null ? null : <Text>{`! ${view.notice}`}</Text>}
       <Text>{"-".repeat(40)}</Text>
-      <Text>{`${view.running ? "running · Ctrl+C interrupts" : "ready · Enter sends"}`}</Text>
+      {view.approval === null ? null : (
+        <Box flexDirection="column">
+          <Text>{`! ${view.approval.title}`}</Text>
+          {view.approval.target === null ? null : <Text>{`  target: ${view.approval.target}`}</Text>}
+          <Text>{"  y approve · n deny · Esc deny"}</Text>
+        </Box>
+      )}
+      <Text>
+        {view.approval === null
+          ? view.running
+            ? "running · Ctrl+C interrupts"
+            : "ready · Enter sends"
+          : "approval pending · y/n"}
+      </Text>
       <Text>{`${"> "}${composer}`}</Text>
       <Text>{`status: ${view.status} · projection: ${view.projection ? "on" : "off"} · durability: ${view.durabilityVerified ? "verified" : "unverified"}`}</Text>
       <Text>Execution backend: host (readonly)</Text>

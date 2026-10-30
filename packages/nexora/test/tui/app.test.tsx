@@ -1,11 +1,15 @@
-import { setImmediate as waitForImmediate } from "node:timers/promises";
-
 import { describe, expect, it } from "vitest";
 import { render } from "ink-testing-library";
 
 import { TuiApp, type TuiSessionPort } from "../../src/tui/app.js";
 import type { TuiSessionView } from "../../src/tui/session.js";
+import type { TuiApprovalRequest } from "../../src/tui/approval-controller.js";
 import type { TuiEntry } from "../../src/tui/transcript.js";
+
+/** Ink throttles its output, so frames need a real timer flush, not a microtask. */
+function flush(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 60));
+}
 
 function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
   return {
@@ -14,6 +18,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     running: false,
     entries: [],
     notice: null,
+    approval: null,
     projection: true,
     durabilityVerified: false,
     ...overrides,
@@ -24,6 +29,7 @@ class FakeSession implements TuiSessionPort {
   #view: TuiSessionView;
   readonly #listeners = new Set<() => void>();
   readonly submissions: string[] = [];
+  readonly decisions: string[] = [];
   interrupts = 0;
   closed = false;
 
@@ -55,6 +61,23 @@ class FakeSession implements TuiSessionPort {
   interrupt(): void {
     this.interrupts += 1;
     this.#view = { ...this.#view, running: false, status: "interrupted", notice: "Interrupt requested" };
+    this.#notify();
+  }
+
+  approve(): void {
+    this.decisions.push("approved");
+    this.#view = { ...this.#view, approval: null };
+    this.#notify();
+  }
+
+  deny(): void {
+    this.decisions.push("denied");
+    this.#view = { ...this.#view, approval: null };
+    this.#notify();
+  }
+
+  requestApproval(request: TuiApprovalRequest): void {
+    this.#view = { ...this.#view, approval: request };
     this.#notify();
   }
 
@@ -102,7 +125,7 @@ describe("TuiApp", () => {
     const app = render(<TuiApp session={session} onExit={() => undefined} />);
 
     app.stdin.write("pasted prompt\r");
-    await waitForImmediate();
+    await flush();
     expect(session.submissions).toEqual(["pasted prompt"]);
     expect(app.lastFrame()).toContain("> pasted prompt");
     app.unmount();
@@ -115,25 +138,91 @@ describe("TuiApp", () => {
 
     app.stdin.write("hel");
     app.stdin.write("lo");
-    await waitForImmediate();
+    await flush();
     expect(app.lastFrame()).toContain("> hello");
     expect(session.submissions).toEqual([]);
 
     app.stdin.write("\r");
-    await waitForImmediate();
+    await flush();
     expect(session.submissions).toEqual(["hello"]);
     expect(app.lastFrame()).toContain("running · Ctrl+C interrupts");
     expect(app.lastFrame()).toContain("> hello");
     expect(app.lastFrame()).toContain("status: sampling");
 
     app.stdin.write("\u0003");
-    await waitForImmediate();
+    await flush();
     expect(session.interrupts).toBe(1);
     expect(app.lastFrame()).toContain("! Interrupt requested");
     expect(exits).toEqual([]);
 
     app.stdin.write("\u0003");
-    await waitForImmediate();
+    await flush();
     expect(exits).toEqual([130]);
+  });
+
+  it("shows an approval modal and resolves it with y or n", async () => {
+    const session = new FakeSession(baseView({ running: true, status: "awaitingApproval" }));
+    const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+    session.requestApproval({
+      approvalId: "approval-1",
+      toolName: "apply_patch",
+      risk: "write",
+      purpose: "execution",
+      title: "approval · apply_patch (write)",
+      target: "src/a.ts",
+      argumentsHash: "sha256:abc",
+    });
+    await flush();
+    const frame = app.lastFrame() ?? "";
+    expect(frame).toContain("! approval · apply_patch (write)");
+    expect(frame).toContain("target: src/a.ts");
+    expect(frame).toContain("y approve · n deny · Esc deny");
+    expect(frame).toContain("approval pending · y/n");
+
+    app.stdin.write("y");
+    await flush();
+    expect(session.decisions).toEqual(["approved"]);
+    expect(app.lastFrame()).not.toContain("y approve · n deny");
+
+    session.requestApproval({
+      approvalId: "approval-2",
+      toolName: "apply_patch",
+      risk: "write",
+      purpose: "metadata-loss",
+      title: "approval · apply_patch (write)",
+      target: null,
+      argumentsHash: "sha256:def",
+    });
+    await flush();
+    app.stdin.write("n");
+    await flush();
+    expect(session.decisions).toEqual(["approved", "denied"]);
+    app.unmount();
+  });
+
+  it("denies with Esc and ignores composer input while approving", async () => {
+    const session = new FakeSession(baseView({ running: true, status: "awaitingApproval" }));
+    const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+    session.requestApproval({
+      approvalId: "approval-3",
+      toolName: "read_file",
+      risk: "read",
+      purpose: null,
+      title: "approval · read_file (read)",
+      target: "a.txt",
+      argumentsHash: "sha256:fff",
+    });
+    await flush();
+
+    app.stdin.write("hi");
+    await flush();
+    expect(session.submissions).toEqual([]);
+
+    app.stdin.write("\u001b");
+    await flush();
+    expect(session.decisions).toEqual(["denied"]);
+    app.unmount();
   });
 });

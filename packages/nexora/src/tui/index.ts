@@ -1,9 +1,11 @@
 import type { AgentClient } from "../application/client/agent-client.js";
+import type { TuiApprovalController } from "./approval-controller.js";
 import { TuiSession } from "./session.js";
 
 export interface RunTuiOptions {
   readonly client: AgentClient;
   readonly projection: boolean;
+  readonly approval?: TuiApprovalController;
   readonly stdin?: NodeJS.ReadStream;
   readonly stdout?: NodeJS.WriteStream;
   readonly stderr?: NodeJS.WriteStream;
@@ -34,7 +36,10 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     return 1;
   }
 
-  const session = new TuiSession(options.client, { projection: options.projection });
+  const session = new TuiSession(options.client, {
+    projection: options.projection,
+    ...(options.approval ? { approval: options.approval } : {}),
+  });
   try {
     return await app.renderTui({ session, stdin, stdout, stderr });
   } finally {

@@ -37,6 +37,7 @@ import { InProcessTransport } from "../transports/in-process/in-process-transpor
 import { createJsonlV1Result, encodeJsonlV1Event, projectTransportEventToJsonlV1 } from "../protocol/jsonl/v1/index.js";
 import { createScriptedChatProvider } from "./scripted-chat-provider.js";
 import { runTui } from "../tui/index.js";
+import { InProcessApprovalController } from "../tui/approval-controller.js";
 
 export interface CliIo {
   stdout: { write(text: string): unknown };
@@ -265,8 +266,12 @@ async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRun
   const thread = parsed.thread ?? threadId(`thread-tui-${process.pid}-${Date.now()}`);
   let projectionAvailable = options.projection?.enabled !== false;
   let client: AgentClient | null = null;
+  const approvals = new InProcessApprovalController();
   try {
     const registry = new ToolRegistry();
+    registry.register(createNodeReadFileTool({ workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd }));
+    registry.register(createNodeListFilesTool({ workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd }));
+    registry.register(createNodeSearchTextTool({ workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd }));
     client = await AgentClient.open({
       stateRoot: parsed.stateRoot,
       threadId: thread,
@@ -274,6 +279,8 @@ async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRun
       cwd: parsed.cwd,
       provider: createScriptedChatProvider(),
       tools: registry,
+      toolPolicy: new PolicyEngine({ policyRevision: "policy-1", permissionProfile: "untrusted", approvalMode: "on-risk" }),
+      approvalResolver: approvals.resolver,
       modelName: "scripted-chat",
       configRevision: "config-1",
       contextBudget: cliContextBudget,
@@ -286,11 +293,12 @@ async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRun
         projectionAvailable = false;
       },
     });
-    return await runTui({ client, projection: projectionAvailable, stdin });
+    return await runTui({ client, projection: projectionAvailable, approval: approvals, stdin });
   } catch (error) {
     io.stderr.write(`${formatCliError(error)}\n`);
     return 1;
   } finally {
+    approvals.close();
     await client?.close().catch(() => undefined);
   }
 }
