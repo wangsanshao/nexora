@@ -4,7 +4,9 @@ import { render } from "ink-testing-library";
 import { TuiApp, type TuiSessionPort } from "../../src/tui/app.js";
 import type { TuiSessionView } from "../../src/tui/session.js";
 import type { TuiApprovalRequest } from "../../src/tui/approval-controller.js";
+import type { TuiThreadSummary } from "../../src/tui/catalog.js";
 import type { TuiEntry } from "../../src/tui/transcript.js";
+import { threadId } from "../../src/domain/model.js";
 
 /** Ink throttles its output, so frames need a real timer flush, not a microtask. */
 function flush(): Promise<void> {
@@ -19,6 +21,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     entries: [],
     notice: null,
     approval: null,
+    picker: null,
     projection: true,
     durabilityVerified: false,
     ...overrides,
@@ -30,6 +33,11 @@ class FakeSession implements TuiSessionPort {
   readonly #listeners = new Set<() => void>();
   readonly submissions: string[] = [];
   readonly decisions: string[] = [];
+  readonly picked: string[] = [];
+  readonly threadItems: TuiThreadSummary[] = [
+    { threadId: threadId("thread-a"), lifecycle: "active", updatedAtMs: Date.UTC(2026, 9, 30, 10, 15), activeTurnId: null },
+    { threadId: threadId("thread-b"), lifecycle: "archived", updatedAtMs: Date.UTC(2026, 9, 29, 8, 5), activeTurnId: null },
+  ];
   interrupts = 0;
   closed = false;
 
@@ -73,6 +81,34 @@ class FakeSession implements TuiSessionPort {
   deny(): void {
     this.decisions.push("denied");
     this.#view = { ...this.#view, approval: null };
+    this.#notify();
+  }
+
+  openPicker(): void {
+    this.#view = { ...this.#view, picker: { items: this.threadItems, index: 0 } };
+    this.#notify();
+  }
+
+  movePicker(delta: number): boolean {
+    const picker = this.#view.picker;
+    if (!picker) return false;
+    const index = Math.min(Math.max(picker.index + delta, 0), picker.items.length - 1);
+    this.#view = { ...this.#view, picker: { items: picker.items, index } };
+    this.#notify();
+    return true;
+  }
+
+  closePicker(): void {
+    this.#view = { ...this.#view, picker: null };
+    this.#notify();
+  }
+
+  confirmPicker(): void {
+    const picker = this.#view.picker;
+    const item = picker?.items[picker.index];
+    if (!item) return;
+    this.picked.push(item.threadId);
+    this.#view = { ...this.#view, picker: null };
     this.#notify();
   }
 
@@ -167,6 +203,46 @@ describe("TuiApp", () => {
     app.stdin.write("\u0003");
     await flush();
     expect(exits).toEqual([130]);
+  });
+
+  it("opens the resume picker with Ctrl+R and confirms a Thread", async () => {
+    const session = new FakeSession(baseView());
+    const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+    app.stdin.write("\u0012");
+    await flush();
+    const opened = app.lastFrame() ?? "";
+    expect(opened).toContain("resume · 2 thread(s)");
+    expect(opened).toContain("> thread-a · active · 2026-10-30 10:15");
+    expect(opened).toContain("  thread-b · archived · 2026-10-29 08:05");
+    expect(opened).toContain("resume picker · Enter selects");
+
+    app.stdin.write("j");
+    await flush();
+    expect(app.lastFrame()).toContain("> thread-b · archived");
+
+    app.stdin.write("\r");
+    await flush();
+    expect(session.picked).toEqual(["thread-b"]);
+    expect(app.lastFrame()).not.toContain("resume · 2 thread(s)");
+    app.unmount();
+  });
+
+  it("closes the resume picker with Esc and ignores composer input", async () => {
+    const session = new FakeSession(baseView());
+    const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+    app.stdin.write("\u0012");
+    await flush();
+    app.stdin.write("hello");
+    await flush();
+    expect(session.submissions).toEqual([]);
+
+    app.stdin.write("\u001b");
+    await flush();
+    expect(app.lastFrame()).not.toContain("resume · 2 thread(s)");
+    expect(app.lastFrame()).toContain("ready · Enter sends · Ctrl+R resume");
+    app.unmount();
   });
 
   it("shows an approval modal and resolves it with y or n", async () => {

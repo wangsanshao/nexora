@@ -421,7 +421,7 @@ queued → preparing → sampling
 
 ## 阶段 5：产品 Surface
 
-> 当前实施状态：进行中。`AgentClient` 门面、`InProcessTransport` 与 `jsonl/v1`（golden fixture、allowlist、backpressure fault）已完成，headless 通过 `nexora exec --jsonl` 输出稳定候选协议行；Ink TUI 骨架已接入同一 transport（transcript/composer/两阶段 Ctrl+C/degraded sandbox 提示/token 级 delta 预览，delta 不进入 durable 通道或 `jsonl/v1`），approval modal 已接入（y/n/Esc、abort 优先、关闭结算 cancelled），diff/command cards 已接入（结构化 patch 摘要 + 命令卡，均从 ThreadState 派生且有行/长度上限），resume picker 与 PTY 集成待后续批次；stdio app-server 与 `nexora/jsonl/v1` 公开 export path 尚未实现。
+> 当前实施状态：进行中。`AgentClient` 门面、`InProcessTransport` 与 `jsonl/v1`（golden fixture、allowlist、backpressure fault）已完成，headless 通过 `nexora exec --jsonl` 输出稳定候选协议行；Ink TUI 骨架已接入同一 transport（transcript/composer/两阶段 Ctrl+C/degraded sandbox 提示/token 级 delta 预览，delta 不进入 durable 通道或 `jsonl/v1`），approval modal 已接入（y/n/Esc、abort 优先、关闭结算 cancelled），diff/command cards 已接入（结构化 patch 摘要 + 命令卡，均从 ThreadState 派生且有行/长度上限），resume picker（Ctrl+R、j/k + Enter、切换 Thread 复用同一 surface）已接入，usage/context 面板与 PTY 集成待后续批次；stdio app-server 与 `nexora/jsonl/v1` 公开 export path 尚未实现。
 
 ### 目标
 

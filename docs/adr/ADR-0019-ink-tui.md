@@ -18,8 +18,9 @@ GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/
 - token 级 delta：`session.ts` 订阅 `transport.onDelta`，按 `turnId|stepId|providerItemId` 累积成一条 pending 条目；durable agent item 或 turn 终态到达时立即丢弃对应 partial，所以流式文本永远只是 durable 内容的预览。文本上限 8000 字、并发 partial 上限 8，超限丢弃最旧条目。
 - approval modal：`approval-controller.ts` 把 scheduler 的 `ApprovalResolver` 桥接成 FIFO 队列；modal 只显示工具名、risk、purpose、`relativePath/path/cwd/query` 派生目标（160 字、去控制字符）与 arguments hash，不含原始参数。`y` 批准、`n` 或 Esc 拒绝，abort 永远优先于迟到的批准，`close()` 把未决请求结算为 cancelled。`metadata-loss` 这类二次审批会在同一 Turn 内再次弹出，标题带 purpose。
 - diff/command cards：`cards.ts` 从已提交的 tool_call `argumentsJson` 生成卡片正文——结构化 patch 显示 `path` + 前 4 行 `-`/`+`（超出用省略行），命令类工具显示 `$ program args`；按文件数（3）、行数、行长（120）和参数长度（32 KiB）设限，控制字符被净化。卡片是本地 surface 投影，只读 `ThreadState`，不进入 `jsonl/v1`。
+- resume picker：`Ctrl+R` 通过 `ThreadCatalog`（CLI 用 projection `listThreads`，上限 20）列出 Thread，`j/k`/方向键移动、Enter 切换、Esc 取消。切换时先打开新 Thread 再关闭旧 Thread：打开失败保留当前会话并提示，成功则重建 transport/delta 订阅并按新 Thread 重放 transcript。运行中的 Turn 不允许切换，当前 Thread 被确认时只关闭 picker、不重开。
 
-未落地：resume picker、usage/context 面板、80/120 列真实 PTY 快照与 OS resize、delta 帧级合并与限速，以及 ink/react 的发布分发方案。
+未落地：usage/context 面板、80/120 列真实 PTY 快照与 OS resize、delta 帧级合并与限速，以及 ink/react 的发布分发方案。
 
 ## 背景
 

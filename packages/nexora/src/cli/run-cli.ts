@@ -38,6 +38,7 @@ import { createJsonlV1Result, encodeJsonlV1Event, projectTransportEventToJsonlV1
 import { createScriptedChatProvider } from "./scripted-chat-provider.js";
 import { runTui } from "../tui/index.js";
 import { InProcessApprovalController } from "../tui/approval-controller.js";
+import { toThreadSummary, type ThreadCatalog } from "../tui/catalog.js";
 
 export interface CliIo {
   stdout: { write(text: string): unknown };
@@ -272,9 +273,8 @@ async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRun
     registry.register(createNodeReadFileTool({ workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd }));
     registry.register(createNodeListFilesTool({ workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd }));
     registry.register(createNodeSearchTextTool({ workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd }));
-    client = await AgentClient.open({
+    const sharedOptions = {
       stateRoot: parsed.stateRoot,
-      threadId: thread,
       workspaceRoot: parsed.workspaceRoot,
       cwd: parsed.cwd,
       provider: createScriptedChatProvider(),
@@ -292,8 +292,18 @@ async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRun
       onProjectionUnavailable: () => {
         projectionAvailable = false;
       },
+    };
+    // The scripted provider is stateless, so a new client per Thread is safe.
+    const openThread = (threadId: ThreadId): Promise<AgentClient> => AgentClient.open({ ...sharedOptions, threadId });
+    client = await openThread(thread);
+    return await runTui({
+      client,
+      projection: projectionAvailable,
+      approval: approvals,
+      catalog: createCliThreadCatalog(parsed.stateRoot, io, options),
+      openThread,
+      stdin,
     });
-    return await runTui({ client, projection: projectionAvailable, approval: approvals, stdin });
   } catch (error) {
     io.stderr.write(`${formatCliError(error)}\n`);
     return 1;
@@ -301,6 +311,20 @@ async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRun
     approvals.close();
     await client?.close().catch(() => undefined);
   }
+}
+
+function createCliThreadCatalog(stateRoot: string, io: CliIo, options: CliRunOptions): ThreadCatalog {
+  return {
+    async list() {
+      const projection = await openCliProjection(stateRoot, io, options);
+      try {
+        const summaries = await projection.listThreads({ limit: 20 });
+        return summaries.map(toThreadSummary);
+      } finally {
+        await projection.close().catch(() => undefined);
+      }
+    },
+  };
 }
 
 function gcReport(report: {

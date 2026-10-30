@@ -1,11 +1,17 @@
 import type { AgentClient } from "../application/client/agent-client.js";
+import type { ThreadId } from "../domain/model.js";
 import type { TuiApprovalController } from "./approval-controller.js";
+import type { ThreadCatalog } from "./catalog.js";
 import { TuiSession } from "./session.js";
 
 export interface RunTuiOptions {
   readonly client: AgentClient;
   readonly projection: boolean;
   readonly approval?: TuiApprovalController;
+  /** Resume picker data source. */
+  readonly catalog?: ThreadCatalog;
+  /** Opens another Thread when the picker confirms a different one. */
+  readonly openThread?: (threadId: ThreadId) => Promise<AgentClient>;
   readonly stdin?: NodeJS.ReadStream;
   readonly stdout?: NodeJS.WriteStream;
   readonly stderr?: NodeJS.WriteStream;
@@ -39,6 +45,8 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
   const session = new TuiSession(options.client, {
     projection: options.projection,
     ...(options.approval ? { approval: options.approval } : {}),
+    ...(options.catalog ? { catalog: options.catalog } : {}),
+    ...(options.openThread ? { openThread: options.openThread } : {}),
   });
   try {
     return await app.renderTui({ session, stdin, stdout, stderr });

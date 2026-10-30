@@ -1,9 +1,10 @@
 import type { AgentClient } from "../application/client/agent-client.js";
 import type { AgentStreamDelta } from "../application/agent/stream-delta.js";
 import type { PublicDraftEvent } from "../application/projection/public-draft-events.js";
-import type { TurnStatus } from "../domain/model.js";
+import { threadId as brandedThreadId, type ThreadId, type TurnStatus } from "../domain/model.js";
 import { InProcessTransport } from "../transports/in-process/in-process-transport.js";
 import type { TuiApprovalController, TuiApprovalRequest } from "./approval-controller.js";
+import type { ThreadCatalog, TuiThreadSummary } from "./catalog.js";
 import { buildTranscript, type TuiEntry } from "./transcript.js";
 
 export type TuiTurnStatus = TurnStatus | "idle";
@@ -15,8 +16,14 @@ export interface TuiSessionView {
   readonly entries: readonly TuiEntry[];
   readonly notice: string | null;
   readonly approval: TuiApprovalRequest | null;
+  readonly picker: TuiPickerState | null;
   readonly projection: boolean;
   readonly durabilityVerified: boolean;
+}
+
+export interface TuiPickerState {
+  readonly items: readonly TuiThreadSummary[];
+  readonly index: number;
 }
 
 export interface TuiSessionOptions {
@@ -24,6 +31,10 @@ export interface TuiSessionOptions {
   readonly projection: boolean;
   /** Approval bridge; without it risky tools are denied by the resolver. */
   readonly approval?: TuiApprovalController;
+  /** Source for the resume picker; without it the picker is unavailable. */
+  readonly catalog?: ThreadCatalog;
+  /** Opens another Thread; required to resume. */
+  readonly openThread?: (threadId: ThreadId) => Promise<AgentClient>;
   readonly maxEntries?: number;
   readonly maxTextChars?: number;
 }
@@ -52,8 +63,8 @@ interface PartialEntry {
  * authoritative Thread snapshot instead of from protocol payloads.
  */
 export class TuiSession {
-  readonly #client: AgentClient;
-  readonly #transport: InProcessTransport;
+  #client: AgentClient;
+  #transport: InProcessTransport;
   readonly #options: TuiSessionOptions;
   readonly #listeners = new Set<() => void>();
   readonly #partials = new Map<string, PartialEntry>();
@@ -62,14 +73,14 @@ export class TuiSession {
   #pump: Promise<void> | null = null;
   #deltaUnsubscribe: (() => void) | null = null;
   #approvalUnsubscribe: (() => void) | null = null;
+  #picker: TuiPickerState | null = null;
 
   constructor(client: AgentClient, options: TuiSessionOptions) {
     this.#client = client;
     this.#transport = new InProcessTransport(client);
     this.#options = options;
-    this.#deltaUnsubscribe = this.#transport.onDelta((delta) => this.#applyDelta(delta));
     this.#approvalUnsubscribe = this.#options.approval?.onChange(() => this.#notify()) ?? null;
-    this.#pump = this.#consume();
+    this.#bindTransport();
   }
 
   get threadId(): string {
@@ -94,6 +105,7 @@ export class TuiSession {
       ],
       notice: this.#notice,
       approval: this.#options.approval?.current() ?? null,
+      picker: this.#picker,
       projection: this.#options.projection,
       durabilityVerified: durability.verified,
     };
@@ -137,6 +149,90 @@ export class TuiSession {
     return this.#options.approval?.respond("denied") ?? false;
   }
 
+  /** Loads the resume picker rows; refuses while a Turn is running. */
+  async openPicker(): Promise<void> {
+    if (this.#closed) return;
+    if (this.view().running) {
+      this.#notice = "Interrupt the Turn before resuming another Thread";
+      this.#notify();
+      return;
+    }
+    const catalog = this.#options.catalog;
+    if (!catalog) {
+      this.#notice = "Thread listing is unavailable";
+      this.#notify();
+      return;
+    }
+    try {
+      const items = await catalog.list();
+      this.#picker = { items, index: 0 };
+      this.#notice = items.length === 0 ? "No Threads to resume" : null;
+    } catch {
+      this.#notice = "Thread listing failed";
+    }
+    this.#notify();
+  }
+
+  movePicker(delta: number): boolean {
+    const picker = this.#picker;
+    if (!picker || picker.items.length === 0) return false;
+    const index = Math.min(Math.max(picker.index + delta, 0), picker.items.length - 1);
+    this.#picker = { items: picker.items, index };
+    this.#notify();
+    return true;
+  }
+
+  closePicker(): void {
+    if (!this.#picker) return;
+    this.#picker = null;
+    this.#notify();
+  }
+
+  async confirmPicker(): Promise<boolean> {
+    const picker = this.#picker;
+    const item = picker?.items[picker.index];
+    if (!item) return false;
+    return this.resume(item.threadId);
+  }
+
+  /** Switches the session to another Thread without losing the surface. */
+  async resume(threadId: ThreadId): Promise<boolean> {
+    if (this.#closed) return false;
+    const openThread = this.#options.openThread;
+    if (!openThread) {
+      this.#notice = "Resuming is unavailable";
+      this.#notify();
+      return false;
+    }
+    if (this.view().running) {
+      this.#notice = "Interrupt the Turn before resuming another Thread";
+      this.#notify();
+      return false;
+    }
+    if (threadId === this.#client.threadId) {
+      this.#picker = null;
+      this.#notice = null;
+      this.#notify();
+      return true;
+    }
+    let next: AgentClient;
+    try {
+      next = await openThread(brandedThreadId(threadId));
+    } catch {
+      this.#notice = "Could not open that Thread";
+      this.#notify();
+      return false;
+    }
+    await this.#detachTransport();
+    this.#client = next;
+    this.#transport = new InProcessTransport(next);
+    this.#bindTransport();
+    this.#picker = null;
+    this.#notice = null;
+    this.#notify();
+    return true;
+  }
+
   async interrupt(): Promise<void> {
     if (this.#closed) return;
     try {
@@ -157,9 +253,22 @@ export class TuiSession {
     this.#approvalUnsubscribe?.();
     this.#approvalUnsubscribe = null;
     this.#options.approval?.cancel("tui_closed");
-    this.#partials.clear();
+    this.#picker = null;
+    await this.#detachTransport();
+  }
+
+  #bindTransport(): void {
+    this.#deltaUnsubscribe = this.#transport.onDelta((delta) => this.#applyDelta(delta));
+    this.#pump = this.#consume();
+  }
+
+  async #detachTransport(): Promise<void> {
+    this.#deltaUnsubscribe?.();
+    this.#deltaUnsubscribe = null;
     await this.#transport.close();
     await this.#pump?.catch(() => undefined);
+    this.#pump = null;
+    this.#partials.clear();
   }
 
   async #consume(): Promise<void> {

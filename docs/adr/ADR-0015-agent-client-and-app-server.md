@@ -4,7 +4,7 @@
 
 Proposed
 
-`AgentClient` 已实现并有测试，CLI `exec` 已改为复用该门面（含 interrupt、artifact commit 与 projection 降级）；`InProcessTransport` 与 `jsonl/v1` 已落地，headless 通过 `exec --jsonl` 输出稳定候选协议行；Ink TUI 骨架（transcript/composer/两阶段 Ctrl+C/token delta/approval modal）已接到同一 transport；stdio app-server 尚未实现。
+`AgentClient` 已实现并有测试，CLI `exec` 已改为复用该门面（含 interrupt、artifact commit 与 projection 降级）；`InProcessTransport` 与 `jsonl/v1` 已落地，headless 通过 `exec --jsonl` 输出稳定候选协议行；Ink TUI 骨架（transcript/composer/两阶段 Ctrl+C/token delta/approval modal/diff cards/resume picker）已接到同一 transport；stdio app-server 尚未实现。
 
 ## 背景
 

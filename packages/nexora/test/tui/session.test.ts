@@ -60,10 +60,10 @@ function tempRoot(): string {
   return root;
 }
 
-async function openClient(stateRoot: string): Promise<AgentClient> {
+async function openClient(stateRoot: string, id = "thread-tui-session"): Promise<AgentClient> {
   return AgentClient.open({
     stateRoot,
-    threadId: threadId("thread-tui-session"),
+    threadId: threadId(id),
     workspaceRoot: stateRoot,
     provider: createScriptedChatProvider(),
     tools: new ToolRegistry(),
@@ -296,6 +296,121 @@ describe("TuiSession", () => {
       if (process.platform !== "win32") {
         expect(readFileSync(target, "utf8")).toBe("hello\nnexora\n");
       }
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("lists Threads and resumes the selected one", async () => {
+    const stateRoot = tempRoot();
+    const first = await openClient(stateRoot, "thread-picker-a");
+    const opened: string[] = [];
+    const session = new TuiSession(first, {
+      projection: false,
+      catalog: {
+        list: async () => [
+          { threadId: threadId("thread-picker-a"), lifecycle: "active", updatedAtMs: 1, activeTurnId: null },
+          { threadId: threadId("thread-picker-b"), lifecycle: "active", updatedAtMs: 2, activeTurnId: null },
+        ],
+      },
+      openThread: (id) => {
+        opened.push(id);
+        return openClient(stateRoot, id);
+      },
+    });
+    try {
+      await session.openPicker();
+      expect(session.view().picker?.items.map((item) => item.threadId)).toEqual(["thread-picker-a", "thread-picker-b"]);
+      expect(session.view().picker?.index).toBe(0);
+
+      expect(session.movePicker(1)).toBe(true);
+      expect(session.movePicker(1)).toBe(true);
+      expect(session.view().picker?.index).toBe(1);
+
+      await expect(session.confirmPicker()).resolves.toBe(true);
+      expect(opened).toEqual(["thread-picker-b"]);
+      expect(session.threadId).toBe("thread-picker-b");
+      expect(session.view().picker).toBeNull();
+      expect(session.view().entries).toEqual([]);
+
+      await session.submit("in the second thread");
+      expect(session.view().entries.map((entry) => entry.kind)).toEqual(["user", "agent"]);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("closes the picker without switching when the current Thread is confirmed", async () => {
+    const stateRoot = tempRoot();
+    const client = await openClient(stateRoot, "thread-picker-self");
+    const session = new TuiSession(client, {
+      projection: false,
+      catalog: {
+        list: async () => [
+          { threadId: threadId("thread-picker-self"), lifecycle: "active", updatedAtMs: 1, activeTurnId: null },
+        ],
+      },
+      openThread: () => {
+        throw new Error("must not reopen the current Thread");
+      },
+    });
+    try {
+      await session.openPicker();
+      await expect(session.confirmPicker()).resolves.toBe(true);
+      expect(session.threadId).toBe("thread-picker-self");
+      expect(session.view().picker).toBeNull();
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("refuses to resume while a Turn is running or when the Thread cannot open", async () => {
+    const stateRoot = tempRoot();
+    const gate = deferred();
+    const client = await AgentClient.open({
+      stateRoot,
+      threadId: threadId("thread-picker-busy"),
+      workspaceRoot: stateRoot,
+      provider: gatedTextProvider(["a"], "a", gate.promise),
+      tools: new ToolRegistry(),
+      stateDirectoryHooks: testStateDirectoryHooks,
+      durabilityHooks: testDurabilityHooks,
+      enableProjection: false,
+      idPrefix: "picker-busy",
+    });
+    const session = new TuiSession(client, {
+      projection: false,
+      catalog: { list: async () => [] },
+      openThread: () => Promise.reject(new Error("locked")),
+    });
+    try {
+      const submitted = session.submit("go");
+      await until(() => session.view().running);
+      await expect(session.resume(threadId("thread-picker-other"))).resolves.toBe(false);
+      expect(session.view().notice).toBe("Interrupt the Turn before resuming another Thread");
+      await expect(session.openPicker()).resolves.toBeUndefined();
+      expect(session.view().picker).toBeNull();
+
+      gate.release();
+      await submitted;
+
+      await expect(session.resume(threadId("thread-picker-other"))).resolves.toBe(false);
+      expect(session.view().notice).toBe("Could not open that Thread");
+      expect(session.threadId).toBe("thread-picker-busy");
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("reports when Thread listing is unavailable", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false });
+    try {
+      await session.openPicker();
+      expect(session.view().picker).toBeNull();
+      expect(session.view().notice).toBe("Thread listing is unavailable");
+      await expect(session.resume(threadId("thread-any"))).resolves.toBe(false);
+      expect(session.view().notice).toBe("Resuming is unavailable");
     } finally {
       await session.close();
     }

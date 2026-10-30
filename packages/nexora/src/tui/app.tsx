@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Box, Text, render, useApp, useInput } from "ink";
 
+import { formatUpdatedAt } from "./catalog.js";
 import type { TuiEntry } from "./transcript.js";
 import type { TuiSessionView } from "./session.js";
 
@@ -11,6 +12,10 @@ export interface TuiSessionPort {
   interrupt(): Promise<void> | void;
   approve(): void;
   deny(): void;
+  openPicker(): Promise<void> | void;
+  movePicker(delta: number): boolean | void;
+  closePicker(): void;
+  confirmPicker(): Promise<boolean> | Promise<void> | void;
   close(): Promise<void> | void;
   onChange(listener: () => void): () => void;
 }
@@ -32,6 +37,7 @@ export function TuiApp({ session, onExit }: TuiAppProps) {
   const { exit } = useApp();
   const [view, setView] = useState<TuiSessionView>(() => session.view());
   const [composer, setComposer] = useState("");
+  const picker = view.picker;
 
   useEffect(() => session.onChange(() => setView(session.view())), [session]);
 
@@ -45,9 +51,20 @@ export function TuiApp({ session, onExit }: TuiAppProps) {
       }
       return;
     }
+    if (picker) {
+      if (input === "j" || key.downArrow) session.movePicker(1);
+      else if (input === "k" || key.upArrow) session.movePicker(-1);
+      else if (key.return || input.includes("\r")) void session.confirmPicker();
+      else if (key.escape) session.closePicker();
+      return;
+    }
     if (view.approval) {
       if (input === "y" || input === "Y") session.approve();
       else if (input === "n" || input === "N" || key.escape) session.deny();
+      return;
+    }
+    if (key.ctrl && (input === "r" || input === "R" || input === "\u0012")) {
+      void session.openPicker();
       return;
     }
     if (key.return || input.includes("\r") || input.includes("\n")) {
@@ -94,12 +111,25 @@ export function TuiApp({ session, onExit }: TuiAppProps) {
           <Text>{"  y approve · n deny · Esc deny"}</Text>
         </Box>
       )}
+      {picker === null ? null : (
+        <Box flexDirection="column">
+          <Text>{`resume · ${picker.items.length} thread(s)`}</Text>
+          {picker.items.map((item, index) => (
+            <Text key={item.threadId}>
+              {`${index === picker.index ? ">" : " "} ${item.threadId} · ${item.lifecycle} · ${formatUpdatedAt(item.updatedAtMs)}`}
+            </Text>
+          ))}
+          <Text>{"Enter resume · Esc cancel · j/k move"}</Text>
+        </Box>
+      )}
       <Text>
-        {view.approval === null
-          ? view.running
-            ? "running · Ctrl+C interrupts"
-            : "ready · Enter sends"
-          : "approval pending · y/n"}
+        {picker !== null
+          ? "resume picker · Enter selects"
+          : view.approval !== null
+            ? "approval pending · y/n"
+            : view.running
+              ? "running · Ctrl+C interrupts"
+              : "ready · Enter sends · Ctrl+R resume"}
       </Text>
       <Text>{`${"> "}${composer}`}</Text>
       <Text>{`status: ${view.status} · projection: ${view.projection ? "on" : "off"} · durability: ${view.durabilityVerified ? "verified" : "unverified"}`}</Text>
