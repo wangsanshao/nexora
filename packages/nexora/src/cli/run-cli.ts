@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 
+import { deleteThreadStorage } from "../adapters/persistence/delete-thread-storage.js";
 import { JsonlThreadJournal } from "../adapters/persistence/jsonl-thread-journal.js";
 import { createProductionThreadStorage, openProductionThreadProjection } from "../adapters/persistence/production-thread-storage.js";
 import { SegmentedThreadJournal } from "../adapters/persistence/segmented-thread-journal.js";
@@ -67,6 +68,7 @@ Commands:
   thread show     Show one projected Thread summary <threadId> [--state-dir <path>]
   thread resume   Reopen a persisted Thread, recover uncertain work and report its state <threadId> [--state-dir <path>]
   thread archive  Mark a persisted Thread archived so it only accepts reads <threadId> [--state-dir <path>]
+  thread delete   Permanently remove a Thread, its artifacts and projection <threadId> [--state-dir <path>] --yes
   --allow-apply-patch with --scripted-tool-call previews apply_patch and fails closed without verified durability
 
 File policy is not an OS sandbox. Host process execution is not exposed.
@@ -143,10 +145,11 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
 }
 
 interface ThreadCommandArgs {
-  readonly command: "list" | "show" | "resume" | "archive";
+  readonly command: "list" | "show" | "resume" | "archive" | "delete";
   readonly threadId: string | null;
   readonly stateRoot: string;
   readonly limit: number;
+  readonly confirmed: boolean;
 }
 
 const defaultThreadListLimit = 50;
@@ -155,12 +158,13 @@ const maxShownTurns = 100;
 
 function parseThreadArgs(args: readonly string[]): ThreadCommandArgs | { readonly error: string } {
   const [command, ...rest] = args;
-  if (command !== "list" && command !== "show" && command !== "resume" && command !== "archive") {
-    return { error: "thread requires list, show, resume or archive" };
+  if (command !== "list" && command !== "show" && command !== "resume" && command !== "archive" && command !== "delete") {
+    return { error: "thread requires list, show, resume, archive or delete" };
   }
   let stateRoot = process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), "nexora-stage2-state");
   let limit = defaultThreadListLimit;
   let requestedThreadId: string | null = null;
+  let confirmed = false;
   for (let index = 0; index < rest.length; index += 1) {
     const arg = rest[index]!;
     if (arg === "--state-dir") {
@@ -174,6 +178,8 @@ function parseThreadArgs(args: readonly string[]): ThreadCommandArgs | { readonl
         return { error: `--limit must be an integer between 1 and ${maxThreadListLimit}` };
       }
       limit = parsed;
+    } else if (arg === "--yes" && command === "delete") {
+      confirmed = true;
     } else if (!arg.startsWith("--") && command !== "list" && requestedThreadId === null) {
       requestedThreadId = arg;
     } else {
@@ -181,10 +187,11 @@ function parseThreadArgs(args: readonly string[]): ThreadCommandArgs | { readonl
     }
   }
   if (command !== "list" && requestedThreadId === null) return { error: `thread ${command} requires a thread ID` };
+  if (command === "delete" && !confirmed) return { error: "thread delete requires --yes" };
   if (requestedThreadId !== null && (requestedThreadId.length > 512 || requestedThreadId.includes("\0") || requestedThreadId === "." || requestedThreadId === "..")) {
     return { error: "thread ID is invalid" };
   }
-  return { command, threadId: requestedThreadId, stateRoot, limit };
+  return { command, threadId: requestedThreadId, stateRoot, limit, confirmed };
 }
 
 async function runThreadCommand(args: readonly string[], io: CliIo, options: CliRunOptions): Promise<number> {
@@ -209,6 +216,9 @@ async function runThreadCommand(args: readonly string[], io: CliIo, options: Cli
   }
   if (parsed.command === "archive") {
     return archiveThreadCommand(parsed.stateRoot, threadId(parsed.threadId!), io, options);
+  }
+  if (parsed.command === "delete") {
+    return deleteThreadCommand(parsed.stateRoot, threadId(parsed.threadId!), io, options);
   }
   let projection: SqliteProjectionStore | null = null;
   try {
@@ -238,6 +248,55 @@ async function runThreadCommand(args: readonly string[], io: CliIo, options: Cli
       return 1;
     }
     writeThreadSnapshot(io, snapshot);
+    return 0;
+  } catch (error) {
+    io.stderr.write(`${formatCliError(error)}\n`);
+    return 1;
+  } finally {
+    await projection?.close().catch(() => undefined);
+  }
+}
+
+async function deleteThreadCommand(
+  stateRoot: string,
+  id: ReturnType<typeof threadId>,
+  io: CliIo,
+  options: CliRunOptions,
+): Promise<number> {
+  let projection: SqliteProjectionStore | null = null;
+  try {
+    projection = await openProductionThreadProjection({
+      stateRoot,
+      ...(options.projection?.workerUrl ? { workerUrl: options.projection.workerUrl } : {}),
+    });
+  } catch {
+    io.stderr.write("Projection: unavailable (sqlite_projection_unavailable)\n");
+  }
+  try {
+    const result = await deleteThreadStorage({
+      stateRoot,
+      threadId: id,
+      ownerLabel: `nexora-cli-delete:${process.pid}`,
+      reason: "user",
+      ...(projection
+        ? {
+            purgeProjection: async (threadIdValue: ReturnType<typeof threadId>) => {
+              await projection!.deleteThread(threadIdValue);
+            },
+          }
+        : {}),
+    });
+    io.stdout.write(`${JSON.stringify({
+      protocol: "nexora.public.draft",
+      version: 0,
+      type: "thread.delete",
+      status: result.status,
+      threadId: result.threadId,
+      resumed: result.resumed,
+      removedArtifacts: result.removedArtifacts,
+      removedBytes: result.removedBytes,
+      scanTruncated: result.scanTruncated,
+    })}\n`);
     return 0;
   } catch (error) {
     io.stderr.write(`${formatCliError(error)}\n`);

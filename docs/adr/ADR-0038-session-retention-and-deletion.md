@@ -188,7 +188,9 @@ nexora gc [--dry-run] [--state-dir <path>]
 - `nexora thread archive <threadId>`：fenced lock + Actor 追加 `thread.archived` 并 barrier，projection 通过 `ThreadProjectionSync` 同步 lifecycle；重复 archive 返回 `already_archived`，archived 后 `resume` 返回 `thread_archived`。
 - archive/resume 的 CLI Actor 使用独立 record/command id 前缀（`archive-*` / `resume-*`），避免与既有 `record-N` 冲突触发 fault。
 
-未落地：`thread delete` / `thread export` CLI、journal 缺失 reconcile（`gc` 内实现）、`gc` sweep 预算、export 过滤与限额、backup 与 lock evidence TTL。
+- `nexora thread delete <threadId> --yes`：缺 `--yes` 时 exit 2；通过 `deleteThreadStorage` 删除 journal/artifact/marker 并调用 `ProjectionStore.deleteThread`；输出 `status/resumed/removedArtifacts/removedBytes/scanTruncated`；已删除 Thread 幂等返回 `already_deleted`；锁被占用 fail closed。
+
+未落地：`thread export` CLI、journal 缺失 reconcile（`gc` 内实现）、`gc` sweep 预算、export 过滤与限额、backup 与 lock evidence TTL。
 
 ## 复审条件
 

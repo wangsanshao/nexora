@@ -390,7 +390,7 @@ describe("runCli", () => {
 
     const unknown = createIo();
     expect(await runCli(["thread", "unknown"], unknown.io, "0.0.0")).toBe(2);
-    expect(unknown.stderr()).toContain("thread requires list, show, resume or archive");
+    expect(unknown.stderr()).toContain("thread requires list, show, resume, archive or delete");
 
     const resumeWithoutId = createIo();
     expect(await runCli(["thread", "resume"], resumeWithoutId.io, "0.0.0")).toBe(2);
@@ -399,6 +399,14 @@ describe("runCli", () => {
     const archiveWithoutId = createIo();
     expect(await runCli(["thread", "archive"], archiveWithoutId.io, "0.0.0")).toBe(2);
     expect(archiveWithoutId.stderr()).toContain("thread archive requires a thread ID");
+
+    const deleteWithoutConfirmation = createIo();
+    expect(await runCli(["thread", "delete", "thread-1"], deleteWithoutConfirmation.io, "0.0.0")).toBe(2);
+    expect(deleteWithoutConfirmation.stderr()).toContain("thread delete requires --yes");
+
+    const deleteWithoutId = createIo();
+    expect(await runCli(["thread", "delete", "--yes"], deleteWithoutId.io, "0.0.0")).toBe(2);
+    expect(deleteWithoutId.stderr()).toContain("thread delete requires a thread ID");
   });
 
   it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("lists and shows a projected Thread", async () => {
@@ -547,6 +555,63 @@ describe("runCli", () => {
       const resume = createIo();
       expect(await runCli(["thread", "resume", id], resume.io, "0.0.0")).toBe(1);
       expect(resume.stderr()).toContain("thread_archived");
+    } finally {
+      process.env.NEXORA_STATE_DIR = previousState;
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("deletes a Thread, its journal and its projection", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-thread-delete-"));
+    const previousState = process.env.NEXORA_STATE_DIR;
+    process.env.NEXORA_STATE_DIR = stateRoot;
+    try {
+      const exec = createIo();
+      expect(await runCli(["exec", "--fake", "hello"], exec.io, "0.0.0")).toBe(0);
+      const id = (JSON.parse(exec.stdout()) as { threadId: string }).threadId;
+
+      const remove = createIo();
+      expect(await runCli(["thread", "delete", id, "--yes"], remove.io, "0.0.0")).toBe(0);
+      expect(JSON.parse(remove.stdout())).toMatchObject({
+        type: "thread.delete",
+        status: "deleted",
+        threadId: id,
+        resumed: false,
+        scanTruncated: false,
+      });
+      expect(remove.stderr()).toBe("");
+
+      const list = createIo();
+      expect(await runCli(["thread", "list"], list.io, "0.0.0")).toBe(0);
+      expect(JSON.parse(list.stdout())).toMatchObject({ threads: [] });
+
+      const show = createIo();
+      expect(await runCli(["thread", "show", id], show.io, "0.0.0")).toBe(1);
+      expect(show.stderr()).toContain("thread_not_found");
+
+      const again = createIo();
+      expect(await runCli(["thread", "delete", id, "--yes"], again.io, "0.0.0")).toBe(0);
+      expect(JSON.parse(again.stdout())).toMatchObject({ type: "thread.delete", status: "already_deleted" });
+    } finally {
+      process.env.NEXORA_STATE_DIR = previousState;
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("fails closed when deleting a locked Thread", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-thread-delete-locked-"));
+    const previousState = process.env.NEXORA_STATE_DIR;
+    process.env.NEXORA_STATE_DIR = stateRoot;
+    try {
+      const exec = createIo();
+      expect(await runCli(["exec", "--fake", "hello"], exec.io, "0.0.0")).toBe(0);
+      const id = (JSON.parse(exec.stdout()) as { threadId: string }).threadId;
+      mkdirSync(path.join(stateRoot, "threads", encodeURIComponent(id), ".nexora-lock"), { recursive: true, mode: 0o700 });
+
+      const remove = createIo();
+      expect(await runCli(["thread", "delete", id, "--yes"], remove.io, "0.0.0")).toBe(1);
+      expect(remove.stdout()).toBe("");
+      expect(remove.stderr()).toContain("Thread lock is already held");
     } finally {
       process.env.NEXORA_STATE_DIR = previousState;
       rmSync(stateRoot, { recursive: true, force: true });
