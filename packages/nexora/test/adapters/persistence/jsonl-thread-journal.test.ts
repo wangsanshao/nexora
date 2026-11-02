@@ -73,7 +73,7 @@ describe("JsonlThreadJournal", () => {
     expect(() => journal.readAll()).toThrow("JSONL journal barrier exceeds appended records");
   });
 
-  it("fails closed when parent directory sync fails during barrier", () => {
+  it("fails closed when the create-time parent directory sync fails", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "nexora-jsonl-"));
     const file = path.join(dir, "thread.jsonl");
     const journal = openJournal(file, {
@@ -84,11 +84,12 @@ describe("JsonlThreadJournal", () => {
       },
     });
     const record = createRecordFactory().record({ type: "thread.created", configRevision: "config-1" });
-    journal.append(record);
 
-    expect(() => journal.barrier({ throughRecordSequence: 1 })).toThrow("JSONL journal barrier failed");
-    expect(() => journal.readAll()).toThrow("JSONL journal barrier failed");
-    expect(() => journal.append(createRecordFactory().record({ type: "thread.archived" }))).toThrow("JSONL journal barrier failed");
+    // Barrier is a file-level sync; the directory is only touched when the
+    // journal file is created (ADR-0031 §2/§6).
+    expect(() => journal.append(record)).toThrow("JSONL journal append failed");
+    expect(() => journal.readAll()).toThrow("JSONL journal append failed");
+    expect(() => journal.barrier({ throughRecordSequence: 1 })).toThrow("JSONL journal append failed");
   });
 
   it("recovers by truncating an unterminated tail after the maximum valid prefix", () => {

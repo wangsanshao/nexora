@@ -317,11 +317,12 @@ export class SegmentedThreadJournal implements ThreadJournal {
   }
 
   #syncSegmentsThrough(recordSequence: number): void {
+    // Barrier is a file-level sync; directory entries only change on segment
+    // creation or rotation, which sync their parent explicitly (ADR-0031 §2/§6).
     for (const segment of this.#manifest.segments) {
       if (segment.firstRecordSequence > recordSequence) break;
       syncFileStrict(this.#segmentPath(segment.segmentId), this.#durabilityHooks);
     }
-    syncDirectoryStrict(this.#segmentsDirectory, this.#durabilityHooks);
   }
 
   #shouldRotate(nextLineBytes: number): boolean {

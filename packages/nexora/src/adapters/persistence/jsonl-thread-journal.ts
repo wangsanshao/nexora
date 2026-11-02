@@ -40,12 +40,15 @@ export class JsonlThreadJournal implements ThreadJournal {
   readonly #recordsById = new Map<RecordId, ThreadRecord>();
   readonly #recordsByCommandId = new Map<CommandId, ThreadRecord>();
   #closedAck: JournalCloseAck | null = null;
+  #fileCreated = false;
+  #directorySyncedAfterCreate = false;
   #highestDurableRecordSequence = 0;
   #terminalFailure: ThreadJournalTerminalFailureError | null = null;
 
   constructor(threadId: ThreadId, filePath: string, options: JsonlThreadJournalOptions = {}) {
     this.#threadId = threadId;
     this.#filePath = filePath;
+    this.#fileCreated = !existsSync(filePath);
     this.#durabilityHooks = options.durabilityHooks ?? {};
     this.#stateDirectoryHooks = options.stateDirectoryHooks ?? {};
     try {
@@ -91,6 +94,7 @@ export class JsonlThreadJournal implements ThreadJournal {
       assertJournalPathSafe(this.#filePath, this.#stateDirectoryHooks);
       assertStoredCredentialSafety(snapshot);
       writeFullLine(this.#filePath, `${JSON.stringify(snapshot)}\n`);
+      this.#syncDirectoryAfterCreate();
       this.#appendInMemory(snapshot);
       return { recordSequence: snapshot.recordSequence };
     } catch (error) {
@@ -111,7 +115,7 @@ export class JsonlThreadJournal implements ThreadJournal {
     }
     try {
       assertJournalPathSafe(this.#filePath, this.#stateDirectoryHooks);
-      syncJournalFile(this.#filePath, this.#durabilityHooks);
+      syncFileStrict(this.#filePath, this.#durabilityHooks);
       this.#highestDurableRecordSequence = Math.max(
         this.#highestDurableRecordSequence,
         request.throughRecordSequence,
@@ -163,6 +167,17 @@ export class JsonlThreadJournal implements ThreadJournal {
     if (record.causationId.type === "command") {
       this.#recordsByCommandId.set(record.causationId.id, record);
     }
+  }
+
+  /**
+   * Directory entries only change when the file is created, so the parent
+   * directory is synced once per process (ADR-0031 §2/§6). Barrier itself is a
+   * file-level sync.
+   */
+  #syncDirectoryAfterCreate(): void {
+    if (!this.#fileCreated || this.#directorySyncedAfterCreate) return;
+    syncDirectoryStrict(path.dirname(this.#filePath), this.#durabilityHooks);
+    this.#directorySyncedAfterCreate = true;
   }
 
   #validateNextRecord(record: ThreadRecord): void {
@@ -256,5 +271,4 @@ function writeFullLine(filePath: string, line: string): void {
 
 function syncJournalFile(filePath: string, hooks: DurabilitySyncHooks): void {
   syncFileStrict(filePath, hooks);
-  syncDirectoryStrict(path.dirname(filePath), hooks);
 }

@@ -32,7 +32,7 @@ function tempRoot(prefix = "nexora-production-fault-"): string {
 }
 
 describe("production persistence fault injection", () => {
-  it("keeps JSONL journal sticky-failed when barrier directory sync fails", () => {
+  it("keeps JSONL journal sticky-failed when create-time directory sync fails", () => {
     const root = tempRoot();
     const harness = createProductionFaultHarness({ operation: "syncDirectory", timing: "before" });
     const journal = new JsonlThreadJournal(FIXTURE_THREAD_ID, path.join(root, "journal.jsonl"), {
@@ -41,8 +41,7 @@ describe("production persistence fault injection", () => {
     });
     const record = createRecordFactory().record({ type: "thread.created", configRevision: "config-1" });
 
-    journal.append(record);
-
+    expect(() => journal.append(record)).toThrow(ThreadJournalTerminalFailureError);
     expect(() => journal.barrier({ throughRecordSequence: 1 })).toThrow(ThreadJournalTerminalFailureError);
     expect(() => journal.readAll()).toThrow(ThreadJournalTerminalFailureError);
     expect(harness.events.some((event) => event.startsWith("syncDirectory:"))).toBe(true);
