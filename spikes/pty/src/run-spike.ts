@@ -25,6 +25,14 @@ const term = spawn(process.execPath, [childPath], {
   env,
 });
 
+// A stuck ConPTY handle can keep the event loop alive; fail loudly instead of
+// letting CI hang until the job timeout.
+const watchdog = setTimeout(() => {
+  console.error("PTY spike timed out");
+  process.exit(1);
+}, 60_000);
+watchdog.unref();
+
 let output = "";
 term.onData((data) => {
   output += data;
@@ -116,4 +124,9 @@ try {
   );
 } finally {
   if (readExit() === null) term.kill();
+  clearTimeout(watchdog);
 }
+
+// The PTY master handle can outlive the child on some platforms; the evidence
+// is already printed, so exit explicitly instead of waiting for the loop to drain.
+process.exit(0);
