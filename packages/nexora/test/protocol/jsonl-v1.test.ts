@@ -91,4 +91,18 @@ describe("jsonl/v1", () => {
       projectPublicDraftToJsonlV1({ protocol: "nexora.public.draft", version: 0, type: "turn", status: "turn.queued", threadId: "t", turnId: "u" }, -1),
     ).toThrow(TypeError);
   });
+
+  it("exports only the documented public symbols from the jsonl/v1 entry", async () => {
+    const api: Record<string, unknown> = await import("../../src/protocol/jsonl/v1/index.js");
+    expect(Object.keys(api).sort()).toEqual([
+      "createJsonlV1Result",
+      "encodeJsonlV1Event",
+      "jsonlV1Protocol",
+      "jsonlV1Version",
+      "projectPublicDraftToJsonlV1",
+      "projectTransportEventToJsonlV1",
+    ]);
+    expect(api.jsonlV1Protocol).toBe("nexora.jsonl");
+    expect(api.jsonlV1Version).toBe(1);
+  });
 });

@@ -166,8 +166,9 @@ try {
   assert(installedPackage.engines?.node === ">=22.13.1", "Installed package Node engine is invalid");
   assert(installedPackage.bin?.nexora === "./dist/bin/nexora.js", "Installed package bin is invalid");
   assert(
-    installedPackage.exports && Object.keys(installedPackage.exports).length === 0,
-    "Installed package must block JavaScript imports",
+    installedPackage.exports &&
+      JSON.stringify(Object.keys(installedPackage.exports).sort()) === JSON.stringify(["./jsonl/v1"]),
+    "Installed package must expose only the stable-candidate jsonl/v1 subpath",
   );
   const importBoundary = run(
     process.execPath,
@@ -178,6 +179,26 @@ try {
     { cwd: installDirectory },
   );
   assert(importBoundary === "", "Internal package path unexpectedly produced output");
+
+  const publicSurface = run(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      [
+        "const m = await import('@nexora-codeworks/nexora-code/jsonl/v1');",
+        "const exported = Object.keys(m).sort().join(',');",
+        "const expected = [",
+        "'createJsonlV1Result','encodeJsonlV1Event','jsonlV1Protocol','jsonlV1Version',",
+        "'projectPublicDraftToJsonlV1','projectTransportEventToJsonlV1'].sort().join(',');",
+        "if (exported !== expected) { console.error(exported); process.exit(1); }",
+        "if (m.jsonlV1Protocol !== 'nexora.jsonl' || m.jsonlV1Version !== 1) process.exit(1);",
+        "process.stdout.write('ok');",
+      ].join(""),
+    ],
+    { cwd: installDirectory },
+  );
+  assert(publicSurface === "ok", "Installed jsonl/v1 export does not match the public allowlist");
 
   const executable = path.join(
     installDirectory,

@@ -70,7 +70,7 @@ Accepted
 - TUI 与后续 app-server 可以复用同一 transport，获得一致的顺序与过载语义；
 - 慢消费者不会拖垮核心：过载时主动断开并要求 resync，需要消费方实现重同步路径；
 - 新增内部事件类型默认不会出现在 v1，必须显式扩展 allowlist 并更新 golden fixture；
-- `nexora/jsonl/v1` 的 npm export path 尚未发布，包目前只暴露 bin。
+- `nexora/jsonl/v1` 已作为唯一公开 npm export path 发布（`packages/nexora/package.json` 的 `exports`），内部模块路径仍被 `ERR_PACKAGE_PATH_NOT_EXPORTED` 阻断，`verify-pack` 在空缓存离线安装后断言该入口的导出符号集合。
 
 ## 验证
 

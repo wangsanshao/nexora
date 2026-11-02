@@ -6,7 +6,12 @@
   "bin": {
     "nexora": "./dist/bin/nexora.js"
   },
-  "exports": {},
+  "exports": {
+    "./jsonl/v1": {
+      "types": "./dist/protocol/jsonl/v1/index.d.ts",
+      "import": "./dist/protocol/jsonl/v1/index.js"
+    }
+  },
   "files": [
     "dist"
   ],
