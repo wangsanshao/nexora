@@ -26,7 +26,7 @@ GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/
 - 分发：`scripts/build-tui.mjs` 用 esbuild 把 `app.tsx` + ink + react + yoga（base64 wasm）打成单个 ESM 文件，覆盖 tsc 产出的 `dist/tui/app.js`（`app.d.ts` 保留）。发布包 `dependencies` 继续为空，`verify-pack` 的空缓存离线安装不受影响；安装后 smoke 直接 `import` 该 bundle 并断言导出，证明没有裸依赖残留。ink 的 `react-devtools-core`（DEV 模式可选依赖）在构建期替换为 no-op stub，CJS 依赖的 `require('assert')` 由 banner 注入的 `createRequire` 承接。构建自检要求 bundle 可被 `import` 且导出 `renderTui`/`TuiApp`。
 
 - 真实 PTY 验收：`test/tui/pty.test.ts` 用 node-pty 在 POSIX 上驱动构建产物（`dist/bin/nexora.js tui`），覆盖 80/120 列、运行中 resize、Ctrl+C 退出 130、光标隐藏/恢复，以及真实键盘输入与流式回复；PTY 工具本身由 `spikes/pty` 在六格验证（run `41428372384`，含 Windows ConPTY）。
-- Windows 的 TUI 验收暂未启用：生产 ACL 已落地（ADR-0032），PTY 层也已在 Windows 验证通过；本轮只扩大 ACL 验证范围，Windows 的 `pty.test.ts` 留到后续批次打开。
+- Windows 的 TUI 验收暂未启用：PTY 层已在 Windows 验证通过，ACL 也已落地（ADR-0032），但目录 `fsync` 不可用（ADR-0031）使 TUI 无法在 Windows 完成持久化；`pty.test.ts` 继续 skip。
 
 ## 背景
 

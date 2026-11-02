@@ -156,18 +156,14 @@ describe("runCli", () => {
     expect(output.stderr()).toBe("");
   });
 
-  it.runIf(process.platform === "win32")("runs the fake exec through the production Windows ACL", async () => {
+  // ACL enforcement works on Windows now, but directory fsync is unsupported
+  // there (ADR-0031), so every durable write still fails closed.
+  it.runIf(process.platform === "win32")("still fails closed before durability on Windows", async () => {
     const output = createIo();
 
-    const code = await runCli(["exec", "--fake", "hello"], output.io, "0.0.0");
-    expect(code, output.stderr()).toBe(0);
-    expect(JSON.parse(output.stdout())).toMatchObject({
-      protocol: "nexora.public.draft",
-      version: 0,
-      type: "turn",
-      status: "completed",
-    });
-    expect(output.stderr()).toBe("");
+    expect(await runCli(["exec", "--fake", "hello"], output.io, "0.0.0")).toBe(1);
+    expect(output.stdout()).toBe("");
+    expect(output.stderr().length).toBeGreaterThan(0);
   });
 
   it.skipIf(process.platform === "win32")("fails closed when the fake exec thread lock is already held", async () => {
