@@ -1,5 +1,6 @@
 import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { syncDirectoryStrict } from "./durability-sync.js";
+import { createWindowsStateAclHook } from "./windows-state-acl.js";
 import path from "node:path";
 
 export interface EnsureStateDirectoryResult {
@@ -266,7 +267,11 @@ function assertPrivateOwnership(
 ): void {
   assertWindowsAclHook(hooks);
   if ((hooks.platform ?? process.platform) === "win32") {
-    hooks.ensureWindowsAcl?.(targetPath);
+    const hook = resolveWindowsAclHook(hooks);
+    if (!hook) {
+      throw new Error("Windows state storage requires a verified private ACL hook");
+    }
+    hook(targetPath);
     return;
   }
   const mode = Number(stat.mode);
@@ -277,9 +282,27 @@ function assertPrivateOwnership(
 }
 
 function assertWindowsAclHook(hooks: StateDirectoryPlatformHooks): void {
-  if ((hooks.platform ?? process.platform) === "win32" && typeof hooks.ensureWindowsAcl !== "function") {
+  if ((hooks.platform ?? process.platform) === "win32" && resolveWindowsAclHook(hooks) === undefined) {
     throw new Error("Windows state storage requires a verified private ACL hook");
   }
+}
+
+let defaultWindowsAclHook: ((targetPath: string) => void) | undefined;
+
+/**
+ * Production Windows ACL enforcement is the default only for the real platform.
+ * Tests that simulate `platform: "win32"` keep the fail-closed behaviour unless
+ * they inject a hook.
+ */
+function resolveWindowsAclHook(
+  hooks: StateDirectoryPlatformHooks,
+): ((targetPath: string) => void) | undefined {
+  if (typeof hooks.ensureWindowsAcl === "function") return hooks.ensureWindowsAcl;
+  if (hooks.platform === undefined && process.platform === "win32") {
+    defaultWindowsAclHook ??= createWindowsStateAclHook();
+    return defaultWindowsAclHook;
+  }
+  return undefined;
 }
 
 export function assertSafeStatePath(targetPath: string): void {

@@ -88,8 +88,8 @@ function spawnTui(columns: number): PtyHarness {
   };
 }
 
-// Windows cannot start the TUI yet: the state directory requires a verified
-// private ACL hook that does not exist outside tests (ADR-0032).
+// Windows TUI acceptance is not enabled yet: the ACL exists now (ADR-0032), but
+// Ink rendering under ConPTY is only covered by the PTY spike so far.
 describe.skipIf(process.platform === "win32" || !cliBuilt)("TUI under a real PTY", () => {
   it("renders at 80 columns, repaints on resize and restores the cursor", async () => {
     const harness = spawnTui(80);

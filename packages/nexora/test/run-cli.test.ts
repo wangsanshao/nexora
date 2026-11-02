@@ -156,12 +156,17 @@ describe("runCli", () => {
     expect(output.stderr()).toBe("");
   });
 
-  it.runIf(process.platform === "win32")("fails closed before persistence without a verified Windows ACL hook", async () => {
+  it.runIf(process.platform === "win32")("runs the fake exec through the production Windows ACL", async () => {
     const output = createIo();
 
-    expect(await runCli(["exec", "--fake", "hello"], output.io, "0.0.0")).toBe(1);
-    expect(output.stdout()).toBe("");
-    expect(output.stderr()).toContain("Windows state storage requires a verified private ACL hook");
+    expect(await runCli(["exec", "--fake", "hello"], output.io, "0.0.0")).toBe(0);
+    expect(JSON.parse(output.stdout())).toMatchObject({
+      protocol: "nexora.public.draft",
+      version: 0,
+      type: "turn",
+      status: "completed",
+    });
+    expect(output.stderr()).toBe("");
   });
 
   it.skipIf(process.platform === "win32")("fails closed when the fake exec thread lock is already held", async () => {

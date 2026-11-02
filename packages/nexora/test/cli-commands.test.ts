@@ -57,22 +57,13 @@ describe("doctor/config/auth skeletons", () => {
   it("validates an existing private state directory", async () => {
     const output = createIo();
     const root = stateRoot();
-    // Windows state storage fails closed until a verified private ACL hook
-    // exists (ADR-0032); doctor must surface that instead of reporting ok.
-    const windows = process.platform === "win32";
 
-    expect(await runCli(["doctor", "--state-dir", root], output.io, "0.0.0")).toBe(windows ? 1 : 0);
+    expect(await runCli(["doctor", "--state-dir", root], output.io, "0.0.0")).toBe(0);
     const report = parseSingleLine(output.stdout());
     const checks = report["checks"] as Array<{ id: string; status: string; detail: string }>;
-    const stateDirectory = checks.find((check) => check.id === "state-dir");
-    if (windows) {
-      expect(report["ok"]).toBe(false);
-      expect(stateDirectory?.status).toBe("fail");
-      expect(stateDirectory?.detail).toContain("ACL");
-    } else {
-      expect(stateDirectory?.status).toBe("ok");
-      expect(checks.find((check) => check.id === "storage")?.status).toBe("warn");
-    }
+    expect(report["ok"]).toBe(true);
+    expect(checks.find((check) => check.id === "state-dir")?.status).toBe("ok");
+    expect(checks.find((check) => check.id === "storage")?.status).toBe("warn");
   }, 30_000);
 
   it("prints the effective configuration with its source", async () => {

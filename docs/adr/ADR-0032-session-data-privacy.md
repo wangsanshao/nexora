@@ -7,7 +7,13 @@ Accepted
 ## 实施状态
 
 - POSIX：state 目录以 `0700` 创建并在打开时拒绝 group/world 可访问与 symlink；canonical storage 的已知凭据字段在首次落盘前脱敏。
-- Windows：`assertStateDirectory`/`ensureStateDirectory` 要求注入 `ensureWindowsAcl` 钩子，缺失时直接 fail closed。当前仓库只有测试替身，**没有生产级 ACL 验证实现**，因此 Windows 上的 `exec`/`tui`/`app-server`/`thread` 与 `doctor` 的 state-dir 检查都会失败退出（`doctor` 以 exit 1 和 `state-dir: fail` 报出）。补齐生产 ACL 后才能宣称 Windows 支持。
+- Windows：生产实现位于 `adapters/persistence/windows-state-acl.ts`，默认在真实 Windows 上启用（测试通过显式 `platform: "win32"` 模拟时仍 fail closed，除非注入钩子）。
+  - 当前用户 SID 来自 `whoami /user /fo csv /nh`（进程内缓存）。
+  - 加固用 `icacls <path> /inheritance:r /grant:r *<SID>:(OI)(CI)F`（目录）或 `*<SID>:F`（文件），移除继承并只保留当前用户的 FullControl。
+  - 校验用 `powershell.exe` + `Get-Acl`：要求 owner 为当前用户；目录必须已关闭继承（`AreAccessRulesProtected`）且 ACE 带 `ContainerInherit`/`ObjectInherit`；所有 ACE 必须是当前用户的 Allow + FullControl（文件可接受继承来的 ACE）。
+  - 校验结果按 `path + dev:ino` 记忆化，路径被替换时重新校验；**每次 journal append 不再重复启动子进程**，残余风险是进程存活期间外部改写 ACL 不会被立即发现。
+  - 严格模式代价：显式移除 SYSTEM/Administrators 的继承 ACE，系统备份或杀软若需要读取需另行授权。
+  - 前端语义：Windows 路径是「加固 + 校验」，因此 `doctor` 等首次触达 state 目录的命令可能收紧既有 ACL（POSIX 仍是只读校验）。
 
 ## 背景
 
