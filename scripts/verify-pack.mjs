@@ -167,8 +167,9 @@ try {
   assert(installedPackage.bin?.nexora === "./dist/bin/nexora.js", "Installed package bin is invalid");
   assert(
     installedPackage.exports &&
-      JSON.stringify(Object.keys(installedPackage.exports).sort()) === JSON.stringify(["./jsonl/v1"]),
-    "Installed package must expose only the stable-candidate jsonl/v1 subpath",
+      JSON.stringify(Object.keys(installedPackage.exports).sort()) ===
+        JSON.stringify(["./app-server/experimental", "./jsonl/v1"]),
+    "Installed package must expose only the jsonl/v1 and app-server/experimental subpaths",
   );
   const importBoundary = run(
     process.execPath,
@@ -199,6 +200,22 @@ try {
     { cwd: installDirectory },
   );
   assert(publicSurface === "ok", "Installed jsonl/v1 export does not match the public allowlist");
+
+  const appServerSurface = run(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      [
+        "const m = await import('@nexora-codeworks/nexora-code/app-server/experimental');",
+        "if (m.appServerProtocol !== 'nexora.app-server' || m.appServerRevision !== 1) process.exit(1);",
+        "if (typeof m.AppServer !== 'function' || typeof m.snapshotFor !== 'function') process.exit(1);",
+        "process.stdout.write('ok');",
+      ].join(""),
+    ],
+    { cwd: installDirectory },
+  );
+  assert(appServerSurface === "ok", "Installed app-server/experimental export is not usable");
 
   const executable = path.join(
     installDirectory,

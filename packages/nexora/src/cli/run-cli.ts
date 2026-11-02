@@ -39,6 +39,8 @@ import { createScriptedChatProvider } from "./scripted-chat-provider.js";
 import { runTui } from "../tui/index.js";
 import { InProcessApprovalController } from "../tui/approval-controller.js";
 import { toThreadSummary, type ThreadCatalog } from "../tui/catalog.js";
+import { ApprovalQueue } from "../application/approval/approval-queue.js";
+import { AppServer, type AppServerThreadSummary } from "../app-server/server.js";
 
 export interface CliIo {
   stdout: { write(text: string): unknown };
@@ -65,6 +67,7 @@ Usage:
   nexora exec [--workspace <path>] [--cwd <path>] [--state-dir <path>] <path>
   nexora exec --allow-apply-patch --scripted-tool-call <json> [--workspace <path>] [--cwd <path>] [--state-dir <path>]
   nexora tui [--workspace <path>] [--cwd <path>] [--state-dir <path>] [--thread <id>]
+  nexora app-server [--workspace <path>] [--cwd <path>] [--state-dir <path>] [--thread <id>]
 
 Options:
   -h, --help      Show help
@@ -75,6 +78,7 @@ Commands:
   exec --fake     Run the side-effect-free fake exec preview
   exec            Run scripted read-only workspace exec preview (not a live model)
   tui             Start the interactive surface (requires a TTY; scripted echo model)
+  app-server      Serve the experimental JSON-RPC/NDJSON app-server over stdio
   thread list     List projected Threads [--state-dir <path>] [--limit <n>]
   thread search   Search projected Thread text and tool names <query> [--state-dir <path>] [--limit <n>]
   thread show     Show one projected Thread summary <threadId> [--state-dir <path>]
@@ -143,6 +147,9 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
   }
   if (args[0] === "tui") {
     return runTuiCommand(args.slice(1), io, options);
+  }
+  if (args[0] === "app-server") {
+    return runAppServerCommand(args.slice(1), io, options);
   }
   if (args[0] !== "exec") {
     io.stderr.write("Unknown argument. Run 'nexora --help' for usage.\n");
@@ -222,17 +229,20 @@ async function runGcCommand(args: readonly string[], io: CliIo, options: CliRunO
   }
 }
 
-interface TuiCommandArgs {
+interface SurfaceCommandArgs {
   readonly workspaceRoot: string;
   readonly cwd: string;
   readonly stateRoot: string;
   readonly thread: ThreadId | null;
 }
 
-function parseTuiArgs(args: readonly string[]): TuiCommandArgs | { readonly ok: false; readonly error: string } {
+function parseSurfaceArgs(
+  args: readonly string[],
+  command: "tui" | "app-server",
+): SurfaceCommandArgs | { readonly ok: false; readonly error: string } {
   let workspaceRoot = process.cwd();
   let cwd = ".";
-  let stateRoot = process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), "nexora-tui-state");
+  let stateRoot = process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), `nexora-${command}-state`);
   let thread: ThreadId | null = null;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
@@ -247,14 +257,49 @@ function parseTuiArgs(args: readonly string[]): TuiCommandArgs | { readonly ok: 
         thread = threadId(value);
       }
     } else {
-      return { ok: false, error: "Unknown tui option" };
+      return { ok: false, error: `Unknown ${command} option` };
     }
   }
   return { workspaceRoot: path.resolve(workspaceRoot), cwd, stateRoot: path.resolve(stateRoot), thread };
 }
 
+/**
+ * Scripted surface client shared by `tui` and `app-server`: no network, no
+ * side-effecting tools, one approval queue per process.
+ */
+function scriptedSurfaceOptions(
+  parsed: SurfaceCommandArgs,
+  approvals: ApprovalQueue,
+  options: CliRunOptions,
+  idPrefix: string,
+  onProjectionUnavailable: () => void,
+) {
+  const registry = new ToolRegistry();
+  registry.register(createNodeReadFileTool({ workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd }));
+  registry.register(createNodeListFilesTool({ workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd }));
+  registry.register(createNodeSearchTextTool({ workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd }));
+  return {
+    stateRoot: parsed.stateRoot,
+    workspaceRoot: parsed.workspaceRoot,
+    cwd: parsed.cwd,
+    provider: createScriptedChatProvider(),
+    tools: registry,
+    toolPolicy: new PolicyEngine({ policyRevision: "policy-1", permissionProfile: "untrusted", approvalMode: "on-risk" }),
+    approvalResolver: approvals.resolver,
+    modelName: "scripted-chat",
+    configRevision: "config-1",
+    contextBudget: cliContextBudget,
+    requestLimits,
+    maxSamplingSteps: 4,
+    mailboxCapacity: 64,
+    idPrefix,
+    enableProjection: options.projection?.enabled !== false,
+    onProjectionUnavailable,
+  };
+}
+
 async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRunOptions): Promise<number> {
-  const parsed = parseTuiArgs(args);
+  const parsed = parseSurfaceArgs(args, "tui");
   if ("ok" in parsed) {
     io.stderr.write(`${parsed.error}\n`);
     return 2;
@@ -269,30 +314,9 @@ async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRun
   let client: AgentClient | null = null;
   const approvals = new InProcessApprovalController();
   try {
-    const registry = new ToolRegistry();
-    registry.register(createNodeReadFileTool({ workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd }));
-    registry.register(createNodeListFilesTool({ workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd }));
-    registry.register(createNodeSearchTextTool({ workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd }));
-    const sharedOptions = {
-      stateRoot: parsed.stateRoot,
-      workspaceRoot: parsed.workspaceRoot,
-      cwd: parsed.cwd,
-      provider: createScriptedChatProvider(),
-      tools: registry,
-      toolPolicy: new PolicyEngine({ policyRevision: "policy-1", permissionProfile: "untrusted", approvalMode: "on-risk" }),
-      approvalResolver: approvals.resolver,
-      modelName: "scripted-chat",
-      configRevision: "config-1",
-      contextBudget: cliContextBudget,
-      requestLimits,
-      maxSamplingSteps: 4,
-      mailboxCapacity: 64,
-      idPrefix: "cli-tui",
-      enableProjection: options.projection?.enabled !== false,
-      onProjectionUnavailable: () => {
-        projectionAvailable = false;
-      },
-    };
+    const sharedOptions = scriptedSurfaceOptions(parsed, approvals, options, "cli-tui", () => {
+      projectionAvailable = false;
+    });
     // The scripted provider is stateless, so a new client per Thread is safe.
     const openThread = (threadId: ThreadId): Promise<AgentClient> => AgentClient.open({ ...sharedOptions, threadId });
     client = await openThread(thread);
@@ -313,7 +337,11 @@ async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRun
   }
 }
 
-function createCliThreadCatalog(stateRoot: string, io: CliIo, options: CliRunOptions): ThreadCatalog {
+function createCliThreadCatalog(
+  stateRoot: string,
+  io: CliIo,
+  options: CliRunOptions,
+): ThreadCatalog & { listAll(limit: number): Promise<readonly AppServerThreadSummary[]> } {
   return {
     async list() {
       const projection = await openCliProjection(stateRoot, io, options);
@@ -324,7 +352,63 @@ function createCliThreadCatalog(stateRoot: string, io: CliIo, options: CliRunOpt
         await projection.close().catch(() => undefined);
       }
     },
+    async listAll(limit: number): Promise<readonly AppServerThreadSummary[]> {
+      const projection = await openCliProjection(stateRoot, io, options);
+      try {
+        const summaries = await projection.listThreads({ limit });
+        return summaries.map((summary) => ({
+          threadId: String(summary.threadId),
+          lifecycle: String(summary.lifecycle),
+          updatedAtMs: summary.updatedAtMs,
+          activeTurnId: summary.activeTurnId,
+        }));
+      } finally {
+        await projection.close().catch(() => undefined);
+      }
+    },
   };
+}
+
+async function runAppServerCommand(args: readonly string[], io: CliIo, options: CliRunOptions): Promise<number> {
+  const parsed = parseSurfaceArgs(args, "app-server");
+  if ("ok" in parsed) {
+    io.stderr.write(`${parsed.error}\n`);
+    return 2;
+  }
+  const stdin = io.stdin;
+  if (!stdin) {
+    io.stderr.write("app_server_requires_stdio: connect stdin to run the app-server\n");
+    return 2;
+  }
+  const thread = parsed.thread ?? threadId(`thread-app-server-${process.pid}-${Date.now()}`);
+  let projectionAvailable = options.projection?.enabled !== false;
+  let client: AgentClient | null = null;
+  const approvals = new ApprovalQueue();
+  try {
+    const sharedOptions = scriptedSurfaceOptions(parsed, approvals, options, "cli-app-server", () => {
+      projectionAvailable = false;
+    });
+    // The scripted provider is stateless, so a new client per Thread is safe.
+    const openThread = (threadId: ThreadId): Promise<AgentClient> => AgentClient.open({ ...sharedOptions, threadId });
+    client = await openThread(thread);
+    const catalog = createCliThreadCatalog(parsed.stateRoot, io, options);
+    const server = new AppServer({
+      client,
+      openThread,
+      approval: approvals,
+      listThreads: (limit) => catalog.listAll(limit),
+      stdin,
+      stdout: io.stdout as unknown as NodeJS.WritableStream,
+      stderr: io.stderr,
+    });
+    return await server.run();
+  } catch (error) {
+    io.stderr.write(`${formatCliError(error)}\n`);
+    return 1;
+  } finally {
+    approvals.close();
+    await client?.close().catch(() => undefined);
+  }
 }
 
 function gcReport(report: {

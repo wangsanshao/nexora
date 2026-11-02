@@ -4,7 +4,7 @@
 
 Proposed
 
-`AgentClient` 已实现并有测试，CLI `exec` 已改为复用该门面（含 interrupt、artifact commit 与 projection 降级）；`InProcessTransport` 与 `jsonl/v1` 已落地，headless 通过 `exec --jsonl` 输出稳定候选协议行；Ink TUI 骨架（transcript/composer/两阶段 Ctrl+C/token delta/approval modal/diff cards/resume picker）已接到同一 transport；stdio app-server 尚未实现。
+`AgentClient` 已实现并有测试，CLI `exec` 已改为复用该门面（含 interrupt、artifact commit 与 projection 降级）；`InProcessTransport` 与 `jsonl/v1` 已落地，headless 通过 `exec --jsonl` 输出稳定候选协议行；Ink TUI（transcript/composer/两阶段 Ctrl+C/token delta/approval modal/diff cards/resume picker/usage 面板/delta 合并）已接到同一 transport；stdio app-server 首批方法与通知已落地并通过测试，等待六格 CI 后接受。
 
 ## 背景
 
@@ -84,9 +84,11 @@ client.close(): Promise<void>
 - headless 以 `nexora exec --jsonl <prompt>` 落地：transport 事件经 `jsonl/v1` allowlist 投影逐行写入 stdout，末行为 `result`；stderr 只承载诊断与错误。事件顺序即 durable commit 顺序，退出码沿用 exec 语义。
 - `--jsonl` 是 flag，不是新命令；与 `--fake`、`--workspace`/`--state-dir` 等现有参数可组合。
 - `nexora tui` 通过 `TuiSession` 消费同一 transport：transcript 从 `ThreadState` 派生（不读协议 payload 的正文），提交与中断都走 transport，关闭顺序一致；Ink/React 动态加载，缺依赖时 `tui_runtime_missing` fail closed。
-- approval 由 surface 提供 `ApprovalResolver`（`InProcessApprovalController`）：队列化、abort 优先、关闭时结算为 cancelled；modal 只展示 allowlist 摘要，不展示原始工具参数。
+- approval 由 surface 提供 `ApprovalResolver`（`InProcessApprovalController`）：队列化、abort 优先、关闭时结算为 cancelled；modal 只展示 allowlist 摘要，不展示原始工具参数。审批队列已下沉到 `application/approval/approval-queue.ts`，TUI 与 app-server 共用同一实现。
+- stdio app-server 首批落地（`nexora app-server`，`app-server/experimental` export path）：JSON-RPC 2.0 over NDJSON；方法 `initialize`、`thread/create|resume|list|read`、`turn/start|interrupt`、`approval/respond`、`config/read`、`model/list`、`shutdown`；通知 `thread/started`、`turn/started`、`item/started|completed`、`item/agentMessage/delta`、`item/reasoningSummary/delta`、`approval/requested`、`turn/completed|failed|interrupted`、`fault`。单行上限 1 MiB、pending 请求上限 8、通知队列上限 256；队列溢出时发 `fault` 并要求 `thread/read` 重同步，terminal 事件不静默丢弃。`turn/steer` 明确返回 `unsupported_method`。
+- app-server 与 TUI、headless 共用同一 `AgentClient`；协议只承载 id/status/name/hash，原始工具参数与输出不进入协议。
 
-未落地：stdio app-server、`nexora/jsonl/v1` 的公开 npm export path；TUI 仅骨架，delta 流、approval modal、diff/command cards、resume picker 与 PTY 集成待后续批次。
+未落地：真实 PTY 快照与 ink/react 分发（见 ADR-0019）；`turn/steer` 需要内核级 steer 入口。
 
 ## 验证
 

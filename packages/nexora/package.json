@@ -10,6 +10,10 @@
     "./jsonl/v1": {
       "types": "./dist/protocol/jsonl/v1/index.d.ts",
       "import": "./dist/protocol/jsonl/v1/index.js"
+    },
+    "./app-server/experimental": {
+      "types": "./dist/app-server/experimental.d.ts",
+      "import": "./dist/app-server/experimental.js"
     }
   },
   "files": [

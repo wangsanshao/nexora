@@ -22,6 +22,14 @@ function digest(filePath: string): `sha256:${string}` {
   return `sha256:${createHash("sha256").update(readFileSync(filePath)).digest("hex")}`;
 }
 
+async function until(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("condition was not met in time");
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
 function scriptedPatch(relativePath: string, expectedSha256: string, find = "world", replace = "nexora"): string {
   return JSON.stringify({
     name: "apply_patch",
@@ -297,6 +305,52 @@ describe("runCli", () => {
     expect(await runCli(["tui", "--thread", "bad id"], badThread.io, "0.0.0")).toBe(2);
     expect(badThread.stderr()).toContain("--thread requires a valid Thread ID");
   });
+
+  it("requires stdio for the app-server and rejects unknown options", async () => {
+    const withoutStdin = createIo();
+    expect(await runCli(["app-server"], withoutStdin.io, "0.0.0")).toBe(2);
+    expect(withoutStdin.stderr()).toContain("app_server_requires_stdio");
+    expect(withoutStdin.stdout()).toBe("");
+
+    const unknown = createIo();
+    expect(await runCli(["app-server", "--unknown"], unknown.io, "0.0.0")).toBe(2);
+    expect(unknown.stderr()).toContain("Unknown app-server option");
+  });
+
+  it("advertises the app-server in help", async () => {
+    const output = createIo();
+    expect(await runCli(["--help"], output.io, "0.0.0")).toBe(0);
+    expect(output.stdout()).toContain("app-server");
+    expect(output.stdout()).toContain("Usage:\n  nexora [options]");
+  });
+
+  it("serves initialize and shutdown over the CLI app-server stdio", async () => {
+    const { PassThrough } = await import("node:stream");
+    const output = createIo();
+    const stdin = new PassThrough();
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-cli-app-server-"));
+    try {
+      const running = runCli(
+        ["app-server", "--state-dir", stateRoot],
+        { ...output.io, stdin: stdin as unknown as NodeJS.ReadStream },
+        "0.0.0",
+      );
+      stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolRevision: 1 } })}\n`);
+      await until(() => output.stdout().includes("nexora.app-server"));
+      stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "shutdown" })}\n`);
+      stdin.end();
+      await expect(running).resolves.toBe(0);
+
+      const lines = output.stdout().trimEnd().split("\n");
+      for (const line of lines) {
+        expect(() => JSON.parse(line)).not.toThrow();
+      }
+      expect(lines[0]).toContain('"nexora.app-server"');
+      expect(output.stderr()).toBe("");
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it("requires explicit apply_patch opt-in for scripted patch calls", async () => {
     const output = createIo();

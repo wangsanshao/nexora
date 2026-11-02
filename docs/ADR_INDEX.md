@@ -28,7 +28,7 @@
 | [ADR-0012](./adr/ADR-0012-abort-controller-cancellation-tree.md) | AbortController 取消树 | Accepted | 1/3 | 父子取消作用域；Turn task 回投 mailbox；interrupt、graceful stop 与 actor abort 分离 |
 | [ADR-0013](./adr/ADR-0013-context-budget-and-compaction.md) | Context 预算与 Compaction | Accepted | 4 | 六格 contract 通过；head-drop/summarized/mid-turn/model_switch 与 context-limit 映射已实现 |
 | [ADR-0014](./adr/ADR-0014-public-jsonl-and-journal-separation.md) | Public JSONL v1 与 Internal Journal 分离 | Accepted | 4/5 | 六格 contract 通过；独立 `jsonl/v1` 版本空间、allowlist DTO、有界 transport、显式 backpressure fault 与公开 export path |
-| [ADR-0015](./adr/ADR-0015-agent-client-and-app-server.md) | AgentClient 和 stdio app-server | Proposed | 5 | AgentClient 与 CLI exec 已接入；TUI/headless/app-server 待实现 |
+| [ADR-0015](./adr/ADR-0015-agent-client-and-app-server.md) | AgentClient 和 stdio app-server | Proposed | 5 | AgentClient/TUI/headless/app-server 已共用同一门面；app-server 首批方法与通知已落地，待六格 CI 后接受 |
 | ADR-0016 | JSONC 配置与项目 Trust | 已确定 | 6 | 项目配置不可信，不能放宽权限或设置敏感 endpoint/命令 |
 | [ADR-0017](./adr/ADR-0017-credential-storage.md) | 凭据存储 | Accepted | 0/6 | 环境变量优先、无明文 fallback；六格 Keychain/headless 分类通过 |
 | [ADR-0018](./adr/ADR-0018-sqlite-driver-and-worker.md) | SQLite Driver 与 Worker | Accepted | 0/4 | 六格 contract/native clean-install 通过；首选 node:sqlite，未选 native 候选已移除 |
