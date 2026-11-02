@@ -83,4 +83,32 @@ describe("public draft projection", () => {
     expect(json).not.toContain("SECRET_OPAQUE");
     expect(json).toContain("sha256:output");
   });
+
+  it("projects steered input as a committed user_message item without its text", () => {
+    const core = projectThreadRecordToCoreEvent(
+      record({
+        type: "turn.steerQueued",
+        turnId: TURN_ID,
+        item: {
+          itemType: "user_message",
+          itemId: modelItemId("model-steer-1"),
+          threadId: THREAD_ID,
+          turnId: TURN_ID,
+          text: "SECRET_STEER_TEXT",
+        },
+      }),
+      { eventId: eventId("event-steer"), activitySequence: 1 },
+    );
+
+    const draft = projectCoreEventToPublicDraft(core);
+    expect(draft).toEqual({
+      protocol: "nexora.public.draft",
+      version: 0,
+      type: "model_item",
+      itemType: "user_message",
+      itemId: "model-steer-1",
+      turnId: "turn-1",
+    });
+    expect(JSON.stringify(draft)).not.toContain("SECRET_STEER_TEXT");
+  });
 });

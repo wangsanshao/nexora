@@ -256,6 +256,7 @@ describe("runCli", () => {
       expect(event.seq).toBe(index + 1);
     }
     expect(events.some((event) => event.type === "turn" && event.status === "queued")).toBe(true);
+    expect(events.some((event) => event.type === "model_item" && event.itemType === "user_message")).toBe(true);
     expect(events.some((event) => event.type === "agent_item" && event.itemType === "agent_message")).toBe(true);
     expect(events.some((event) => event.type === "tool_call" && event.name === "read_file")).toBe(true);
     expect(events.some((event) => event.type === "tool_output" && event.status === "ok")).toBe(true);

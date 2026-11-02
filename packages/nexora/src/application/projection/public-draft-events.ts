@@ -56,6 +56,17 @@ export function projectCoreEventToPublicDraft(event: CoreEvent): PublicDraftEven
     case "turn.interrupted":
     case "turn.recoverable":
       return { protocol, version, type: "turn", status: payload.type, threadId: event.threadId, turnId: payload.turnId };
+    case "turn.steerQueued":
+      // Steered input lands in the model window before sampling, so audiences
+      // must see it as a committed item rather than only in a later snapshot.
+      return {
+        protocol,
+        version,
+        type: "model_item",
+        itemType: payload.itemType,
+        itemId: payload.itemId,
+        turnId: payload.turnId,
+      };
     case "modelItem.appended": {
       const item = payload.item;
       if (item.itemType === "tool_call") {

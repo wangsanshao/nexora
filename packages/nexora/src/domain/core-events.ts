@@ -34,6 +34,8 @@ export type DurableCoreEventPayload =
       readonly type: "turn.steerQueued";
       readonly turnId: TurnId;
       readonly itemId: ModelItemId;
+      /** Steered input is always a user message; audiences need the kind. */
+      readonly itemType: "user_message";
     }
   | {
       readonly durability: "durable";
@@ -275,6 +277,7 @@ export function projectThreadRecordToCoreEvent(
           type: payload.type,
           turnId: payload.turnId,
           itemId: payload.item.itemId,
+          itemType: payload.item.itemType,
         },
       };
     case "turn.phaseChanged":

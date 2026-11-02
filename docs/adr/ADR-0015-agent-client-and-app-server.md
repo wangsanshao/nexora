@@ -87,6 +87,7 @@ client.close(): Promise<void>
 - approval 由 surface 提供 `ApprovalResolver`（`InProcessApprovalController`）：队列化、abort 优先、关闭时结算为 cancelled；modal 只展示 allowlist 摘要，不展示原始工具参数。审批队列已下沉到 `application/approval/approval-queue.ts`，TUI 与 app-server 共用同一实现。
 - stdio app-server 首批落地（`nexora app-server`，`app-server/experimental` export path）：JSON-RPC 2.0 over NDJSON；方法 `initialize`、`thread/create|resume|list|read`、`turn/start|interrupt`、`approval/respond`、`config/read`、`model/list`、`shutdown`；通知 `thread/started`、`turn/started`、`item/started|completed`、`item/agentMessage/delta`、`item/reasoningSummary/delta`、`approval/requested`、`turn/completed|failed|interrupted`、`fault`。单行上限 1 MiB、pending 请求上限 8、通知队列上限 256；队列溢出时发 `fault` 并要求 `thread/read` 重同步，terminal 事件不静默丢弃。`turn/steer` 明确返回 `unsupported_method`。
 - app-server 与 TUI、headless 共用同一 `AgentClient`；协议只承载 id/status/name/hash，原始工具参数与输出不进入协议。
+- 用户经 `turn/steer` 写入的输入由 `turn.steerQueued` 投影为 `model_item`（`itemType: user_message`，不含正文），app-server 因此发出 `item/completed`，订阅者不必依赖 `thread/read` 快照才能看到用户消息；`jsonl/v1` 相应多出一条 `model_item` 行。
 - app-server 拥有独立于 `jsonl/v1` 的 golden fixture：`test/fixtures/app-server-session-input.ndjson` 记录请求集合，`test/fixtures/app-server-stream.ndjson` 逐字节记录响应与通知流。确定性来自固定 Thread id、固定 `idPrefix` 与新增的显式 `AgentClient` `instanceId`（仅 fixture/replay 使用，生产调用省略），因此 id、hash 与 seq 跨平台稳定。
 
 未落地：真实 PTY 快照（当前由伪 TTY 驱动宽度与 resize 契约，见 ADR-0019）；`turn/steer` 需要内核级 steer 入口。
