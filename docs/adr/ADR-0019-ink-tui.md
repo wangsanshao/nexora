@@ -21,6 +21,7 @@ GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/
 - resume picker：`Ctrl+R` 通过 `ThreadCatalog`（CLI 用 projection `listThreads`，上限 20）列出 Thread，`j/k`/方向键移动、Enter 切换、Esc 取消。切换时先打开新 Thread 再关闭旧 Thread：打开失败保留当前会话并提示，成功则重建 transport/delta 订阅并按新 Thread 重放 transcript。运行中的 Turn 不允许切换，当前 Thread 被确认时只关闭 picker、不重开。
 - usage/context 面板：`status.ts` 只读 durable 状态生成面板——最近 sampling step 的 `context.estimatedTokens`、最近 compaction checkpoint 的 `tokenAccounting`，以及 `AgentClient.contextWindow`（窗口减去 output reserve）；provider exact usage 尚未持久化，面板一律标注为估算，不虚构精确值。
 - 宽度与 resize：`separatorWidth`/`truncateToColumns` 按显示宽度（CJK 记 2 列）约束单行 chrome（header、notice、审批目标、picker 行、status/context/compaction、degraded sandbox 提示），transcript 正文交给 Ink 自动换行；`TuiApp` 通过 `useStdout` 读取 `columns` 并订阅 `resize`，测试用伪 TTY（可写 `columns` + `emit("resize")`）覆盖 80/120 列。
+- 测试互操作：Ink 在任何 `CI` 进程里默认按非交互处理并抑制帧，`renderTui` 因此提供显式 `interactive` 覆盖项，伪 TTY 测试必须传 `true`；生产路径仍由 TTY 检查决定，不改变运行时行为。
 - delta 帧级合并：`#applyDelta` 只更新内存 partial，经 `#scheduleNotify` 合并为每 16 ms 最多一次重绘（`notifyIntervalMs`/`deltaScheduler` 可注入）；durable 事件与 submit/interrupt/resume 仍立即重绘并取消待处理帧，terminal 状态不会被延迟。
 - 分发：`scripts/build-tui.mjs` 用 esbuild 把 `app.tsx` + ink + react + yoga（base64 wasm）打成单个 ESM 文件，覆盖 tsc 产出的 `dist/tui/app.js`（`app.d.ts` 保留）。发布包 `dependencies` 继续为空，`verify-pack` 的空缓存离线安装不受影响；安装后 smoke 直接 `import` 该 bundle 并断言导出，证明没有裸依赖残留。ink 的 `react-devtools-core`（DEV 模式可选依赖）在构建期替换为 no-op stub，CJS 依赖的 `require('assert')` 由 banner 注入的 `createRequire` 承接。构建自检要求 bundle 可被 `import` 且导出 `renderTui`/`TuiApp`。
 

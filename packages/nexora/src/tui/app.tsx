@@ -173,6 +173,12 @@ export interface RenderTuiOptions {
   readonly stdin?: NodeJS.ReadStream;
   readonly stdout?: NodeJS.WriteStream;
   readonly stderr?: NodeJS.WriteStream;
+  /**
+   * Overrides Ink's interactivity detection. Ink treats every CI process as
+   * non-interactive regardless of stream flags, which suppresses frames; tests
+   * drive a fake TTY and must opt in explicitly.
+   */
+  readonly interactive?: boolean;
 }
 
 function resolveColumns(columns: number | undefined): number {
@@ -184,6 +190,7 @@ export async function renderTui(options: RenderTuiOptions): Promise<number> {
   const result = { code: 0 };
   const instance = render(<TuiApp session={options.session} onExit={(code) => (result.code = code)} />, {
     exitOnCtrlC: false,
+    ...(options.interactive === undefined ? {} : { interactive: options.interactive }),
     ...(options.stdin ? { stdin: options.stdin } : {}),
     ...(options.stdout ? { stdout: options.stdout } : {}),
     ...(options.stderr ? { stderr: options.stderr } : {}),

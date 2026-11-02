@@ -325,7 +325,9 @@ describe("runCli", () => {
     expect(output.stdout()).toContain("Usage:\n  nexora [options]");
   });
 
-  it("serves initialize and shutdown over the CLI app-server stdio", async () => {
+  // Windows state storage fails closed without a verified ACL hook (ADR-0032),
+  // so the CLI cannot open a Thread there yet.
+  it.skipIf(process.platform === "win32")("serves initialize and shutdown over the CLI app-server stdio", async () => {
     const { PassThrough } = await import("node:stream");
     const output = createIo();
     const stdin = new PassThrough();

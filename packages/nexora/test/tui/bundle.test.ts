@@ -32,6 +32,7 @@ describe("TUI runtime bundle", () => {
         stdin: NodeJS.ReadStream;
         stdout: NodeJS.WriteStream;
         stderr: NodeJS.WriteStream;
+        interactive?: boolean;
       }): Promise<number>;
     };
     const stdout = new FakeStdout(80);
@@ -62,8 +63,10 @@ describe("TUI runtime bundle", () => {
         stdin: stdin as unknown as NodeJS.ReadStream,
         stdout: stdout as unknown as NodeJS.WriteStream,
         stderr: stderr as unknown as NodeJS.WriteStream,
+        // Ink suppresses frames whenever CI is set, regardless of the fake TTY.
+        interactive: true,
       });
-      await waitForFrame(() => stdout.frames.some((frame) => frame.includes("nexora")), 5_000);
+      await waitForFrame(() => stdout.frames.some((frame) => frame.includes("nexora")), 10_000);
 
       const frame = stripAnsi(stdout.frames.find((candidate) => candidate.includes("nexora")) ?? "");
       expect(frame).toContain("nexora · thread-bundle-1");

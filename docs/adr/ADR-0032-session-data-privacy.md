@@ -4,6 +4,11 @@
 
 Accepted
 
+## 实施状态
+
+- POSIX：state 目录以 `0700` 创建并在打开时拒绝 group/world 可访问与 symlink；canonical storage 的已知凭据字段在首次落盘前脱敏。
+- Windows：`assertStateDirectory`/`ensureStateDirectory` 要求注入 `ensureWindowsAcl` 钩子，缺失时直接 fail closed。当前仓库只有测试替身，**没有生产级 ACL 验证实现**，因此 Windows 上的 `exec`/`tui`/`app-server`/`thread` 与 `doctor` 的 state-dir 检查都会失败退出（`doctor` 以 exit 1 和 `state-dir: fail` 报出）。补齐生产 ACL 后才能宣称 Windows 支持。
+
 ## 背景
 
 Nexora 为恢复 Thread 和继续执行，需要持久化用户提示、模型响应、工具调用与结果、运行状态及 Provider 返回的 opaque state。这些内容可能包含源代码、文件内容、命令输出、个人信息、业务数据和意外粘贴的 secret。与此同时，日志、公开 JSONL、app-server、OpenTelemetry（OTel）和 doctor bundle 面向不同受众，不能因为数据已存在于本地恢复存储，就默认允许它出现在诊断、遥测或公开协议中。
