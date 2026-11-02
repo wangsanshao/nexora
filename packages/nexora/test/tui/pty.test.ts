@@ -88,9 +88,10 @@ function spawnTui(columns: number): PtyHarness {
   };
 }
 
-// Windows TUI acceptance is not enabled yet: the ACL exists now (ADR-0032), but
-// Ink rendering under ConPTY is only covered by the PTY spike so far.
-describe.skipIf(process.platform === "win32" || !cliBuilt)("TUI under a real PTY", () => {
+// Runs on every platform the built CLI can start on. Windows uses ConPTY through
+// the same node-pty API; the PTY spike already proved resize and Ctrl+C delivery
+// there, and state storage now has ACLs plus file-level durability (ADR-0031/0032).
+describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
   it("renders at 80 columns, repaints on resize and restores the cursor", async () => {
     const harness = spawnTui(80);
     try {
