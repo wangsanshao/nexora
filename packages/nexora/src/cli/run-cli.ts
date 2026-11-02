@@ -41,6 +41,9 @@ import { InProcessApprovalController } from "../tui/approval-controller.js";
 import { toThreadSummary, type ThreadCatalog } from "../tui/catalog.js";
 import { ApprovalQueue } from "../application/approval/approval-queue.js";
 import { AppServer, type AppServerThreadSummary } from "../app-server/server.js";
+import { runAuthCommand } from "./commands/auth.js";
+import { runConfigCommand } from "./commands/config.js";
+import { runDoctorCommand } from "./commands/doctor.js";
 
 export interface CliIo {
   stdout: { write(text: string): unknown };
@@ -79,6 +82,9 @@ Commands:
   exec            Run scripted read-only workspace exec preview (not a live model)
   tui             Start the interactive surface (requires a TTY; scripted echo model)
   app-server      Serve the experimental JSON-RPC/NDJSON app-server over stdio
+  doctor          Check node, state directory, projection and TUI runtime [--state-dir <path>]
+  config          Print the effective configuration (defaults only) [--state-dir <path>]
+  auth status     Report whether credentials come from the environment, never their value
   thread list     List projected Threads [--state-dir <path>] [--limit <n>]
   thread search   Search projected Thread text and tool names <query> [--state-dir <path>] [--limit <n>]
   thread show     Show one projected Thread summary <threadId> [--state-dir <path>]
@@ -150,6 +156,15 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
   }
   if (args[0] === "app-server") {
     return runAppServerCommand(args.slice(1), io, options);
+  }
+  if (args[0] === "doctor") {
+    return runDoctorCommand(args.slice(1), io);
+  }
+  if (args[0] === "config") {
+    return runConfigCommand(args.slice(1), io, process.cwd());
+  }
+  if (args[0] === "auth") {
+    return runAuthCommand(args.slice(1), io);
   }
   if (args[0] !== "exec") {
     io.stderr.write("Unknown argument. Run 'nexora --help' for usage.\n");
