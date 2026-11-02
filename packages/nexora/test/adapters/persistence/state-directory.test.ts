@@ -108,8 +108,12 @@ describe("private state directory boundaries", () => {
 describe("directory synchronization capability", () => {
   it("only downgrades an explicit unsupported directory fsync", () => {
     const state = root();
-    vi.mocked(fs.fsyncSync).mockImplementation(() => { throw Object.assign(new Error("unsupported"), { code: "ENOTSUP" }); });
-    expect(syncDirectoryIfSupported(state)).toBe(false);
+    const hooks = {
+      syncDirectory() {
+        throw Object.assign(new Error("unsupported"), { code: "ENOTSUP" });
+      },
+    };
+    expect(syncDirectoryIfSupported(state, hooks)).toBe(false);
   });
 
   it.runIf(process.platform !== "win32").each(["EIO", "ENOSPC"])("propagates real %s directory fsync errors", (code) => {
@@ -126,8 +130,12 @@ describe("directory synchronization capability", () => {
 
   it.runIf(process.platform === "win32")("downgrades Windows EPERM directory fsync to unsupported", () => {
     const state = root();
-    vi.mocked(fs.fsyncSync).mockImplementation(() => { throw Object.assign(new Error("EPERM"), { code: "EPERM" }); });
-    expect(syncDirectoryIfSupported(state)).toBe(false);
+    const hooks = {
+      syncDirectory() {
+        throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      },
+    };
+    expect(syncDirectoryIfSupported(state, hooks)).toBe(false);
   });
 
   it.runIf(process.platform !== "win32")("propagates missing-directory open errors", () => {
