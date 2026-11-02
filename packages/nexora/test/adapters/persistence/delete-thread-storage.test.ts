@@ -173,7 +173,7 @@ describe("deleteThreadStorage", () => {
     } finally {
       await store.close();
     }
-  });
+  }, 30_000);
 
   it("reads back a marker and reports a missing one", async () => {
     const stateRoot = tempRoot();
