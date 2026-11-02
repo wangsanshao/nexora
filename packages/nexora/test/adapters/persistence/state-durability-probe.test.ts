@@ -63,4 +63,23 @@ describe("probeStateDurabilityCapability", () => {
       },
     });
   });
+
+  it("records unsupported directory sync without failing the other primitives", () => {
+    const capability = probeStateDurabilityCapability({
+      stateRoot: tempRoot(),
+      stateDirectoryHooks: testStateDirectoryHooks,
+      hooks: { ...testDurabilityHooks, platform: "win32" },
+    });
+
+    expect(capability).toMatchObject({
+      verified: false,
+      reasonCode: "state_directory_sync_unverified",
+      statePathProbe: {
+        primitiveProbeVerified: true,
+        fileSyncVerified: true,
+        directorySyncVerified: false,
+        atomicRenameVerified: true,
+      },
+    });
+  });
 });

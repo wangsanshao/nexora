@@ -1,7 +1,7 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-import { type DurabilitySyncHooks, renameStrict, syncDirectoryStrict, syncFileStrict } from "./durability-sync.js";
+import { type DurabilitySyncHooks, renameStrict, supportsDirectorySync, syncDirectoryStrict, syncFileStrict } from "./durability-sync.js";
 import { ensureStateDirectory, type StateDirectoryPlatformHooks } from "./state-directory.js";
 
 export interface StateDurabilityProbeResult {
@@ -40,8 +40,10 @@ export function probeStateDurabilityCapability(options: ProbeStateDurabilityCapa
   try {
     ensureStateDirectory(stateRoot, options.stateDirectoryHooks);
     mkdirSync(probeDirectory, { recursive: true, mode: 0o700 });
-    syncDirectoryStrict(stateRoot, hooks);
-    directorySyncVerified = true;
+    if (supportsDirectorySync(hooks.platform)) {
+      syncDirectoryStrict(stateRoot, hooks);
+      directorySyncVerified = true;
+    }
     writeFileSync(tempPath, "probe\n", { mode: 0o600 });
     syncFileStrict(tempPath, hooks);
     fileSyncVerified = true;
@@ -52,9 +54,9 @@ export function probeStateDurabilityCapability(options: ProbeStateDurabilityCapa
     return capability(stateRoot, {
       primitiveProbeVerified: true,
       fileSyncVerified,
-      directorySyncVerified: true,
+      directorySyncVerified,
       atomicRenameVerified,
-    }, unverifiedReasonCode);
+    }, directorySyncVerified ? unverifiedReasonCode : "state_directory_sync_unverified");
   } catch (error) {
     rmSync(tempPath, { force: true });
     rmSync(finalPath, { force: true });

@@ -4,6 +4,18 @@ export interface DurabilitySyncHooks {
   readonly syncFile?: (filePath: string) => void;
   readonly syncDirectory?: (directoryPath: string) => void;
   readonly rename?: (from: string, to: string) => void;
+  /** Test seam; defaults to the real platform. */
+  readonly platform?: NodeJS.Platform;
+}
+
+/**
+ * Windows has no user-mode directory flush primitive: opening a directory handle
+ * from Node fails, and FlushFileBuffers needs FILE_FLAG_BACKUP_SEMANTICS. ADR-0031
+ * therefore records directory durability as unsupported there; callers keep the
+ * file-level fsync and the durability capability stays unverified.
+ */
+export function supportsDirectorySync(platform: NodeJS.Platform = process.platform): boolean {
+  return platform !== "win32";
 }
 
 export function syncFileStrict(filePath: string, hooks: DurabilitySyncHooks = {}): void {
@@ -42,6 +54,7 @@ export function syncDirectoryStrict(directoryPath: string, hooks: DurabilitySync
     hooks.syncDirectory(directoryPath);
     return;
   }
+  if (!supportsDirectorySync(hooks.platform)) return;
   const fd = openSync(directoryPath, "r");
   try {
     fsyncSync(fd);
@@ -60,6 +73,7 @@ export function syncDirectoryIfSupported(directoryPath: string, hooks: Durabilit
       throw error;
     }
   }
+  if (!supportsDirectorySync(hooks.platform)) return false;
   const fd = openSync(directoryPath, "r");
   try {
     try {

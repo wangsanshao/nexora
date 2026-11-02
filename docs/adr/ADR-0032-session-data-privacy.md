@@ -14,7 +14,7 @@ Accepted
   - 校验结果按 `path + dev:ino` 记忆化，路径被替换时重新校验；**每次 journal append 不再重复启动子进程**，残余风险是进程存活期间外部改写 ACL 不会被立即发现。
   - 严格模式代价：显式移除 SYSTEM/Administrators 的继承 ACE，系统备份或杀软若需要读取需另行授权。
   - 前端语义：Windows 路径是「加固 + 校验」，因此 `doctor` 等首次触达 state 目录的命令可能收紧既有 ACL（POSIX 仍是只读校验）。
-  - 限制：ACL 已不再是 Windows 的阻塞项，但目录 `fsync` 在 Windows 不可用（见 ADR-0031），任何持久化写入仍会 fail closed，`exec`/`tui`/`app-server` 因此暂时无法在 Windows 端到端运行。
+  - 限制：Windows 目录 `fsync` 不可用（ADR-0031 补充），实现降级为「文件级 flush + 目录 no-op」；durability capability 仍为 unverified，真实副作用继续被拒绝，但无副作用的 journal/投影写入可以工作。
 
 ## 背景
 

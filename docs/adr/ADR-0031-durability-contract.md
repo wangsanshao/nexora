@@ -6,6 +6,15 @@ Accepted
 
 GitHub Actions runs `33180866893` 和 `33183557946` 已在六格矩阵通过 process-crash、lock/fencing、file sync、目录 capability、rename、artifact ordering 和 fail-closed contract。当前没有任何组合获得 OS-crash 或断电级真实副作用资格；阶段 3 在新增对应证据并更新支持矩阵前必须拒绝所有 write/process/network 副作用。
 
+## Windows 目录同步补充（2026-11-02）
+
+Windows 没有 Node 可用的用户态目录 flush 原语：打开目录句柄会失败，`FlushFileBuffers` 需要 `FILE_FLAG_BACKUP_SEMANTICS`，而发布包不能引入 native 依赖。实现因此区分两件事：
+
+- **文件级 sync 仍然执行**：journal 先写文件并 `fsync`，rename 仍走原子 API。
+- **目录 sync 在 Windows 上明确不支持**：`syncDirectoryStrict` 变成记录在案的 no-op，`syncDirectoryIfSupported` 返回 `false`，durability probe 报告 `directorySyncVerified: false` 与 `state_directory_sync_unverified`。
+
+后果：`StateDurabilityCapability.verified` 在 Windows 上保持 `false`，`ProductionSideEffectSafetyGate` 继续拒绝所有 write/process 副作用，因此该降级只影响无副作用的 journal/投影写入（例如 `exec --fake` 与交互预览）。OS 崩溃或断电时，Windows 上的新建目录项/rename 结果没有 durability 承诺；一旦需要真实副作用或 Windows 目录级保证，必须引入 native helper 并先更新 [DURABILITY_CONTRACT.md](../DURABILITY_CONTRACT.md) 的支持矩阵。
+
 ## 背景
 
 Nexora 以 JSONL journal 为事实源，以 SQLite 为可删除重建的投影，并在真实副作用开始前持久化 `tool.executionStarted`。如果“已写入”“已 flush”与“在声明的故障模型下 durable”没有严格区分，系统可能在崩溃后：
