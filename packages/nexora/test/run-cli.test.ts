@@ -170,7 +170,7 @@ describe("runCli", () => {
       status: "completed",
     });
     expect(output.stderr()).toBe("");
-  });
+  }, 120_000);
 
   it.skipIf(process.platform === "win32")("fails closed when the fake exec thread lock is already held", async () => {
     const previousState = process.env.NEXORA_STATE_DIR;

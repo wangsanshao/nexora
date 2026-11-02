@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -27,25 +27,28 @@ interface Call {
   readonly env: NodeJS.ProcessEnv;
 }
 
-function ok(stdout = ""): WindowsDurabilityCommandResult {
-  return { status: 0, stdout, stderr: "" };
+function ok(): WindowsDurabilityCommandResult {
+  return { status: 0, stdout: "", stderr: "" };
 }
 
-/**
- * Simulates the PowerShell invocations. The compile step is expected to write
- * the assembly file (PowerShell's Add-Type -OutputAssembly does that), so the
- * fake creates it before reporting success.
- */
 function fakeRunner(options: { failCompile?: boolean; failInvoke?: boolean } = {}) {
   const calls: Call[] = [];
   return {
     calls,
     run(command: string, args: readonly string[], env: NodeJS.ProcessEnv): WindowsDurabilityCommandResult {
       calls.push({ command, args: [...args], env });
+      if (command.endsWith("csc.exe")) {
+        if (options.failCompile) return { status: 1, stdout: "", stderr: "csc failed" };
+        const output = args.find((arg) => arg.startsWith("/out:"));
+        if (!output) return { status: 1, stdout: "", stderr: "no /out" };
+        const outputPath = output.slice("/out:".length);
+        mkdirSync(path.dirname(outputPath), { recursive: true });
+        writeFileSync(outputPath, "exe");
+        return ok();
+      }
       const script = args.at(-1) ?? "";
-      if (script.includes("Add-Type -TypeDefinition")) {
+      if (script.includes("Add-Type")) {
         if (options.failCompile) return { status: 1, stdout: "", stderr: "csc not found" };
-        mkdirSync(path.dirname(String(env["NEXORA_DURABILITY_ASSEMBLY"])), { recursive: true });
         writeFileSync(String(env["NEXORA_DURABILITY_ASSEMBLY"]), "assembly");
         return ok();
       }
@@ -56,36 +59,60 @@ function fakeRunner(options: { failCompile?: boolean; failInvoke?: boolean } = {
 }
 
 describe("Windows durability helper", () => {
-  it("compiles once and then reuses the cached assembly", () => {
+  it("compiles the console helper once and reuses it per call", () => {
     const cache = tempDir();
+    const executable = path.join(cache, "NexoraVolume.exe");
     const runner = fakeRunner();
-    const helper = createWindowsDurability({ run: runner.run, platform: "win32", cacheDirectory: cache });
+    const helper = createWindowsDurability({
+      run: runner.run,
+      platform: "win32",
+      cacheDirectory: cache,
+      cscPath: () => "C:\\csc.exe",
+    });
+
+    helper.flushDirectory("C:\\state");
+    helper.flushDirectory("C:\\state");
+
+    const compiles = runner.calls.filter((call) => call.command.endsWith("csc.exe"));
+    expect(compiles).toHaveLength(1);
+    expect(existsSync(executable)).toBe(true);
+    expect(runner.calls.filter((call) => call.command === executable).map((call) => call.args)).toEqual([
+      ["flush", "C:\\state"],
+      ["flush", "C:\\state"],
+    ]);
+  });
+
+  it("falls back to the PowerShell assembly when csc is unavailable", () => {
+    const runner = fakeRunner();
+    const helper = createWindowsDurability({
+      run: runner.run,
+      platform: "win32",
+      cacheDirectory: tempDir(),
+      cscPath: () => null,
+    });
 
     helper.flushDirectory("C:\\state");
     helper.flushDirectory("C:\\state");
 
     const compiles = runner.calls.filter((call) => (call.args.at(-1) ?? "").includes("Add-Type"));
     expect(compiles).toHaveLength(1);
-    expect(compiles[0]?.env["NEXORA_DURABILITY_SOURCE"]).toContain("CreateFileW");
-    expect(existsSync(path.join(cache, "NexoraVolume.dll"))).toBe(true);
-
-    const invokes = runner.calls.filter((call) => !(call.args.at(-1) ?? "").includes("Add-Type"));
+    const invokes = runner.calls.filter((call) => (call.args.at(-1) ?? "").includes("[NexoraVolume]::FlushDirectory("));
     expect(invokes).toHaveLength(2);
-    expect(invokes[0]?.args.at(-1)).toContain("[NexoraVolume]::FlushDirectory(");
     expect(invokes[0]?.env["NEXORA_DURABILITY_ARG_0"]).toBe("C:\\state");
-    expect(readFileSync(path.join(cache, "NexoraVolume.dll"), "utf8")).toBe("assembly");
   });
 
   it("passes both paths to the write-through rename", () => {
     const runner = fakeRunner();
-    const helper = createWindowsDurability({ run: runner.run, platform: "win32", cacheDirectory: tempDir() });
+    const helper = createWindowsDurability({
+      run: runner.run,
+      platform: "win32",
+      cacheDirectory: tempDir(),
+      cscPath: () => "C:\\csc.exe",
+    });
 
     helper.renameWriteThrough("C:\\a.tmp", "C:\\a.done");
 
-    const invoke = runner.calls.at(-1);
-    expect(invoke?.args.at(-1)).toContain("RenameWriteThrough(");
-    expect(invoke?.env["NEXORA_DURABILITY_ARG_0"]).toBe("C:\\a.tmp");
-    expect(invoke?.env["NEXORA_DURABILITY_ARG_1"]).toBe("C:\\a.done");
+    expect(runner.calls.at(-1)?.args).toEqual(["rename", "C:\\a.tmp", "C:\\a.done"]);
   });
 
   it("fails closed when compilation fails", () => {
@@ -93,16 +120,18 @@ describe("Windows durability helper", () => {
       run: fakeRunner({ failCompile: true }).run,
       platform: "win32",
       cacheDirectory: tempDir(),
+      cscPath: () => null,
     });
 
     expect(() => helper.flushDirectory("C:\\state")).toThrow("compilation failed");
   });
 
-  it("fails closed when the flush returns a non-zero code", () => {
+  it("fails closed when the helper returns a non-zero code", () => {
     const helper = createWindowsDurability({
       run: fakeRunner({ failInvoke: true }).run,
       platform: "win32",
       cacheDirectory: tempDir(),
+      cscPath: () => "C:\\csc.exe",
     });
 
     expect(() => helper.flushDirectory("C:\\state")).toThrow("failed with code 5");
@@ -136,7 +165,7 @@ describe.runIf(process.platform === "win32")("Windows durability helper on the r
 
     expect(existsSync(to)).toBe(true);
     expect(existsSync(from)).toBe(false);
-    // The first call compiles the assembly; later calls only load it.
-    if (firstMs > 1_000) expect(secondMs).toBeLessThan(firstMs);
+    expect(secondMs).toBeLessThan(5_000);
+    expect(firstMs).toBeGreaterThanOrEqual(secondMs);
   }, 120_000);
 });

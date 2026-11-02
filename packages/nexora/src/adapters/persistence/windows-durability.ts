@@ -1,20 +1,22 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 /**
  * Directory durability primitives for Windows, without npm dependencies.
  *
- * Node cannot open a directory handle, so the only user-mode route is
- * `CreateFileW(..., FILE_FLAG_BACKUP_SEMANTICS) + FlushFileBuffers` through
- * P/Invoke. Windows PowerShell ships `Add-Type`, which compiles the C# below to
- * an assembly once; later calls only load it, so the per-call cost is close to a
- * process spawn instead of a compile.
+ * Node cannot open a directory handle, so this needs
+ * `CreateFileW(..., FILE_FLAG_BACKUP_SEMANTICS) + FlushFileBuffers` and
+ * `MoveFileExW(MOVEFILE_WRITE_THROUGH)` through P/Invoke (see
+ * docs/spikes/windows-durability.md: `GENERIC_READ` alone is denied,
+ * `GENERIC_READ | GENERIC_WRITE` succeeds).
  *
- * Measurements (docs/spikes/windows-durability.md): `GENERIC_READ` alone is
- * rejected with ERROR_ACCESS_DENIED, `GENERIC_READ | GENERIC_WRITE` succeeds;
- * `MoveFileExW` with MOVEFILE_WRITE_THROUGH flushes a rename.
+ * The C# is compiled once into a tiny console executable cached under %TEMP%;
+ * each barrier then costs a ~20-40ms process spawn instead of ~300ms for
+ * PowerShell. When `csc.exe` is unavailable the helper falls back to compiling
+ * a DLL with PowerShell's `Add-Type` and invoking it there, which is slower but
+ * keeps the guarantee.
  */
 export interface WindowsDurabilityCommandResult {
   readonly status: number | null;
@@ -26,17 +28,20 @@ export interface WindowsDurabilityOptions {
   readonly run?: (command: string, args: readonly string[], env: NodeJS.ProcessEnv) => WindowsDurabilityCommandResult;
   readonly platform?: NodeJS.Platform;
   readonly cacheDirectory?: string;
+  /** Test seam: resolves the C# compiler; returning null forces the PowerShell fallback. */
+  readonly cscPath?: () => string | null;
 }
 
-const assemblyName = "NexoraVolume";
-const assemblyFileName = `${assemblyName}.dll`;
+export interface WindowsDurability {
+  flushDirectory(directoryPath: string): void;
+  renameWriteThrough(from: string, to: string): void;
+}
+
+const executableName = "NexoraVolume.exe";
+const assemblyName = "NexoraVolume.dll";
 const maxDiagnosticChars = 200;
 
-const nativeSource = String.raw`
-using System;
-using System.Runtime.InteropServices;
-
-public static class NexoraVolume {
+const nativeDeclarations = String.raw`
     const uint GENERIC_READ = 0x80000000;
     const uint GENERIC_WRITE = 0x40000000;
     const uint FILE_SHARE_ALL = 0x7;
@@ -72,66 +77,80 @@ public static class NexoraVolume {
     public static int RenameWriteThrough(string from, string to) {
         return MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : Marshal.GetLastWin32Error();
     }
+`;
+
+const classSource = String.raw`
+using System;
+using System.Runtime.InteropServices;
+
+public static class NexoraVolume {
+${nativeDeclarations}
 }
 `;
 
-export interface WindowsDurability {
-  flushDirectory(directoryPath: string): void;
-  renameWriteThrough(from: string, to: string): void;
+const programSource = String.raw`
+using System;
+
+public static class NexoraVolumeProgram {
+${nativeDeclarations}
+
+    public static int Main(string[] args) {
+        if (args.Length < 2) return 87;
+        if (args[0] == "flush") return NexoraVolume.FlushDirectory(args[1]);
+        if (args[0] == "rename" && args.Length >= 3) return NexoraVolume.RenameWriteThrough(args[1], args[2]);
+        return 87;
+    }
 }
+`;
 
 export function createWindowsDurability(options: WindowsDurabilityOptions = {}): WindowsDurability {
   const run = options.run ?? defaultRun;
   const platform = options.platform ?? process.platform;
   const cacheDirectory = options.cacheDirectory ?? path.join(tmpdir(), "nexora-durability-v1");
-  const assemblyPath = path.join(cacheDirectory, assemblyFileName);
-  let prepared = false;
+  const executablePath = path.join(cacheDirectory, executableName);
+  const assemblyPath = path.join(cacheDirectory, assemblyName);
+  const interpreter = "powershell.exe";
+  const resolveCsc = options.cscPath ?? cscPath;
 
-  const ensureAssembly = (): string => {
-    if (prepared) return assemblyPath;
+  const assertPlatform = (): void => {
     if (platform !== "win32") {
       throw new Error("Windows directory durability is only available on Windows");
     }
     mkdirSync(cacheDirectory, { recursive: true });
-    if (!existsSync(assemblyPath)) {
-      const tempAssembly = path.join(cacheDirectory, `${assemblyFileName}.${process.pid}.tmp`);
+  };
+
+  const compileClassWithPowerShell = (): string => {
+    if (existsSync(assemblyPath)) return assemblyPath;
+    const tempAssembly = path.join(cacheDirectory, `${assemblyName}.${process.pid}.tmp`);
+    rmSync(tempAssembly, { force: true });
+    const compile = run(
+      interpreter,
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        "$ErrorActionPreference='Stop'; Add-Type -TypeDefinition $env:NEXORA_DURABILITY_SOURCE -OutputAssembly $env:NEXORA_DURABILITY_ASSEMBLY",
+      ],
+      {
+        ...process.env,
+        NEXORA_DURABILITY_SOURCE: classSource,
+        NEXORA_DURABILITY_ASSEMBLY: tempAssembly,
+      },
+    );
+    if (compile.status !== 0 || !existsSync(tempAssembly)) {
       rmSync(tempAssembly, { force: true });
-      const compile = run(
-        "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-ExecutionPolicy",
-          "Bypass",
-          "-Command",
-          "$ErrorActionPreference='Stop'; Add-Type -TypeDefinition $env:NEXORA_DURABILITY_SOURCE -OutputAssembly $env:NEXORA_DURABILITY_ASSEMBLY",
-        ],
-        {
-          ...process.env,
-          NEXORA_DURABILITY_SOURCE: nativeSource,
-          NEXORA_DURABILITY_ASSEMBLY: tempAssembly,
-        },
-      );
-      if (compile.status !== 0 || !existsSync(tempAssembly)) {
-        rmSync(tempAssembly, { force: true });
-        throw new Error(`Windows durability helper compilation failed: ${diagnostic(compile)}`);
-      }
-      try {
-        renameSync(tempAssembly, assemblyPath);
-      } catch (error) {
-        // Another process may have published the assembly first.
-        rmSync(tempAssembly, { force: true });
-        if (!existsSync(assemblyPath)) throw error;
-      }
+      throw new Error(`Windows durability helper compilation failed: ${diagnostic(compile)}`);
     }
-    prepared = true;
+    publish(tempAssembly, assemblyPath);
     return assemblyPath;
   };
 
-  const invoke = (method: string, args: readonly string[]): void => {
-    const assembly = ensureAssembly();
+  const invokeViaPowerShell = (method: string, args: readonly string[]): void => {
+    const assembly = compileClassWithPowerShell();
     const result = run(
-      "powershell.exe",
+      interpreter,
       [
         "-NoProfile",
         "-NonInteractive",
@@ -147,19 +166,69 @@ export function createWindowsDurability(options: WindowsDurabilityOptions = {}):
       },
     );
     if (result.status !== 0) {
-      const code = typeof result.status === "number" ? result.status : "unknown";
-      throw new Error(`Windows durability helper ${method} failed with code ${code}: ${diagnostic(result)}`);
+      throw new Error(`Windows durability helper ${method} failed with code ${result.status ?? "unknown"}: ${diagnostic(result)}`);
     }
+  };
+
+  /** Compiles the console helper on first use; returns false when csc is unavailable. */
+  const ensureExecutable = (): boolean => {
+    if (existsSync(executablePath)) return true;
+    const csc = resolveCsc();
+    if (csc === null) return false;
+    const sourcePath = path.join(cacheDirectory, "NexoraVolumeProgram.cs");
+    const tempExecutable = path.join(cacheDirectory, `${executableName}.${process.pid}.tmp`);
+    rmSync(tempExecutable, { force: true });
+    writeFileSync(sourcePath, programSource);
+    const compile = run(csc, ["/nologo", "/target:exe", `/out:${tempExecutable}`, sourcePath], process.env);
+    if (compile.status !== 0 || !existsSync(tempExecutable)) {
+      rmSync(tempExecutable, { force: true });
+      return false;
+    }
+    try {
+      publish(tempExecutable, executablePath);
+      return true;
+    } catch {
+      return existsSync(executablePath);
+    }
+  };
+
+  const invoke = (command: "flush" | "rename", args: readonly string[], method: string): void => {
+    assertPlatform();
+    if (ensureExecutable()) {
+      const result = run(executablePath, [command, ...args], process.env);
+      if (result.status === 0) return;
+      throw new Error(`Windows durability helper ${method} failed with code ${result.status ?? "unknown"}: ${diagnostic(result)}`);
+    }
+    invokeViaPowerShell(method, args);
   };
 
   return {
     flushDirectory(directoryPath: string): void {
-      invoke("FlushDirectory", [directoryPath]);
+      invoke("flush", [directoryPath], "FlushDirectory");
     },
     renameWriteThrough(from: string, to: string): void {
-      invoke("RenameWriteThrough", [from, to]);
+      invoke("rename", [from, to], "RenameWriteThrough");
     },
   };
+}
+
+function cscPath(): string | null {
+  const windowsDirectory = process.env["WINDIR"] ?? "C:\\Windows";
+  const candidates = [
+    path.join(windowsDirectory, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe"),
+    path.join(windowsDirectory, "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe"),
+  ];
+  return candidates.find((candidate) => existsSync(candidate)) ?? null;
+}
+
+function publish(tempPath: string, finalPath: string): void {
+  try {
+    renameSync(tempPath, finalPath);
+  } catch (error) {
+    // A concurrent process may have published the artifact first.
+    rmSync(tempPath, { force: true });
+    if (!existsSync(finalPath)) throw error;
+  }
 }
 
 function defaultRun(
