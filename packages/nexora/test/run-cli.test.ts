@@ -159,7 +159,8 @@ describe("runCli", () => {
   it.runIf(process.platform === "win32")("runs the fake exec through the production Windows ACL", async () => {
     const output = createIo();
 
-    expect(await runCli(["exec", "--fake", "hello"], output.io, "0.0.0")).toBe(0);
+    const code = await runCli(["exec", "--fake", "hello"], output.io, "0.0.0");
+    expect(code, output.stderr()).toBe(0);
     expect(JSON.parse(output.stdout())).toMatchObject({
       protocol: "nexora.public.draft",
       version: 0,
