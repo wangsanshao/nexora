@@ -40,7 +40,7 @@ describe("durability sync platform behaviour", () => {
     expect(syncDirectoryIfSupported(directory, { platform: "win32" })).toBe(false);
   });
 
-  it("still flushes directories on POSIX", () => {
+  it.runIf(process.platform !== "win32")("still flushes directories on POSIX", () => {
     const directory = tempDir();
     expect(syncDirectoryIfSupported(directory)).toBe(true);
   });

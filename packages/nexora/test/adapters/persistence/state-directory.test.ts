@@ -112,7 +112,7 @@ describe("directory synchronization capability", () => {
     expect(syncDirectoryIfSupported(state)).toBe(false);
   });
 
-  it.each(["EIO", "ENOSPC"])("propagates real %s directory fsync errors", (code) => {
+  it.runIf(process.platform !== "win32").each(["EIO", "ENOSPC"])("propagates real %s directory fsync errors", (code) => {
     const state = root();
     vi.mocked(fs.fsyncSync).mockImplementation(() => { throw Object.assign(new Error(code), { code }); });
     expect(() => syncDirectoryIfSupported(state)).toThrow(code);
@@ -130,7 +130,7 @@ describe("directory synchronization capability", () => {
     expect(syncDirectoryIfSupported(state)).toBe(false);
   });
 
-  it("propagates missing-directory open errors", () => {
+  it.runIf(process.platform !== "win32")("propagates missing-directory open errors", () => {
     expect(() => syncDirectoryIfSupported(path.join(root(), "missing"))).toThrow();
   });
 });

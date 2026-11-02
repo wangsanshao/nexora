@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
+import { supportsDirectorySync } from "../../../src/adapters/persistence/durability-sync.js";
 import { probeStateDurabilityCapability } from "../../../src/adapters/persistence/state-durability-probe.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "./test-state-directory-hooks.js";
 
@@ -30,13 +31,14 @@ describe("probeStateDurabilityCapability", () => {
       stateDirectoryHooks: testStateDirectoryHooks,
     });
 
+    const directorySync = supportsDirectorySync();
     expect(capability).toMatchObject({
       verified: false,
-      reasonCode: "production_durability_unverified",
+      reasonCode: directorySync ? "production_durability_unverified" : "state_directory_sync_unverified",
       statePathProbe: {
         primitiveProbeVerified: true,
         fileSyncVerified: true,
-        directorySyncVerified: true,
+        directorySyncVerified: directorySync,
         atomicRenameVerified: true,
       },
     });
