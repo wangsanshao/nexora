@@ -1,5 +1,7 @@
 import { closeSync, fsyncSync, openSync, renameSync } from "node:fs";
 
+import { createWindowsDurability, type WindowsDurability } from "./windows-durability.js";
+
 export interface DurabilitySyncHooks {
   readonly syncFile?: (filePath: string) => void;
   readonly syncDirectory?: (directoryPath: string) => void;
@@ -16,6 +18,13 @@ export interface DurabilitySyncHooks {
  */
 export function supportsDirectorySync(platform: NodeJS.Platform = process.platform): boolean {
   return platform !== "win32";
+}
+
+let windowsDurability: WindowsDurability | null = null;
+
+function windowsDurabilityBridge(): WindowsDurability {
+  windowsDurability ??= createWindowsDurability();
+  return windowsDurability;
 }
 
 export function syncFileStrict(filePath: string, hooks: DurabilitySyncHooks = {}): void {
@@ -54,7 +63,11 @@ export function syncDirectoryStrict(directoryPath: string, hooks: DurabilitySync
     hooks.syncDirectory(directoryPath);
     return;
   }
-  if (!supportsDirectorySync(hooks.platform)) return;
+  if (hooks.platform === "win32") return;
+  if (process.platform === "win32") {
+    windowsDurabilityBridge().flushDirectory(directoryPath);
+    return;
+  }
   const fd = openSync(directoryPath, "r");
   try {
     fsyncSync(fd);
@@ -73,7 +86,15 @@ export function syncDirectoryIfSupported(directoryPath: string, hooks: Durabilit
       throw error;
     }
   }
-  if (!supportsDirectorySync(hooks.platform)) return false;
+  if (hooks.platform === "win32") return false;
+  if (process.platform === "win32") {
+    try {
+      windowsDurabilityBridge().flushDirectory(directoryPath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   const fd = openSync(directoryPath, "r");
   try {
     try {
@@ -105,6 +126,12 @@ function isUnsupportedDirectorySync(error: unknown): boolean {
 export function renameStrict(from: string, to: string, hooks: DurabilitySyncHooks = {}): void {
   if (hooks.rename) {
     hooks.rename(from, to);
+    return;
+  }
+  if (hooks.platform !== "win32" && process.platform === "win32") {
+    // MOVEFILE_WRITE_THROUGH flushes the rename itself, so no directory flush is
+    // required afterwards on Windows.
+    windowsDurabilityBridge().renameWriteThrough(from, to);
     return;
   }
   renameSync(from, to);

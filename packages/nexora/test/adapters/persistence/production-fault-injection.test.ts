@@ -7,7 +7,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import { FilesystemArtifactStore } from "../../../src/adapters/persistence/filesystem-artifact-store.js";
 import { JsonlThreadJournal } from "../../../src/adapters/persistence/jsonl-thread-journal.js";
 import { createProductionThreadStorage } from "../../../src/adapters/persistence/production-thread-storage.js";
-import { supportsDirectorySync } from "../../../src/adapters/persistence/durability-sync.js";
 import { ProductionSideEffectSafetyGate } from "../../../src/application/tools/side-effect-safety-gate.js";
 import { threadId } from "../../../src/domain/model.js";
 import { ArtifactStoreTerminalFailureError } from "../../../src/ports/artifact-store.js";
@@ -138,7 +137,7 @@ describe("production persistence fault injection", () => {
 
     expect(gate.decide({ tool: { name: "apply_patch", sideEffect: "write" } })).toEqual({
       outcome: "deny",
-      reasonCode: supportsDirectorySync() ? "production_durability_unverified" : "state_directory_sync_unverified",
+      reasonCode: "production_durability_unverified",
     });
   });
 });

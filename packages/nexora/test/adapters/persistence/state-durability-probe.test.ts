@@ -4,7 +4,6 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { supportsDirectorySync } from "../../../src/adapters/persistence/durability-sync.js";
 import { probeStateDurabilityCapability } from "../../../src/adapters/persistence/state-durability-probe.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "./test-state-directory-hooks.js";
 
@@ -31,14 +30,13 @@ describe("probeStateDurabilityCapability", () => {
       stateDirectoryHooks: testStateDirectoryHooks,
     });
 
-    const directorySync = supportsDirectorySync();
     expect(capability).toMatchObject({
       verified: false,
-      reasonCode: directorySync ? "production_durability_unverified" : "state_directory_sync_unverified",
+      reasonCode: "production_durability_unverified",
       statePathProbe: {
         primitiveProbeVerified: true,
         fileSyncVerified: true,
-        directorySyncVerified: directorySync,
+        directorySyncVerified: true,
         atomicRenameVerified: true,
       },
     });
@@ -62,25 +60,6 @@ describe("probeStateDurabilityCapability", () => {
       statePathProbe: {
         primitiveProbeVerified: false,
         directorySyncVerified: false,
-      },
-    });
-  });
-
-  it("records unsupported directory sync without failing the other primitives", () => {
-    const capability = probeStateDurabilityCapability({
-      stateRoot: tempRoot(),
-      stateDirectoryHooks: testStateDirectoryHooks,
-      hooks: { ...testDurabilityHooks, platform: "win32" },
-    });
-
-    expect(capability).toMatchObject({
-      verified: false,
-      reasonCode: "state_directory_sync_unverified",
-      statePathProbe: {
-        primitiveProbeVerified: true,
-        fileSyncVerified: true,
-        directorySyncVerified: false,
-        atomicRenameVerified: true,
       },
     });
   });

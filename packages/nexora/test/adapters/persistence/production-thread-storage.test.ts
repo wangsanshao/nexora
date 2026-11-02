@@ -5,7 +5,6 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { InMemoryProjectionStore } from "../../../src/adapters/persistence/in-memory-projection-store.js";
-import { supportsDirectorySync } from "../../../src/adapters/persistence/durability-sync.js";
 import { createProductionThreadStorage, type ProductionThreadStorageOptions } from "../../../src/adapters/persistence/production-thread-storage.js";
 import { threadId } from "../../../src/domain/model.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "./test-state-directory-hooks.js";
@@ -85,14 +84,13 @@ describe("createProductionThreadStorage", () => {
       artifactLimits: { minFreeBytes: 0 },
     });
 
-    const directorySync = supportsDirectorySync();
     expect(storage.durability).toMatchObject({
       verified: false,
-      reasonCode: directorySync ? "production_durability_unverified" : "state_directory_sync_unverified",
+      reasonCode: "production_durability_unverified",
       statePathProbe: {
         primitiveProbeVerified: true,
         fileSyncVerified: true,
-        directorySyncVerified: directorySync,
+        directorySyncVerified: true,
         atomicRenameVerified: true,
       },
     });
