@@ -13,7 +13,7 @@ GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/
 - `transcript.ts`：从权威 `ThreadState` 生成本地 transcript，按 `appendedRecordSequence` 排序；user 消息取自 steered model item，tool_call/tool_output 只显示工具名、调用序号与状态，正文有长度上限。
 - `session.ts`：`TuiSession` 持有 `InProcessTransport`，事件只作为“重新读取快照”的信号；submit/interrupt/close 全部经 transport，关闭顺序与 headless 一致。
 - `app.tsx`：Ink 组件渲染 header、transcript、composer、状态行与常驻 degraded sandbox 提示；Ctrl+C 两阶段语义（运行中 interrupt，空闲时退出 130）；Enter 发送、Backspace 编辑。
-- `index.ts`：`nexora tui` 要求 TTY；Ink/React 动态加载，运行时缺失时 fail closed（`tui_runtime_missing`），因此发布包的 `dependencies` 仍为空。
+- `index.ts`：`nexora tui` 要求 TTY；Ink/React 动态加载打包后的运行时，运行时缺失时仍 fail closed（`tui_runtime_missing`），而发布包通过构建期打包保持 `dependencies` 为空。
 - CLI 使用 scripted echo provider（无网络、无工具副作用），并支持 `--workspace/--cwd/--state-dir/--thread`。
 - token 级 delta：`session.ts` 订阅 `transport.onDelta`，按 `turnId|stepId|providerItemId` 累积成一条 pending 条目；durable agent item 或 turn 终态到达时立即丢弃对应 partial，所以流式文本永远只是 durable 内容的预览。文本上限 8000 字、并发 partial 上限 8，超限丢弃最旧条目。
 - approval modal：`approval-controller.ts` 把 scheduler 的 `ApprovalResolver` 桥接成 FIFO 队列；modal 只显示工具名、risk、purpose、`relativePath/path/cwd/query` 派生目标（160 字、去控制字符）与 arguments hash，不含原始参数。`y` 批准、`n` 或 Esc 拒绝，abort 永远优先于迟到的批准，`close()` 把未决请求结算为 cancelled。`metadata-loss` 这类二次审批会在同一 Turn 内再次弹出，标题带 purpose。
@@ -22,8 +22,9 @@ GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/
 - usage/context 面板：`status.ts` 只读 durable 状态生成面板——最近 sampling step 的 `context.estimatedTokens`、最近 compaction checkpoint 的 `tokenAccounting`，以及 `AgentClient.contextWindow`（窗口减去 output reserve）；provider exact usage 尚未持久化，面板一律标注为估算，不虚构精确值。
 - 宽度与 resize：`separatorWidth`/`truncateToColumns` 按显示宽度（CJK 记 2 列）约束单行 chrome（header、notice、审批目标、picker 行、status/context/compaction、degraded sandbox 提示），transcript 正文交给 Ink 自动换行；`TuiApp` 通过 `useStdout` 读取 `columns` 并订阅 `resize`，测试用伪 TTY（可写 `columns` + `emit("resize")`）覆盖 80/120 列。
 - delta 帧级合并：`#applyDelta` 只更新内存 partial，经 `#scheduleNotify` 合并为每 16 ms 最多一次重绘（`notifyIntervalMs`/`deltaScheduler` 可注入）；durable 事件与 submit/interrupt/resume 仍立即重绘并取消待处理帧，terminal 状态不会被延迟。
+- 分发：`scripts/build-tui.mjs` 用 esbuild 把 `app.tsx` + ink + react + yoga（base64 wasm）打成单个 ESM 文件，覆盖 tsc 产出的 `dist/tui/app.js`（`app.d.ts` 保留）。发布包 `dependencies` 继续为空，`verify-pack` 的空缓存离线安装不受影响；安装后 smoke 直接 `import` 该 bundle 并断言导出，证明没有裸依赖残留。ink 的 `react-devtools-core`（DEV 模式可选依赖）在构建期替换为 no-op stub，CJS 依赖的 `require('assert')` 由 banner 注入的 `createRequire` 承接。构建自检要求 bundle 可被 `import` 且导出 `renderTui`/`TuiApp`。
 
-未落地：80/120 列真实 PTY 快照（当前用伪 TTY 驱动 Ink 的宽度与 resize 契约），以及 ink/react 的发布分发方案。
+未落地：真实 PTY 快照（当前用伪 TTY 驱动 Ink 的宽度与 resize 契约，覆盖 80/120 列）。
 
 ## 背景
 

@@ -6,7 +6,7 @@ Nexora 是一个面向生产级可靠性建设的 Coding Agent CLI，目标是�
 
 ## 当前状态
 
-项目已完成阶段 0 的技术风险验证，以及阶段 1 的领域内核与 Thread Actor。当前已经具备可确定性重放的状态机、有界 mailbox、串行提交、已提交命令幂等、取消和恢复语义；模型—工具闭环从阶段 2 开始，当前仍没有可发布版本。
+阶段 5（产品 Surface）已完成：`nexora exec --jsonl` 输出稳定候选 `jsonl/v1`，`nexora tui` 提供交互界面（含审批、diff/命令卡片、resume picker、usage/context 面板与宽度自适应），`nexora app-server` 提供 experimental JSON-RPC/NDJSON 服务，`doctor`/`config`/`auth status` 提供只读运维入口。阶段 3/4 的持久化、恢复与上下文治理能力已落地，真实副作用仍受 durability、policy 与 approval 门槛约束；目前仍没有可发布版本。
 
 ## 设计目标
 

@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = path.resolve(scriptDirectory, "..");
@@ -216,6 +216,22 @@ try {
     { cwd: installDirectory },
   );
   assert(appServerSurface === "ok", "Installed app-server/experimental export is not usable");
+
+  // The TUI runtime is a self-contained bundle: importing it from the installed
+  // package proves ink/react/yoga were vendored and no bare import remains.
+  const installedTuiBundle = pathToFileURL(
+    path.join(installDirectory, "node_modules", "@nexora-codeworks", "nexora-code", "dist", "tui", "app.js"),
+  ).href;
+  const tuiBundle = run(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `const m = await import(${JSON.stringify(installedTuiBundle)}); if (typeof m.renderTui !== 'function') process.exit(1); process.stdout.write('ok');`,
+    ],
+    { cwd: installDirectory },
+  );
+  assert(tuiBundle === "ok", "Installed TUI runtime bundle is not self-contained");
 
   const executable = path.join(
     installDirectory,
