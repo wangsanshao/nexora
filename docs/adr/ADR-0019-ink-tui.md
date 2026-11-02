@@ -41,7 +41,8 @@ Nexora 阶段 5 需要交互式终端界面，同时保持 headless、JSONL 和 
 - stdout/stderr、TTY/non-TTY 和机器协议边界由 CLI surface 决定；
 - Ctrl+C 采用第一次 interrupt 当前 Turn、第二次 shutdown 的产品语义；
 - 所有用户可见 UI 变更必须有确定性 snapshot/结构化 frame 测试；
-- host execution 必须持续显示 ADR-0011 的 degraded sandbox 状态。
+- host execution 必须持续显示 ADR-0011 的 degraded sandbox 状态；
+- 分发采用构建期打包而不是运行时依赖：Ink/React 及 yoga 被 esbuild 打成单个 ESM 运行时文件，发布包依赖集保持为空，离线安装与供应链策略不变。
 
 ## 替代方案
 
@@ -57,13 +58,19 @@ Nexora 阶段 5 需要交互式终端界面，同时保持 headless、JSONL 和 
 
 未采用。它会让 headless/app-server 依赖 React 生命周期，并导致 TUI 与自动化走不同业务路径。
 
+### 把 ink/react 声明为 package dependencies
+
+未采用。`verify-pack` 要求发布包 `dependencies`/`optionalDependencies` 为空并在空缓存下离线安装；引入运行时依赖会破坏该不变量，也让 `nexora tui` 在离线环境不可预测。
+
 ## 后果
 
 - 获得 React 组件模型、flex layout、输入 hook 和测试库；
-- 增加 React/Ink runtime 体积和终端兼容矩阵；
+- 增加 React/Ink runtime 体积和终端兼容矩阵；打包后单文件约 420 KiB，tarball 仍远低于 5 MB 上限；
+- 构建链多一个仅开发期的 `esbuild` 依赖与 `scripts/build-tui.mjs`，发布物仍是纯 `dist`；
+- ink 的 DEV 专属 `react-devtools-core` 需要构建期 stub，升级 ink 时要复核该可选依赖；
 - 高频 delta 必须在 surface 层合并，不能让 Ink render backpressure 阻塞核心；
 - 非 TTY 必须选择 plain/headless 行为，不能假装完整交互可用；
-- raw mode、异常退出和真实 resize 仍需阶段 5 集成测试。
+- raw mode、异常退出与真实 OS resize 仍依赖真实终端环境验证。
 
 ## 验证
 
@@ -76,7 +83,9 @@ Nexora 阶段 5 需要交互式终端界面，同时保持 headless、JSONL 和 
 5. Windows 不出现不同换行或宽度快照；
 6. Spike 依赖不进入公开包，直到阶段 5 正式采用。
 
-阶段 5 还必须通过 PTY/真实终端集成覆盖 80/120 列、OS resize/SIGINT、raw mode/cursor 恢复，以及审批、diff、stream、resume、慢订阅者和 stdout 零污染。
+阶段 5 已覆盖：审批、diff/命令卡片、delta stream、resume picker、usage/context 面板、80/120 列 frame、`resize` 重绘、两阶段 Ctrl+C、stdout 零污染、慢订阅者的帧级合并，以及打包产物的真实渲染与 `verify-pack` 安装后 import smoke。
+
+仍未覆盖：真实 PTY 下的 OS resize/SIGINT、raw mode/cursor 恢复；这些需要在阶段 6 的安装与运维流水线中补齐。
 
 ## 复审条件
 

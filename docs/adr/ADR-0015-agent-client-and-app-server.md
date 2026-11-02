@@ -88,7 +88,7 @@ client.close(): Promise<void>
 - stdio app-server 首批落地（`nexora app-server`，`app-server/experimental` export path）：JSON-RPC 2.0 over NDJSON；方法 `initialize`、`thread/create|resume|list|read`、`turn/start|interrupt`、`approval/respond`、`config/read`、`model/list`、`shutdown`；通知 `thread/started`、`turn/started`、`item/started|completed`、`item/agentMessage/delta`、`item/reasoningSummary/delta`、`approval/requested`、`turn/completed|failed|interrupted`、`fault`。单行上限 1 MiB、pending 请求上限 8、通知队列上限 256；队列溢出时发 `fault` 并要求 `thread/read` 重同步，terminal 事件不静默丢弃。`turn/steer` 明确返回 `unsupported_method`。
 - app-server 与 TUI、headless 共用同一 `AgentClient`；协议只承载 id/status/name/hash，原始工具参数与输出不进入协议。
 
-未落地：真实 PTY 快照与 ink/react 分发（见 ADR-0019）；`turn/steer` 需要内核级 steer 入口。
+未落地：真实 PTY 快照（当前由伪 TTY 驱动宽度与 resize 契约，见 ADR-0019）；`turn/steer` 需要内核级 steer 入口。
 
 ## 验证
 
@@ -97,7 +97,10 @@ client.close(): Promise<void>
 - `onEvent` 只收到 durable record 派生的事件，且 observer 抛错不影响提交；
 - 第二次 Turn 的模型请求包含第一次的 user/assistant 历史；
 - AgentClient 的 CLI/headless 接入不绕过 policy、approval 与 side-effect gate；
-- `exec --jsonl` 的 stdout 每行都是合法 `jsonl/v1` 行、seq 从 1 连续、末行为 `result`，且不包含 prompt 明文。
+- `exec --jsonl` 的 stdout 每行都是合法 `jsonl/v1` 行、seq 从 1 连续、末行为 `result`，且不包含 prompt 明文；
+- 阶段 5 补充：TUI、headless 与 app-server 在同一 `AgentClient` 上完成 initialize/thread/turn/approval/interrupt 闭环；app-server 通知 seq 单调、队列溢出发 `fault` 并可由 `thread/read` 重同步、`turn/steer` 返回 `unsupported_method`；CLI stdio 往返测试断言 stdout 每行可解析且 stderr 保持为空。
+
+接受门槛：上述验证需要在 macOS/Linux/Windows × Node 22.13.1/24.20.0 六格 CI 通过后，才把状态从 Proposed 改为 Accepted。
 
 ## 复审条件
 
