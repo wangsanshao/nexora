@@ -13,6 +13,8 @@ Windows 没有 Node 可用的用户态目录 flush 原语：打开目录句柄�
 - **文件级 sync 仍然执行**：journal 先写文件并 `fsync`，rename 仍走原子 API。
 - **目录 sync 在 Windows 上明确不支持**：`syncDirectoryStrict` 变成记录在案的 no-op，`syncDirectoryIfSupported` 返回 `false`，durability probe 报告 `directorySyncVerified: false` 与 `state_directory_sync_unverified`。
 
+评估见 [Windows 目录 Durability 评估](../spikes/windows-durability.md)：实测确认 Node 无法打开目录句柄（`EPERM`），但 P/Invoke 用 `GENERIC_READ | GENERIC_WRITE` + `FILE_FLAG_BACKUP_SEMANTICS` 可以 flush 目录，`MoveFileExW(MOVEFILE_WRITE_THROUGH)` 可以做 rename 写穿透；长驻 PowerShell helper 每次 flush 约 1.5ms，一次性调用则要 1.2–1.4s（`Add-Type` 编译）。因此本补充描述的是**过渡实现**，不是平台极限；helper 落地后 Windows 行应改为「helper 可用时支持，不可用时 fail closed」。
+
 后果：`StateDurabilityCapability.verified` 在 Windows 上保持 `false`，`ProductionSideEffectSafetyGate` 继续拒绝所有 write/process 副作用，因此该降级只影响无副作用的 journal/投影写入（例如 `exec --fake` 与交互预览）。OS 崩溃或断电时，Windows 上的新建目录项/rename 结果没有 durability 承诺；一旦需要真实副作用或 Windows 目录级保证，必须引入 native helper 并先更新 [DURABILITY_CONTRACT.md](../DURABILITY_CONTRACT.md) 的支持矩阵。
 
 ## 背景
