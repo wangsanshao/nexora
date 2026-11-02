@@ -92,6 +92,16 @@ describe("jsonl/v1", () => {
     ).toThrow(TypeError);
   });
 
+  it("ignores started-phase model items so each item appears once", () => {
+    const base = { protocol: "nexora.public.draft", version: 0, type: "model_item", itemType: "user_message", itemId: "model-1", turnId: "turn-1" } as const;
+    expect(projectPublicDraftToJsonlV1({ ...base, phase: "started" }, 1)).toBeNull();
+    expect(projectPublicDraftToJsonlV1({ ...base, phase: "completed" }, 1)).toMatchObject({
+      type: "model_item",
+      itemType: "user_message",
+      itemId: "model-1",
+    });
+  });
+
   it("exports only the documented public symbols from the jsonl/v1 entry", async () => {
     const api: Record<string, unknown> = await import("../../src/protocol/jsonl/v1/index.js");
     expect(Object.keys(api).sort()).toEqual([

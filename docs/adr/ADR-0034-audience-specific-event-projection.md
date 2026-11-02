@@ -8,6 +8,8 @@ Accepted
 
 当前已实现 `JsonValue`、`StepSnapshot`、actor 原子 capture 与 replay revalidation、canonical hash producer/verification、`ModelRequest`、Provider-neutral event/error、scripted fake、bounded response collector、OpenAI fixture adapter、ToolRegistry/scheduler、canonical tool/opaque records、machine-readable public draft DTO projector 和 fake-only model-tool loop；本 ADR 在阶段 2 验证范围内 Accepted。
 
+阶段 5 追加 `model_item.phase`（`started` | `completed`）：一个 CoreEvent 现在可以投影零到多条 draft event（steer 输入相邻产生 started + completed），app-server 据此发出 `item/started` / `item/completed`，而 `jsonl/v1` 只取 `completed`，稳定流不重复。
+
 ## 背景
 
 同一个领域事实会被不同受众消费：

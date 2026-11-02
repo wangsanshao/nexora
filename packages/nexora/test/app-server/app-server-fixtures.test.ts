@@ -99,7 +99,7 @@ describe("app-server golden session fixture", () => {
     }
 
     const messages = output.messages();
-    expect(messages).toHaveLength(11);
+    expect(messages).toHaveLength(12);
     expect(diagnostics).toEqual([]);
     const expected = fixture("app-server-stream.ndjson");
     expect(output.lines.join("")).toBe(expected);
@@ -110,8 +110,12 @@ describe("app-server golden session fixture", () => {
     }
 
     const seqs = notifications().map((message) => (message["params"] as { seq: number }).seq);
-    expect(seqs).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(seqs).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
     expect(notifications()[1]).toMatchObject({
+      method: "item/started",
+      params: { itemType: "user_message", itemId: "app-server-fixture-fixture0-model-item-1" },
+    });
+    expect(notifications()[2]).toMatchObject({
       method: "item/completed",
       params: { itemType: "user_message", itemId: "app-server-fixture-fixture0-model-item-1" },
     });

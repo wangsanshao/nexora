@@ -161,6 +161,9 @@ export function projectPublicDraftToJsonlV1(event: PublicDraftEvent, seq: number
       };
     }
     case "model_item": {
+      // `jsonl/v1` only records committed items; a `started` phase is a surface
+      // hint and must not duplicate the line.
+      if (event.phase === "started") return null;
       if (modelItemTypes.has(event.itemType)) {
         return {
           protocol: jsonlV1Protocol,

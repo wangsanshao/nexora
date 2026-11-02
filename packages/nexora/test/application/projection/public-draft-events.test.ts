@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { projectCoreEventToPublicDraft } from "../../../src/application/projection/public-draft-events.js";
+import { projectCoreEventToPublicDrafts } from "../../../src/application/projection/public-draft-events.js";
 import { projectThreadRecordToCoreEvent } from "../../../src/domain/core-events.js";
 import { commandRef, commandId, eventId, modelItemId, samplingStepId, threadId, toolCallId, turnId } from "../../../src/domain/model.js";
 import type { ThreadRecord } from "../../../src/domain/records.js";
@@ -75,7 +75,7 @@ describe("public draft projection", () => {
         }),
         { eventId: eventId("event-3"), activitySequence: 3 },
       ),
-    ].map(projectCoreEventToPublicDraft);
+    ].flatMap(projectCoreEventToPublicDrafts);
 
     const json = JSON.stringify(events);
     expect(json).not.toContain("SECRET_ASSISTANT_TEXT");
@@ -84,7 +84,7 @@ describe("public draft projection", () => {
     expect(json).toContain("sha256:output");
   });
 
-  it("projects steered input as a committed user_message item without its text", () => {
+  it("projects steered input as started then completed items without its text", () => {
     const core = projectThreadRecordToCoreEvent(
       record({
         type: "turn.steerQueued",
@@ -100,15 +100,27 @@ describe("public draft projection", () => {
       { eventId: eventId("event-steer"), activitySequence: 1 },
     );
 
-    const draft = projectCoreEventToPublicDraft(core);
-    expect(draft).toEqual({
-      protocol: "nexora.public.draft",
-      version: 0,
-      type: "model_item",
-      itemType: "user_message",
-      itemId: "model-steer-1",
-      turnId: "turn-1",
-    });
-    expect(JSON.stringify(draft)).not.toContain("SECRET_STEER_TEXT");
+    const drafts = projectCoreEventToPublicDrafts(core);
+    expect(drafts).toEqual([
+      {
+        protocol: "nexora.public.draft",
+        version: 0,
+        type: "model_item",
+        itemType: "user_message",
+        itemId: "model-steer-1",
+        turnId: "turn-1",
+        phase: "started",
+      },
+      {
+        protocol: "nexora.public.draft",
+        version: 0,
+        type: "model_item",
+        itemType: "user_message",
+        itemId: "model-steer-1",
+        turnId: "turn-1",
+        phase: "completed",
+      },
+    ]);
+    expect(JSON.stringify(drafts)).not.toContain("SECRET_STEER_TEXT");
   });
 });

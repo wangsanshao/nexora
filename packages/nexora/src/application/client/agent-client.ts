@@ -22,7 +22,7 @@ import { AgentTurnRunner } from "../agent/agent-turn-runner.js";
 import { ContextManager } from "../agent/context-manager.js";
 import type { ContextWindowBudget, ThreadContextBudgetPolicy } from "../agent/context-budget.js";
 import type { ContextSummarizer } from "../agent/context-summarizer.js";
-import { projectCoreEventToPublicDraft, type PublicDraftEvent } from "../projection/public-draft-events.js";
+import { projectCoreEventToPublicDrafts, type PublicDraftEvent } from "../projection/public-draft-events.js";
 import { ThreadActor, type ThreadActorOptions } from "../actor/thread-actor.js";
 import { ArtifactReferenceProtocol } from "../artifacts/artifact-reference-protocol.js";
 import { ensureStateDirectory, type StateDirectoryPlatformHooks } from "../../adapters/persistence/state-directory.js";
@@ -497,15 +497,14 @@ export class AgentClient {
     } catch {
       return;
     }
-    const publicEvent = projectCoreEventToPublicDraft(core);
-    if (!publicEvent) {
-      return;
-    }
-    for (const listener of this.#listeners) {
-      try {
-        listener(publicEvent);
-      } catch {
-        // Observers are advisory.
+    const publicEvents = projectCoreEventToPublicDrafts(core);
+    for (const publicEvent of publicEvents) {
+      for (const listener of this.#listeners) {
+        try {
+          listener(publicEvent);
+        } catch {
+          // Observers are advisory.
+        }
       }
     }
   }

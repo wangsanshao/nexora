@@ -19,6 +19,12 @@ export type PublicDraftEvent =
       readonly turnId: string;
       readonly stepId?: string;
       readonly textHash?: string;
+      /**
+       * Item lifecycle. Absent means `completed` (a durable item was appended).
+       * Atomic items such as steered input emit `started` and then `completed`
+       * so surfaces can treat every item uniformly.
+       */
+      readonly phase?: "started" | "completed";
     }
   | {
       readonly protocol: "nexora.public.draft";
@@ -44,10 +50,16 @@ export type PublicDraftEvent =
 const protocol = "nexora.public.draft" as const;
 const version = 0 as const;
 
-export function projectCoreEventToPublicDraft(event: CoreEvent): PublicDraftEvent | null {
+/**
+ * Projects one durable CoreEvent into zero or more public draft events.
+ *
+ * One record can yield two events: steered input is atomic, so it is announced
+ * as `item/started` immediately followed by `item/completed`.
+ */
+export function projectCoreEventToPublicDrafts(event: CoreEvent): readonly PublicDraftEvent[] {
   const payload = event.event;
   if (payload.durability !== "durable") {
-    return null;
+    return [];
   }
   switch (payload.type) {
     case "turn.queued":
@@ -55,22 +67,27 @@ export function projectCoreEventToPublicDraft(event: CoreEvent): PublicDraftEven
     case "turn.failed":
     case "turn.interrupted":
     case "turn.recoverable":
-      return { protocol, version, type: "turn", status: payload.type, threadId: event.threadId, turnId: payload.turnId };
-    case "turn.steerQueued":
+      return [{ protocol, version, type: "turn", status: payload.type, threadId: event.threadId, turnId: payload.turnId }];
+    case "turn.steerQueued": {
       // Steered input lands in the model window before sampling, so audiences
       // must see it as a committed item rather than only in a later snapshot.
-      return {
+      const item = {
         protocol,
         version,
-        type: "model_item",
+        type: "model_item" as const,
         itemType: payload.itemType,
         itemId: payload.itemId,
         turnId: payload.turnId,
       };
+      return [
+        { ...item, phase: "started" },
+        { ...item, phase: "completed" },
+      ];
+    }
     case "modelItem.appended": {
       const item = payload.item;
       if (item.itemType === "tool_call") {
-        return {
+        return [{
           protocol,
           version,
           type: "tool_call",
@@ -79,10 +96,10 @@ export function projectCoreEventToPublicDraft(event: CoreEvent): PublicDraftEven
           callIndex: item.callIndex,
           name: item.name,
           argumentsHash: item.argumentsHash,
-        };
+        }];
       }
       if (item.itemType === "tool_output") {
-        return {
+        return [{
           protocol,
           version,
           type: "tool_output",
@@ -91,9 +108,9 @@ export function projectCoreEventToPublicDraft(event: CoreEvent): PublicDraftEven
           callIndex: item.callIndex,
           status: item.status,
           outputHash: item.outputHash,
-        };
+        }];
       }
-      return {
+      return [{
         protocol,
         version,
         type: "model_item",
@@ -101,10 +118,10 @@ export function projectCoreEventToPublicDraft(event: CoreEvent): PublicDraftEven
         itemId: item.itemId,
         turnId: item.turnId,
         ...("stepId" in item ? { stepId: item.stepId } : {}),
-      };
+      }];
     }
     case "agentItem.appended":
-      return {
+      return [{
         protocol,
         version,
         type: "model_item",
@@ -112,12 +129,12 @@ export function projectCoreEventToPublicDraft(event: CoreEvent): PublicDraftEven
         itemId: payload.item.itemId,
         turnId: payload.item.turnId,
         textHash: hashText(payload.item.text),
-      };
+      }];
     default:
-      return null;
+      return [];
   }
 }
 
 export function projectCoreEventsToPublicDraft(events: readonly CoreEvent[]): readonly PublicDraftEvent[] {
-  return Object.freeze(events.map(projectCoreEventToPublicDraft).filter((event): event is PublicDraftEvent => event !== null));
+  return Object.freeze(events.flatMap(projectCoreEventToPublicDrafts));
 }

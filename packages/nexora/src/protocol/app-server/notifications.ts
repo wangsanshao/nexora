@@ -62,7 +62,7 @@ export function projectDraftEventToNotification(
     };
   }
   return {
-    method: "item/completed",
+    method: event.phase === "started" ? "item/started" : "item/completed",
     params: {
       seq,
       threadId,
