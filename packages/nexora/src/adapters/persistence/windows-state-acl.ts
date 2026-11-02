@@ -26,15 +26,18 @@ export interface WindowsStateAclOptions {
 
 const maxDiagnosticChars = 200;
 
+// Uses .NET types directly instead of cmdlets: GitHub Actions exposes a broken
+// PSModulePath for Windows PowerShell 5.1, so `Get-Acl` (and every other cmdlet
+// module) may fail to load. Constructors and ACL APIs live in the engine.
 const verifyScript = [
   "$ErrorActionPreference = 'Stop'",
-  "$acl = Get-Acl -LiteralPath $env:NEXORA_ACL_PATH",
-  "$ownerSid = (New-Object System.Security.Principal.NTAccount($acl.Owner)).Translate([System.Security.Principal.SecurityIdentifier]).Value",
+  "$path = $env:NEXORA_ACL_PATH",
+  "$acl = if ([System.IO.Directory]::Exists($path)) { [System.IO.DirectoryInfo]::new($path).GetAccessControl() } else { [System.IO.FileInfo]::new($path).GetAccessControl() }",
+  "$ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value",
   "'OWNER:' + $ownerSid",
   "'PROTECTED:' + $acl.AreAccessRulesProtected",
-  "foreach ($rule in $acl.Access) {",
-  "  try { $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $sid = 'UNRESOLVED' }",
-  "  'ACE:' + $sid + ':' + $rule.AccessControlType + ':' + $rule.FileSystemRights + ':' + $rule.IsInherited + ':' + $rule.InheritanceFlags",
+  "foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {",
+  "  'ACE:' + $rule.IdentityReference.Value + ':' + $rule.AccessControlType + ':' + $rule.FileSystemRights + ':' + $rule.IsInherited + ':' + $rule.InheritanceFlags",
   "}",
 ].join("\n");
 
@@ -115,14 +118,7 @@ function verify(
   const result = run(
     "powershell.exe",
     ["-NoProfile", "-NonInteractive", "-Command", verifyScript],
-    {
-      ...process.env,
-      NEXORA_ACL_PATH: targetPath,
-      // GitHub Actions exports a PowerShell 7 PSModulePath; Windows PowerShell
-      // 5.1 then cannot resolve Microsoft.PowerShell.Security (Get-Acl). Point
-      // it at its own module directory, where Get-Acl is built in.
-      PSModulePath: windowsPowerShellModulePath(),
-    },
+    { ...process.env, NEXORA_ACL_PATH: targetPath },
   );
   if (result.status !== 0) {
     throw new Error(`Windows state ACL verification failed for ${targetPath}: ${diagnostic(result)}`);
@@ -169,11 +165,6 @@ function verify(
       throw new Error(`Windows state ACL verification failed for ${targetPath}: file ACE carries inheritance flags`);
     }
   }
-}
-
-function windowsPowerShellModulePath(): string {
-  const systemRoot = process.env["SystemRoot"] ?? "C:\\Windows";
-  return `${systemRoot}\\system32\\WindowsPowerShell\\v1.0\\Modules`;
 }
 
 function defaultRun(
