@@ -2,9 +2,9 @@
 
 ## 状态
 
-Proposed
+Accepted
 
-`AgentClient` 已实现并有测试，CLI `exec` 已改为复用该门面（含 interrupt、artifact commit 与 projection 降级）；`InProcessTransport` 与 `jsonl/v1` 已落地，headless 通过 `exec --jsonl` 输出稳定候选协议行；Ink TUI（transcript/composer/两阶段 Ctrl+C/token delta/approval modal/diff cards/resume picker/usage 面板/delta 合并）已接到同一 transport；stdio app-server 首批方法与通知已落地并通过测试，等待六格 CI 后接受。
+`AgentClient` 已实现并有测试，CLI `exec` 已改为复用该门面（含 interrupt、artifact commit 与 projection 降级）；`InProcessTransport` 与 `jsonl/v1` 已落地，headless 通过 `exec --jsonl` 输出稳定候选协议行；Ink TUI（transcript/composer/两阶段 Ctrl+C/token delta/approval modal/diff cards/resume picker/usage 面板/delta 合并）已接到同一 transport；stdio app-server 的 11 个方法、12 种通知、approval 桥接与 `fault` 重同步均已测试，并有独立 golden fixture。macOS/Linux/Windows × Node 22.13.1/24.20.0 六格 CI 通过（run `41405656358`）。
 
 ## 背景
 
@@ -103,7 +103,7 @@ client.close(): Promise<void>
 - 阶段 5 补充：TUI、headless 与 app-server 在同一 `AgentClient` 上完成 initialize/thread/turn/approval/interrupt 闭环；app-server 通知 seq 单调、队列溢出发 `fault` 并可由 `thread/read` 重同步、`turn/steer` 返回 `unsupported_method`；CLI stdio 往返测试断言 stdout 每行可解析且 stderr 保持为空；
 - app-server 的请求集合与响应流由 golden fixture 逐字节锁定，`instanceId` 提供确定性的 id 序列。
 
-接受门槛：上述验证需要在 macOS/Linux/Windows × Node 22.13.1/24.20.0 六格 CI 通过后，才把状态从 Proposed 改为 Accepted。
+接受记录：macOS/Linux/Windows × Node 22.13.1/24.20.0 六格 CI 通过（run `41405656358`），本 ADR 由 Proposed 转为 Accepted。
 
 ## 复审条件
 
