@@ -195,4 +195,30 @@ describe("AgentClient", () => {
     }
     await expect(client.runTurn("after close")).rejects.toThrow("closed");
   }, 30_000);
+
+  it("produces deterministic ids when instanceId is provided", async () => {
+    const stateRoot = tempRoot();
+    const client = await AgentClient.open({
+      ...options(stateRoot, textProvider("ok")),
+      instanceId: "fixture01",
+    });
+    try {
+      const result = await client.runTurn("hi");
+      expect(result.turnId).toBe("thread-client-turn-fixture0-1");
+      const state = client.snapshot()!;
+      expect(state.modelItems[0]?.id).toBe("client-test-fixture0-model-item-1");
+      expect(state.modelItems[1]?.id).toBe("client-test-fixture0-model-item-2");
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
+
+  it("rejects a malformed instanceId", async () => {
+    await expect(
+      AgentClient.open({ ...options(tempRoot(), textProvider("ok")), instanceId: "short" }),
+    ).rejects.toThrow("instanceId must be 8-32 alphanumeric characters");
+    await expect(
+      AgentClient.open({ ...options(tempRoot(), textProvider("ok")), instanceId: "has-dash-123" }),
+    ).rejects.toThrow("instanceId must be 8-32 alphanumeric characters");
+  }, 30_000);
 });

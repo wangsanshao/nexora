@@ -67,6 +67,11 @@ export interface AgentClientOptions {
   readonly maxSamplingSteps?: number;
   readonly mailboxCapacity?: number;
   readonly idPrefix?: string;
+  /**
+   * Deterministic id suffix for golden fixtures and replay tests. Production
+   * callers must omit it so concurrent clients never collide.
+   */
+  readonly instanceId?: string;
   readonly requestLimits?: ModelRequestLimits;
 }
 
@@ -123,6 +128,7 @@ export class AgentClient {
   readonly #projection: SqliteProjectionStore | null;
   readonly #budget: ThreadContextBudgetPolicy | undefined;
   readonly #requestLimits: ModelRequestLimits;
+  readonly #instanceId: string;
   readonly #ids: {
     readonly recordIds: CounterIdSource;
     readonly internalCommandIds: CounterIdSource;
@@ -134,7 +140,6 @@ export class AgentClient {
     readonly approvalIds: CounterIdSource;
     readonly eventIds: CounterIdSource;
   };
-  readonly #instanceId = randomUUID();
   readonly #artifacts: ArtifactReferenceProtocol;
   readonly #listeners = new Set<(event: PublicDraftEvent) => void>();
   readonly #deltaListeners = new Set<(delta: AgentStreamDelta) => void>();
@@ -154,6 +159,7 @@ export class AgentClient {
     this.#projection = projection;
     this.#budget = options.contextBudget;
     this.#requestLimits = options.requestLimits ?? defaultRequestLimits;
+    this.#instanceId = options.instanceId ?? randomUUID();
     this.#router = options.tools.snapshot();
     // Command and Turn IDs must stay unique across client instances that share a Thread.
     const prefix = `${options.idPrefix ?? "agent"}-${this.#instanceId.slice(0, 8)}`;
@@ -175,6 +181,9 @@ export class AgentClient {
   static async open(options: AgentClientOptions): Promise<AgentClient> {
     if (options.stateRoot.trim().length === 0) {
       throw new TypeError("stateRoot must not be empty");
+    }
+    if (options.instanceId !== undefined && !/^[A-Za-z0-9]{8,32}$/.test(options.instanceId)) {
+      throw new TypeError("instanceId must be 8-32 alphanumeric characters");
     }
     const stateRoot = path.resolve(options.stateRoot);
     ensureStateDirectory(stateRoot, options.stateDirectoryHooks ?? {});

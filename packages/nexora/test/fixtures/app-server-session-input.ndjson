@@ -1,0 +1,4 @@
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolRevision":1,"clientName":"fixture"}}
+{"jsonrpc":"2.0","id":2,"method":"turn/start","params":{"prompt":"fixture"}}
+{"jsonrpc":"2.0","id":3,"method":"thread/read","params":{}}
+{"jsonrpc":"2.0","id":4,"method":"shutdown"}
