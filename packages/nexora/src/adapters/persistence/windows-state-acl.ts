@@ -111,7 +111,18 @@ export function createWindowsStateAclHook(
 
     const sid = currentUserSid();
     harden(run, resolved, sid, entry.isDirectory());
-    verify(run, resolved, principalSids(), sid, entry.isDirectory());
+    for (let round = 0; round < 3; round += 1) {
+      const snapshot = readAcl(run, resolved);
+      const extras = [...new Set(snapshot.aces.map((ace) => ace.sid))].filter((aceSid) => aceSid !== sid);
+      if (extras.length === 0) {
+        assertAcl(snapshot, resolved, principalSids(), sid, entry.isDirectory());
+        verified.set(resolved, { dev: String(entry.dev), ino: String(entry.ino) });
+        return;
+      }
+      stripAcl(run, resolved, extras);
+    }
+    // Removal did not converge: verify once more so the error names the principal.
+    assertAcl(readAcl(run, resolved), resolved, principalSids(), sid, entry.isDirectory());
     verified.set(resolved, { dev: String(entry.dev), ino: String(entry.ino) });
   };
 }
@@ -129,13 +140,19 @@ function harden(
   }
 }
 
-function verify(
-  run: WindowsAclRunner["run"],
-  targetPath: string,
-  ownerSids: ReadonlySet<string>,
-  sid: string,
-  isDirectory: boolean,
-): void {
+interface AclEntry {
+  readonly sid: string;
+  readonly accessType: string;
+  readonly rights: string;
+  readonly inheritanceFlags: string;
+}
+
+interface AclSnapshot {
+  readonly owner: string;
+  readonly aces: readonly AclEntry[];
+}
+
+function readAcl(run: WindowsAclRunner["run"], targetPath: string): AclSnapshot {
   const result = run(
     "powershell.exe",
     ["-NoProfile", "-NonInteractive", "-Command", verifyScript],
@@ -147,37 +164,59 @@ function verify(
 
   const lines = result.stdout.split(/\r?\n/u).map((line) => line.trim()).filter((line) => line.length > 0);
   const owner = lines.find((line) => line.startsWith("OWNER:"))?.slice("OWNER:".length);
-  const aces = lines.filter((line) => line.startsWith("ACE:"));
+  const aces = lines.filter((line) => line.startsWith("ACE:")).map(parseAce);
   if (!owner || aces.length === 0) {
     throw new Error(`Windows state ACL verification returned no usable data for ${targetPath}`);
   }
-  if (!ownerSids.has(owner)) {
-    throw new Error(`Windows state ACL verification failed for ${targetPath}: owner ${owner} is not the current user`);
+  return { owner, aces };
+}
+
+function parseAce(line: string): AclEntry {
+  const [sid, accessType, rights, , inheritanceFlags] = line.slice("ACE:".length).split(":");
+  if (sid === undefined || accessType === undefined || rights === undefined) {
+    throw new Error("Windows state ACL contains an unparsable access rule");
   }
-  for (const line of aces) {
-    const parts = line.slice("ACE:".length).split(":");
-    const [aceSid, accessType, rights, inherited, inheritanceFlags] = parts;
-    if (aceSid === undefined || accessType === undefined || rights === undefined || inherited === undefined) {
-      throw new Error(`Windows state ACL verification failed for ${targetPath}: unparsable access rule`);
-    }
-    if (aceSid === "UNRESOLVED") {
+  return { sid, accessType, rights, inheritanceFlags: inheritanceFlags ?? "None" };
+}
+
+/** Removes every grant/deny ACE for the given principals so only the user remains. */
+function stripAcl(run: WindowsAclRunner["run"], targetPath: string, sids: readonly string[]): void {
+  for (const extraSid of sids) {
+    run("icacls", [targetPath, "/remove:g", `*${extraSid}`], process.env);
+    run("icacls", [targetPath, "/remove:d", `*${extraSid}`], process.env);
+  }
+}
+
+function assertAcl(
+  snapshot: AclSnapshot,
+  targetPath: string,
+  ownerSids: ReadonlySet<string>,
+  sid: string,
+  isDirectory: boolean,
+): void {
+  if (!ownerSids.has(snapshot.owner)) {
+    throw new Error(
+      `Windows state ACL verification failed for ${targetPath}: owner ${snapshot.owner} is not the current user`,
+    );
+  }
+  for (const ace of snapshot.aces) {
+    if (ace.sid === "UNRESOLVED") {
       throw new Error(`Windows state ACL verification failed for ${targetPath}: an access rule has an unresolved SID`);
     }
-    if (aceSid !== sid) {
-      throw new Error(`Windows state ACL verification failed for ${targetPath}: access granted to ${aceSid}`);
+    if (ace.sid !== sid) {
+      throw new Error(`Windows state ACL verification failed for ${targetPath}: access granted to ${ace.sid}`);
     }
-    if (accessType !== "Allow") {
-      throw new Error(`Windows state ACL verification failed for ${targetPath}: ${accessType} entry present`);
+    if (ace.accessType !== "Allow") {
+      throw new Error(`Windows state ACL verification failed for ${targetPath}: ${ace.accessType} entry present`);
     }
-    if (!rights.includes("FullControl")) {
+    if (!ace.rights.includes("FullControl")) {
       throw new Error(`Windows state ACL verification failed for ${targetPath}: access rule is not full control`);
     }
     if (isDirectory) {
-      const flags = inheritanceFlags ?? "";
-      if (!flags.includes("ContainerInherit") || !flags.includes("ObjectInherit")) {
+      if (!ace.inheritanceFlags.includes("ContainerInherit") || !ace.inheritanceFlags.includes("ObjectInherit")) {
         throw new Error(`Windows state ACL verification failed for ${targetPath}: directory ACE does not inherit`);
       }
-    } else if ((inheritanceFlags ?? "None") !== "None") {
+    } else if (ace.inheritanceFlags !== "None") {
       throw new Error(`Windows state ACL verification failed for ${targetPath}: file ACE carries inheritance flags`);
     }
   }

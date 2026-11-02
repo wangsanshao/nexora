@@ -116,7 +116,7 @@ describe("Windows state ACL hook", () => {
     expect(icacls?.args).toEqual([filePath, "/inheritance:r", "/grant:r", `*${SID}:F`]);
   });
 
-  it("rejects an ACL that still grants another principal", () => {
+  it("rejects an ACL that keeps granting another principal after stripping", () => {
     const directory = tempDir();
     const runner = fakeRunner({
       acl: () => aclOutput({ aces: [{ sid: SID }, { sid: OTHER_SID }] }),
@@ -125,6 +125,10 @@ describe("Windows state ACL hook", () => {
     expect(() => createWindowsStateAclHook({ run: runner.run, platform: "win32" })(directory)).toThrow(
       `access granted to ${OTHER_SID}`,
     );
+    const removals = runner.calls.filter((call) => call.command === "icacls" && call.args.includes("/remove:g"));
+    expect(removals.some((call) => call.args.includes(`*${OTHER_SID}`))).toBe(true);
+    const denyRemovals = runner.calls.filter((call) => call.command === "icacls" && call.args.includes("/remove:d"));
+    expect(denyRemovals.some((call) => call.args.includes(`*${OTHER_SID}`))).toBe(true);
   });
 
   it("rejects a deny entry, a non-full-control rule and an unresolved SID", () => {
@@ -223,7 +227,7 @@ describe("Windows state ACL hook", () => {
 });
 
 describe.runIf(process.platform === "win32")("Windows state ACL hook on the real system", () => {
-  it("hardens a fresh directory and rejects a later permissive grant", () => {
+  it("repairs a later permissive grant instead of keeping it", () => {
     const directory = tempDir();
     createWindowsStateAclHook()(directory);
 
@@ -234,8 +238,8 @@ describe.runIf(process.platform === "win32")("Windows state ACL hook on the real
     });
     expect(grant.status).toBe(0);
 
-    // A fresh instance has no cache and must notice the extra Everyone ACE.
-    expect(() => createWindowsStateAclHook()(directory)).toThrow(/access granted to S-1-1-0/u);
+    // A fresh instance has no cache: it sees the extra ACE, strips it and verifies.
+    expect(() => createWindowsStateAclHook()(directory)).not.toThrow();
   }, 30_000);
 
   it("verifies files that inherit the directory ACL", () => {

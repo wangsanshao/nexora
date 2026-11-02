@@ -10,7 +10,7 @@ Accepted
 - Windows：生产实现位于 `adapters/persistence/windows-state-acl.ts`，默认在真实 Windows 上启用（测试通过显式 `platform: "win32"` 模拟时仍 fail closed，除非注入钩子）。
   - 当前用户 SID 来自 `whoami /user /fo csv /nh`（进程内缓存）。
   - 加固用 `icacls <path> /inheritance:r /grant:r *<SID>:(OI)(CI)F`（目录）或 `*<SID>:F`（文件），移除继承并只保留当前用户的 FullControl。
-  - 校验用 `powershell.exe` 直接调用 .NET ACL API（不使用 cmdlet，避免 runner 上 `Microsoft.PowerShell.Security` 无法加载）：owner 必须是当前用户或其所属组（提权进程创建的对象 owner 是 `BUILTIN\\Administrators`）；所有 ACE 必须是当前用户的 Allow + FullControl，目录 ACE 需带 `ContainerInherit`/`ObjectInherit`，文件 ACE 不带继承标志；出现任何其他 principal 即 fail closed。
+  - 校验用 `powershell.exe` 直接调用 .NET ACL API（不使用 cmdlet，避免 runner 上 `Microsoft.PowerShell.Security` 无法加载）：owner 必须是当前用户或其所属组（提权进程创建的对象 owner 是 `BUILTIN\\Administrators`）；所有 ACE 必须是当前用户的 Allow + FullControl，目录 ACE 需带 `ContainerInherit`/`ObjectInherit`，文件 ACE 不带继承标志。发现其他 principal 的 ACE 时先用 `icacls /remove:g` 与 `/remove:d` 清除（最多 3 轮），仍残留才 fail closed。
   - 校验结果按 `path + dev:ino` 记忆化，路径被替换时重新校验；**每次 journal append 不再重复启动子进程**，残余风险是进程存活期间外部改写 ACL 不会被立即发现。
   - 严格模式代价：显式移除 SYSTEM/Administrators 的继承 ACE，系统备份或杀软若需要读取需另行授权。
   - 前端语义：Windows 路径是「加固 + 校验」，因此 `doctor` 等首次触达 state 目录的命令可能收紧既有 ACL（POSIX 仍是只读校验）。
