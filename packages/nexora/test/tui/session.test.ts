@@ -9,10 +9,11 @@ import { AgentClient } from "../../src/application/client/agent-client.js";
 import { PolicyEngine } from "../../src/application/tools/policy-engine.js";
 import { ToolRegistry } from "../../src/application/tools/tool-registry.js";
 import { createNodeApplyPatchTool } from "../../src/adapters/tools/node-apply-patch-tool.js";
+import { HeuristicTokenEstimator } from "../../src/adapters/model/heuristic-token-estimator.js";
 import { createScriptedChatProvider } from "../../src/cli/scripted-chat-provider.js";
 import { threadId } from "../../src/domain/model.js";
 import { InProcessApprovalController } from "../../src/tui/approval-controller.js";
-import { TuiSession } from "../../src/tui/session.js";
+import { TuiSession, type TuiDeltaScheduler } from "../../src/tui/session.js";
 import type { ModelProvider, ModelRequest, ModelStreamEvent, ResolvedModel } from "../../src/ports/model-provider.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "../adapters/persistence/test-state-directory-hooks.js";
 import { approvalResolverInput } from "./approval-fixture.js";
@@ -434,6 +435,92 @@ describe("TuiSession", () => {
       expect(session.view().notice).toBe("A Turn is already running");
       await first;
       expect(session.view().entries.filter((entry) => entry.kind === "user").map((entry) => entry.text)).toEqual(["first"]);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("derives estimated context usage from the configured window", async () => {
+    const client = await AgentClient.open({
+      stateRoot: tempRoot(),
+      threadId: threadId("thread-tui-usage"),
+      workspaceRoot: tempRoot(),
+      provider: createScriptedChatProvider(),
+      tools: new ToolRegistry(),
+      contextBudget: {
+        estimator: new HeuristicTokenEstimator(),
+        contextWindowTokens: 128_000,
+        reserveOutputTokens: 8_192,
+        compactAtRatio: 0.8,
+      },
+      modelName: "scripted-chat",
+      stateDirectoryHooks: testStateDirectoryHooks,
+      durabilityHooks: testDurabilityHooks,
+      enableProjection: false,
+      idPrefix: "tui-usage",
+    });
+    const session = new TuiSession(client, { projection: false });
+    try {
+      expect(session.view().usage).toMatchObject({
+        modelName: "scripted-chat",
+        estimatedTokens: null,
+        availableTokens: 119_808,
+        compactAtRatio: 0.8,
+        compaction: null,
+      });
+
+      await session.submit("hi");
+      const usage = session.view().usage;
+      expect(usage.availableTokens).toBe(119_808);
+      expect(typeof usage.estimatedTokens).toBe("number");
+      expect(usage.estimatedTokens ?? 0).toBeGreaterThan(0);
+      expect(usage.compaction).toBeNull();
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("coalesces stream deltas into a single repaint", async () => {
+    const gate = deferred();
+    const provider = gatedTextProvider(["H", "e", "l", "l", "o"], "Hello", gate.promise);
+    const client = await AgentClient.open({
+      stateRoot: tempRoot(),
+      threadId: threadId("thread-tui-coalesce"),
+      workspaceRoot: tempRoot(),
+      provider,
+      tools: new ToolRegistry(),
+      stateDirectoryHooks: testStateDirectoryHooks,
+      durabilityHooks: testDurabilityHooks,
+      enableProjection: false,
+      idPrefix: "tui-coalesce",
+    });
+    const scheduled: Array<() => void> = [];
+    let notifications = 0;
+    const scheduler: TuiDeltaScheduler = {
+      schedule(flush) {
+        scheduled.push(flush);
+      },
+      cancel() {
+        scheduled.length = 0;
+      },
+    };
+    const session = new TuiSession(client, { projection: false, deltaScheduler: scheduler });
+    session.onChange(() => (notifications += 1));
+    try {
+      const submitted = session.submit("hi");
+      await until(() => session.view().entries.some((entry) => entry.pending === true && entry.text === "Hello"));
+
+      // Five deltas, one pending frame: durable notifications cancel the timer,
+      // so at most one flush is queued at any time.
+      expect(scheduled).toHaveLength(1);
+      const flushes = scheduled.splice(0);
+      const before = notifications;
+      for (const flush of flushes) flush();
+      expect(notifications).toBe(before + 1);
+
+      gate.release();
+      await submitted;
+      expect(session.view().entries.filter((entry) => entry.pending === true)).toEqual([]);
     } finally {
       await session.close();
     }

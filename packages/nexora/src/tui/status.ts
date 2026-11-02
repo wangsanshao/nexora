@@ -1,0 +1,178 @@
+import type { CompactionCheckpoint, ThreadState } from "../domain/model.js";
+import type { ContextWindowBudget } from "../application/agent/context-budget.js";
+
+export interface TuiCompactionView {
+  readonly reason: CompactionCheckpoint["reason"];
+  readonly phase: CompactionCheckpoint["phase"];
+  readonly strategy: CompactionCheckpoint["strategy"];
+  readonly before: number;
+  readonly after: number;
+  readonly target: number;
+}
+
+/**
+ * Context/usage summary for the status panel.
+ *
+ * Only durable state is used: the last sampling-step estimate and the most
+ * recent compaction checkpoint. Provider exact usage is not persisted yet, so
+ * every value here is an estimate and the panel labels it as such.
+ */
+export interface TuiUsageView {
+  readonly modelName: string;
+  readonly estimatedTokens: number | null;
+  readonly availableTokens: number | null;
+  readonly compactAtRatio: number | null;
+  readonly compaction: TuiCompactionView | null;
+}
+
+const defaultCompactAtRatio = 0.8;
+const maxSeparatorColumns = 200;
+const minSeparatorColumns = 10;
+const ellipsis = "…";
+
+export function buildUsageView(
+  state: ThreadState | null,
+  budget: ContextWindowBudget | null,
+  modelName: string,
+): TuiUsageView {
+  const checkpoint = state?.checkpoints.at(-1) ?? null;
+  const stepEstimate = state?.samplingSteps.at(-1)?.snapshot.context.estimatedTokens ?? null;
+  const estimatedTokens = stepEstimate ?? checkpoint?.tokenAccounting.estimatedTokensAfter ?? null;
+  return {
+    modelName,
+    estimatedTokens,
+    availableTokens: budget ? availableTokens(budget) : null,
+    compactAtRatio: budget ? (budget.compactAtRatio ?? defaultCompactAtRatio) : null,
+    compaction: checkpoint
+      ? {
+          reason: checkpoint.reason,
+          phase: checkpoint.phase,
+          strategy: checkpoint.strategy,
+          before: checkpoint.tokenAccounting.estimatedTokensBefore,
+          after: checkpoint.tokenAccounting.estimatedTokensAfter,
+          target: checkpoint.tokenAccounting.targetTokens,
+        }
+      : null,
+  };
+}
+
+export function availableTokens(budget: ContextWindowBudget): number {
+  return Math.max(0, budget.contextWindowTokens - (budget.reserveOutputTokens ?? 0));
+}
+
+/** `12_345` becomes `12.3k`; values below 1k stay exact. */
+export function formatTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens < 0) return "?";
+  const rounded = Math.round(tokens);
+  if (rounded < 1_000) return String(rounded);
+  if (rounded < 1_000_000) return `${trimZero((rounded / 1_000).toFixed(1))}k`;
+  return `${trimZero((rounded / 1_000_000).toFixed(1))}M`;
+}
+
+export function formatContextLine(usage: TuiUsageView, columns: number): string {
+  const estimate = usage.estimatedTokens;
+  if (estimate === null && usage.availableTokens === null) {
+    return truncateToColumns("context: unavailable (no sampling step yet)", columns);
+  }
+  const parts: string[] = [];
+  if (usage.availableTokens === null) {
+    parts.push(`context: ~${formatTokens(estimate ?? 0)} tokens (estimated)`);
+  } else {
+    const used = estimate ?? 0;
+    const ratio = usage.availableTokens === 0 ? 0 : Math.min(1, used / usage.availableTokens);
+    parts.push(`context: ~${formatTokens(used)} / ${formatTokens(usage.availableTokens)} (${Math.round(ratio * 100)}%)`);
+    parts.push(`compact at ${Math.round((usage.compactAtRatio ?? defaultCompactAtRatio) * 100)}%`);
+  }
+  return truncateToColumns(parts.join(" · "), columns);
+}
+
+export function formatCompactionLine(usage: TuiUsageView, columns: number): string | null {
+  const compaction = usage.compaction;
+  if (!compaction) return null;
+  return truncateToColumns(
+    `compaction: ${compaction.strategy} ${compaction.phase} (${compaction.reason}) ${formatTokens(compaction.before)} → ${formatTokens(compaction.after)} · target ${formatTokens(compaction.target)}`,
+    columns,
+  );
+}
+
+export function separatorWidth(columns: number): number {
+  if (!Number.isFinite(columns)) return minSeparatorColumns;
+  return Math.min(maxSeparatorColumns, Math.max(minSeparatorColumns, Math.floor(columns) - 1));
+}
+
+/**
+ * Single-line truncation by display width so wide CJK glyphs cannot push a
+ * status row past the terminal edge and reflow the frame.
+ */
+export function truncateToColumns(text: string, columns: number): string {
+  const limit = Math.max(0, Math.floor(columns));
+  if (limit === 0) return "";
+  const sanitized = sanitize(text);
+  let width = 0;
+  let out = "";
+  for (const character of sanitized) {
+    const next = width + displayWidth(character);
+    if (next > limit) {
+      if (limit <= 1) return ellipsis;
+      return `${trimToWidth(out, limit - 1)}${ellipsis}`;
+    }
+    width = next;
+    out += character;
+  }
+  return out;
+}
+
+export function displayWidth(text: string): number {
+  let width = 0;
+  for (const character of text) width += characterWidth(character);
+  return width;
+}
+
+function trimToWidth(text: string, limit: number): string {
+  let width = 0;
+  let out = "";
+  for (const character of text) {
+    const next = width + characterWidth(character);
+    if (next > limit) break;
+    width = next;
+    out += character;
+  }
+  return out;
+}
+
+/** Strips control characters that would corrupt an Ink frame. */
+export function sanitize(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
+}
+
+function characterWidth(character: string): number {
+  const codePoint = character.codePointAt(0) ?? 0;
+  if (codePoint === 0) return 0;
+  if (codePoint < 0x20 || (codePoint >= 0x7f && codePoint < 0xa0)) return 0;
+  if (codePoint >= 0x0300 && codePoint <= 0x036f) return 0;
+  return isWide(codePoint) ? 2 : 1;
+}
+
+function isWide(codePoint: number): boolean {
+  return (
+    (codePoint >= 0x1100 && codePoint <= 0x115f) ||
+    (codePoint >= 0x2e80 && codePoint <= 0x303e) ||
+    (codePoint >= 0x3041 && codePoint <= 0x33ff) ||
+    (codePoint >= 0x3400 && codePoint <= 0x4dbf) ||
+    (codePoint >= 0x4e00 && codePoint <= 0x9fff) ||
+    (codePoint >= 0xa000 && codePoint <= 0xa4cf) ||
+    (codePoint >= 0xac00 && codePoint <= 0xd7a3) ||
+    (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+    (codePoint >= 0xfe30 && codePoint <= 0xfe4f) ||
+    (codePoint >= 0xff00 && codePoint <= 0xff60) ||
+    (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
+    (codePoint >= 0x1f300 && codePoint <= 0x1f64f) ||
+    (codePoint >= 0x1f900 && codePoint <= 0x1f9ff) ||
+    (codePoint >= 0x20000 && codePoint <= 0x3fffd)
+  );
+}
+
+function trimZero(value: string): string {
+  return value.endsWith(".0") ? value.slice(0, -2) : value;
+}

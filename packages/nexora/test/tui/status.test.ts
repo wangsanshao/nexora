@@ -1,0 +1,113 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  availableTokens,
+  buildUsageView,
+  displayWidth,
+  formatCompactionLine,
+  formatContextLine,
+  formatTokens,
+  sanitize,
+  separatorWidth,
+  truncateToColumns,
+  type TuiUsageView,
+} from "../../src/tui/status.js";
+
+function usageView(overrides: Partial<TuiUsageView> = {}): TuiUsageView {
+  return {
+    modelName: "scripted-chat",
+    estimatedTokens: null,
+    availableTokens: null,
+    compactAtRatio: null,
+    compaction: null,
+    ...overrides,
+  };
+}
+
+describe("tui status projection", () => {
+  it("formats token counts compactly", () => {
+    expect(formatTokens(0)).toBe("0");
+    expect(formatTokens(999)).toBe("999");
+    expect(formatTokens(1_000)).toBe("1k");
+    expect(formatTokens(12_345)).toBe("12.3k");
+    expect(formatTokens(119_808)).toBe("119.8k");
+    expect(formatTokens(1_500_000)).toBe("1.5M");
+    expect(formatTokens(Number.NaN)).toBe("?");
+  });
+
+  it("derives available tokens from the window and output reserve", () => {
+    expect(availableTokens({ contextWindowTokens: 128_000, reserveOutputTokens: 8_192 })).toBe(119_808);
+    expect(availableTokens({ contextWindowTokens: 16_000 })).toBe(16_000);
+    expect(availableTokens({ contextWindowTokens: 1_000, reserveOutputTokens: 2_000 })).toBe(0);
+  });
+
+  it("builds a usage view from durable estimates and the last checkpoint", () => {
+    const view = buildUsageView(
+      {
+        samplingSteps: [],
+        checkpoints: [
+          {
+            reason: "context_limit",
+            phase: "pre_turn",
+            strategy: "summarized",
+            tokenAccounting: { estimatedTokensBefore: 12_345, estimatedTokensAfter: 4_100, targetTokens: 4_100 },
+          },
+        ],
+      } as never,
+      { contextWindowTokens: 128_000, reserveOutputTokens: 8_192 },
+      "scripted-chat",
+    );
+    expect(view).toEqual({
+      modelName: "scripted-chat",
+      estimatedTokens: 4_100,
+      availableTokens: 119_808,
+      compactAtRatio: 0.8,
+      compaction: {
+        reason: "context_limit",
+        phase: "pre_turn",
+        strategy: "summarized",
+        before: 12_345,
+        after: 4_100,
+        target: 4_100,
+      },
+    });
+  });
+
+  it("falls back to an explicit unavailable label without state or budget", () => {
+    const view = buildUsageView(null, null, "scripted-chat");
+    expect(view.estimatedTokens).toBeNull();
+    expect(formatContextLine(view, 80)).toBe("context: unavailable (no sampling step yet)");
+    expect(formatCompactionLine(view, 80)).toBeNull();
+  });
+
+  it("renders the context line with a percentage and compaction threshold", () => {
+    const line = formatContextLine(
+      usageView({ estimatedTokens: 12_345, availableTokens: 119_808, compactAtRatio: 0.8 }),
+      80,
+    );
+    expect(line).toBe("context: ~12.3k / 119.8k (10%) · compact at 80%");
+  });
+
+  it("renders an estimate-only line when the window is unknown", () => {
+    expect(formatContextLine(usageView({ estimatedTokens: 2_500 }), 80)).toBe(
+      "context: ~2.5k tokens (estimated)",
+    );
+  });
+
+  it("clamps separator width and truncates by display width", () => {
+    expect(separatorWidth(80)).toBe(79);
+    expect(separatorWidth(4)).toBe(10);
+    expect(separatorWidth(1_000)).toBe(200);
+    expect(separatorWidth(Number.NaN)).toBe(10);
+
+    expect(truncateToColumns("你好世界", 5)).toBe("你好…");
+    expect(truncateToColumns("abcdef", 10)).toBe("abcdef");
+    expect(truncateToColumns("abcdef", 4)).toBe("abc…");
+    expect(displayWidth("你好 world")).toBe(10);
+  });
+
+  it("strips control characters that would corrupt a frame", () => {
+    expect(sanitize("a\u0000b\u001bc\td")).toBe("abc\td");
+    expect(truncateToColumns("ab\u0000cd", 80)).toBe("abcd");
+  });
+});

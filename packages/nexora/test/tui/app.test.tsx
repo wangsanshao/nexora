@@ -1,16 +1,30 @@
 import { describe, expect, it } from "vitest";
 import { render } from "ink-testing-library";
+import { render as renderInk } from "ink";
 
 import { TuiApp, type TuiSessionPort } from "../../src/tui/app.js";
 import type { TuiSessionView } from "../../src/tui/session.js";
 import type { TuiApprovalRequest } from "../../src/tui/approval-controller.js";
 import type { TuiThreadSummary } from "../../src/tui/catalog.js";
 import type { TuiEntry } from "../../src/tui/transcript.js";
+import { displayWidth } from "../../src/tui/status.js";
 import { threadId } from "../../src/domain/model.js";
+import { FakeStdin, FakeStdout, stripAnsi, waitForFrame } from "./render-harness.js";
 
 /** Ink throttles its output, so frames need a real timer flush, not a microtask. */
 function flush(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 60));
+}
+
+function baseUsage(overrides: Partial<TuiSessionView["usage"]> = {}): TuiSessionView["usage"] {
+  return {
+    modelName: "scripted-chat",
+    estimatedTokens: null,
+    availableTokens: null,
+    compactAtRatio: null,
+    compaction: null,
+    ...overrides,
+  };
 }
 
 function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
@@ -24,8 +38,26 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     picker: null,
     projection: true,
     durabilityVerified: false,
+    usage: baseUsage(),
     ...overrides,
   };
+}
+
+function renderTerminal(view: TuiSessionView, columns: number) {
+  const session = new FakeSession(view);
+  const stdout = new FakeStdout(columns);
+  const stdin = new FakeStdin();
+  const stderr = new FakeStdout(columns);
+  const instance = renderInk(<TuiApp session={session} onExit={() => undefined} />, {
+    debug: true,
+    exitOnCtrlC: false,
+    patchConsole: false,
+    interactive: true,
+    stdin: stdin as unknown as NodeJS.ReadStream,
+    stdout: stdout as unknown as NodeJS.WriteStream,
+    stderr: stderr as unknown as NodeJS.WriteStream,
+  });
+  return { instance, session, stdout, stdin };
 }
 
 class FakeSession implements TuiSessionPort {
@@ -309,5 +341,98 @@ describe("TuiApp", () => {
     await flush();
     expect(session.decisions).toEqual(["denied"]);
     app.unmount();
+  });
+
+  it("shows estimated context usage and the last compaction checkpoint", () => {
+    const session = new FakeSession(
+      baseView({
+        status: "compacting",
+        usage: baseUsage({
+          estimatedTokens: 12_345,
+          availableTokens: 119_808,
+          compactAtRatio: 0.8,
+          compaction: {
+            reason: "context_limit",
+            phase: "pre_turn",
+            strategy: "summarized",
+            before: 12_345,
+            after: 4_100,
+            target: 4_100,
+          },
+        }),
+      }),
+    );
+    const app = render(<TuiApp session={session} onExit={() => undefined} />);
+    const frame = app.lastFrame() ?? "";
+
+    expect(frame).toContain("context: ~12.3k / 119.8k (10%) · compact at 80%");
+    expect(frame).toContain("compaction: summarized pre_turn (context_limit) 12.3k → 4.1k · target 4.1k");
+    expect(frame).toContain("status: compacting");
+    app.unmount();
+  });
+
+  it("labels the context panel when no window budget is configured", () => {
+    const session = new FakeSession(baseView());
+    const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+    expect(app.lastFrame()).toContain("context: unavailable (no sampling step yet)");
+    expect(app.lastFrame()).not.toContain("compaction:");
+    app.unmount();
+  });
+
+  it("keeps single-line chrome inside 80 columns and repaints on resize", async () => {
+    const notice = `状态提示${"很长的说明文字".repeat(6)}`;
+    const { instance, stdout } = renderTerminal(baseView({ notice }), 80);
+    await instance.waitUntilRenderFlush();
+    await waitForFrame(() => stdout.frames.length > 0);
+
+    const narrow = stdout.lastFrame();
+    expect(narrow).toContain("-".repeat(79));
+    const noticeLine = narrow.split("\n").find((line) => line.startsWith("! ")) ?? "";
+    expect(noticeLine.endsWith("…")).toBe(true);
+    expect(displayWidth(noticeLine)).toBeLessThanOrEqual(80);
+    for (const line of narrow.split("\n")) {
+      expect(displayWidth(line)).toBeLessThanOrEqual(80);
+    }
+
+    const framesBefore = stdout.frames.length;
+    stdout.resize(120);
+    await waitForFrame(() => stdout.frames.length > framesBefore);
+    await instance.waitUntilRenderFlush();
+    const wide = stdout.lastFrame();
+    expect(wide).toContain("-".repeat(119));
+    expect(wide).toContain(`! ${notice}`);
+    for (const line of wide.split("\n")) {
+      expect(displayWidth(line)).toBeLessThanOrEqual(120);
+    }
+
+    instance.unmount();
+    await instance.waitUntilExit();
+    instance.cleanup();
+  });
+
+  it("wraps transcript text instead of truncating it", async () => {
+    const text = "你好 world ".repeat(12).trim();
+    const { instance, stdout } = renderTerminal(
+      baseView({ entries: [{ id: "agent-1", kind: "agent", title: "agent", text }] }),
+      80,
+    );
+    await instance.waitUntilRenderFlush();
+    await waitForFrame(() => stdout.frames.length > 0);
+
+    const frame = stripAnsi(stdout.lastFrame());
+    const rendered = frame
+      .split("\n")
+      .filter((line) => line.startsWith("  ") && !line.startsWith("  y ") && !line.startsWith("  target:"))
+      .join(" ")
+      .replace(/\s+/g, " ");
+    expect(rendered).toContain("你好 world 你好 world");
+    for (const line of frame.split("\n")) {
+      expect(displayWidth(line)).toBeLessThanOrEqual(80);
+    }
+
+    instance.unmount();
+    await instance.waitUntilExit();
+    instance.cleanup();
   });
 });

@@ -20,7 +20,7 @@ import { projectThreadRecordToCoreEvent, type CoreEvent } from "../../domain/cor
 import type { ThreadRecord } from "../../domain/records.js";
 import { AgentTurnRunner } from "../agent/agent-turn-runner.js";
 import { ContextManager } from "../agent/context-manager.js";
-import type { ThreadContextBudgetPolicy } from "../agent/context-budget.js";
+import type { ContextWindowBudget, ThreadContextBudgetPolicy } from "../agent/context-budget.js";
 import type { ContextSummarizer } from "../agent/context-summarizer.js";
 import { projectCoreEventToPublicDraft, type PublicDraftEvent } from "../projection/public-draft-events.js";
 import { ThreadActor, type ThreadActorOptions } from "../actor/thread-actor.js";
@@ -221,6 +221,28 @@ export class AgentClient {
 
   get durability(): ProductionThreadStorage["durability"] {
     return this.#storage.durability;
+  }
+
+  get modelName(): string {
+    return this.#options.modelName ?? "agent-client";
+  }
+
+  get configRevision(): string {
+    return this.#options.configRevision ?? "config-1";
+  }
+
+  /**
+   * Window budget without the estimator: surfaces may display headroom but the
+   * estimator instance stays inside the runtime.
+   */
+  get contextWindow(): ContextWindowBudget | null {
+    const budget = this.#budget;
+    if (!budget) return null;
+    return {
+      contextWindowTokens: budget.contextWindowTokens,
+      ...(budget.reserveOutputTokens === undefined ? {} : { reserveOutputTokens: budget.reserveOutputTokens }),
+      ...(budget.compactAtRatio === undefined ? {} : { compactAtRatio: budget.compactAtRatio }),
+    };
   }
 
   onEvent(listener: (event: PublicDraftEvent) => void): () => void {

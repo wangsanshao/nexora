@@ -5,6 +5,7 @@ import { threadId as brandedThreadId, type ThreadId, type TurnStatus } from "../
 import { InProcessTransport } from "../transports/in-process/in-process-transport.js";
 import type { TuiApprovalController, TuiApprovalRequest } from "./approval-controller.js";
 import type { ThreadCatalog, TuiThreadSummary } from "./catalog.js";
+import { buildUsageView, type TuiUsageView } from "./status.js";
 import { buildTranscript, type TuiEntry } from "./transcript.js";
 
 export type TuiTurnStatus = TurnStatus | "idle";
@@ -19,11 +20,21 @@ export interface TuiSessionView {
   readonly picker: TuiPickerState | null;
   readonly projection: boolean;
   readonly durabilityVerified: boolean;
+  readonly usage: TuiUsageView;
 }
 
 export interface TuiPickerState {
   readonly items: readonly TuiThreadSummary[];
   readonly index: number;
+}
+
+/**
+ * Coalesces advisory delta refreshes into frames. Durable notifications never
+ * go through this path: they flush immediately.
+ */
+export interface TuiDeltaScheduler {
+  schedule(flush: () => void): void;
+  cancel(): void;
 }
 
 export interface TuiSessionOptions {
@@ -35,6 +46,10 @@ export interface TuiSessionOptions {
   readonly catalog?: ThreadCatalog;
   /** Opens another Thread; required to resume. */
   readonly openThread?: (threadId: ThreadId) => Promise<AgentClient>;
+  /** One repaint per interval while tokens stream; defaults to 16 ms. */
+  readonly notifyIntervalMs?: number;
+  /** Test seam: replaces the timer used for delta coalescing. */
+  readonly deltaScheduler?: TuiDeltaScheduler;
   readonly maxEntries?: number;
   readonly maxTextChars?: number;
 }
@@ -50,6 +65,26 @@ const activeStatuses: ReadonlySet<TurnStatus> = new Set<TurnStatus>([
 
 const maxPartialChars = 8_000;
 const maxPartials = 8;
+const defaultNotifyIntervalMs = 16;
+
+function createTimerScheduler(intervalMs: number): TuiDeltaScheduler {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return {
+    schedule(flush) {
+      if (timer !== null) return;
+      timer = setTimeout(() => {
+        timer = null;
+        flush();
+      }, intervalMs);
+      timer.unref?.();
+    },
+    cancel() {
+      if (timer === null) return;
+      clearTimeout(timer);
+      timer = null;
+    },
+  };
+}
 
 interface PartialEntry {
   readonly turnId: string;
@@ -74,11 +109,14 @@ export class TuiSession {
   #deltaUnsubscribe: (() => void) | null = null;
   #approvalUnsubscribe: (() => void) | null = null;
   #picker: TuiPickerState | null = null;
+  readonly #deltaScheduler: TuiDeltaScheduler;
+  #flushPending = false;
 
   constructor(client: AgentClient, options: TuiSessionOptions) {
     this.#client = client;
     this.#transport = new InProcessTransport(client);
     this.#options = options;
+    this.#deltaScheduler = options.deltaScheduler ?? createTimerScheduler(options.notifyIntervalMs ?? defaultNotifyIntervalMs);
     this.#approvalUnsubscribe = this.#options.approval?.onChange(() => this.#notify()) ?? null;
     this.#bindTransport();
   }
@@ -108,6 +146,7 @@ export class TuiSession {
       picker: this.#picker,
       projection: this.#options.projection,
       durabilityVerified: durability.verified,
+      usage: buildUsageView(state, this.#client.contextWindow, this.#client.modelName),
     };
   }
 
@@ -247,6 +286,7 @@ export class TuiSession {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#deltaScheduler.cancel();
     this.#listeners.clear();
     this.#deltaUnsubscribe?.();
     this.#deltaUnsubscribe = null;
@@ -295,7 +335,7 @@ export class TuiSession {
       kind: delta.kind,
       text: text.length > maxPartialChars ? `${text.slice(0, maxPartialChars)}…` : text,
     });
-    this.#notify();
+    this.#scheduleNotify();
   }
 
   /**
@@ -330,7 +370,28 @@ export class TuiSession {
     return entries;
   }
 
+  /**
+   * Durable observations repaint immediately: a terminal frame must never wait
+   * for the next delta interval.
+   */
   #notify(): void {
+    if (this.#closed) return;
+    this.#flushPending = false;
+    this.#deltaScheduler.cancel();
+    this.#emit();
+  }
+
+  /** At most one repaint per interval while tokens stream. */
+  #scheduleNotify(): void {
+    if (this.#closed || this.#flushPending) return;
+    this.#flushPending = true;
+    this.#deltaScheduler.schedule(() => {
+      this.#flushPending = false;
+      this.#emit();
+    });
+  }
+
+  #emit(): void {
     for (const listener of this.#listeners) {
       try {
         listener();

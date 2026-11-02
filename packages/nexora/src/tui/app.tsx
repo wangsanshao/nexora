@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { Box, Text, render, useApp, useInput } from "ink";
+import { Box, Text, render, useApp, useInput, useStdout } from "ink";
 
 import { formatUpdatedAt } from "./catalog.js";
+import { formatCompactionLine, formatContextLine, separatorWidth, truncateToColumns } from "./status.js";
 import type { TuiEntry } from "./transcript.js";
 import type { TuiSessionView } from "./session.js";
 
@@ -23,6 +24,8 @@ export interface TuiSessionPort {
 export interface TuiAppProps {
   readonly session: TuiSessionPort;
   readonly onExit: (code: number) => void;
+  /** Fixed width for deterministic renders; defaults to the live terminal. */
+  readonly columns?: number;
 }
 
 const entryPrefixes: Readonly<Record<TuiEntry["kind"], string>> = {
@@ -33,13 +36,29 @@ const entryPrefixes: Readonly<Record<TuiEntry["kind"], string>> = {
   tool_output: "= ",
 };
 
-export function TuiApp({ session, onExit }: TuiAppProps) {
+export function TuiApp({ session, onExit, columns: fixedColumns }: TuiAppProps) {
   const { exit } = useApp();
+  const { stdout } = useStdout();
   const [view, setView] = useState<TuiSessionView>(() => session.view());
   const [composer, setComposer] = useState("");
+  const [terminalColumns, setTerminalColumns] = useState(() => resolveColumns(stdout?.columns));
   const picker = view.picker;
 
   useEffect(() => session.onChange(() => setView(session.view())), [session]);
+
+  useEffect(() => {
+    if (fixedColumns !== undefined || !stdout?.on) return;
+    const onResize = () => setTerminalColumns(resolveColumns(stdout.columns));
+    stdout.on("resize", onResize);
+    return () => {
+      stdout.off?.("resize", onResize);
+    };
+  }, [stdout, fixedColumns]);
+
+  const columns = fixedColumns ?? terminalColumns;
+  const separator = "-".repeat(separatorWidth(columns));
+  const contextLine = formatContextLine(view.usage, columns);
+  const compactionLine = formatCompactionLine(view.usage, columns);
 
   useInput((input, key) => {
     if (key.ctrl && input === "c") {
@@ -90,8 +109,8 @@ export function TuiApp({ session, onExit }: TuiAppProps) {
 
   return (
     <Box flexDirection="column">
-      <Text>{`nexora · ${view.threadId}`}</Text>
-      <Text>{"-".repeat(40)}</Text>
+      <Text>{truncateToColumns(`nexora · ${view.threadId}`, columns)}</Text>
+      <Text>{separator}</Text>
       {view.entries.map((entry) => (
         <Box key={entry.id} flexDirection="column">
           <Text>
@@ -102,12 +121,14 @@ export function TuiApp({ session, onExit }: TuiAppProps) {
           ))}
         </Box>
       ))}
-      {view.notice === null ? null : <Text>{`! ${view.notice}`}</Text>}
-      <Text>{"-".repeat(40)}</Text>
+      {view.notice === null ? null : <Text>{truncateToColumns(`! ${view.notice}`, columns)}</Text>}
+      <Text>{separator}</Text>
       {view.approval === null ? null : (
         <Box flexDirection="column">
-          <Text>{`! ${view.approval.title}`}</Text>
-          {view.approval.target === null ? null : <Text>{`  target: ${view.approval.target}`}</Text>}
+          <Text>{truncateToColumns(`! ${view.approval.title}`, columns)}</Text>
+          {view.approval.target === null ? null : (
+            <Text>{truncateToColumns(`  target: ${view.approval.target}`, columns)}</Text>
+          )}
           <Text>{"  y approve · n deny · Esc deny"}</Text>
         </Box>
       )}
@@ -116,25 +137,33 @@ export function TuiApp({ session, onExit }: TuiAppProps) {
           <Text>{`resume · ${picker.items.length} thread(s)`}</Text>
           {picker.items.map((item, index) => (
             <Text key={item.threadId}>
-              {`${index === picker.index ? ">" : " "} ${item.threadId} · ${item.lifecycle} · ${formatUpdatedAt(item.updatedAtMs)}`}
+              {truncateToColumns(
+                `${index === picker.index ? ">" : " "} ${item.threadId} · ${item.lifecycle} · ${formatUpdatedAt(item.updatedAtMs)}`,
+                columns,
+              )}
             </Text>
           ))}
           <Text>{"Enter resume · Esc cancel · j/k move"}</Text>
         </Box>
       )}
       <Text>
-        {picker !== null
-          ? "resume picker · Enter selects"
-          : view.approval !== null
-            ? "approval pending · y/n"
-            : view.running
-              ? "running · Ctrl+C interrupts"
-              : "ready · Enter sends · Ctrl+R resume"}
+        {truncateToColumns(
+          picker !== null
+            ? "resume picker · Enter selects"
+            : view.approval !== null
+              ? "approval pending · y/n"
+              : view.running
+                ? "running · Ctrl+C interrupts"
+                : "ready · Enter sends · Ctrl+R resume",
+          columns,
+        )}
       </Text>
       <Text>{`${"> "}${composer}`}</Text>
-      <Text>{`status: ${view.status} · projection: ${view.projection ? "on" : "off"} · durability: ${view.durabilityVerified ? "verified" : "unverified"}`}</Text>
-      <Text>Execution backend: host (readonly)</Text>
-      <Text>OS isolation: unavailable - this is not an OS sandbox</Text>
+      <Text>{truncateToColumns(`status: ${view.status} · projection: ${view.projection ? "on" : "off"} · durability: ${view.durabilityVerified ? "verified" : "unverified"}`, columns)}</Text>
+      <Text>{contextLine}</Text>
+      {compactionLine === null ? null : <Text>{compactionLine}</Text>}
+      <Text>{truncateToColumns("Execution backend: host (readonly)", columns)}</Text>
+      <Text>{truncateToColumns("OS isolation: unavailable - this is not an OS sandbox", columns)}</Text>
     </Box>
   );
 }
@@ -144,6 +173,11 @@ export interface RenderTuiOptions {
   readonly stdin?: NodeJS.ReadStream;
   readonly stdout?: NodeJS.WriteStream;
   readonly stderr?: NodeJS.WriteStream;
+}
+
+function resolveColumns(columns: number | undefined): number {
+  if (typeof columns === "number" && Number.isFinite(columns) && columns > 0) return Math.floor(columns);
+  return 80;
 }
 
 export async function renderTui(options: RenderTuiOptions): Promise<number> {
