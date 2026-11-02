@@ -2,7 +2,7 @@
 
 ## 状态
 
-评估完成。六格 CI run `41455920719`（Windows 两格提供数据，macOS/Linux 跳过）。结论：零依赖方案可行，推荐「长驻 PowerShell helper + P/Invoke」；实现前需修订 ADR-0031。
+评估完成，实现已落地。评估数据来自六格 CI run `41455920719`（Windows 两格提供数据，macOS/Linux 跳过）；实现见 `adapters/persistence/windows-durability.ts` 与 ADR-0031 的 Windows 补充。
 
 ## 要解决的问题
 
@@ -37,9 +37,9 @@ Node 版本差异可忽略（22.13.1: 1.1ms 均值，24.20.0: 1.1ms；细分掩�
 3. **一次性 PowerShell 不可用于热路径**：`Add-Type` 编译固定成本约 1.2–1.4s，只适合探测，不适合每次 append。
 4. **长驻 helper 适合热路径**：编译一次后每次 flush 约 1.5ms，与 POSIX `fsync` 同量级。
 
-## 推荐方案
+## 方案与最终实现
 
-**长驻 PowerShell helper（零依赖）**
+**长驻 PowerShell helper（零依赖）**（评估时推荐；实现时采用了更简单的「编译缓存 exe」变体，见下）
 
 - 首次需要目录 flush 时启动 `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File helper.ps1`，`Add-Type` 加载 P/Invoke。
 - 协议：stdin 每行一个命令（`FLUSH <path>` / `RENAME <from> <to>`），stdout 回一行结果（`OK` / `ERR:<win32code>`）；Node 侧串行化，超时即判失败。
@@ -61,6 +61,16 @@ Node 版本差异可忽略（22.13.1: 1.1ms 均值，24.20.0: 1.1ms；细分掩�
 - PowerShell 启动时间（约 300–600ms）会让首次 flush 变慢；可接受，因为只发生一次。
 - helper 进程成为额外后台进程，需要 shutdown/abort 测试，避免 cancellation 后残留。
 - 需要把上述数据补进 `DURABILITY_CONTRACT.md` 的 Windows 行，并在 ADR-0031 记录「Windows 目录 flush 的具体原语」。
+
+## 最终实现（2026-11-02）
+
+实现没有采用长驻 helper，而是：
+
+1. 把 P/Invoke 代码编译成 `%TEMP%\nexora-durability-v1\NexoraVolume.exe`（系统 `csc.exe`，只编译一次并缓存）；
+2. 每次 flush/rename spawn 该 exe（约 20–40ms，远低于 PowerShell 的 ~300ms，也高于长驻 helper 的 1.45ms）；
+3. `csc.exe` 缺失时回退到本文实测的 PowerShell `Add-Type` 路径。
+
+之所以不需要长驻 helper：同时把目录同步收敛到契约（barrier 只做文件级 sync），Windows 每次进程只发生少数几次目录同步，20–40ms 的 spawn 成本可以接受，而避免了常驻后台进程的生命周期、取消与崩溃恢复复杂度。
 
 ## 下一步
 

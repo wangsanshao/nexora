@@ -6,16 +6,15 @@ Accepted
 
 GitHub Actions runs `33180866893` 和 `33183557946` 已在六格矩阵通过 process-crash、lock/fencing、file sync、目录 capability、rename、artifact ordering 和 fail-closed contract。当前没有任何组合获得 OS-crash 或断电级真实副作用资格；阶段 3 在新增对应证据并更新支持矩阵前必须拒绝所有 write/process/network 副作用。
 
-## Windows 目录同步补充（2026-11-02）
+## Windows 目录同步补充（2026-11-02，已实现）
 
-Windows 没有 Node 可用的用户态目录 flush 原语：打开目录句柄会失败，`FlushFileBuffers` 需要 `FILE_FLAG_BACKUP_SEMANTICS`，而发布包不能引入 native 依赖。实现因此区分两件事：
+Windows 没有 Node 可用的目录句柄。实现位于 `adapters/persistence/windows-durability.ts`：
 
-- **文件级 sync 仍然执行**：journal 先写文件并 `fsync`，rename 仍走原子 API。
-- **目录 sync 在 Windows 上明确不支持**：`syncDirectoryStrict` 变成记录在案的 no-op，`syncDirectoryIfSupported` 返回 `false`，durability probe 报告 `directorySyncVerified: false` 与 `state_directory_sync_unverified`。
+- 用系统 `csc.exe` 把约 40 行 C# 编译成 `%TEMP%\nexora-durability-v1\NexoraVolume.exe` 并缓存；C# 只用 `CreateFileW(GENERIC_READ | GENERIC_WRITE, FILE_FLAG_BACKUP_SEMANTICS) + FlushFileBuffers` 与 `MoveFileExW(MOVEFILE_WRITE_THROUGH)`。
+- 每次 flush/rename spawn 该 exe（约 20–40ms）；`csc.exe` 不可用时回退到 PowerShell `Add-Type` 编译 DLL（约 300ms/次）。两种路径的编译或非零退出都 fail closed，不会假装成功。
+- 目录同步同时收敛到契约：barrier 是文件级 sync；只有新建目录项或 rename 才同步父目录（JSONL 在首次创建 journal 时同步一次，segmented journal 在 segment/rotation/manifest 发布时同步）。这修正了此前每个 barrier 都同步父目录的过度实现。
 
-评估见 [Windows 目录 Durability 评估](../spikes/windows-durability.md)：实测确认 Node 无法打开目录句柄（`EPERM`），但 P/Invoke 用 `GENERIC_READ | GENERIC_WRITE` + `FILE_FLAG_BACKUP_SEMANTICS` 可以 flush 目录，`MoveFileExW(MOVEFILE_WRITE_THROUGH)` 可以做 rename 写穿透；长驻 PowerShell helper 每次 flush 约 1.5ms，一次性调用则要 1.2–1.4s（`Add-Type` 编译）。因此本补充描述的是**过渡实现**，不是平台极限；helper 落地后 Windows 行应改为「helper 可用时支持，不可用时 fail closed」。
-
-后果：`StateDurabilityCapability.verified` 在 Windows 上保持 `false`，`ProductionSideEffectSafetyGate` 继续拒绝所有 write/process 副作用，因此该降级只影响无副作用的 journal/投影写入（例如 `exec --fake` 与交互预览）。OS 崩溃或断电时，Windows 上的新建目录项/rename 结果没有 durability 承诺；一旦需要真实副作用或 Windows 目录级保证，必须引入 native helper 并先更新 [DURABILITY_CONTRACT.md](../DURABILITY_CONTRACT.md) 的支持矩阵。
+后果：Windows 上 durability probe 可以报告 `directorySyncVerified: true`，但 `StateDurabilityCapability.verified` 仍为 `false`，`ProductionSideEffectSafetyGate` 继续拒绝 write/process 副作用，直到阶段 3 门槛开启。评估与实测数据见 [Windows 目录 Durability 评估](../spikes/windows-durability.md)。
 
 ## 背景
 
