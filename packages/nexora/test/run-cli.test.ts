@@ -323,6 +323,8 @@ describe("runCli", () => {
     expect(await runCli(["--help"], output.io, "0.0.0")).toBe(0);
     expect(output.stdout()).toContain("app-server");
     expect(output.stdout()).toContain("Usage:\n  nexora [options]");
+    expect(output.stdout()).toContain("Exit codes (candidate until 1.0):");
+    expect(output.stdout()).toContain("130  interrupted by Ctrl+C");
   });
 
   // Windows state storage fails closed without a verified ACL hook (ADR-0032),

@@ -121,6 +121,32 @@ describe("InProcessTransport", () => {
     }
   }, 30_000);
 
+  it("keeps the Turn and durable state progressing while the surface drains slowly", async () => {
+    const client = await AgentClient.open(options(tempRoot()));
+    const transport = new InProcessTransport(client, { maxBufferedEvents: 2 });
+    const seen: TransportEvent[] = [];
+    const reading = (async () => {
+      for await (const item of transport.events()) {
+        seen.push(item);
+        // A slow surface yields instead of blocking the event loop.
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    })();
+    try {
+      const result = await transport.runTurn("hi");
+
+      // The Turn committed without waiting for the consumer to catch up.
+      expect(result.status).toBe("completed");
+      expect(client.snapshot()?.turns.at(-1)?.status).toBe("completed");
+
+      await transport.close();
+      await reading;
+      expect(seen.some((item) => item.kind === "fault")).toBe(true);
+    } finally {
+      await transport.close();
+    }
+  }, 30_000);
+
   it("ends the stream after buffered events on close", async () => {
     const client = await AgentClient.open(options(tempRoot()));
     const transport = new InProcessTransport(client);

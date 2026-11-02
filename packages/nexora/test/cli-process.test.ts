@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -70,5 +71,47 @@ describe("nexora executable", () => {
       stderr: "Unknown argument. Run 'nexora --help' for usage.\n",
       stdout: "",
     });
+  });
+
+  it("advertises the candidate exit codes in help", () => {
+    const result = executeCli(["--help"]);
+
+    expect(result.status).toBe(0);
+    for (const line of [
+      "0    success",
+      "1    runtime failure (tool, projection or storage)",
+      "2    usage or validation error",
+      "130  interrupted by Ctrl+C",
+    ]) {
+      expect(result.stdout).toContain(line);
+    }
+  });
+
+  // Windows fails closed on the state directory before reaching the tool, so
+  // this exercises the runtime-failure path only where exec can run.
+  it.skipIf(process.platform === "win32")("returns the runtime exit code for a failed exec", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "nexora-cli-process-"));
+    try {
+      const result = executeCli([
+        "exec",
+        "--workspace",
+        root,
+        "--state-dir",
+        path.join(root, "state"),
+        "missing.txt",
+      ]);
+
+      expect(result.signal).toBeNull();
+      expect(result.status).toBe(1);
+      // stdout stays protocol-only even on failure; diagnostics go to stderr.
+      const lines = result.stdout.trimEnd().split("\n").filter((line) => line.length > 0);
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0]!)).toMatchObject({ protocol: "nexora.public.draft", type: "turn" });
+      expect(result.stdout).not.toContain("missing.txt");
+      expect(result.stderr.length).toBeGreaterThan(0);
+      expect(result.stderr).not.toContain("missing.txt");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

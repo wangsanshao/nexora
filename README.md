@@ -26,6 +26,17 @@ Nexora 是一个面向生产级可靠性建设的 Coding Agent CLI，目标是�
 - [阶段 0 状态矩阵](./docs/STAGE_0_STATUS.md)
 - [阶段 1 实现说明](./docs/STAGE_1_IMPLEMENTATION.md)
 
+## 退出码（候选，1.0 前可能调整）
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 成功 |
+| 1 | 运行时失败：工具、projection 或存储错误 |
+| 2 | 用法或参数校验失败 |
+| 130 | 被 Ctrl+C 中断 |
+
+`nexora --help` 输出同一张表。130 由 interrupt coordinator 统一映射；进程级测试覆盖 0/1/2，130 在 `cli-interrupt.test.ts` 中以可控信号源验证。
+
 ## 实施路线
 
 ```text

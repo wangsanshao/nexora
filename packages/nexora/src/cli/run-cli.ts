@@ -95,6 +95,12 @@ Commands:
   gc              Run the bounded retention sweep [--dry-run] [--state-dir <path>]
   --allow-apply-patch with --scripted-tool-call previews apply_patch and fails closed without verified durability
 
+Exit codes (candidate until 1.0):
+  0    success
+  1    runtime failure (tool, projection or storage)
+  2    usage or validation error
+  130  interrupted by Ctrl+C
+
 File policy is not an OS sandbox. Host process execution is not exposed.
 Persistent state requires private permissions; Windows requires verified ACL enforcement.
 Ctrl+C interrupts the current Turn; a second Ctrl+C requests resource shutdown.

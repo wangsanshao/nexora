@@ -101,7 +101,8 @@ client.close(): Promise<void>
 - AgentClient 的 CLI/headless 接入不绕过 policy、approval 与 side-effect gate；
 - `exec --jsonl` 的 stdout 每行都是合法 `jsonl/v1` 行、seq 从 1 连续、末行为 `result`，且不包含 prompt 明文；
 - 阶段 5 补充：TUI、headless 与 app-server 在同一 `AgentClient` 上完成 initialize/thread/turn/approval/interrupt 闭环；app-server 通知 seq 单调、队列溢出发 `fault` 并可由 `thread/read` 重同步、`turn/steer` 返回 `unsupported_method`；CLI stdio 往返测试断言 stdout 每行可解析且 stderr 保持为空；
-- app-server 的请求集合与响应流由 golden fixture 逐字节锁定，`instanceId` 提供确定性的 id 序列。
+- app-server 的请求集合与响应流由 golden fixture 逐字节锁定，`instanceId` 提供确定性的 id 序列；
+- 慢消费者不会阻塞 Turn：`InProcessTransport` 在缓冲上限内排队、溢出时显式 `fault`，而 `runTurn` 与 durable 状态在消费者未追平时已经完成。
 
 接受记录：macOS/Linux/Windows × Node 22.13.1/24.20.0 六格 CI 通过（run `41405656358`），本 ADR 由 Proposed 转为 Accepted。
 
