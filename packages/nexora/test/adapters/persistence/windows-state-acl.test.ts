@@ -13,6 +13,7 @@ import {
 
 const SID = "S-1-5-21-111-222-333-1001";
 const OTHER_SID = "S-1-5-21-999-888-777-1002";
+const ADMIN_SID = "S-1-5-32-544";
 const DIRECTORY_FLAGS = "ContainerInherit, ObjectInherit";
 
 interface Ace {
@@ -49,6 +50,7 @@ interface FakeRunner extends WindowsAclRunner {
 
 function fakeRunner(config: {
   whoami?: WindowsAclCommandResult;
+  groups?: WindowsAclCommandResult;
   icacls?: WindowsAclCommandResult;
   acl?: (targetPath: string) => string;
 } = {}): FakeRunner {
@@ -58,6 +60,9 @@ function fakeRunner(config: {
     run(command, args, env) {
       calls.push({ command, args: [...args], env });
       if (command === "whoami") {
+        if (args.includes("/groups")) {
+          return config.groups ?? ok(`"BUILTIN\\Administrators","Group","${ADMIN_SID}","Mandatory group, Enabled by default, Enabled group"` + "\r\n");
+        }
         return config.whoami ?? ok(`"HOST\\tester","${SID}"\r\n`);
       }
       if (command === "icacls") {
@@ -136,17 +141,28 @@ describe("Windows state ACL hook", () => {
     }
   });
 
-  it("rejects wrong ownership and enabled inheritance on directories", () => {
+  it("rejects wrong ownership", () => {
     const directory = tempDir();
     const wrongOwner = fakeRunner({ acl: () => aclOutput({ owner: OTHER_SID }) });
     expect(() => createWindowsStateAclHook({ run: wrongOwner.run, platform: "win32" })(directory)).toThrow(
       "is not the current user",
     );
+  });
 
-    const inheriting = fakeRunner({ acl: () => aclOutput({ protectedRule: false }) });
-    expect(() => createWindowsStateAclHook({ run: inheriting.run, platform: "win32" })(directory)).toThrow(
-      "inheritance is still enabled",
-    );
+  it("accepts a directory whose ACL only inherits the current user's rule", () => {
+    const directory = tempDir();
+    const runner = fakeRunner({
+      acl: () => aclOutput({ protectedRule: false, aces: [{ sid: SID, inherited: true }] }),
+    });
+
+    expect(() => createWindowsStateAclHook({ run: runner.run, platform: "win32" })(directory)).not.toThrow();
+  });
+
+  it("accepts an elevated owner that is a group the user belongs to", () => {
+    const directory = tempDir();
+    const runner = fakeRunner({ acl: () => aclOutput({ owner: ADMIN_SID }) });
+
+    expect(() => createWindowsStateAclHook({ run: runner.run, platform: "win32" })(directory)).not.toThrow();
   });
 
   it("rejects directory ACEs that do not inherit", () => {

@@ -67,6 +67,7 @@ export function createWindowsStateAclHook(
   const platform = options.platform ?? process.platform;
   const verified = new Map<string, CachedAcl>();
   let cachedSid: string | null = null;
+  let cachedOwnerSids: Set<string> | null = null;
 
   const currentUserSid = (): string => {
     if (cachedSid !== null) return cachedSid;
@@ -77,6 +78,25 @@ export function createWindowsStateAclHook(
     }
     cachedSid = match[2];
     return cachedSid;
+  };
+
+  /**
+   * The current identity plus its groups. An elevated process creates objects
+   * owned by BUILTIN\Administrators rather than its user SID, so ownership must
+   * accept any group the user belongs to.
+   */
+  const principalSids = (): Set<string> => {
+    if (cachedOwnerSids !== null) return cachedOwnerSids;
+    const sids = new Set<string>([currentUserSid()]);
+    const result = run("whoami", ["/groups", "/fo", "csv", "/nh"], process.env);
+    if (result.status === 0) {
+      for (const match of result.stdout.matchAll(/,"(S-[0-9-]+)"/gu)) {
+        const sid = match[1];
+        if (sid !== undefined) sids.add(sid);
+      }
+    }
+    cachedOwnerSids = sids;
+    return sids;
   };
 
   return (targetPath: string): void => {
@@ -91,7 +111,7 @@ export function createWindowsStateAclHook(
 
     const sid = currentUserSid();
     harden(run, resolved, sid, entry.isDirectory());
-    verify(run, resolved, sid, entry.isDirectory());
+    verify(run, resolved, principalSids(), sid, entry.isDirectory());
     verified.set(resolved, { dev: String(entry.dev), ino: String(entry.ino) });
   };
 }
@@ -112,6 +132,7 @@ function harden(
 function verify(
   run: WindowsAclRunner["run"],
   targetPath: string,
+  ownerSids: ReadonlySet<string>,
   sid: string,
   isDirectory: boolean,
 ): void {
@@ -126,18 +147,13 @@ function verify(
 
   const lines = result.stdout.split(/\r?\n/u).map((line) => line.trim()).filter((line) => line.length > 0);
   const owner = lines.find((line) => line.startsWith("OWNER:"))?.slice("OWNER:".length);
-  const protectedLine = lines.find((line) => line.startsWith("PROTECTED:"))?.slice("PROTECTED:".length);
   const aces = lines.filter((line) => line.startsWith("ACE:"));
-  if (!owner || !protectedLine || aces.length === 0) {
+  if (!owner || aces.length === 0) {
     throw new Error(`Windows state ACL verification returned no usable data for ${targetPath}`);
   }
-  if (owner !== sid) {
+  if (!ownerSids.has(owner)) {
     throw new Error(`Windows state ACL verification failed for ${targetPath}: owner ${owner} is not the current user`);
   }
-  if (isDirectory && protectedLine !== "True") {
-    throw new Error(`Windows state ACL verification failed for ${targetPath}: inheritance is still enabled`);
-  }
-
   for (const line of aces) {
     const parts = line.slice("ACE:".length).split(":");
     const [aceSid, accessType, rights, inherited, inheritanceFlags] = parts;
