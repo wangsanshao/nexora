@@ -30,7 +30,7 @@
 | Spike | 本地结果 | 决策状态 | 阶段 0 剩余工作 |
 | --- | --- | --- | --- |
 | SQLite | 六格 `node:sqlite` worker/WAL/transaction 和 native candidate clean-install 通过 | ADR-0018 Accepted；首选 `node:sqlite`，未选 native 候选已移除 | 正式 ProjectionStore 属阶段 4 |
-| Ink | 六格 CJK、无颜色、TTY-like resize、Ctrl+C 输入 contract 通过 | ADR-0019 Accepted | 真实 PTY/SIGINT 属阶段 5 |
+| Ink | 六格 CJK、无颜色、TTY-like resize、Ctrl+C 输入 contract 通过 | ADR-0019 Accepted | 真实 PTY 验收见 [PTY Spike](./spikes/pty.md) 与 `test/tui/pty.test.ts`（阶段 5） |
 | OpenAI Responses | 六格 loopback fake SSE、tools、structured output、opaque state、usage、errors、abort 通过 | ADR-0006 Accepted | live smoke 仅显式 opt-in，正式 adapter 属阶段 2 |
 | Execa | 六格 argv/stream/timeout/abort/`.cmd` 通过；后代可在父取消后存活 | 阶段 0 结论形成 | 阶段 3 另做 process-tree backend |
 | Thread lock/fencing | 六格 process-crash acquisition/generation/repair/sticky failure 通过；Windows directory sync unsupported | ADR-0029 Accepted：fail-closed 策略固定、无自动 stale takeover | production publication/actor 接入属阶段 3/4，并受 ADR-0031 全局副作用禁用约束 |

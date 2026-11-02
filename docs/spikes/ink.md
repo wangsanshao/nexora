@@ -28,4 +28,6 @@ Node 22.13.1 和 Node 24.20.0 的 compact/wide frame 完全一致，CJK wrap 稳
 
 Ink 已通过阶段 0 六格 contract，ADR-0019 为 Accepted。当前 spike 证明纯渲染、TTY-like output 的 resize event 和输入解析 contract；它不等价于 OS 真实 SIGWINCH/SIGINT 或 PTY 测试，也不证明 raw mode 恢复、异常退出后的 cursor 状态、高频 delta backpressure 或不同终端模拟器行为。
 
+真实 PTY 能力与 TUI 验收见 [PTY Spike](./pty.md) 与 `test/tui/pty.test.ts`：前者在六格验证 node-pty 的窗口尺寸、live resize、raw 输入、Ctrl+C 130 与 cursor 序列，后者在 macOS/Linux 上用真实终端驱动 `nexora tui`。
+
 正式 TUI 仍须增加 80/120 列、Windows Terminal、真实 SIGINT、resize、审批/diff/stream、慢订阅者和 stdout/stderr 隔离测试。

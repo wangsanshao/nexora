@@ -2,7 +2,7 @@
 
 ## 状态
 
-阶段 5 遗留项验证中。本地 macOS 已通过；六格 CI 证据待补（本页在首次 CI run 后记录 run id 与各格结论）。
+阶段 5 遗留项已验证。六格 CI 通过（run `41428372384`），macOS/Linux/Windows 全部 `ctrlC: delivered`、`cursor: restored`、`exitCode: 130`。
 
 ## 范围
 
@@ -46,8 +46,21 @@ macOS（Node 22.19.0，node-pty 1.1.0）：
 
 ## 六格结果
 
-待首次 CI run 后填写（macOS/Linux 预期 `ctrlC: delivered`；Windows 若 ConPTY 把 Ctrl+C 变成控制事件，会记录 `conpty-intercepted`，该平台不阻塞 POSIX 验收）。
+run `41428372384`（commit `74d3356`），六格全部成功，输出一致：
+
+| 平台 / Node | 初始 80×30 | resize → 120 | raw key | Ctrl+C | cursor | exit |
+| --- | --- | --- | --- | --- | --- | --- |
+| ubuntu / 22.13.1 | ✓ | ✓ | ✓ | delivered | restored | 130 |
+| ubuntu / 24.20.0 | ✓ | ✓ | ✓ | delivered | restored | 130 |
+| macos / 22.13.1 | ✓ | ✓ | ✓ | delivered | restored | 130 |
+| macos / 24.20.0 | ✓ | ✓ | ✓ | delivered | restored | 130 |
+| windows / 22.13.1 | ✓ | ✓ | ✓ | delivered | restored | 130 |
+| windows / 24.20.0 | ✓ | ✓ | ✓ | delivered | restored | 130 |
+
+Windows ConPTY 也会把 `\x03` 作为输入字节投递（并非只发控制事件），因此 spike 的 ConPTY 分支当前不会触发，保留为兼容路径。
+
+首次 run `41425267474` 发现两个问题并已修复：`spawn-helper` 缺执行位（macOS `posix_spawnp failed`），以及 Windows 子进程退出后 ConPTY master 句柄阻止 Node 事件循环退出（补 `process.exit(0)` 与 60s watchdog）。
 
 ## 结论
 
-`node-pty` 能提供验收所需的真实终端能力（窗口尺寸、SIGWINCH resize、raw 输入、退出码、光标序列），因此 TUI 验收测试采用它；Windows 上的 TUI 本身仍被 ADR-0032 的 state 目录 ACL 缺口阻塞，PTY 结果只作参考。
+`node-pty` 能提供验收所需的真实终端能力（窗口尺寸、SIGWINCH resize、raw 输入、退出码、光标序列），因此 TUI 验收测试采用它。Windows 的 PTY 层已被证明可用，但 TUI 本身仍被 ADR-0032 的 state 目录 ACL 缺口阻塞，验收用例在 Windows skip。

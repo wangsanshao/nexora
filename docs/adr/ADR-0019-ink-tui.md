@@ -25,7 +25,8 @@ GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/
 - delta 帧级合并：`#applyDelta` 只更新内存 partial，经 `#scheduleNotify` 合并为每 16 ms 最多一次重绘（`notifyIntervalMs`/`deltaScheduler` 可注入）；durable 事件与 submit/interrupt/resume 仍立即重绘并取消待处理帧，terminal 状态不会被延迟。
 - 分发：`scripts/build-tui.mjs` 用 esbuild 把 `app.tsx` + ink + react + yoga（base64 wasm）打成单个 ESM 文件，覆盖 tsc 产出的 `dist/tui/app.js`（`app.d.ts` 保留）。发布包 `dependencies` 继续为空，`verify-pack` 的空缓存离线安装不受影响；安装后 smoke 直接 `import` 该 bundle 并断言导出，证明没有裸依赖残留。ink 的 `react-devtools-core`（DEV 模式可选依赖）在构建期替换为 no-op stub，CJS 依赖的 `require('assert')` 由 banner 注入的 `createRequire` 承接。构建自检要求 bundle 可被 `import` 且导出 `renderTui`/`TuiApp`。
 
-未落地：真实 PTY 快照（当前用伪 TTY 驱动 Ink 的宽度与 resize 契约，覆盖 80/120 列）。
+- 真实 PTY 验收：`test/tui/pty.test.ts` 用 node-pty 在 POSIX 上驱动构建产物（`dist/bin/nexora.js tui`），覆盖 80/120 列、运行中 resize、Ctrl+C 退出 130、光标隐藏/恢复，以及真实键盘输入与流式回复；PTY 工具本身由 `spikes/pty` 在六格验证（run `41428372384`，含 Windows ConPTY）。
+- Windows 的 TUI 验收暂未开启：state 目录缺少生产级 ACL 实现（ADR-0032），`nexora tui` 在 Windows 会 fail closed；PTY 层已在 Windows 验证通过，待 ACL 补齐后只需放开 skip。
 
 ## 背景
 
@@ -84,9 +85,9 @@ Nexora 阶段 5 需要交互式终端界面，同时保持 headless、JSONL 和 
 5. Windows 不出现不同换行或宽度快照；
 6. Spike 依赖不进入公开包，直到阶段 5 正式采用。
 
-阶段 5 已覆盖：审批、diff/命令卡片、delta stream、resume picker、usage/context 面板、80/120 列 frame、`resize` 重绘、两阶段 Ctrl+C、stdout 零污染、慢订阅者的帧级合并，以及打包产物的真实渲染与 `verify-pack` 安装后 import smoke。
+阶段 5 已覆盖：审批、diff/命令卡片、delta stream、resume picker、usage/context 面板、80/120 列 frame、`resize` 重绘、两阶段 Ctrl+C、stdout 零污染、慢订阅者的帧级合并、打包产物的真实渲染与 `verify-pack` 安装后 import smoke；以及真实 PTY 下的 80/120 列、运行中 resize、raw 输入、Ctrl+C 130 与 cursor 恢复（`test/tui/pty.test.ts`，macOS/Linux）。
 
-仍未覆盖：真实 PTY 下的 OS resize/SIGINT、raw mode/cursor 恢复；这些需要在阶段 6 的安装与运维流水线中补齐。
+仍未覆盖：Windows 上的 TUI 真实终端验收，受 ADR-0032 的 state 目录 ACL 缺口阻塞。
 
 ## 复审条件
 
