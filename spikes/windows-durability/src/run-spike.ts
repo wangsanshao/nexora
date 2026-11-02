@@ -26,6 +26,9 @@ using System.Runtime.InteropServices;
 
 public static class NexoraVolume {
     const uint GENERIC_READ = 0x80000000;
+    const uint GENERIC_WRITE = 0x40000000;
+    const uint FILE_WRITE_ATTRIBUTES = 0x100;
+    const uint SYNCHRONIZE = 0x00100000;
     const uint FILE_SHARE_ALL = 0x7;
     const uint OPEN_EXISTING = 3;
     const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
@@ -44,16 +47,25 @@ public static class NexoraVolume {
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     static extern bool MoveFileExW(string existing, string target, uint flags);
 
-    public static int FlushDirectory(string directory) {
-        IntPtr handle = CreateFileW(directory, GENERIC_READ, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero);
-        if (handle == new IntPtr(-1)) {
-            return Marshal.GetLastWin32Error();
+    // Reports each access mask as "mask:open:<code>" or "mask:flush:<code>".
+    public static string ProbeDirectory(string directory) {
+        uint[] masks = { GENERIC_READ, GENERIC_READ | GENERIC_WRITE, SYNCHRONIZE | FILE_WRITE_ATTRIBUTES };
+        string[] results = new string[masks.Length];
+        for (int index = 0; index < masks.Length; index++) {
+            uint mask = masks[index];
+            IntPtr handle = CreateFileW(directory, mask, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero);
+            if (handle == new IntPtr(-1)) {
+                results[index] = mask + ":open:" + Marshal.GetLastWin32Error();
+                continue;
+            }
+            try {
+                int flushCode = FlushFileBuffers(handle) ? 0 : Marshal.GetLastWin32Error();
+                results[index] = mask + ":flush:" + flushCode;
+            } finally {
+                CloseHandle(handle);
+            }
         }
-        try {
-            return FlushFileBuffers(handle) ? 0 : Marshal.GetLastWin32Error();
-        } finally {
-            CloseHandle(handle);
-        }
+        return string.Join(",", results);
     }
 
     public static int MoveWriteThrough(string from, string to) {
@@ -68,9 +80,9 @@ Add-Type -TypeDefinition @'
 ${nativeSource}
 '@
 $flushWatch = [System.Diagnostics.Stopwatch]::StartNew()
-$flushCode = [NexoraVolume]::FlushDirectory($Directory)
+$flushResult = [NexoraVolume]::ProbeDirectory($Directory)
 $flushWatch.Stop()
-'FLUSH:' + $flushCode + ':' + $flushWatch.ElapsedMilliseconds
+'FLUSH:' + $flushResult + ':' + $flushWatch.ElapsedMilliseconds
 if ($From.Length -gt 0) {
   $moveWatch = [System.Diagnostics.Stopwatch]::StartNew()
   $moveCode = [NexoraVolume]::MoveWriteThrough($From, $To)
@@ -88,9 +100,9 @@ ${nativeSource}
 while ($null -ne ($line = [Console]::In.ReadLine())) {
   if ($line -eq 'EXIT') { break }
   $watch = [System.Diagnostics.Stopwatch]::StartNew()
-  $code = [NexoraVolume]::FlushDirectory($line)
+  $result = [NexoraVolume]::ProbeDirectory($line)
   $watch.Stop()
-  [Console]::Out.WriteLine('FLUSH:' + $code + ':' + $watch.ElapsedMilliseconds)
+  [Console]::Out.WriteLine('FLUSH:' + $result + ':' + $watch.ElapsedMilliseconds)
 }
 `;
 
@@ -185,10 +197,12 @@ try {
   process.exitCode = 0;
 }
 
-function parseProbe(line: string | undefined): { code: number; ms: number } | null {
+function parseProbe(line: string | undefined): { detail: string; ms: number } | null {
   if (!line) return null;
-  const [, code, ms] = line.split(":");
-  return { code: Number(code), ms: Number(ms) };
+  const marker = line.indexOf(":");
+  const lastMarker = line.lastIndexOf(":");
+  if (marker < 0 || lastMarker <= marker) return null;
+  return { detail: line.slice(marker + 1, lastMarker), ms: Number(line.slice(lastMarker + 1)) };
 }
 
 async function measureResident(
@@ -222,14 +236,14 @@ async function measureResident(
   }
 
   const roundTrips: number[] = [];
-  let lastCode = -1;
+  let lastDetail = "";
   for (let index = 0; index < iterations; index += 1) {
     const started = Date.now();
     child.stdin.write(`${directory}\n`);
     const line = await nextLine();
     roundTrips.push(Date.now() - started);
     const parsed = parseProbe(line);
-    if (parsed) lastCode = parsed.code;
+    if (parsed) lastDetail = parsed.detail;
   }
   child.stdin.write("EXIT\n");
   child.stdin.end();
@@ -242,7 +256,7 @@ async function measureResident(
   const average = roundTrips.reduce((sum, value) => sum + value, 0) / Math.max(1, roundTrips.length);
   return {
     ready,
-    flushCode: lastCode,
+    flushDetail: lastDetail,
     iterations,
     averageMs: Number(average.toFixed(2)),
     medianMs: roundTrips[Math.floor(roundTrips.length / 2)] ?? null,
