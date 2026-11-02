@@ -115,7 +115,14 @@ function verify(
   const result = run(
     "powershell.exe",
     ["-NoProfile", "-NonInteractive", "-Command", verifyScript],
-    { ...process.env, NEXORA_ACL_PATH: targetPath },
+    {
+      ...process.env,
+      NEXORA_ACL_PATH: targetPath,
+      // GitHub Actions exports a PowerShell 7 PSModulePath; Windows PowerShell
+      // 5.1 then cannot resolve Microsoft.PowerShell.Security (Get-Acl). Point
+      // it at its own module directory, where Get-Acl is built in.
+      PSModulePath: windowsPowerShellModulePath(),
+    },
   );
   if (result.status !== 0) {
     throw new Error(`Windows state ACL verification failed for ${targetPath}: ${diagnostic(result)}`);
@@ -162,6 +169,11 @@ function verify(
       throw new Error(`Windows state ACL verification failed for ${targetPath}: file ACE carries inheritance flags`);
     }
   }
+}
+
+function windowsPowerShellModulePath(): string {
+  const systemRoot = process.env["SystemRoot"] ?? "C:\\Windows";
+  return `${systemRoot}\\system32\\WindowsPowerShell\\v1.0\\Modules`;
 }
 
 function defaultRun(

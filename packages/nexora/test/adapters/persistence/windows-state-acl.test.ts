@@ -94,6 +94,7 @@ describe("Windows state ACL hook", () => {
     expect(icacls?.args).toEqual([directory, "/inheritance:r", "/grant:r", `*${SID}:(OI)(CI)F`]);
     const powershell = runner.calls.find((call) => call.command === "powershell.exe");
     expect(powershell?.env["NEXORA_ACL_PATH"]).toBe(directory);
+    expect(powershell?.env["PSModulePath"]).toContain("WindowsPowerShell\\v1.0\\Modules");
     expect(powershell?.args).toContain("-NonInteractive");
   });
 
