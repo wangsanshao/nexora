@@ -3,6 +3,7 @@ packages:
 
 allowBuilds:
   esbuild: true
+  node-pty: true
 
 autoInstallPeers: false
 
