@@ -554,7 +554,7 @@ OpenAI adapter 自带零依赖 transport，不使用官方 SDK（ADR-0039）：
 - 流式 text/reasoning summary/tool call，以及不透明 Provider state 的安全续接。
 - parallel tool calls。
 - 图片输入。
-- structured output。
+- structured output：只接受运行时能够同时请求并校验的子集（闭合对象、全部属性必填、无组合器、无未实现关键字）。请求侧转成 `text.format`，collector 在返回前校验最终文本，失败报 `structured_output_invalid_json` 或 `structured_output_mismatch`。无法校验的关键字在请求构造阶段作为 `protocol` 失败，不允许"表面上 strict、实际不校验"。含工具调用的响应不算终态，因此不校验。
 - token usage、cached tokens、reasoning tokens、service tier、request ID；exact usage 与 provider request ID 随 `samplingStep.completed` 持久化，provider 未报告时为 null，不得填 0。
 - timeout、AbortSignal、429/5xx/transport retry。
 - OpenAI adapter 对未知 raw SDK event 执行版本兼容策略；一旦映射到封闭的 Provider-neutral `ModelStreamEvent`，collector 对未知 variant fail closed。
@@ -573,7 +573,7 @@ OpenAI adapter 自带零依赖 transport，不使用官方 SDK（ADR-0039）：
 
 可重试失败 = `http`/`transport` 且 `retryable` 为真，或 `timeout`。`aborted`、`stream_failed`、`incomplete`、`unexpected_eof`、`protocol`、`output_validation` 一律不重试。等待时间优先使用 `retry-after`（超过策略上限则直接放弃而不是提前重试），否则指数退避 + 只向下的抖动，上限 `maxDelayMs`。默认最多 3 次尝试、500ms 起步、8s 上限、20% 抖动；每次等待都挂在 Turn 的 signal 上，中断不会等完退避。
 
-阶段 2 的目标范围是闭环必需子集：text、reasoning summary、tool call/output、parallel calls、completion gate、AbortSignal、request ID、基础 usage、fake SSE 错误合同和受保护 opaque state。当前 Provider-neutral event/error、scripted fake、bounded collector/completion gate、OpenAI fixture adapter、response normalizer、Actor/TurnTask 接入、canonical response records、ToolRegistry/scheduler、executable fake-tool gate 与整个 fake-only model-tool loop 已实现。图片、完整 structured-output 产品面留阶段 6。
+阶段 2 的目标范围是闭环必需子集：text、reasoning summary、tool call/output、parallel calls、completion gate、AbortSignal、request ID、基础 usage、fake SSE 错误合同和受保护 opaque state。当前 Provider-neutral event/error、scripted fake、bounded collector/completion gate、OpenAI fixture adapter、response normalizer、Actor/TurnTask 接入、canonical response records、ToolRegistry/scheduler、executable fake-tool gate 与整个 fake-only model-tool loop 已实现。structured output 的请求与校验已在阶段 6 落地；图片输入与面向用户的 structured-output 入口仍在阶段 6 范围内。
 
 ### 8.4 第二 Provider
 

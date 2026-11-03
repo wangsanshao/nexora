@@ -487,7 +487,9 @@ queued → preparing → sampling
 >
 > 第三批「retry budget」已落地：sampling 只在尚未产生内容事件时重试，`response.started` 不算内容；可重试失败限定为带 `retryable` 的 `http`/`transport` 与 `timeout`，`aborted`/`stream_failed`/`incomplete`/`unexpected_eof`/`protocol`/`output_validation` 一律不重试；等待优先服从 `retry-after`（超过上限则放弃），否则指数退避 + 只向下抖动；每次等待挂在 Turn signal 上，中断不会等完退避。工具副作用在结构上不可能重复，因为工具只在响应完整落盘后执行。
 >
-> 剩余：structured output、image input、ADR-0016 配置分层、CredentialProvider、日志与 audience-aware redaction、OTel、完整 doctor、config/protocol schema 生成、pack 元数据与 provenance 门槛交接。
+> 第四批「structured output」已落地：严格子集从 adapter 启发式升级为领域概念（`domain/json-schema.ts`），collector 在返回终态文本前按快照 schema 校验，失败报 `structured_output_invalid_json` / `structured_output_mismatch`；无法校验的关键字在请求构造阶段直接拒绝，不允许"表面 strict、实际不校验"；含工具调用的响应不算终态、不校验；OpenAI provider 默认声明 `structuredOutput: true`。
+>
+> 剩余：image input、ADR-0016 配置分层、CredentialProvider、日志与 audience-aware redaction、OTel、完整 doctor、config/protocol schema 生成、pack 元数据与 provenance 门槛交接。
 
 ### 目标
 
