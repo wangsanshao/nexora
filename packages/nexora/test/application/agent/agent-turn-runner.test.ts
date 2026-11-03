@@ -22,6 +22,7 @@ import {
 } from "../../../src/domain/model.js";
 import { STORED_STEP_SNAPSHOT_LIMITS } from "../../../src/domain/step-snapshot.js";
 import type { ModelProvider, ModelRequest, ModelRequestLimits, ModelStreamEvent, ResolvedModel } from "../../../src/ports/model-provider.js";
+import { ModelProviderError } from "../../../src/ports/model-provider.js";
 
 const THREAD_ID = threadId("thread-1");
 const TURN_ID = turnId("turn-1");
@@ -132,8 +133,41 @@ function providerFromResponses(responses: readonly (readonly ModelStreamEvent[])
   };
 }
 
-async function prepareTurn(actor: ThreadActor): Promise<void> {
-  await actor.submit(submission("create", { type: "thread.create", configRevision: "config-1" }));
+function materialSourceFor(router: ReturnType<ToolRegistry["snapshot"]>): StepSnapshotMaterialSource {
+  return ({ state, stepId }) => ({
+    model: {
+      provider: "scripted",
+      model: "scripted-model",
+      capabilities: resolvedModel().capabilities,
+      opaqueStateCompatibilityKey: null,
+      parameters: {},
+      outputSchema: null,
+    },
+    tools: {
+      catalogRevision: router.catalogRevision,
+      visibleSpecsHash: router.visibleSpecsHash,
+      entries: router.entries,
+      visibleSpecs: router.visibleSpecs,
+    },
+    environment: {
+      cwd: "/workspace",
+      workspaceRoots: ["/workspace"],
+      platform: "darwin",
+      shell: "/bin/zsh",
+      gitHead: null,
+    },
+    context: {
+      windowId: `window-${stepId}`,
+      itemIds: state.modelItems.map(({ id }) => id),
+      fragments: [],
+      estimatedTokens: 0,
+      compactionCheckpointId: null,
+    },
+    policyRevision: "policy-1",
+  });
+}
+
+async function prepareTurn(actor: ThreadActor): Promise<void> {  await actor.submit(submission("create", { type: "thread.create", configRevision: "config-1" }));
   await actor.submit(submission("queue", { type: "turn.queue", turnId: TURN_ID }));
   await actor.submit(
     submission("steer", {
@@ -587,6 +621,156 @@ describe("AgentTurnRunner", () => {
     expect(state?.agentItems.findLast((item) => item.type === "agentMessage")?.text).toBe(
       "final from openai",
     );
+    await actor.stop();
+  });
+
+  it("retries a rejected request without duplicating items or tool runs", async () => {
+    const registry = new ToolRegistry();
+    registry.register(createFakeReadFileTool({ files: { "a.txt": "hello" } }));
+    const router = registry.snapshot();
+    const actor = createActor(THREAD_ID, materialSourceFor(router));
+    let attempts = 0;
+    const provider: ModelProvider = {
+      id: "scripted",
+      async resolveModel() {
+        return resolvedModel();
+      },
+      sample() {
+        attempts += 1;
+        const attempt = attempts;
+        return {
+          async *[Symbol.asyncIterator]() {
+            if (attempt === 1) {
+              throw new ModelProviderError("rate limited", {
+                kind: "http",
+                status: 429,
+                retryable: true,
+                requestId: "req-1",
+                retryAfterMs: 0,
+              });
+            }
+            if (attempt === 2) {
+              yield { type: "response.started", responseId: "response-1", requestId: "req-1" } satisfies ModelStreamEvent;
+              yield {
+                type: "tool_call.started",
+                providerItemId: "provider-tool-1",
+                providerCallId: "provider-call-1",
+                providerOutputIndex: 0,
+                name: "read_file",
+              } satisfies ModelStreamEvent;
+              yield {
+                type: "tool_call.done",
+                providerItemId: "provider-tool-1",
+                providerCallId: "provider-call-1",
+                providerOutputIndex: 0,
+                name: "read_file",
+                argumentsJson: '{"path":"a.txt"}',
+              } satisfies ModelStreamEvent;
+              yield { type: "response.completed", responseId: "response-1" } satisfies ModelStreamEvent;
+              return;
+            }
+            yield { type: "response.started", responseId: "response-2", requestId: "req-2" } satisfies ModelStreamEvent;
+            yield { type: "output_text.done", providerItemId: "text-1", text: "read it" } satisfies ModelStreamEvent;
+            yield { type: "response.completed", responseId: "response-2" } satisfies ModelStreamEvent;
+          },
+        };
+      },
+    };
+
+    await actor.start();
+    await prepareTurn(actor);
+    await actor.startTurnTask(
+      TURN_ID,
+      CORRELATION_ID,
+      new AgentTurnRunner({
+        threadId: THREAD_ID,
+        actor,
+        provider,
+        contextManager: new ContextManager({ limits: requestLimits }),
+        toolRouter: router,
+        ids: {
+          samplingStepIds: new DeterministicIdSource("step", 1),
+          commandIds: new DeterministicIdSource("command", 100),
+          modelItemIds: new DeterministicIdSource("model", 100),
+          agentItemIds: new DeterministicIdSource("agent", 100),
+          toolCallIds: new DeterministicIdSource("call", 100),
+        },
+        correlationId: CORRELATION_ID,
+        maxSamplingSteps: 4,
+        retryPolicy: { baseDelayMs: 0, jitterRatio: 0 },
+      }),
+    );
+    await actor.waitForTurnTask();
+
+    const state = actor.state();
+    expect(attempts).toBe(3);
+    expect(state?.turns[0]?.status).toBe("completed");
+    expect(state?.toolExecutions).toHaveLength(1);
+    expect(state?.modelItems.filter((item) => item.type === "tool_call")).toHaveLength(1);
+    expect(state?.modelItems.filter((item) => item.type === "tool_output")).toHaveLength(1);
+    await actor.stop();
+  });
+
+  it("does not retry once the model started answering", async () => {
+    const registry = new ToolRegistry();
+    registry.register(createFakeReadFileTool({ files: { "a.txt": "hello" } }));
+    const router = registry.snapshot();
+    const actor = createActor(THREAD_ID, materialSourceFor(router));
+    let attempts = 0;
+    const provider: ModelProvider = {
+      id: "scripted",
+      async resolveModel() {
+        return resolvedModel();
+      },
+      sample() {
+        attempts += 1;
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: "response.started", responseId: "response-1", requestId: "req-1" } satisfies ModelStreamEvent;
+            yield { type: "output_text.delta", providerItemId: "text-1", delta: "par" } satisfies ModelStreamEvent;
+            throw new ModelProviderError("rate limited", {
+              kind: "http",
+              status: 429,
+              retryable: true,
+              requestId: "req-1",
+              retryAfterMs: 0,
+            });
+          },
+        };
+      },
+    };
+
+    await actor.start();
+    await prepareTurn(actor);
+    await actor.startTurnTask(
+      TURN_ID,
+      CORRELATION_ID,
+      new AgentTurnRunner({
+        threadId: THREAD_ID,
+        actor,
+        provider,
+        contextManager: new ContextManager({ limits: requestLimits }),
+        toolRouter: router,
+        ids: {
+          samplingStepIds: new DeterministicIdSource("step", 1),
+          commandIds: new DeterministicIdSource("command", 100),
+          modelItemIds: new DeterministicIdSource("model", 100),
+          agentItemIds: new DeterministicIdSource("agent", 100),
+          toolCallIds: new DeterministicIdSource("call", 100),
+        },
+        correlationId: CORRELATION_ID,
+        maxSamplingSteps: 4,
+        retryPolicy: { baseDelayMs: 0, jitterRatio: 0 },
+      }),
+    );
+    await actor.waitForTurnTask();
+
+    const state = actor.state();
+    expect(attempts).toBe(1);
+    expect(state?.turns[0]?.status).toBe("failed");
+    expect(state?.turns[0]?.terminalFailure?.code).toBe("model_http");
+    expect(state?.toolExecutions).toHaveLength(0);
+    expect(state?.modelItems.some((item) => item.type === "assistant_message")).toBe(false);
     await actor.stop();
   });
 });

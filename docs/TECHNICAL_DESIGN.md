@@ -569,7 +569,11 @@ OpenAI adapter 自带零依赖 transport，不使用官方 SDK（ADR-0039）：
 
 一旦工具副作用开始，不允许通过整体 Provider retry 导致重复执行。
 
-阶段 2 的目标范围是闭环必需子集：text、reasoning summary、tool call/output、parallel calls、completion gate、AbortSignal、request ID、基础 usage、fake SSE 错误合同和受保护 opaque state。当前 Provider-neutral event/error、scripted fake、bounded collector/completion gate、OpenAI fixture adapter、response normalizer、Actor/TurnTask 接入、canonical response records、ToolRegistry/scheduler、executable fake-tool gate 与整个 fake-only model-tool loop 已实现。图片、完整 structured-output 产品面、cached-token/service-tier 适配、真实网络 adapter hardening 和完善 retry budget 留阶段 6。
+阶段 6 的实现口径：sampling 期间只有"尚未产生任何内容事件"才允许重试。`response.started` 不算内容；`output_text.*`、`reasoning_summary.*`、`tool_call.*`、opaque state 与 usage 一旦出现，本轮不再重试，因为重试会在界面上重复文本，并在完成后产生同一 Step 的第二组模型 Item。工具副作用在结构上不可能被重复：工具只在响应完整收集并落盘之后才执行，重试发生在这一步之前。
+
+可重试失败 = `http`/`transport` 且 `retryable` 为真，或 `timeout`。`aborted`、`stream_failed`、`incomplete`、`unexpected_eof`、`protocol`、`output_validation` 一律不重试。等待时间优先使用 `retry-after`（超过策略上限则直接放弃而不是提前重试），否则指数退避 + 只向下的抖动，上限 `maxDelayMs`。默认最多 3 次尝试、500ms 起步、8s 上限、20% 抖动；每次等待都挂在 Turn 的 signal 上，中断不会等完退避。
+
+阶段 2 的目标范围是闭环必需子集：text、reasoning summary、tool call/output、parallel calls、completion gate、AbortSignal、request ID、基础 usage、fake SSE 错误合同和受保护 opaque state。当前 Provider-neutral event/error、scripted fake、bounded collector/completion gate、OpenAI fixture adapter、response normalizer、Actor/TurnTask 接入、canonical response records、ToolRegistry/scheduler、executable fake-tool gate 与整个 fake-only model-tool loop 已实现。图片、完整 structured-output 产品面留阶段 6。
 
 ### 8.4 第二 Provider
 

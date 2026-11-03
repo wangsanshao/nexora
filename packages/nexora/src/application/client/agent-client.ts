@@ -22,6 +22,7 @@ import { AgentTurnRunner } from "../agent/agent-turn-runner.js";
 import { ContextManager } from "../agent/context-manager.js";
 import type { ContextWindowBudget, ThreadContextBudgetPolicy } from "../agent/context-budget.js";
 import type { ContextSummarizer } from "../agent/context-summarizer.js";
+import type { ModelRetryPolicy } from "../agent/model-request-retry.js";
 import { projectCoreEventToPublicDrafts, type PublicDraftEvent } from "../projection/public-draft-events.js";
 import { ThreadActor, type ThreadActorOptions } from "../actor/thread-actor.js";
 import { ArtifactReferenceProtocol } from "../artifacts/artifact-reference-protocol.js";
@@ -74,6 +75,8 @@ export interface AgentClientOptions {
    */
   readonly instanceId?: string;
   readonly requestLimits?: ModelRequestLimits;
+  /** Retry budget for a single model request; tools are never re-run by it. */
+  readonly retryPolicy?: Partial<ModelRetryPolicy>;
   /** Model parameters forwarded to the provider; the snapshot validates them. */
   readonly modelParameters?: JsonObject;
   /** Structured-output schema captured into every StepSnapshot. */
@@ -324,6 +327,7 @@ export class AgentClient {
         provider: this.#options.provider,
         contextManager: new ContextManager({ limits: this.#requestLimits }),
         toolRouter: router,
+        ...(this.#options.retryPolicy ? { retryPolicy: this.#options.retryPolicy } : {}),
         ...(this.#options.toolPolicy ? { toolPolicy: this.#options.toolPolicy } : {}),
         ...(this.#options.approvalResolver ? { approvalResolver: this.#options.approvalResolver } : {}),
         ...(typeof this.#options.sideEffectSafetyGate === "function"
