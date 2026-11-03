@@ -188,11 +188,13 @@ describe("mapOpenAiResponsesEvent", () => {
       response: {
         id: "resp-1",
         status: "completed",
+        service_tier: "default",
         usage: {
           input_tokens: 10,
           output_tokens: 5,
           total_tokens: 15,
           input_tokens_details: { cached_tokens: 4 },
+          output_tokens_details: { reasoning_tokens: 3 },
         },
       },
     });
@@ -200,7 +202,14 @@ describe("mapOpenAiResponsesEvent", () => {
     expect(mapped).toEqual([
       {
         type: "usage",
-        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15, cachedInputTokens: 4 },
+        serviceTier: "default",
+        usage: {
+          inputTokens: 10,
+          outputTokens: 5,
+          totalTokens: 15,
+          cachedInputTokens: 4,
+          reasoningOutputTokens: 3,
+        },
       },
       { type: "response.completed", responseId: "resp-1" },
     ]);
@@ -333,11 +342,13 @@ describe("OpenAiResponsesModelProvider", () => {
         response: {
           id: "resp-1",
           status: "completed",
+          service_tier: "flex",
           usage: {
             input_tokens: 20,
             output_tokens: 8,
             total_tokens: 28,
             input_tokens_details: { cached_tokens: 16 },
+            output_tokens_details: { reasoning_tokens: 5 },
           },
         },
       },
@@ -360,7 +371,14 @@ describe("OpenAiResponsesModelProvider", () => {
         { name: "read_file", argumentsJson: '{"path":"a.ts"}' },
         { name: "list_files", argumentsJson: '{"path":"."}' },
       ],
-      usage: { inputTokens: 20, outputTokens: 8, totalTokens: 28, cachedInputTokens: 16 },
+      usage: {
+        inputTokens: 20,
+        outputTokens: 8,
+        totalTokens: 28,
+        cachedInputTokens: 16,
+        reasoningOutputTokens: 5,
+      },
+      serviceTier: "flex",
     });
   });
 

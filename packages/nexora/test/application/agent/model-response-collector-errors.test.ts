@@ -152,22 +152,50 @@ describe("collectCompletedModelResponse", () => {
 
   describe("usage and terminal failures", () => {
     it.each([
-      { inputTokens: -1, outputTokens: 1, totalTokens: 0, cachedInputTokens: null },
-      { inputTokens: 1, outputTokens: 1, totalTokens: 3, cachedInputTokens: null },
-      { inputTokens: 1, outputTokens: 1, totalTokens: 2, cachedInputTokens: 2 },
-      { inputTokens: 1, outputTokens: 1, totalTokens: 2, cachedInputTokens: 0.5 },
+      { inputTokens: -1, outputTokens: 1, totalTokens: 0, cachedInputTokens: null, reasoningOutputTokens: null },
+      { inputTokens: 1, outputTokens: 1, totalTokens: 3, cachedInputTokens: null, reasoningOutputTokens: null },
+      { inputTokens: 1, outputTokens: 1, totalTokens: 2, cachedInputTokens: 2, reasoningOutputTokens: null },
+      { inputTokens: 1, outputTokens: 1, totalTokens: 2, cachedInputTokens: 0.5, reasoningOutputTokens: null },
+      { inputTokens: 1, outputTokens: 1, totalTokens: 2, cachedInputTokens: null, reasoningOutputTokens: 2 },
     ])("rejects invalid usage %#", async (usage) => {
-      await expectFailure(collect([started, { type: "usage", usage }]), {
+      await expectFailure(collect([started, { type: "usage", serviceTier: null, usage }]), {
         kind: "output_validation",
         code: "invalid_usage",
         requestId: "request-1",
       });
     });
 
+    it("rejects a malformed service tier", async () => {
+      await expectFailure(
+        collect([
+          started,
+          {
+            type: "usage",
+            serviceTier: "bad tier",
+            usage: {
+              inputTokens: 1,
+              outputTokens: 1,
+              totalTokens: 2,
+              cachedInputTokens: null,
+              reasoningOutputTokens: null,
+            },
+          },
+        ]),
+        { kind: "protocol", code: "invalid_event", requestId: "request-1" },
+      );
+    });
+
     it("rejects duplicate usage", async () => {
       const usage = {
         type: "usage",
-        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, cachedInputTokens: null },
+        serviceTier: null,
+        usage: {
+          inputTokens: 1,
+          outputTokens: 1,
+          totalTokens: 2,
+          cachedInputTokens: null,
+          reasoningOutputTokens: null,
+        },
       } as const;
       await expectFailure(collect([started, usage, usage]), {
         kind: "protocol",
@@ -177,11 +205,27 @@ describe("collectCompletedModelResponse", () => {
     });
 
     it("reports unexpected EOF using only accepted semantic events", async () => {
-      await expectFailure(collect([started, { type: "usage", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, cachedInputTokens: null } }]), {
-        kind: "unexpected_eof",
-        emittedItems: false,
-        requestId: "request-1",
-      });
+      await expectFailure(
+        collect([
+          started,
+          {
+            type: "usage",
+            serviceTier: null,
+            usage: {
+              inputTokens: 1,
+              outputTokens: 1,
+              totalTokens: 2,
+              cachedInputTokens: null,
+              reasoningOutputTokens: null,
+            },
+          },
+        ]),
+        {
+          kind: "unexpected_eof",
+          emittedItems: false,
+          requestId: "request-1",
+        },
+      );
       await expectFailure(
         collect([started, { type: "output_text.delta", providerItemId: "text-1", delta: "x" }]),
         { kind: "unexpected_eof", emittedItems: true, requestId: "request-1" },

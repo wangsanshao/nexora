@@ -101,7 +101,13 @@ describe("OpenAI wire contract", () => {
       textItems: [{ text: "done" }],
       reasoningSummaryItems: [{ text: "plan" }],
       opaqueStateItems: [{ providerItemId: "rs-1", payload: { encrypted_content: "cipher-wire" } }],
-      usage: { inputTokens: 9, outputTokens: 3, totalTokens: 12, cachedInputTokens: null },
+      usage: {
+        inputTokens: 9,
+        outputTokens: 3,
+        totalTokens: 12,
+        cachedInputTokens: null,
+        reasoningOutputTokens: null,
+      },
     });
 
     const body = JSON.parse(server.requests[0]?.body ?? "{}");

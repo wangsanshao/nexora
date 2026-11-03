@@ -5,6 +5,7 @@ export const openAiMaxRetryAfterMs = 300_000;
 
 const maxStableMetadataBytes = 128;
 const stableMetadataPattern = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const serviceTierPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
 const textEncoder = new TextEncoder();
 
 export type OpenAiHttpFailure = Extract<ModelProviderFailure, { readonly kind: "http" }>;
@@ -69,6 +70,16 @@ export function sanitizeProviderCode(value: string | null | undefined): string |
 
 export function sanitizeRequestId(value: string | null | undefined): string | null {
   return sanitizeStableMetadata(value);
+}
+
+/**
+ * Billing tiers are short provider tokens (`default`, `flex`, `priority`, ...).
+ * Unknown values are kept so a new tier does not need a code change; malformed
+ * ones become null rather than reaching a durable record.
+ */
+export function sanitizeServiceTier(value: string | null | undefined): string | null {
+  if (typeof value !== "string" || !serviceTierPattern.test(value)) return null;
+  return value;
 }
 
 /**

@@ -2,7 +2,7 @@ import type { JsonValue } from "../../domain/json-value.js";
 import type { ModelCapabilities } from "../../domain/step-snapshot.js";
 import { ModelProviderError, type ModelProvider, type ModelRequest, type ModelStreamEvent, type ResolvedModel } from "../../ports/model-provider.js";
 import { openAiResponsesOpaquePayloadVersion } from "./openai-responses-request.js";
-import { openAiHttpFailure, sanitizeProviderCode, sanitizeRequestId } from "./openai-responses-error.js";
+import { openAiHttpFailure, sanitizeProviderCode, sanitizeRequestId, sanitizeServiceTier } from "./openai-responses-error.js";
 
 export type OpenAiResponsesRawEvent = Record<string, unknown>;
 
@@ -256,11 +256,16 @@ export function mapOpenAiResponsesEvent(
     case "usage":
       return {
         type: "usage",
+        serviceTier: sanitizeServiceTier(
+          stringField(event, "serviceTier") ?? stringField(event, "service_tier"),
+        ),
         usage: {
           inputTokens: numberField(event, "inputTokens") ?? numberField(event, "input_tokens") ?? 0,
           outputTokens: numberField(event, "outputTokens") ?? numberField(event, "output_tokens") ?? 0,
           totalTokens: numberField(event, "totalTokens") ?? numberField(event, "total_tokens") ?? 0,
           cachedInputTokens: numberField(event, "cachedInputTokens") ?? numberField(event, "input_cached_tokens"),
+          reasoningOutputTokens:
+            numberField(event, "reasoningOutputTokens") ?? numberField(event, "reasoning_tokens"),
         },
       };
     case "response.completed": {
@@ -335,16 +340,18 @@ function readCompletedUsage(response: OpenAiResponsesRawEvent): ModelStreamEvent
   const outputTokens = numberField(usage, "output_tokens");
   const totalTokens = numberField(usage, "total_tokens");
   if (inputTokens === null || outputTokens === null || totalTokens === null) return null;
-  const details = objectField(usage, "input_tokens_details");
+  const inputDetails = objectField(usage, "input_tokens_details");
+  const outputDetails = objectField(usage, "output_tokens_details");
   return {
     type: "usage",
+    serviceTier: sanitizeServiceTier(stringField(response, "service_tier")),
     usage: {
       inputTokens,
       outputTokens,
       totalTokens,
-      // `reasoning_tokens` and `service_tier` have no slot in `ModelUsage` yet;
-      // they arrive with the usage persistence batch.
-      cachedInputTokens: details === null ? null : numberField(details, "cached_tokens"),
+      cachedInputTokens: inputDetails === null ? null : numberField(inputDetails, "cached_tokens"),
+      reasoningOutputTokens:
+        outputDetails === null ? null : numberField(outputDetails, "reasoning_tokens"),
     },
   };
 }

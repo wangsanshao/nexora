@@ -121,7 +121,14 @@ describe("collectCompletedModelResponse", () => {
       },
       {
         type: "usage",
-        usage: { inputTokens: 10, outputTokens: 4, totalTokens: 14, cachedInputTokens: 3 },
+        serviceTier: "default",
+        usage: {
+          inputTokens: 10,
+          outputTokens: 4,
+          totalTokens: 14,
+          cachedInputTokens: 3,
+          reasoningOutputTokens: 2,
+        },
       },
       completed,
     ]);
@@ -157,7 +164,14 @@ describe("collectCompletedModelResponse", () => {
           payload: { continuation: ["synthetic"] },
         },
       ],
-      usage: { inputTokens: 10, outputTokens: 4, totalTokens: 14, cachedInputTokens: 3 },
+      usage: {
+        inputTokens: 10,
+        outputTokens: 4,
+        totalTokens: 14,
+        cachedInputTokens: 3,
+        reasoningOutputTokens: 2,
+      },
+      serviceTier: "default",
     });
     expect(Object.isFrozen(result)).toBe(true);
     expect(Object.isFrozen(result.textItems)).toBe(true);

@@ -105,6 +105,8 @@ export interface ModelUsage {
   readonly outputTokens: number;
   readonly totalTokens: number;
   readonly cachedInputTokens: number | null;
+  /** Subset of `outputTokens` spent on reasoning, when the provider reports it. */
+  readonly reasoningOutputTokens: number | null;
 }
 
 export interface ModelRequestLimits {
@@ -261,7 +263,12 @@ export type ModelStreamEvent =
       readonly payloadVersion: number;
       readonly payload: JsonValue;
     }
-  | { readonly type: "usage"; readonly usage: ModelUsage }
+  | {
+      readonly type: "usage";
+      readonly usage: ModelUsage;
+      /** Provider billing tier for this response, when reported. */
+      readonly serviceTier: string | null;
+    }
   | { readonly type: "response.completed"; readonly responseId: string }
   | {
       readonly type: "response.failed";

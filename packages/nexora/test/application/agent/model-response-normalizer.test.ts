@@ -42,6 +42,7 @@ function responseFixture(): CompletedModelResponse {
       },
     ],
     usage: null,
+    serviceTier: null,
   };
 }
 

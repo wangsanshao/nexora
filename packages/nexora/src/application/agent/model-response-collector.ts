@@ -50,6 +50,7 @@ export interface CompletedModelResponse {
   readonly toolCalls: readonly CompletedToolCall[];
   readonly opaqueStateItems: readonly CompletedOpaqueStateItem[];
   readonly usage: ModelUsage | null;
+  readonly serviceTier: string | null;
 }
 
 export interface CollectCompletedModelResponseOptions {
@@ -222,6 +223,7 @@ class ResponseAccumulator {
   #reasoningBytes = 0;
   #totalOpaqueBytes = 0;
   #usage: ModelUsage | null = null;
+  #serviceTier: string | null = null;
   #sawUsage = false;
 
   constructor(request: ModelRequest) {
@@ -307,6 +309,7 @@ class ResponseAccumulator {
         }
         this.#sawUsage = true;
         this.#usage = event.usage;
+        this.#serviceTier = event.serviceTier;
         return null;
       case "response.completed":
         this.#assertResponseId(event.responseId);
@@ -354,6 +357,7 @@ class ResponseAccumulator {
       toolCalls,
       opaqueStateItems: [...this.#opaqueStateItems],
       usage: this.#usage,
+      serviceTier: this.#serviceTier,
     });
   }
 

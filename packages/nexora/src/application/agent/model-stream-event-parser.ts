@@ -25,6 +25,7 @@ const textEncoder = new TextEncoder();
 const maxNeutralEventFields = 7;
 const maxFailureMetadataBytes = 128;
 const stableMetadataPattern = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
+const serviceTierPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
 
 export function parseAndOwnEvent(value: unknown, request: ModelRequest): ModelStreamEvent {
   const event = strictObject(value);
@@ -127,8 +128,12 @@ export function parseAndOwnEvent(value: unknown, request: ModelRequest): ModelSt
       });
     }
     case "usage":
-      exactKeys(event, ["type", "usage"]);
-      return deepFreeze({ type, usage: parseUsage(event.usage) });
+      exactKeys(event, ["type", "usage", "serviceTier"]);
+      return deepFreeze({
+        type,
+        usage: parseUsage(event.usage),
+        serviceTier: nullableServiceTier(event, "serviceTier"),
+      });
     case "response.completed":
       exactKeys(event, ["type", "responseId"]);
       return deepFreeze({ type, responseId: requiredString(event, "responseId") });
@@ -147,12 +152,22 @@ export function parseAndOwnEvent(value: unknown, request: ModelRequest): ModelSt
 function parseUsage(value: unknown): ModelUsage {
   try {
     const usage = strictObject(value);
-    exactKeys(usage, ["inputTokens", "outputTokens", "totalTokens", "cachedInputTokens"]);
+    exactKeys(usage, [
+      "inputTokens",
+      "outputTokens",
+      "totalTokens",
+      "cachedInputTokens",
+      "reasoningOutputTokens",
+    ]);
     const inputTokens = nonNegativeSafeInteger(usage, "inputTokens");
     const outputTokens = nonNegativeSafeInteger(usage, "outputTokens");
     const totalTokens = nonNegativeSafeInteger(usage, "totalTokens");
     const cachedInputTokens = nullableNonNegativeSafeInteger(usage, "cachedInputTokens");
+    const reasoningOutputTokens = nullableNonNegativeSafeInteger(usage, "reasoningOutputTokens");
     if (cachedInputTokens !== null && cachedInputTokens > inputTokens) {
+      throw new ParsedEventError("output_validation", "invalid_usage");
+    }
+    if (reasoningOutputTokens !== null && reasoningOutputTokens > outputTokens) {
       throw new ParsedEventError("output_validation", "invalid_usage");
     }
     if (
@@ -161,7 +176,7 @@ function parseUsage(value: unknown): ModelUsage {
     ) {
       throw new ParsedEventError("output_validation", "invalid_usage");
     }
-    return { inputTokens, outputTokens, totalTokens, cachedInputTokens };
+    return { inputTokens, outputTokens, totalTokens, cachedInputTokens, reasoningOutputTokens };
   } catch {
     throw new ParsedEventError("output_validation", "invalid_usage");
   }
@@ -329,6 +344,20 @@ function stableMetadata(value: Record<string, unknown>, key: string): string {
 
 function nullableStableMetadata(value: Record<string, unknown>, key: string): string | null {
   return value[key] === null ? null : stableMetadata(value, key);
+}
+
+/**
+ * Service tiers are provider-owned tokens (`default`, `flex`, `priority`, ...).
+ * Unknown values are accepted because new tiers appear without a protocol
+ * change; only malformed ones are rejected.
+ */
+function nullableServiceTier(value: Record<string, unknown>, key: string): string | null {
+  const field = value[key];
+  if (field === null) return null;
+  if (typeof field !== "string" || !serviceTierPattern.test(field)) {
+    throw new ParsedEventError("protocol", "invalid_event");
+  }
+  return field;
 }
 
 function requiredBoolean(value: Record<string, unknown>, key: string): boolean {
