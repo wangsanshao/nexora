@@ -13,6 +13,7 @@ import type {
   ModelItem,
   ModelItemId,
   SamplingStepId,
+  SamplingStepUsage,
   ThreadId,
   ToolCallId,
   TurnId,
@@ -134,6 +135,9 @@ export type ThreadRecordPayload =
       readonly type: "samplingStep.completed";
       readonly turnId: TurnId;
       readonly stepId: SamplingStepId;
+      /** Absent in records written before exact usage was captured. */
+      readonly usage?: SamplingStepUsage | null;
+      readonly requestId?: string | null;
     }
   | {
       readonly type: "samplingStep.failed";

@@ -171,7 +171,7 @@ async function runTurn(actor: ThreadActor): Promise<void> {
           },
         });
       }
-      await completeSamplingStep(STEP_ONE);
+      await completeSamplingStep(STEP_ONE, null, null);
       await startSamplingStep(STEP_TWO, 2);
       return { type: "failed", failure: { code: "done", message: "fixture complete" } };
     },

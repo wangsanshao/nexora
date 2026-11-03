@@ -14,6 +14,7 @@ import {
   type ModelItemId,
   type RecordId,
   type SamplingStepId,
+  type SamplingStepUsage,
   type ThreadId,
   type ThreadState,
   type TurnId,
@@ -191,6 +192,8 @@ interface FinishSamplingStepMessage {
   readonly stepId: SamplingStepId;
   readonly correlationId: CorrelationId;
   readonly failure: DomainFailure | null;
+  readonly usage: SamplingStepUsage | null;
+  readonly requestId: string | null;
   readonly resolve: () => void;
   readonly reject: (reason: unknown) => void;
 }
@@ -731,10 +734,10 @@ export class ThreadActor {
         },
         startSamplingStep: (stepId, ordinal) =>
           this.#captureSamplingStep(task, stepId, ordinal),
-        completeSamplingStep: (stepId) =>
-          this.#finishSamplingStep(task, stepId, null),
+        completeSamplingStep: (stepId, usage, requestId) =>
+          this.#finishSamplingStep(task, stepId, null, usage, requestId),
         failSamplingStep: (stepId, failure) =>
-          this.#finishSamplingStep(task, stepId, failure),
+          this.#finishSamplingStep(task, stepId, failure, null, null),
       });
     } catch (error) {
       outcome = task.scope.signal.aborted
@@ -1056,6 +1059,8 @@ export class ThreadActor {
     task: ActiveTurnTask,
     stepId: SamplingStepId,
     failure: DomainFailure | null,
+    usage: SamplingStepUsage | null,
+    requestId: string | null,
   ): Promise<void> {
     let resolveFinish!: () => void;
     let rejectFinish!: (reason: unknown) => void;
@@ -1071,6 +1076,8 @@ export class ThreadActor {
         stepId,
         correlationId: task.correlationId,
         failure: failure ? { ...failure } : null,
+        usage: usage ? { ...usage } : null,
+        requestId,
         resolve: resolveFinish,
         reject: rejectFinish,
       },
@@ -1099,6 +1106,8 @@ export class ThreadActor {
           type: "samplingStep.complete",
           turnId: message.turnId,
           stepId: message.stepId,
+          usage: message.usage,
+          requestId: message.requestId,
         };
     try {
       await this.#commitInternalCommand(command, message.correlationId);

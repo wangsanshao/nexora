@@ -134,6 +134,8 @@ describe("Thread invariants", () => {
           endedAt: null,
           terminalRecordSequence: null,
           terminalFailure: null,
+          usage: null,
+          requestId: null,
         },
       ],
     };
@@ -165,6 +167,8 @@ describe("Thread invariants", () => {
           endedAt: null,
           terminalRecordSequence: null,
           terminalFailure: null,
+          usage: null,
+          requestId: null,
         },
       ],
       modelItems: [

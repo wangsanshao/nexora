@@ -163,6 +163,78 @@ describe("AgentClient", () => {
     }
   }, 30_000);
 
+  it("persists exact usage and the request id on the sampling step", async () => {
+    const stateRoot = tempRoot();
+    const provider: ModelProvider = {
+      id: "scripted",
+      async resolveModel() {
+        return resolvedModel;
+      },
+      sample(): AsyncIterable<ModelStreamEvent> {
+        const events: ModelStreamEvent[] = [
+          { type: "response.started", responseId: "response-1", requestId: "req-usage" },
+          { type: "output_text.delta", providerItemId: "provider-text-1", delta: "hi" },
+          { type: "output_text.done", providerItemId: "provider-text-1", text: "hi" },
+          {
+            type: "usage",
+            serviceTier: "flex",
+            usage: {
+              inputTokens: 11,
+              outputTokens: 7,
+              totalTokens: 18,
+              cachedInputTokens: 4,
+              reasoningOutputTokens: 3,
+            },
+          },
+          { type: "response.completed", responseId: "response-1" },
+        ];
+        return {
+          async *[Symbol.asyncIterator]() {
+            for (const event of events) yield event;
+          },
+        };
+      },
+    };
+    const expected = {
+      inputTokens: 11,
+      outputTokens: 7,
+      totalTokens: 18,
+      cachedInputTokens: 4,
+      reasoningOutputTokens: 3,
+      serviceTier: "flex",
+    };
+
+    const first = await AgentClient.open(options(stateRoot, provider));
+    try {
+      await first.runTurn("hi");
+      const step = first.snapshot()!.samplingSteps[0]!;
+      expect(step.usage).toEqual(expected);
+      expect(step.requestId).toBe("req-usage");
+    } finally {
+      await first.close();
+    }
+
+    const reopened = await AgentClient.open(options(stateRoot, textProvider("ok")));
+    try {
+      const step = reopened.snapshot()!.samplingSteps[0]!;
+      expect(step.usage).toEqual(expected);
+      expect(step.requestId).toBe("req-usage");
+    } finally {
+      await reopened.close();
+    }
+  }, 30_000);
+
+  it("leaves usage null when the provider reports none", async () => {
+    const stateRoot = tempRoot();
+    const client = await AgentClient.open(options(stateRoot, textProvider("ok")));
+    try {
+      await client.runTurn("hi");
+      expect(client.snapshot()!.samplingSteps[0]!.usage).toBeNull();
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
+
   it("streams advisory text deltas without persisting them", async () => {
     const stateRoot = tempRoot();
     const deltas: string[] = [];

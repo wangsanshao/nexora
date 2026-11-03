@@ -1,4 +1,4 @@
-import type { DomainFailure, SamplingStepId, TurnId } from "../../domain/model.js";
+import type { DomainFailure, SamplingStepId, SamplingStepUsage, TurnId } from "../../domain/model.js";
 import type { CommittedCommandResult } from "./thread-actor.js";
 import type { ThreadCommandSubmission } from "./thread-command.js";
 import type { ValidatedStepSnapshot } from "../../domain/step-snapshot.js";
@@ -12,7 +12,11 @@ export interface TurnTaskContext {
     stepId: SamplingStepId,
     ordinal: number,
   ): Promise<ValidatedStepSnapshot>;
-  completeSamplingStep(stepId: SamplingStepId): Promise<void>;
+  completeSamplingStep(
+    stepId: SamplingStepId,
+    usage: SamplingStepUsage | null,
+    requestId: string | null,
+  ): Promise<void>;
   failSamplingStep(stepId: SamplingStepId, failure: DomainFailure): Promise<void>;
 }
 

@@ -62,6 +62,56 @@ export interface Turn {
   readonly terminalFailure: DomainFailure | null;
 }
 
+/**
+ * Exact provider accounting for one sampling step. Estimates never live here:
+ * `estimatedTokens` stays on the snapshot, so the two cannot be confused.
+ */
+export interface SamplingStepUsage {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly totalTokens: number;
+  readonly cachedInputTokens: number | null;
+  readonly reasoningOutputTokens: number | null;
+  /** Provider billing tier, when reported. */
+  readonly serviceTier: string | null;
+}
+
+const serviceTierPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+
+export function assertSamplingStepUsage(usage: SamplingStepUsage): void {
+  for (const [value, name] of [
+    [usage.inputTokens, "inputTokens"],
+    [usage.outputTokens, "outputTokens"],
+    [usage.totalTokens, "totalTokens"],
+  ] as const) {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new TypeError(`${name} must be a non-negative safe integer`);
+    }
+  }
+  if (usage.totalTokens !== usage.inputTokens + usage.outputTokens) {
+    throw new TypeError("totalTokens must equal inputTokens + outputTokens");
+  }
+  if (
+    usage.cachedInputTokens !== null &&
+    (!Number.isSafeInteger(usage.cachedInputTokens) ||
+      usage.cachedInputTokens < 0 ||
+      usage.cachedInputTokens > usage.inputTokens)
+  ) {
+    throw new TypeError("cachedInputTokens must not exceed inputTokens");
+  }
+  if (
+    usage.reasoningOutputTokens !== null &&
+    (!Number.isSafeInteger(usage.reasoningOutputTokens) ||
+      usage.reasoningOutputTokens < 0 ||
+      usage.reasoningOutputTokens > usage.outputTokens)
+  ) {
+    throw new TypeError("reasoningOutputTokens must not exceed outputTokens");
+  }
+  if (usage.serviceTier !== null && !serviceTierPattern.test(usage.serviceTier)) {
+    throw new TypeError("serviceTier is not a stable provider token");
+  }
+}
+
 export interface SamplingStep {
   readonly id: SamplingStepId;
   readonly threadId: ThreadId;
@@ -75,6 +125,10 @@ export interface SamplingStep {
   readonly endedAt: IsoTimestamp | null;
   readonly terminalRecordSequence: number | null;
   readonly terminalFailure: DomainFailure | null;
+  /** Null when the provider reported no usage, which is common for fakes. */
+  readonly usage: SamplingStepUsage | null;
+  /** Provider request id for support and log correlation. */
+  readonly requestId: string | null;
 }
 
 export type ModelItem =

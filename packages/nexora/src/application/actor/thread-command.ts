@@ -13,6 +13,7 @@ import type {
   DomainFailure,
   ModelItemId,
   SamplingStepId,
+  SamplingStepUsage,
   ThreadId,
   ToolCallId,
   TurnId,
@@ -126,7 +127,13 @@ export type ThreadCommand =
       readonly consumedSteerItemIds: readonly ModelItemId[];
       readonly snapshot: ValidatedStepSnapshot;
     }
-  | { readonly type: "samplingStep.complete"; readonly turnId: TurnId; readonly stepId: SamplingStepId }
+  | {
+      readonly type: "samplingStep.complete";
+      readonly turnId: TurnId;
+      readonly stepId: SamplingStepId;
+      readonly usage: SamplingStepUsage | null;
+      readonly requestId: string | null;
+    }
   | {
       readonly type: "samplingStep.fail";
       readonly turnId: TurnId;
@@ -293,6 +300,8 @@ export function threadCommandToRecordPayload(command: ThreadCommand): ThreadReco
         type: "samplingStep.completed",
         turnId: command.turnId,
         stepId: command.stepId,
+        usage: command.usage ? { ...command.usage } : null,
+        requestId: command.requestId,
       };
     case "samplingStep.fail":
       return {

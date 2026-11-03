@@ -148,6 +148,8 @@ describe("ThreadSupervisor", () => {
           type: "samplingStep.complete",
           turnId: TURN_ID,
           stepId: samplingStepId("step-1"),
+          usage: null,
+          requestId: null,
         }),
       ),
     ).rejects.toBeInstanceOf(ThreadActorInternalCommandError);

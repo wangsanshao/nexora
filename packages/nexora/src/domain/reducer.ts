@@ -20,6 +20,7 @@ import { assertPositiveSafeSequence } from "./envelopes.js";
 import { assertThreadInvariants } from "./invariants.js";
 import {
   DomainRecordError,
+  assertSamplingStepUsage,
   isTerminalTurnStatus,
   type ActiveTurnStatus,
   type AgentItem,
@@ -28,6 +29,7 @@ import {
   type ModelItem,
   type SamplingStep,
   type SamplingStepId,
+  type SamplingStepUsage,
   type ThreadState,
   type ToolExecution,
   type Turn,
@@ -217,6 +219,10 @@ export class ThreadRecordReducer {
           null,
           record.recordedAt,
           record.recordSequence,
+          {
+            usage: payload.usage ?? null,
+            requestId: payload.requestId ?? null,
+          },
         );
         return;
       case "samplingStep.failed":
@@ -227,6 +233,7 @@ export class ThreadRecordReducer {
           payload.failure,
           record.recordedAt,
           record.recordSequence,
+          { usage: null, requestId: null },
         );
         return;
       case "toolExecution.started":
@@ -568,6 +575,8 @@ export class ThreadRecordReducer {
       endedAt: null,
       terminalRecordSequence: null,
       terminalFailure: null,
+      usage: null,
+      requestId: null,
     };
     this.#stepIndexes.set(step.id, state.samplingSteps.length);
     this.#stepCountByTurn.set(turn.id, expectedOrdinal);
@@ -583,6 +592,7 @@ export class ThreadRecordReducer {
     failure: { readonly code: string; readonly message: string } | null,
     recordedAt: string,
     recordSequence: number,
+    accounting: { readonly usage: SamplingStepUsage | null; readonly requestId: string | null },
   ): void {
     const turn = this.#requireActiveTurn(turnId);
     if (turn.status !== "sampling") {
@@ -598,12 +608,23 @@ export class ThreadRecordReducer {
       }
       assertFailure(failure);
     }
+    if (accounting.usage !== null) {
+      try {
+        assertSamplingStepUsage(accounting.usage);
+      } catch (error) {
+        throw new DomainRecordError(
+          error instanceof Error ? `SamplingStep usage is invalid: ${error.message}` : "SamplingStep usage is invalid",
+        );
+      }
+    }
     this.#replaceStep({
       ...step,
       status,
       endedAt: recordedAt,
       terminalRecordSequence: recordSequence,
       terminalFailure: failure ? { ...failure } : null,
+      usage: accounting.usage ? { ...accounting.usage } : null,
+      requestId: accounting.requestId,
     });
     this.#activeStepByTurn.delete(turn.id);
   }

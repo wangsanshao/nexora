@@ -82,7 +82,13 @@ describe("ThreadCommand", () => {
         consumedSteerItemIds: [],
         snapshot: STEP_SNAPSHOT,
       },
-      { type: "samplingStep.complete", turnId: TURN_ID, stepId: STEP_ID },
+      {
+        type: "samplingStep.complete",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        usage: null,
+        requestId: null,
+      },
       {
         type: "samplingStep.fail",
         turnId: TURN_ID,
@@ -167,7 +173,13 @@ describe("ThreadCommand", () => {
         consumedSteerItemIds: [],
         snapshot: createStepSnapshotInput(),
       },
-      { type: "samplingStep.completed", turnId: TURN_ID, stepId: STEP_ID },
+      {
+        type: "samplingStep.completed",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        usage: null,
+        requestId: null,
+      },
       {
         type: "samplingStep.failed",
         turnId: TURN_ID,
@@ -322,7 +334,13 @@ describe("ThreadCommand", () => {
         consumedSteerItemIds: [],
         snapshot: STEP_SNAPSHOT,
       },
-      { type: "samplingStep.complete", turnId: TURN_ID, stepId: STEP_ID },
+      {
+        type: "samplingStep.complete",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        usage: null,
+        requestId: null,
+      },
       {
         type: "samplingStep.fail",
         turnId: TURN_ID,

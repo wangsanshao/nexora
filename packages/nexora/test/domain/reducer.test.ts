@@ -213,6 +213,8 @@ describe("Thread reducer", () => {
           endedAt: "2026-01-01T00:00:09.000Z",
           terminalRecordSequence: 10,
           terminalFailure: null,
+          usage: null,
+          requestId: null,
         },
       ],
       modelItems: [
@@ -941,6 +943,41 @@ describe("Thread reducer", () => {
     expect(state.thread.activeTurnId).toBeNull();
   });
 
+  it("rejects a sampling step whose usage is internally inconsistent", () => {
+    const factory = createRecordFactory();
+    const snapshot = createStepSnapshotInput();
+    const records = [
+      factory.record({ type: "thread.created", configRevision: "config-1" }),
+      factory.record({ type: "turn.queued", turnId: TURN_ID }),
+      factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "queued", to: "preparing" }),
+      factory.record({ type: "turn.phaseChanged", turnId: TURN_ID, from: "preparing", to: "sampling" }),
+      factory.record({
+        type: "samplingStep.started",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        ordinal: 1,
+        consumedSteerItemIds: [],
+        snapshot,
+      }),
+      factory.record({
+        type: "samplingStep.completed",
+        turnId: TURN_ID,
+        stepId: STEP_ID,
+        usage: {
+          inputTokens: 1,
+          outputTokens: 1,
+          totalTokens: 5,
+          cachedInputTokens: null,
+          reasoningOutputTokens: null,
+          serviceTier: null,
+        },
+        requestId: null,
+      }),
+    ];
+
+    expect(() => replayThread(records)).toThrow(/usage is invalid/);
+  });
+
   it("interrupts an active Turn and its active SamplingStep atomically", () => {
     const { factory, records } = buildHistoryToStatus("sampling");
     records.push(
@@ -982,6 +1019,8 @@ describe("Thread reducer", () => {
         endedAt: "2026-01-01T00:00:05.000Z",
         terminalRecordSequence: 6,
         terminalFailure: null,
+        usage: null,
+        requestId: null,
       },
     ]);
     expect(state.thread.activeTurnId).toBeNull();

@@ -16,6 +16,7 @@ import type {
   IsoTimestamp,
   ModelItemId,
   SamplingStepId,
+  SamplingStepUsage,
   ThreadId,
   ToolCallId,
   TurnId,
@@ -83,6 +84,8 @@ export type DurableCoreEventPayload =
       readonly type: "samplingStep.completed";
       readonly turnId: TurnId;
       readonly stepId: SamplingStepId;
+      readonly usage: SamplingStepUsage | null;
+      readonly requestId: string | null;
     }
   | {
       readonly durability: "durable";
@@ -345,7 +348,14 @@ export function projectThreadRecordToCoreEvent(
         ...base,
         turnId: payload.turnId,
         itemId: null,
-        event: { durability: "durable", type: payload.type, turnId: payload.turnId, stepId: payload.stepId },
+        event: {
+          durability: "durable",
+          type: payload.type,
+          turnId: payload.turnId,
+          stepId: payload.stepId,
+          usage: payload.usage ?? null,
+          requestId: payload.requestId ?? null,
+        },
       };
     case "samplingStep.failed":
       return {

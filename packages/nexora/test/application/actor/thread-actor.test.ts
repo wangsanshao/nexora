@@ -1114,6 +1114,8 @@ describe("ThreadActor", () => {
           type: "samplingStep.complete",
           turnId: TURN_ID,
           stepId: STEP_ID,
+          usage: null,
+          requestId: null,
         }),
       ),
     ).rejects.toBeInstanceOf(ThreadActorInternalCommandError);
@@ -1316,7 +1318,7 @@ describe("ThreadActor", () => {
         const firstSnapshot = await startSamplingStep(STEP_ID, 1);
         firstCaptureCompleted.resolve(firstSnapshot);
         await continueTask.promise;
-        await completeSamplingStep(STEP_ID);
+        await completeSamplingStep(STEP_ID, null, null);
         secondSnapshot = await startSamplingStep(NEXT_STEP_ID, 2);
         return { type: "failed", failure: { code: "done", message: "fixture complete" } };
       },
@@ -1556,7 +1558,7 @@ describe("ThreadActor", () => {
     await actor.startTurnTask(TURN_ID, correlationId("correlation-1"), {
       run: async ({ startSamplingStep, completeSamplingStep }) => {
         await startSamplingStep(STEP_ID, 1);
-        await completeSamplingStep(STEP_ID);
+        await completeSamplingStep(STEP_ID, null, null);
         return { type: "completed" };
       },
     });

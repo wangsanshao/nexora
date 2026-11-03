@@ -1,4 +1,4 @@
-import type { CorrelationId, DomainFailure, SamplingStepId, ThreadId } from "../../domain/model.js";
+import type { CorrelationId, DomainFailure, SamplingStepId, SamplingStepUsage, ThreadId } from "../../domain/model.js";
 import { commandId, samplingStepId } from "../../domain/model.js";
 import type { IdSource } from "../../ports/id-source.js";
 import { ModelProviderError, classifyModelProviderFailure, type ModelProvider } from "../../ports/model-provider.js";
@@ -9,7 +9,7 @@ import { DeterministicToolScheduler, type ApprovalResolver, type ToolPolicy } fr
 import type { SideEffectSafetyGate } from "../tools/side-effect-safety-gate.js";
 import type { ToolExecutionContext, ToolRouterSnapshot } from "../tools/tool-registry.js";
 import type { ContextManager } from "./context-manager.js";
-import { collectCompletedModelResponse } from "./model-response-collector.js";
+import { collectCompletedModelResponse, type CompletedModelResponse } from "./model-response-collector.js";
 import { streamDeltaFromProviderEvent, type AgentStreamDelta } from "./stream-delta.js";
 import { normalizeCompletedModelResponse, type ModelResponseNormalizerIds, type NormalizedToolCall } from "./model-response-normalizer.js";
 
@@ -96,7 +96,7 @@ export class AgentTurnRunner implements TurnTaskRunner {
             catch (error) { if (context.signal.aborted) break; throw error; }
           }
         }
-        await context.completeSamplingStep(stepId);
+        await context.completeSamplingStep(stepId, samplingUsage(response), response.requestId);
         stepActive = false;
         if (acceptedCalls.length === 0) return context.signal.aborted ? { type: "cancelled" } : { type: "completed" };
         const toolResult = await this.#scheduler(context).executeToolCalls({
@@ -111,7 +111,9 @@ export class AgentTurnRunner implements TurnTaskRunner {
         if (stepActive) {
           try {
             if (acceptedCalls.length > 0 && snapshot) {
-              await context.completeSamplingStep(stepId);
+              // The response completed, but the failure happened after it; keep
+              // the step's accounting unknown rather than inventing numbers.
+              await context.completeSamplingStep(stepId, null, null);
               // Accepted calls still own terminal outputs on a healthy writer.
               const controller = new AbortController();
               controller.abort(error);
@@ -149,6 +151,14 @@ export class AgentTurnRunner implements TurnTaskRunner {
 }
 
 function nextSamplingStepId(source: IdSource): SamplingStepId { return samplingStepId(source.next()); }
+
+/**
+ * Exact accounting only. A provider that reports nothing leaves the step's
+ * usage null so a surface can fall back to the estimate without mixing them.
+ */
+function samplingUsage(response: CompletedModelResponse): SamplingStepUsage | null {
+  return response.usage === null ? null : { ...response.usage, serviceTier: response.serviceTier };
+}
 function failureFromError(error: unknown): DomainFailure {
   if (error instanceof ModelProviderError) return domainFailureFromProviderError(error);
   return { code: "turn_task_failed", message: error instanceof Error ? error.message : "Turn task failed" };
