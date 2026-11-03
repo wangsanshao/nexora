@@ -3,9 +3,15 @@ import { afterEach, describe, expect, it } from "vitest";
 import { OpenAiResponsesHttpTransport } from "../../../src/adapters/model/openai-responses-http-transport.js";
 import { OpenAiResponsesModelProvider } from "../../../src/adapters/model/openai-responses-model-provider.js";
 import { collectCompletedModelResponse } from "../../../src/application/agent/model-response-collector.js";
+import { collectModelResponseWithRetry } from "../../../src/application/agent/model-request-retry.js";
 import { modelItemId } from "../../../src/domain/model.js";
 import { parseStepSnapshot } from "../../../src/domain/step-snapshot.js";
-import { createModelRequest, type ModelRequest } from "../../../src/ports/model-provider.js";
+import {
+  ModelProviderError,
+  createModelRequest,
+  type ModelProvider,
+  type ModelRequest,
+} from "../../../src/ports/model-provider.js";
 import {
   createStepSnapshotInput,
   TEST_STEP_SNAPSHOT_LIMITS,
@@ -145,5 +151,61 @@ describe("OpenAI wire contract", () => {
         retryAfterMs: 1_000,
       },
     });
+  });
+
+  it("does not retry a partial SSE stream that already produced a tool call", async () => {
+    server = await startFakeSseServer([
+      {
+        headers: { "x-request-id": "req-partial" },
+        chunks: [
+          sse({ type: "response.created", response: { id: "resp-partial" } }),
+          sse({
+            type: "response.output_item.added",
+            output_index: 0,
+            item: { type: "function_call", id: "fc-1", call_id: "call-1", name: "read_file", arguments: "" },
+          }),
+          sse({
+            type: "response.output_item.done",
+            output_index: 0,
+            item: {
+              type: "function_call",
+              id: "fc-1",
+              call_id: "call-1",
+              name: "read_file",
+              arguments: '{"path":"a.ts"}',
+            },
+          }),
+          // The response never completes; the stream just ends.
+        ],
+      },
+    ]);
+
+    const inner = new OpenAiResponsesModelProvider({
+      model: "gpt-test",
+      client: new OpenAiResponsesHttpTransport({ baseUrl: server.baseUrl, apiKey: "sk-wire" }),
+    });
+    let attempts = 0;
+    const counting: ModelProvider = {
+      id: inner.id,
+      resolveModel: (requested) => inner.resolveModel(requested),
+      sample: (request, signal) => {
+        attempts += 1;
+        return inner.sample(request, signal);
+      },
+    };
+
+    const error = (await collectModelResponseWithRetry({
+      provider: counting,
+      request: openAiRequest(),
+      signal: new AbortController().signal,
+      policy: { baseDelayMs: 0, jitterRatio: 0 },
+    }).catch((caught: unknown) => caught)) as ModelProviderError;
+
+    expect(error).toBeInstanceOf(ModelProviderError);
+    expect(error.failure).toMatchObject({ kind: "unexpected_eof", emittedItems: true });
+    expect(attempts).toBe(1);
+    // The fake server would have answered a second request with a 500, so one
+    // recorded request is also proof that no retry was issued.
+    expect(server.requests).toHaveLength(1);
   });
 });
