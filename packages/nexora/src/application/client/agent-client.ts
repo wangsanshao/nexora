@@ -94,20 +94,20 @@ export interface AgentClientTurnOptions {
 }
 
 const defaultRequestLimits: ModelRequestLimits = Object.freeze({
-  maxInputItems: 32,
-  maxInputBytes: 16_384,
-  inputJson: { maxDepth: 12, maxArrayItems: 64, maxObjectEntries: 64, maxStringBytes: 4_096, maxNodes: 512, maxTotalBytes: 8_192 },
-  outputJson: { maxDepth: 8, maxArrayItems: 32, maxObjectEntries: 32, maxStringBytes: 1_024, maxNodes: 256, maxTotalBytes: 4_096 },
-  maxEvents: 100,
-  maxEventBytes: 4_096,
-  maxResponseBytes: 16_384,
-  maxTextBytes: 4_096,
-  maxReasoningSummaryBytes: 2_048,
-  maxToolCalls: 8,
-  maxToolArgumentsBytes: 2_048,
-  maxOpaqueStateItems: 4,
-  maxOpaqueStateBytes: 4_096,
-  maxTotalOpaqueStateBytes: 8_192,
+  maxInputItems: 512,
+  maxInputBytes: 1_048_576,
+  inputJson: { maxDepth: 32, maxArrayItems: 1_024, maxObjectEntries: 1_024, maxStringBytes: 1_048_576, maxNodes: 65_536, maxTotalBytes: 4_194_304 },
+  outputJson: { maxDepth: 32, maxArrayItems: 1_024, maxObjectEntries: 1_024, maxStringBytes: 262_144, maxNodes: 65_536, maxTotalBytes: 262_144 },
+  maxEvents: 10_000,
+  maxEventBytes: 524_288,
+  maxResponseBytes: 8_388_608,
+  maxTextBytes: 1_048_576,
+  maxReasoningSummaryBytes: 262_144,
+  maxToolCalls: 64,
+  maxToolArgumentsBytes: 262_144,
+  maxOpaqueStateItems: 32,
+  maxOpaqueStateBytes: 262_144,
+  maxTotalOpaqueStateBytes: 4_194_304,
 });
 
 class CounterIdSource implements IdSource {
@@ -424,8 +424,10 @@ export class AgentClient {
       ...(this.#options.contextSummarizer ? { contextSummarizer: this.#options.contextSummarizer } : {}),
       onRecordCommitted: (record) => this.#emit(record),
       maxPendingSteerItems: 8,
-      maxPendingSteerBytes: 4_096,
-      maxSteerItemBytes: 4_096,
+      // The first prompt of a Turn also arrives as a steer item, so this is the
+      // effective user-message ceiling; 4 KiB rejected ordinary pasted logs.
+      maxPendingSteerBytes: 1_048_576,
+      maxSteerItemBytes: 262_144,
     });
   }
 

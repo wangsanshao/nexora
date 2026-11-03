@@ -146,6 +146,23 @@ describe("AgentClient", () => {
     }
   }, 30_000);
 
+  it("accepts a prompt larger than the previous 16 KiB request budget", async () => {
+    const stateRoot = tempRoot();
+    const seen: ModelRequest[] = [];
+    const client = await AgentClient.open(options(stateRoot, textProvider("ok", seen)));
+    try {
+      const prompt = "x".repeat(100_000);
+      const result = await client.runTurn(prompt);
+
+      expect(result.status).toBe("completed");
+      expect(
+        seen[0]?.input.some((item) => item.type === "user_message" && item.text === prompt),
+      ).toBe(true);
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
+
   it("streams advisory text deltas without persisting them", async () => {
     const stateRoot = tempRoot();
     const deltas: string[] = [];
