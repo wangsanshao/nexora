@@ -3,10 +3,13 @@ import type { ModelProvider, ModelRequest, ModelStreamEvent, ResolvedModel } fro
 const resolvedModel: ResolvedModel = {
   provider: "scripted",
   model: "scripted-chat",
+  // The scripted surface is paired with a real tool catalog, and a StepSnapshot
+  // may only expose tools when tool calls are declared. This provider never
+  // emits a call; the flags describe what the snapshot is allowed to carry.
   capabilities: {
-    toolCalls: false,
-    parallelToolCalls: false,
-    reasoningSummaries: false,
+    toolCalls: true,
+    parallelToolCalls: true,
+    reasoningSummaries: true,
     providerOpaqueState: false,
     structuredOutput: false,
   },

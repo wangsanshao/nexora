@@ -221,4 +221,72 @@ describe("AgentClient", () => {
       AgentClient.open({ ...options(tempRoot(), textProvider("ok")), instanceId: "has-dash-123" }),
     ).rejects.toThrow("instanceId must be 8-32 alphanumeric characters");
   }, 30_000);
+
+  it("rejects a provider whose resolved id disagrees with its own id", async () => {
+    const provider: ModelProvider = {
+      ...textProvider("ok"),
+      id: "scripted",
+      async resolveModel(): Promise<ResolvedModel> {
+        return { ...resolvedModel, provider: "somebody-else" };
+      },
+    };
+
+    await expect(AgentClient.open(options(tempRoot(), provider))).rejects.toThrow(
+      "Resolved model provider must match the ModelProvider id",
+    );
+  }, 30_000);
+
+  it("captures the resolved model and configured parameters into the snapshot", async () => {
+    const stateRoot = tempRoot();
+    const seen: ModelRequest[] = [];
+    const provider: ModelProvider = {
+      ...textProvider("ok", seen),
+      async resolveModel(): Promise<ResolvedModel> {
+        return {
+          provider: "scripted",
+          model: "client-test",
+          capabilities: {
+            toolCalls: true,
+            parallelToolCalls: true,
+            reasoningSummaries: true,
+            providerOpaqueState: true,
+            structuredOutput: true,
+          },
+          opaqueStateCompatibilityKey: "scripted:client-test:responses",
+        };
+      },
+    };
+    const outputSchema = {
+      type: "object",
+      properties: { status: { type: "string" } },
+      required: ["status"],
+      additionalProperties: false,
+    } as const;
+    const client = await AgentClient.open({
+      ...options(stateRoot, provider),
+      modelParameters: { temperature: 0.2 },
+      outputSchema,
+    });
+    try {
+      expect(client.modelName).toBe("client-test");
+      await client.runTurn("hi");
+
+      expect(seen[0]?.snapshot.model).toMatchObject({
+        provider: "scripted",
+        model: "client-test",
+        capabilities: {
+          toolCalls: true,
+          parallelToolCalls: true,
+          reasoningSummaries: true,
+          providerOpaqueState: true,
+          structuredOutput: true,
+        },
+        opaqueStateCompatibilityKey: "scripted:client-test:responses",
+        parameters: { temperature: 0.2 },
+        outputSchema,
+      });
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
 });

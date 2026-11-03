@@ -38,7 +38,8 @@ import type { PolicyEngine } from "../tools/policy-engine.js";
 import type { SideEffectSafetyGate } from "../tools/side-effect-safety-gate.js";
 import { ToolRegistry } from "../tools/tool-registry.js";
 import type { ToolExecutionContext } from "../tools/tool-registry.js";
-import type { ModelProvider, ModelRequestLimits } from "../../ports/model-provider.js";
+import type { JsonObject } from "../../domain/json-value.js";
+import type { ModelProvider, ModelRequestLimits, ResolvedModel } from "../../ports/model-provider.js";
 import type { IdSource } from "../../ports/id-source.js";
 import type { CommittedCommandResult } from "../actor/thread-actor.js";
 import type { AgentStreamDelta } from "../agent/stream-delta.js";
@@ -73,6 +74,10 @@ export interface AgentClientOptions {
    */
   readonly instanceId?: string;
   readonly requestLimits?: ModelRequestLimits;
+  /** Model parameters forwarded to the provider; the snapshot validates them. */
+  readonly modelParameters?: JsonObject;
+  /** Structured-output schema captured into every StepSnapshot. */
+  readonly outputSchema?: JsonObject | null;
 }
 
 export interface AgentClientTurnResult {
@@ -128,6 +133,7 @@ export class AgentClient {
   readonly #projection: SqliteProjectionStore | null;
   readonly #budget: ThreadContextBudgetPolicy | undefined;
   readonly #requestLimits: ModelRequestLimits;
+  readonly #model: ResolvedModel;
   readonly #instanceId: string;
   readonly #ids: {
     readonly recordIds: CounterIdSource;
@@ -152,8 +158,10 @@ export class AgentClient {
     options: AgentClientOptions,
     storage: ProductionThreadStorage,
     projection: SqliteProjectionStore | null,
+    model: ResolvedModel,
   ) {
     this.#options = options;
+    this.#model = model;
     this.#threadId = options.threadId;
     this.#storage = storage;
     this.#projection = projection;
@@ -185,6 +193,13 @@ export class AgentClient {
     if (options.instanceId !== undefined && !/^[A-Za-z0-9]{8,32}$/.test(options.instanceId)) {
       throw new TypeError("instanceId must be 8-32 alphanumeric characters");
     }
+    // Resolve once, before any storage side effect: capabilities and the opaque
+    // compatibility key are provider facts, and a mismatch must fail at open
+    // rather than as a per-step collector error.
+    const model = await options.provider.resolveModel(options.modelName ?? "");
+    if (model.provider !== options.provider.id) {
+      throw new TypeError("Resolved model provider must match the ModelProvider id");
+    }
     const stateRoot = path.resolve(options.stateRoot);
     ensureStateDirectory(stateRoot, options.stateDirectoryHooks ?? {});
     let projection: SqliteProjectionStore | null = null;
@@ -209,7 +224,7 @@ export class AgentClient {
       ...(options.artifactLimits ? { artifactLimits: options.artifactLimits } : {}),
       ...(projection ? { projectionStore: projection } : {}),
     });
-    const client = new AgentClient(options, storage, projection);
+    const client = new AgentClient(options, storage, projection, model);
     try {
       await client.#actor.start();
       return client;
@@ -233,7 +248,7 @@ export class AgentClient {
   }
 
   get modelName(): string {
-    return this.#options.modelName ?? "agent-client";
+    return this.#model.model;
   }
 
   get configRevision(): string {
@@ -417,18 +432,12 @@ export class AgentClient {
   #material(request: Parameters<ThreadActorOptions["stepSnapshotMaterialSource"]>[0]) {
     return {
       model: {
-        provider: this.#options.provider.id,
-        model: this.#options.modelName ?? "agent-client",
-        capabilities: {
-          toolCalls: true,
-          parallelToolCalls: true,
-          reasoningSummaries: true,
-          providerOpaqueState: false,
-          structuredOutput: false,
-        },
-        opaqueStateCompatibilityKey: null,
-        parameters: {},
-        outputSchema: null,
+        provider: this.#model.provider,
+        model: this.#model.model,
+        capabilities: this.#model.capabilities,
+        opaqueStateCompatibilityKey: this.#model.opaqueStateCompatibilityKey,
+        parameters: this.#options.modelParameters ?? {},
+        outputSchema: this.#options.outputSchema ?? null,
       },
       tools: {
         catalogRevision: this.#router.catalogRevision,
