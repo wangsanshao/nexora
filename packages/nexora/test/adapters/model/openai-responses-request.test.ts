@@ -314,6 +314,34 @@ describe("buildOpenAiResponsesBody", () => {
       format: { type: "json_schema", name: "nexora_output", schema: outputSchema, strict: true },
     });
   });
+
+  it("rejects an output schema the runtime cannot enforce", () => {
+    // `minLength` cannot be checked by the strict validator, so accepting the
+    // schema would promise validation the caller would not get.
+    const unenforceable = build({
+      model: {
+        outputSchema: {
+          type: "object",
+          properties: { status: { type: "string", minLength: 1 } },
+          required: ["status"],
+          additionalProperties: false,
+        },
+        capabilities: {
+          toolCalls: true,
+          parallelToolCalls: true,
+          reasoningSummaries: true,
+          providerOpaqueState: false,
+          structuredOutput: true,
+        },
+      },
+    });
+
+    expect(captureError(() => buildOpenAiResponsesBody(unenforceable)).failure).toEqual({
+      kind: "protocol",
+      code: "invalid_output_schema",
+      requestId: null,
+    });
+  });
 });
 
 describe("isStrictJsonSchema", () => {

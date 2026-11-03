@@ -1,3 +1,4 @@
+import { isStrictJsonSchema } from "../../domain/json-schema.js";
 import type { JsonObject, JsonValue } from "../../domain/json-value.js";
 import { ModelProviderError, type ModelInputItem, type ModelRequest } from "../../ports/model-provider.js";
 
@@ -17,21 +18,6 @@ const textVerbosityLevels = new Set(["low", "medium", "high"]);
 const parameterKeys = new Set(["temperature", "top_p", "max_output_tokens", "reasoning", "text"]);
 const reasoningKeys = new Set(["effort", "summary"]);
 const textKeys = new Set(["verbosity"]);
-const strictnessBreakingKeys = [
-  "allOf",
-  "anyOf",
-  "oneOf",
-  "not",
-  "if",
-  "then",
-  "else",
-  "$ref",
-  "patternProperties",
-  "dependentSchemas",
-  "unevaluatedProperties",
-  "unevaluatedItems",
-] as const;
-
 interface ReadParameters {
   readonly temperature?: number;
   readonly topP?: number;
@@ -76,14 +62,7 @@ export function buildOpenAiResponsesBody(request: ModelRequest): JsonObject {
   return body;
 }
 
-/**
- * Reports whether a tool input schema satisfies OpenAI's strict structured
- * output subset. A schema that does not qualify is still sent, only with
- * `strict: false`, because the tool itself remains usable.
- */
-export function isStrictJsonSchema(schema: JsonValue): boolean {
-  return isStrictSchemaNode(schema);
-}
+export { isStrictJsonSchema };
 
 function readParameters(parameters: JsonObject, reasoningSummariesEnabled: boolean): ReadParameters {
   for (const key of Object.keys(parameters)) {
@@ -283,35 +262,6 @@ function validateToolArguments(argumentsJson: string): string {
     throw protocolFailure("invalid_tool_arguments");
   }
   return argumentsJson;
-}
-
-function isStrictSchemaNode(schema: JsonValue): boolean {
-  if (!isPlainObject(schema)) return false;
-  for (const key of strictnessBreakingKeys) {
-    if (key in schema) return false;
-  }
-  const type = schema.type;
-  if (typeof type !== "string") return false;
-  if (type === "object") {
-    if (schema.additionalProperties !== false) return false;
-    const properties = schema.properties;
-    if (properties === undefined || !isPlainObject(properties)) return false;
-    const required = schema.required;
-    if (!Array.isArray(required)) return false;
-    const requiredNames = required.filter((entry): entry is string => typeof entry === "string");
-    if (requiredNames.length !== required.length) return false;
-    const propertyNames = Object.keys(properties);
-    if (propertyNames.length !== requiredNames.length) return false;
-    const requiredSet = new Set(requiredNames);
-    if (propertyNames.some((name) => !requiredSet.has(name))) return false;
-    return propertyNames.every((name) => isStrictSchemaNode(properties[name]!));
-  }
-  if (type === "array") {
-    const items = schema.items;
-    if (items === undefined) return false;
-    return isStrictSchemaNode(items);
-  }
-  return true;
 }
 
 function boundedNumber(value: JsonValue, minimum: number, maximum: number): number {

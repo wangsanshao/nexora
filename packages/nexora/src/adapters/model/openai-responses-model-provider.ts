@@ -88,7 +88,11 @@ export class OpenAiResponsesModelProvider implements ModelProvider {
       parallelToolCalls: true,
       reasoningSummaries: true,
       providerOpaqueState: true,
-      structuredOutput: false,
+      // Responses `text.format` is available on current models; a model that
+      // rejects it returns a non-retryable 400, which is clearer than silently
+      // disabling the capability. Pass `capabilities.structuredOutput: false`
+      // for endpoints that do not support it.
+      structuredOutput: true,
       ...options.capabilities,
     };
     this.#opaqueStateCompatibilityKey =

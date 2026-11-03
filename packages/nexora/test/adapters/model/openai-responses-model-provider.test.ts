@@ -508,7 +508,7 @@ describe("OpenAiResponsesModelProvider", () => {
         parallelToolCalls: true,
         reasoningSummaries: true,
         providerOpaqueState: true,
-        structuredOutput: false,
+        structuredOutput: true,
       },
       opaqueStateCompatibilityKey: "openai:gpt-test:responses",
     });

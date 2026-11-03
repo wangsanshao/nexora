@@ -1,5 +1,6 @@
 import { types } from "node:util";
 
+import { findJsonSchemaMismatch } from "../../domain/json-schema.js";
 import type { JsonValue } from "../../domain/json-value.js";
 import { deepFreeze } from "../../domain/json-value.js";
 import {
@@ -344,13 +345,19 @@ class ResponseAccumulator {
           argumentsJson: argumentsJson!,
         }),
       );
+    const textItems = [...this.#textItems.values()].map(({ providerItemId, finalText }) => ({
+      providerItemId,
+      text: finalText!,
+    }));
+    // A response that still wants tools is not the terminal answer, so its text
+    // is not required to be the structured payload yet.
+    if (toolCalls.length === 0) {
+      this.#assertStructuredOutput(textItems);
+    }
     return deepFreeze({
       responseId: this.#responseId,
       requestId: this.#requestId,
-      textItems: [...this.#textItems.values()].map(({ providerItemId, finalText }) => ({
-        providerItemId,
-        text: finalText!,
-      })),
+      textItems,
       reasoningSummaryItems: [...this.#reasoningItems.values()].map(
         ({ providerItemId, finalText }) => ({ providerItemId, text: finalText! }),
       ),
@@ -359,6 +366,29 @@ class ResponseAccumulator {
       usage: this.#usage,
       serviceTier: this.#serviceTier,
     });
+  }
+
+  /**
+   * Enforces the schema the caller asked for in the snapshot. Without this the
+   * provider's `strict` flag would be a request-only hint, and a caller parsing
+   * the text would receive whatever the model produced.
+   */
+  #assertStructuredOutput(textItems: readonly CompletedTextItem[]): void {
+    const schema = this.#request.snapshot.model.outputSchema;
+    if (schema === null) return;
+    const text = textItems.map((item) => item.text).join("");
+    let parsed: JsonValue;
+    try {
+      parsed = JSON.parse(text) as JsonValue;
+    } catch {
+      throw this.#outputValidation("structured_output_invalid_json");
+    }
+    if (findJsonSchemaMismatch(schema, parsed) !== null) {
+      // The mismatch path is deliberately not part of the failure: collector
+      // errors are re-sanitized into a fixed message so provider text can never
+      // reach a domain failure, and the code has to stay a stable token.
+      throw this.#outputValidation("structured_output_mismatch");
+    }
   }
 
   #appendText(

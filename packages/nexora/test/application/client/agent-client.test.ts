@@ -235,6 +235,69 @@ describe("AgentClient", () => {
     }
   }, 30_000);
 
+  it("fails a Turn whose structured output does not satisfy the schema", async () => {
+    const stateRoot = tempRoot();
+    const provider: ModelProvider = {
+      ...textProvider("not json"),
+      async resolveModel(): Promise<ResolvedModel> {
+        return {
+          ...resolvedModel,
+          capabilities: { ...resolvedModel.capabilities, structuredOutput: true },
+        };
+      },
+    };
+    const client = await AgentClient.open({
+      ...options(stateRoot, provider),
+      outputSchema: {
+        type: "object",
+        properties: { status: { type: "string" } },
+        required: ["status"],
+        additionalProperties: false,
+      },
+    });
+    try {
+      const result = await client.runTurn("hi");
+
+      expect(result.status).toBe("failed");
+      expect(result.failure?.code).toBe("model_output_validation");
+      expect(client.snapshot()?.modelItems.some((item) => item.type === "assistant_message")).toBe(false);
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
+
+  it("keeps a matching structured answer as the assistant message", async () => {
+    const stateRoot = tempRoot();
+    const answer = JSON.stringify({ status: "ok" });
+    const provider: ModelProvider = {
+      ...textProvider(answer),
+      async resolveModel(): Promise<ResolvedModel> {
+        return {
+          ...resolvedModel,
+          capabilities: { ...resolvedModel.capabilities, structuredOutput: true },
+        };
+      },
+    };
+    const client = await AgentClient.open({
+      ...options(stateRoot, provider),
+      outputSchema: {
+        type: "object",
+        properties: { status: { type: "string" } },
+        required: ["status"],
+        additionalProperties: false,
+      },
+    });
+    try {
+      const result = await client.runTurn("hi");
+
+      expect(result.status).toBe("completed");
+      const assistant = client.snapshot()?.modelItems.find((item) => item.type === "assistant_message");
+      expect(assistant?.type === "assistant_message" ? assistant.text : null).toBe(answer);
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
+
   it("streams advisory text deltas without persisting them", async () => {
     const stateRoot = tempRoot();
     const deltas: string[] = [];
