@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   createWindowsDurability,
+  parseAclReport,
+  readWindowsAclReport,
   type WindowsDurabilityCommandResult,
 } from "../../../src/adapters/persistence/windows-durability.js";
 
@@ -61,7 +63,7 @@ function fakeRunner(options: { failCompile?: boolean; failInvoke?: boolean } = {
 describe("Windows durability helper", () => {
   it("compiles the console helper once and reuses it per call", () => {
     const cache = tempDir();
-    const executable = path.join(cache, "NexoraVolume.exe");
+    const executable = path.join(cache, "NexoraVolume.v2.exe");
     const runner = fakeRunner();
     const helper = createWindowsDurability({
       run: runner.run,
@@ -140,6 +142,36 @@ describe("Windows durability helper", () => {
   it("refuses to run off Windows", () => {
     const helper = createWindowsDurability({ run: fakeRunner().run, platform: "darwin" });
     expect(() => helper.flushDirectory("/tmp")).toThrow("only available on Windows");
+    expect(readWindowsAclReport("/tmp", { platform: "darwin" })).toBeNull();
+  });
+
+  it("parses the ACL report emitted by the helper", () => {
+    const report = parseAclReport(
+      [
+        "USER:S-1-5-21-1",
+        "OWNER:S-1-5-32-544",
+        "OWNER_ALLOWED:True",
+        "PROTECTED:False",
+        "ACE:S-1-5-21-1:Allow:FullControl:True:ContainerInherit, ObjectInherit",
+      ].join("\r\n"),
+    );
+
+    expect(report).toEqual({
+      userSid: "S-1-5-21-1",
+      ownerSid: "S-1-5-32-544",
+      ownerAllowed: true,
+      protectedAcl: false,
+      aces: [
+        {
+          sid: "S-1-5-21-1",
+          accessType: "Allow",
+          rights: "FullControl",
+          inherited: true,
+          inheritanceFlags: "ContainerInherit, ObjectInherit",
+        },
+      ],
+    });
+    expect(parseAclReport("OWNER:S-1")).toBeNull();
   });
 });
 

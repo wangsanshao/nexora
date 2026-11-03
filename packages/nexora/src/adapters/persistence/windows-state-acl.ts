@@ -1,5 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { lstatSync } from "node:fs";
+
+import { readWindowsAclReport } from "./windows-durability.js";
 import path from "node:path";
 
 export interface WindowsAclCommandResult {
@@ -193,8 +195,9 @@ function assertAcl(
   ownerSids: ReadonlySet<string>,
   sid: string,
   isDirectory: boolean,
+  ownerAllowed?: boolean,
 ): void {
-  if (!ownerSids.has(snapshot.owner)) {
+  if (ownerAllowed === false || (ownerAllowed === undefined && !ownerSids.has(snapshot.owner))) {
     throw new Error(
       `Windows state ACL verification failed for ${targetPath}: owner ${snapshot.owner} is not the current user`,
     );
