@@ -1,0 +1,348 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  buildOpenAiResponsesBody,
+  isStrictJsonSchema,
+} from "../../../src/adapters/model/openai-responses-request.js";
+import { modelItemId, toolCallId } from "../../../src/domain/model.js";
+import { parseStepSnapshot, type StepSnapshot } from "../../../src/domain/step-snapshot.js";
+import {
+  createModelRequest,
+  ModelProviderError,
+  type ModelInputItem,
+  type ModelRequest,
+} from "../../../src/ports/model-provider.js";
+import {
+  createStepSnapshotInput,
+  TEST_STEP_SNAPSHOT_LIMITS,
+} from "../../fixtures/step-snapshot-fixture.js";
+import { requestFixture } from "../../application/agent/model-response-collector-fixture.js";
+
+const opaqueKey = "openai:gpt-test:responses";
+
+const userMessage: ModelInputItem = {
+  type: "user_message",
+  itemId: modelItemId("user-1"),
+  text: "Fix it",
+};
+
+interface RequestOptions {
+  readonly items?: readonly ModelInputItem[];
+  readonly model?: Partial<StepSnapshot["model"]>;
+}
+
+function build(options: RequestOptions = {}): ModelRequest {
+  const items = options.items ?? [userMessage];
+  const source = createStepSnapshotInput({ itemIds: items.map((item) => item.itemId) });
+  const snapshot = parseStepSnapshot(
+    {
+      ...source,
+      model: {
+        ...source.model,
+        provider: "openai",
+        model: "gpt-test",
+        ...options.model,
+      },
+    },
+    TEST_STEP_SNAPSHOT_LIMITS,
+  );
+  return createModelRequest({ snapshot, input: items, limits: requestFixture().limits });
+}
+
+function captureError(run: () => unknown): ModelProviderError {
+  try {
+    run();
+  } catch (error) {
+    expect(error).toBeInstanceOf(ModelProviderError);
+    return error as ModelProviderError;
+  }
+  throw new Error("expected a ModelProviderError");
+}
+
+describe("buildOpenAiResponsesBody", () => {
+  it("emits a stable key order with streaming and no stored response", () => {
+    const body = buildOpenAiResponsesBody(build());
+
+    expect(Object.keys(body)).toEqual([
+      "model",
+      "input",
+      "tools",
+      "parallel_tool_calls",
+      "temperature",
+      "store",
+      "stream",
+    ]);
+    expect(body.model).toBe("gpt-test");
+    expect(body.store).toBe(false);
+    expect(body.stream).toBe(true);
+  });
+
+  it("places captured fragments before the conversation", () => {
+    const body = buildOpenAiResponsesBody(build());
+
+    expect(body.input).toEqual([
+      { role: "developer", content: [{ type: "input_text", text: "Keep changes focused." }] },
+      { role: "user", content: [{ type: "input_text", text: "Fix it" }] },
+    ]);
+  });
+
+  it("maps every input variant except display-only reasoning summaries", () => {
+    const items: readonly ModelInputItem[] = [
+      userMessage,
+      { type: "assistant_message", itemId: modelItemId("assistant-1"), text: "Working" },
+      { type: "reasoning_summary", itemId: modelItemId("reasoning-1"), text: "thinking" },
+      {
+        type: "tool_call",
+        itemId: modelItemId("call-item-1"),
+        callId: toolCallId("call-1"),
+        callIndex: 0,
+        name: "read_file",
+        argumentsJson: '{"path":"a.ts"}',
+      },
+      {
+        type: "tool_output",
+        itemId: modelItemId("output-1"),
+        callId: toolCallId("call-1"),
+        status: "ok",
+        output: { content: "file body" },
+      },
+      {
+        type: "tool_output",
+        itemId: modelItemId("output-2"),
+        callId: toolCallId("call-2"),
+        status: "denied",
+        output: "policy refused",
+      },
+    ];
+
+    const body = buildOpenAiResponsesBody(build({ items }));
+    const input = body.input as readonly Record<string, unknown>[];
+
+    expect(input.slice(1)).toEqual([
+      { role: "user", content: [{ type: "input_text", text: "Fix it" }] },
+      { role: "assistant", content: [{ type: "output_text", text: "Working" }] },
+      {
+        type: "function_call",
+        call_id: "call-1",
+        name: "read_file",
+        arguments: '{"path":"a.ts"}',
+      },
+      { type: "function_call_output", call_id: "call-1", output: "file body" },
+      {
+        type: "function_call_output",
+        call_id: "call-2",
+        output: '{"status":"denied","output":"policy refused"}',
+      },
+    ]);
+  });
+
+  it("replays opaque reasoning items under the compatible provider", () => {
+    const items: readonly ModelInputItem[] = [
+      userMessage,
+      {
+        type: "provider_opaque_state",
+        itemId: modelItemId("opaque-1"),
+        providerItemId: "rs-1",
+        provider: "openai",
+        compatibilityKey: opaqueKey,
+        payloadVersion: 1,
+        payload: { encrypted_content: "ciphertext" },
+      },
+    ];
+    const body = buildOpenAiResponsesBody(
+      build({
+        items,
+        model: {
+          capabilities: {
+            toolCalls: true,
+            parallelToolCalls: true,
+            reasoningSummaries: true,
+            providerOpaqueState: true,
+            structuredOutput: false,
+          },
+          opaqueStateCompatibilityKey: opaqueKey,
+        },
+      }),
+    );
+
+    expect(body.include).toEqual(["reasoning.encrypted_content"]);
+    expect((body.input as readonly unknown[]).at(-1)).toEqual({
+      type: "reasoning",
+      id: "rs-1",
+      encrypted_content: "ciphertext",
+      summary: [],
+    });
+  });
+
+  it("rejects opaque state bound to another provider or version", () => {
+    const items: readonly ModelInputItem[] = [
+      {
+        type: "provider_opaque_state",
+        itemId: modelItemId("opaque-1"),
+        providerItemId: "rs-1",
+        provider: "openai",
+        compatibilityKey: opaqueKey,
+        payloadVersion: 2,
+        payload: { encrypted_content: "ciphertext" },
+      },
+    ];
+    const request = build({
+      items,
+      model: {
+        capabilities: {
+          toolCalls: true,
+          parallelToolCalls: true,
+          reasoningSummaries: true,
+          providerOpaqueState: true,
+          structuredOutput: false,
+        },
+        opaqueStateCompatibilityKey: opaqueKey,
+      },
+    });
+
+    expect(captureError(() => buildOpenAiResponsesBody(request)).failure).toEqual({
+      kind: "protocol",
+      code: "unsupported_opaque_state_version",
+      requestId: null,
+    });
+  });
+
+  it("marks compatible tool schemas strict", () => {
+    const body = buildOpenAiResponsesBody(build());
+
+    expect(body.tools).toEqual([
+      {
+        type: "function",
+        name: "read_file",
+        description: "Read a workspace file",
+        parameters: {
+          type: "object",
+          properties: { path: { type: "string" } },
+          required: ["path"],
+          additionalProperties: false,
+        },
+        strict: true,
+      },
+    ]);
+    expect(body.parallel_tool_calls).toBe(false);
+  });
+
+  it("accepts only allowlisted model parameters", () => {
+    const body = buildOpenAiResponsesBody(
+      build({
+        model: {
+          parameters: {
+            temperature: 0.5,
+            top_p: 0.9,
+            max_output_tokens: 256,
+            reasoning: { effort: "medium" },
+            text: { verbosity: "low" },
+          },
+        },
+      }),
+    );
+
+    expect(body.temperature).toBe(0.5);
+    expect(body.top_p).toBe(0.9);
+    expect(body.max_output_tokens).toBe(256);
+    expect(body.reasoning).toEqual({ effort: "medium", summary: "auto" });
+    expect(body.text).toEqual({ verbosity: "low" });
+  });
+
+  it("rejects unknown and out-of-range parameters without becoming retryable", () => {
+    const unknown = build({ model: { parameters: { seed: 1 } } });
+    const outOfRange = build({ model: { parameters: { temperature: 3 } } });
+    const nestedUnknown = build({ model: { parameters: { reasoning: { budget: 1 } } } });
+
+    expect(captureError(() => buildOpenAiResponsesBody(unknown)).failure).toEqual({
+      kind: "protocol",
+      code: "unsupported_model_parameter",
+      requestId: null,
+    });
+    expect(captureError(() => buildOpenAiResponsesBody(outOfRange)).failure).toEqual({
+      kind: "protocol",
+      code: "invalid_model_parameter",
+      requestId: null,
+    });
+    expect(captureError(() => buildOpenAiResponsesBody(nestedUnknown)).failure).toEqual({
+      kind: "protocol",
+      code: "unsupported_model_parameter",
+      requestId: null,
+    });
+  });
+
+  it("rejects malformed tool arguments", () => {
+    const items: readonly ModelInputItem[] = [
+      {
+        type: "tool_call",
+        itemId: modelItemId("call-item-1"),
+        callId: toolCallId("call-1"),
+        callIndex: 0,
+        name: "read_file",
+        argumentsJson: "{",
+      },
+    ];
+
+    expect(captureError(() => buildOpenAiResponsesBody(build({ items }))).failure).toEqual({
+      kind: "protocol",
+      code: "invalid_tool_arguments",
+      requestId: null,
+    });
+  });
+
+  it("emits a strict response format when the snapshot carries an output schema", () => {
+    const outputSchema = {
+      type: "object",
+      properties: { status: { type: "string" } },
+      required: ["status"],
+      additionalProperties: false,
+    } as const;
+    const enabled = build({
+      model: {
+        outputSchema,
+        capabilities: {
+          toolCalls: true,
+          parallelToolCalls: true,
+          reasoningSummaries: true,
+          providerOpaqueState: false,
+          structuredOutput: true,
+        },
+      },
+    });
+
+    expect(buildOpenAiResponsesBody(enabled).text).toEqual({
+      format: { type: "json_schema", name: "nexora_output", schema: outputSchema, strict: true },
+    });
+  });
+});
+
+describe("isStrictJsonSchema", () => {
+  it("requires closed objects with fully required properties", () => {
+    expect(
+      isStrictJsonSchema({
+        type: "object",
+        properties: { path: { type: "string" } },
+        required: ["path"],
+        additionalProperties: false,
+      }),
+    ).toBe(true);
+    expect(
+      isStrictJsonSchema({
+        type: "object",
+        properties: { path: { type: "string" } },
+        required: ["path"],
+        additionalProperties: true,
+      }),
+    ).toBe(false);
+    expect(
+      isStrictJsonSchema({
+        type: "object",
+        properties: { path: { type: "string" }, limit: { type: "number" } },
+        required: ["path"],
+        additionalProperties: false,
+      }),
+    ).toBe(false);
+    expect(isStrictJsonSchema({ type: "object", properties: {}, required: [] })).toBe(false);
+    expect(isStrictJsonSchema({ anyOf: [{ type: "string" }] })).toBe(false);
+  });
+});
