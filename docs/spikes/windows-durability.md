@@ -69,6 +69,7 @@ Node 版本差异可忽略（22.13.1: 1.1ms 均值，24.20.0: 1.1ms；细分掩�
 1. 把 P/Invoke 代码编译成 `%TEMP%\nexora-durability-v1\NexoraVolume.exe`（系统 `csc.exe`，只编译一次并缓存）；
 2. 每次 flush/rename spawn 该 exe（约 20–40ms，远低于 PowerShell 的 ~300ms，也高于长驻 helper 的 1.45ms）；
 3. `csc.exe` 缺失时回退到本文实测的 PowerShell `Add-Type` 路径。
+4. 同一 exe 还提供 `acl <path>` 子命令，ACL 校验也走它（约 30ms/路径），PowerShell 仅作回退。
 
 之所以不需要长驻 helper：同时把目录同步收敛到契约（barrier 只做文件级 sync），Windows 每次进程只发生少数几次目录同步，20–40ms 的 spawn 成本可以接受，而避免了常驻后台进程的生命周期、取消与崩溃恢复复杂度。
 
