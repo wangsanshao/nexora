@@ -52,7 +52,7 @@
 | ADR-0036 | Process Cancellation Outcome | 已确定 | 3 | 仅确认进程树停止时标 cancelled；无法确认时标 uncertain 且不重试 |
 | [ADR-0037](./adr/ADR-0037-token-estimation.md) | Token Estimate 与 Exact Usage 分离 | Accepted | 0/4 | 请求前 estimate 与 Provider exact usage 分离；未知 encoding 的 byte heuristic 不宣称绝对上界 |
 | [ADR-0038](./adr/ADR-0038-session-retention-and-deletion.md) | Session Retention、删除与导出 | Accepted | 4 | 六格 contract 通过；marker-first 可重入删除、显式 gc 与导出过滤已实现 |
-| [ADR-0039](./adr/ADR-0039-zero-dependency-openai-transport.md) | 零依赖 OpenAI Transport | Proposed | 6 | 自实现 `node:https` + 有界 SSE；拒绝 SDK 与全局 `fetch`，重试留给 Turn 层 |
+| [ADR-0039](./adr/ADR-0039-zero-dependency-openai-transport.md) | 零依赖 OpenAI Transport | Accepted | 6 | 六格 CI 通过；自实现 `node:https` + 有界 SSE，拒绝 SDK 与全局 `fetch`，重试留给 Turn 层 |
 
 ## 阶段 2 当前实施状态
 

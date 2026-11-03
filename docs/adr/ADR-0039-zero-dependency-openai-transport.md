@@ -2,11 +2,13 @@
 
 ## 状态
 
-Proposed
+Accepted
+
+阶段 6 在 GitHub Actions 六格矩阵（macOS/Linux/Windows × Node 22.13.1/24.20.0，run `41574070418`）通过后接受。
 
 ## 实施状态
 
-已实现 `adapters/model/openai-responses-sse.ts`（有界 SSE 分帧）、`openai-responses-request.ts`（`ModelRequest` → `/v1/responses` body）、`openai-responses-error.ts`（HTTP 状态与 `retry-after` 分类）、`openai-responses-http-transport.ts`（`node:https` 流式传输）与真实事件名映射；loopback fake SSE 契约测试、transport/provider/collector 端到端测试与受保护的 live smoke 均已接入。六格 CI 通过后转 Accepted。
+已实现 `adapters/model/openai-responses-sse.ts`（有界 SSE 分帧）、`openai-responses-request.ts`（`ModelRequest` → `/v1/responses` body）、`openai-responses-error.ts`（HTTP 状态与 `retry-after` 分类）、`openai-responses-http-transport.ts`（`node:https` 流式传输）与真实事件名映射；loopback fake SSE 契约测试、transport/provider/collector 端到端测试与受保护的 live smoke 均已接入。
 
 ## 背景
 
