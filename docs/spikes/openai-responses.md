@@ -43,4 +43,6 @@ pnpm spike:openai
 
 OpenAI SDK 可作为首发 adapter 依赖，但 SDK 类型只能停留在 adapter 内。正式实现必须自己定义 `ModelRequest`、`ModelStreamEvent`、错误分类和 opaque-state envelope。
 
+> 阶段 6 已用 ADR-0039 覆盖"SDK 作为首发依赖"这一条：正式 transport 改为零依赖 `node:https` + 自实现 SSE 分帧，SDK 仅保留为本 spike 的工具。事件名、opaque `encrypted_content` 通道与 usage 位置仍以本 spike 的实测结果为准。
+
 当前 spike 不证明 retry budget、真实服务兼容、WebSocket、image input、所有 structured-output event 名称或长期 fixture 兼容；这些属于阶段 2/6。任何 live smoke 都必须独立命令、显式凭据、数据出站和计费确认，不能进入默认 CI。

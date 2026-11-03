@@ -8,6 +8,8 @@ Accepted
 
 当前已实现 `JsonValue`、`StepSnapshot`、actor 原子 capture 与 replay revalidation、canonical hash producer/verification、`ModelRequest`、Provider-neutral event/error、scripted fake、bounded response collector 对 opaque state 的严格校验、ownership copy 与冻结、OpenAI fixture adapter、ToolRegistry/scheduler、canonical tool/opaque ModelItem 与 replay、machine-readable public draft DTO projector 和 fake-only model-tool loop；本 ADR 在阶段 2 验证范围内 Accepted。
 
+阶段 6 补充：OpenAI 的真实 opaque 通道是 `response.output_item.done` 上 `item.type === "reasoning"` 的 `encrypted_content`，因此每个 reasoning item 产生一个独立 envelope，`payloadVersion` 为 1，payload 形状固定为 `{ encrypted_content: string }`；`response.completed` 上并不存在 opaque 字段。请求侧按同一 item 重新构造 reasoning 输入并附 `include: ["reasoning.encrypted_content"]`。
+
 ## 背景
 
 Provider 可能返回两类容易混淆的数据：

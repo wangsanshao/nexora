@@ -11,5 +11,15 @@ export default defineConfig({
   test: {
     testTimeout: process.platform === "win32" ? 30_000 : 5_000,
     hookTimeout: process.platform === "win32" ? 30_000 : 10_000,
+    // Live checks need a real key and explicit outbound confirmation; they run
+    // through `vitest.live.config.ts` only.
+    exclude: [
+      "**/node_modules/**",
+      "**/dist/**",
+      "**/cypress/**",
+      "**/.{idea,git,cache,output,temp}/**",
+      "**/{karma,rollup,webpack,vite,vitest,jest,ava,babel,nyc,cypress,tsup,build,eslint,prettier}.config.*",
+      "**/test/live/**",
+    ],
   },
 });

@@ -481,6 +481,8 @@ queued → preparing → sampling
 
 ## 阶段 6：OpenAI 完整化、配置与运维
 
+> 当前实施状态：进行中（2026-11-03）。第一批「OpenAI 真实传输」已落地：零依赖 `node:https` 流式 transport 与有界 SSE 分帧、`ModelRequest` → `/v1/responses` body 构造（含 fragments、opaque 回放、tool strict 判定）、真实事件名映射（`output_item.added/done`、`reasoning_summary_text`、`response.completed.response.usage`）、HTTP 错误分类与 `retry-after` 透传（尚未执行重试）、`AgentClient` 启动时解析 provider 能力、production request/steer 上限提升到真实大小；决策记录见 ADR-0039（Proposed）。受保护 live smoke 已接入 `test/live`，需显式出站确认。剩余：usage 持久化、retry budget、structured output、image input、ADR-0016 配置分层、CredentialProvider、日志与 audience-aware redaction、OTel、完整 doctor、config/protocol schema 生成、pack 元数据与 provenance 门槛交接。
+
 ### 目标
 
 补齐 OpenAI 能力和生产运维，进入 Alpha。

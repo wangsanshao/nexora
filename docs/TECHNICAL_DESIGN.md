@@ -535,9 +535,20 @@ interface ModelProvider {
 
 核心统一消息、工具调用、stream event 和错误分类；Provider-specific 能力通过 `ModelCapabilities` 和显式 extension 保存，不强行压成最低公共能力。
 
-`ModelRequestLimits` 同时限制输入与响应收集。Collector 的 `maxEvents` 统计所有已经 materialize 的 Provider-neutral events，`maxEventBytes` 限制单个 neutral event JSON 的 UTF-8 字节，`maxResponseBytes` 累计所有 neutral event JSON 的 UTF-8 传输字节，因此 delta 与 done 都计入。语义预算另行累计 text、reasoning 与 tool arguments；匹配的 done 内容不重复计算已经累计并对账的 delta 内容。Opaque 预算限制 item 数量、单个完整 neutral event envelope 与累计完整 envelope 字节，并通过独立 `outputJson` 限制 payload 的深度、数组项、对象字段、字符串 UTF-8 字节、节点和总序列化字节。以上 collector 限制位于 application 层，只能保护已经 materialize 的 neutral events；未来 adapter 还必须在分配或 materialize OpenAI raw frame/raw event 前执行 transport-level 硬上限。
+`ModelRequestLimits` 同时限制输入与响应收集。Collector 的 `maxEvents` 统计所有已经 materialize 的 Provider-neutral events，`maxEventBytes` 限制单个 neutral event JSON 的 UTF-8 字节，`maxResponseBytes` 累计所有 neutral event JSON 的 UTF-8 传输字节，因此 delta 与 done 都计入。语义预算另行累计 text、reasoning 与 tool arguments；匹配的 done 内容不重复计算已经累计并对账的 delta 内容。Opaque 预算限制 item 数量、单个完整 neutral event envelope 与累计完整 envelope 字节，并通过独立 `outputJson` 限制 payload 的深度、数组项、对象字段、字符串 UTF-8 字节、节点和总序列化字节。以上 collector 限制位于 application 层，只能保护已经 materialize 的 neutral events；OpenAI adapter 另在解码前按 raw frame、raw 总字节和 raw event 数量执行 transport-level 硬上限（ADR-0039）。
 
-### 8.2 OpenAI 首发范围
+### 8.2 Transport
+
+OpenAI adapter 自带零依赖 transport，不使用官方 SDK（ADR-0039）：
+
+- `node:https` / `node:http`，不跟随 3xx，`accept-encoding: identity`，caller 不能覆盖 `authorization`/`host`/`content-length`。
+- connect、response-head、idle-body、total 四段独立超时；空闲超时按收到字节的间隔计算，模型静默推理不会被判成断连。
+- SSE 支持 LF/CRLF/裸 CR、多行 `data:`、注释与 `[DONE]`；未闭合尾部帧丢弃并交由 collector 报 `unexpected_eof`；非法 UTF-8 与 NUL fail closed。
+- raw 上限由 `ModelRequestLimits` 推导，超限立即销毁连接；`response.completed` 携带完整 output 数组，因此 raw frame 预算与 neutral event 预算不是同一个量。
+- 只从错误体提取 `error.code`/`error.type`，provider `message`/`param` 不进入 `DomainFailure`；`x-request-id` 与 `retry-after` 经白名单清洗后才成为 metadata。
+- transport 只分类失败、不重试；重试由 Turn 层按已输出 item、已提交工具调用与已执行副作用决定。
+
+### 8.3 OpenAI 首发范围
 
 - Responses API。
 - 流式 text/reasoning summary/tool call，以及不透明 Provider state 的安全续接。
@@ -560,7 +571,7 @@ interface ModelProvider {
 
 阶段 2 的目标范围是闭环必需子集：text、reasoning summary、tool call/output、parallel calls、completion gate、AbortSignal、request ID、基础 usage、fake SSE 错误合同和受保护 opaque state。当前 Provider-neutral event/error、scripted fake、bounded collector/completion gate、OpenAI fixture adapter、response normalizer、Actor/TurnTask 接入、canonical response records、ToolRegistry/scheduler、executable fake-tool gate 与整个 fake-only model-tool loop 已实现。图片、完整 structured-output 产品面、cached-token/service-tier 适配、真实网络 adapter hardening 和完善 retry budget 留阶段 6。
 
-### 8.3 第二 Provider
+### 8.4 第二 Provider
 
 第二 Provider 在 1.0 后引入，用于验证抽象，而不是提前设计一个未经验证的万能接口。允许调整内部 Provider API，但不得破坏 Thread/Turn/Item 和 public JSONL v1。
 

@@ -8,6 +8,8 @@ Nexora 是一个面向生产级可靠性建设的 Coding Agent CLI，目标是�
 
 阶段 5（产品 Surface）已完成：`nexora exec --jsonl` 输出稳定候选 `jsonl/v1`，`nexora tui` 提供交互界面（含审批、diff/命令卡片、resume picker、usage/context 面板与宽度自适应），`nexora app-server` 提供 experimental JSON-RPC/NDJSON 服务，`doctor`/`config`/`auth status` 提供只读运维入口。阶段 3/4 的持久化、恢复与上下文治理能力已落地，真实副作用仍受 durability、policy 与 approval 门槛约束；目前仍没有可发布版本。
 
+阶段 6（OpenAI 完整化与运维）进行中：OpenAI adapter 已具备零依赖 `node:https` 流式 transport、有界 SSE 分帧、真实事件映射与 HTTP 错误分类（ADR-0039），并有受保护的 live smoke；但 CLI flag、配置分层与凭据选择尚未接入，因此 `nexora` 目前仍只能运行 scripted/fake provider。
+
 ## 设计目标
 
 - 生产级可靠性，而不是一次性 Demo。

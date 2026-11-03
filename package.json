@@ -13,6 +13,7 @@
     "typecheck": "tsc -b && node scripts/build-tui.mjs && tsc -p tsconfig.test.json --noEmit",
     "test": "pnpm clean && pnpm build && vitest run",
     "verify:pack": "node ./scripts/verify-pack.mjs",
+    "test:live": "vitest run --config vitest.live.config.ts",
     "spike:sqlite": "tsc -p spikes/sqlite/tsconfig.json && node ./.cache/spikes/sqlite/run-spike.js",
     "spike:ink": "tsc -p spikes/ink/tsconfig.json && node ./.cache/spikes/ink/run-spike.js",
     "spike:execa": "tsc -p spikes/execa/tsconfig.json && node ./.cache/spikes/execa/run-spike.js",
