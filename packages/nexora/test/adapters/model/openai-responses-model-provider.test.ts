@@ -24,6 +24,21 @@ function map(event: OpenAiResponsesRawEvent, context: OpenAiResponsesMappingCont
   return mapOpenAiResponsesEvent(event, context);
 }
 
+function streamOf(events: readonly OpenAiResponsesRawEvent[], requestId: string | null = null) {
+  return {
+    async stream() {
+      return {
+        status: 200,
+        requestId,
+        retryAfterMs: null,
+        events: (async function* () {
+          yield* events;
+        })(),
+      };
+    },
+  };
+}
+
 function openAiRequest(providerOpaqueState = false) {
   const base = requestFixture({ capabilities: { providerOpaqueState } });
   const source = createStepSnapshotInput({ itemIds: [modelItemId("user-1")] });
@@ -329,11 +344,7 @@ describe("OpenAiResponsesModelProvider", () => {
     ];
     const provider = new OpenAiResponsesModelProvider({
       model: "gpt-test",
-      client: {
-        async *stream() {
-          yield* events;
-        },
-      },
+      client: streamOf(events),
     });
 
     await expect(
@@ -356,17 +367,15 @@ describe("OpenAiResponsesModelProvider", () => {
   it("keeps opaque state per reasoning item when the request allows it", async () => {
     const provider = new OpenAiResponsesModelProvider({
       model: "gpt-test",
-      client: {
-        async *stream() {
-          yield { type: "response.created", response: { id: "resp-opaque" } };
-          yield {
-            type: "response.output_item.done",
-            output_index: 0,
-            item: { type: "reasoning", id: "rs-1", encrypted_content: "cipher-one" },
-          };
-          yield { type: "response.completed", response: { id: "resp-opaque", status: "completed" } };
+      client: streamOf([
+        { type: "response.created", response: { id: "resp-opaque" } },
+        {
+          type: "response.output_item.done",
+          output_index: 0,
+          item: { type: "reasoning", id: "rs-1", encrypted_content: "cipher-one" },
         },
-      },
+        { type: "response.completed", response: { id: "resp-opaque", status: "completed" } },
+      ]),
     });
 
     await expect(
@@ -386,26 +395,24 @@ describe("OpenAiResponsesModelProvider", () => {
   it("refuses to execute a call that never finished its item", async () => {
     const provider = new OpenAiResponsesModelProvider({
       model: "gpt-test",
-      client: {
-        async *stream() {
-          yield { type: "response.created", response: { id: "resp-partial" } };
-          yield {
-            type: "response.output_item.added",
-            output_index: 0,
-            item: { type: "function_call", id: "fc-1", call_id: "call-1", name: "read_file", arguments: "" },
-          };
-          yield { type: "response.function_call_arguments.delta", item_id: "fc-1", delta: "{}" };
-          yield {
-            type: "response.function_call_arguments.done",
-            item_id: "fc-1",
-            call_id: "call-1",
-            output_index: 0,
-            name: "read_file",
-            arguments: "{}",
-          };
-          yield { type: "response.completed", response: { id: "resp-partial", status: "completed" } };
+      client: streamOf([
+        { type: "response.created", response: { id: "resp-partial" } },
+        {
+          type: "response.output_item.added",
+          output_index: 0,
+          item: { type: "function_call", id: "fc-1", call_id: "call-1", name: "read_file", arguments: "" },
         },
-      },
+        { type: "response.function_call_arguments.delta", item_id: "fc-1", delta: "{}" },
+        {
+          type: "response.function_call_arguments.done",
+          item_id: "fc-1",
+          call_id: "call-1",
+          output_index: 0,
+          name: "read_file",
+          arguments: "{}",
+        },
+        { type: "response.completed", response: { id: "resp-partial", status: "completed" } },
+      ]),
     });
 
     const error = await collectCompletedModelResponse({
@@ -421,15 +428,13 @@ describe("OpenAiResponsesModelProvider", () => {
   it("maps incomplete responses to provider-neutral terminal failures", async () => {
     const provider = new OpenAiResponsesModelProvider({
       model: "gpt-test",
-      client: {
-        async *stream() {
-          yield { type: "response.created", response: { id: "resp-1" } };
-          yield {
-            type: "response.incomplete",
-            response: { id: "resp-1", incomplete_details: { reason: "max_output_tokens" } },
-          };
+      client: streamOf([
+        { type: "response.created", response: { id: "resp-1" } },
+        {
+          type: "response.incomplete",
+          response: { id: "resp-1", incomplete_details: { reason: "max_output_tokens" } },
         },
-      },
+      ]),
     });
 
     const error = await collectCompletedModelResponse({
@@ -450,7 +455,7 @@ describe("OpenAiResponsesModelProvider", () => {
     const provider = new OpenAiResponsesModelProvider({
       model: "gpt-test",
       client: {
-        async *stream() {
+        async stream() {
           throw { status: 429, request_id: "req-1" };
         },
       },
@@ -474,7 +479,7 @@ describe("OpenAiResponsesModelProvider", () => {
   it("exposes the declared capabilities as the resolved model", async () => {
     const provider = new OpenAiResponsesModelProvider({
       model: "gpt-test",
-      client: { async *stream() {} },
+      client: streamOf([]),
     });
 
     await expect(provider.resolveModel("gpt-other")).resolves.toEqual({

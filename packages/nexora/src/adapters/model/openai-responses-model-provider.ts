@@ -6,8 +6,23 @@ import { openAiHttpFailure, sanitizeProviderCode, sanitizeRequestId } from "./op
 
 export type OpenAiResponsesRawEvent = Record<string, unknown>;
 
+export interface OpenAiResponsesStreamResponse {
+  /** HTTP status; always 2xx when this resolves. */
+  readonly status: number;
+  /** Sanitized `x-request-id` when the transport can find one. */
+  readonly requestId: string | null;
+  /** Parsed `retry-after`, already clamped. */
+  readonly retryAfterMs: number | null;
+  readonly events: AsyncIterable<OpenAiResponsesRawEvent>;
+}
+
 export interface OpenAiResponsesStreamClient {
-  stream(request: ModelRequest, signal: AbortSignal): AsyncIterable<OpenAiResponsesRawEvent>;
+  /**
+   * Resolves once response headers arrive. Rejects with `ModelProviderError`
+   * for non-2xx, network, timeout, abort and protocol failures, so the provider
+   * never has to infer HTTP semantics from an exception shape.
+   */
+  stream(request: ModelRequest, signal: AbortSignal): Promise<OpenAiResponsesStreamResponse>;
 }
 
 export interface OpenAiResponsesModelProviderOptions {
@@ -91,14 +106,15 @@ export class OpenAiResponsesModelProvider implements ModelProvider {
   }
 
   async *sample(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelStreamEvent> {
-    const context: OpenAiResponsesMappingContext = {
-      opaqueStateCompatibilityKey: this.#opaqueStateCompatibilityKey,
-      // The transport owns the HTTP channel; a fixture client has no headers.
-      requestId: null,
-      providerOpaqueStateEnabled: this.#capabilities.providerOpaqueState,
-    };
     try {
-      for await (const event of this.#client.stream(request, signal)) {
+      const response = await this.#client.stream(request, signal);
+      signal.throwIfAborted();
+      const context: OpenAiResponsesMappingContext = {
+        opaqueStateCompatibilityKey: this.#opaqueStateCompatibilityKey,
+        requestId: response.requestId,
+        providerOpaqueStateEnabled: this.#capabilities.providerOpaqueState,
+      };
+      for await (const event of response.events) {
         signal.throwIfAborted();
         const mapped = mapOpenAiResponsesEvent(event, context);
         if (mapped === null) {

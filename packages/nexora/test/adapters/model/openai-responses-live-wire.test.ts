@@ -1,0 +1,143 @@
+import { afterEach, describe, expect, it } from "vitest";
+
+import { OpenAiResponsesHttpTransport } from "../../../src/adapters/model/openai-responses-http-transport.js";
+import { OpenAiResponsesModelProvider } from "../../../src/adapters/model/openai-responses-model-provider.js";
+import { collectCompletedModelResponse } from "../../../src/application/agent/model-response-collector.js";
+import { modelItemId } from "../../../src/domain/model.js";
+import { parseStepSnapshot } from "../../../src/domain/step-snapshot.js";
+import { createModelRequest, type ModelRequest } from "../../../src/ports/model-provider.js";
+import {
+  createStepSnapshotInput,
+  TEST_STEP_SNAPSHOT_LIMITS,
+} from "../../fixtures/step-snapshot-fixture.js";
+import { requestFixture } from "../../application/agent/model-response-collector-fixture.js";
+import { startFakeSseServer, type FakeSseServer } from "../../fakes/fake-sse-server.js";
+
+const opaqueKey = "openai:gpt-test:responses";
+let server: FakeSseServer | undefined;
+
+afterEach(async () => {
+  await server?.close();
+  server = undefined;
+});
+
+function openAiRequest(): ModelRequest {
+  const base = requestFixture({ capabilities: { providerOpaqueState: true } });
+  const source = createStepSnapshotInput({ itemIds: [modelItemId("user-1")] });
+  return createModelRequest({
+    ...base,
+    snapshot: parseStepSnapshot(
+      {
+        ...source,
+        model: {
+          ...source.model,
+          provider: "openai",
+          model: "gpt-test",
+          capabilities: {
+            toolCalls: true,
+            parallelToolCalls: true,
+            reasoningSummaries: true,
+            providerOpaqueState: true,
+            structuredOutput: false,
+          },
+          opaqueStateCompatibilityKey: opaqueKey,
+        },
+      },
+      TEST_STEP_SNAPSHOT_LIMITS,
+    ),
+  });
+}
+
+function sse(payload: unknown): string {
+  return `data: ${JSON.stringify(payload)}\n\n`;
+}
+
+describe("OpenAI wire contract", () => {
+  it("runs transport, provider and collector over a real socket", async () => {
+    server = await startFakeSseServer([
+      {
+        headers: { "x-request-id": "req-wire" },
+        chunks: [
+          sse({ type: "response.created", response: { id: "resp-wire" } }),
+          sse({ type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "rs-1" } }),
+          sse({
+            type: "response.reasoning_summary_text.delta",
+            item_id: "rs-1",
+            summary_index: 0,
+            delta: "plan",
+          }),
+          sse({
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { type: "reasoning", id: "rs-1", encrypted_content: "cipher-wire", summary: [] },
+          }),
+          sse({ type: "response.output_text.delta", item_id: "msg-1", delta: "done" }),
+          sse({
+            type: "response.completed",
+            response: {
+              id: "resp-wire",
+              status: "completed",
+              usage: { input_tokens: 9, output_tokens: 3, total_tokens: 12 },
+            },
+          }),
+        ],
+      },
+    ]);
+
+    const provider = new OpenAiResponsesModelProvider({
+      model: "gpt-test",
+      client: new OpenAiResponsesHttpTransport({ baseUrl: server.baseUrl, apiKey: "sk-wire" }),
+    });
+
+    await expect(
+      collectCompletedModelResponse({
+        provider,
+        request: openAiRequest(),
+        signal: new AbortController().signal,
+      }),
+    ).resolves.toMatchObject({
+      responseId: "resp-wire",
+      requestId: "req-wire",
+      textItems: [{ text: "done" }],
+      reasoningSummaryItems: [{ text: "plan" }],
+      opaqueStateItems: [{ providerItemId: "rs-1", payload: { encrypted_content: "cipher-wire" } }],
+      usage: { inputTokens: 9, outputTokens: 3, totalTokens: 12, cachedInputTokens: null },
+    });
+
+    const body = JSON.parse(server.requests[0]?.body ?? "{}");
+    expect(body.include).toEqual(["reasoning.encrypted_content"]);
+    expect(body.input).toContainEqual({ role: "user", content: [{ type: "input_text", text: "Fix it" }] });
+  });
+
+  it("surfaces a real HTTP rejection with its retry hint", async () => {
+    server = await startFakeSseServer([
+      {
+        status: 503,
+        headers: { "retry-after": "1", "x-request-id": "req-503" },
+        chunks: ['{"error":{"code":"server_error"}}'],
+      },
+    ]);
+
+    const provider = new OpenAiResponsesModelProvider({
+      model: "gpt-test",
+      client: new OpenAiResponsesHttpTransport({ baseUrl: server.baseUrl, apiKey: "sk-wire" }),
+    });
+
+    const error = await collectCompletedModelResponse({
+      provider,
+      request: openAiRequest(),
+      signal: new AbortController().signal,
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({
+      failure: {
+        kind: "http",
+        status: 503,
+        retryable: true,
+        requestId: "req-503",
+        providerCode: "server_error",
+        retryAfterMs: 1_000,
+      },
+    });
+  });
+});

@@ -505,43 +505,54 @@ describe("AgentTurnRunner", () => {
       model: "gpt-test",
       capabilities: { providerOpaqueState: false },
       client: {
-        async *stream() {
+        async stream() {
           requestCount += 1;
-          if (requestCount === 1) {
-            yield { type: "response.created", response: { id: "response-1" } };
-            yield {
-              type: "response.output_item.added",
-              output_index: 0,
-              item: {
-                type: "function_call",
-                id: "provider-tool-1",
-                call_id: "provider-call-1",
-                name: "read_file",
-                arguments: "",
-              },
-            };
-            yield {
-              type: "response.function_call_arguments.delta",
-              item_id: "provider-tool-1",
-              delta: '{"path":"a.txt"}',
-            };
-            yield {
-              type: "response.output_item.done",
-              output_index: 0,
-              item: {
-                type: "function_call",
-                id: "provider-tool-1",
-                call_id: "provider-call-1",
-                name: "read_file",
-                arguments: '{"path":"a.txt"}',
-              },
-            };
-            yield { type: "response.completed", response: { id: "response-1", status: "completed" } };
-            return;
-          }
-          yield { type: "response.created", response: { id: "response-2" } };
-          yield { type: "response.output_text.done", item_id: "text-1", text: "final from openai" };
-          yield { type: "response.completed", response: { id: "response-2", status: "completed" } };
+          const events =
+            requestCount === 1
+              ? [
+                  { type: "response.created", response: { id: "response-1" } },
+                  {
+                    type: "response.output_item.added",
+                    output_index: 0,
+                    item: {
+                      type: "function_call",
+                      id: "provider-tool-1",
+                      call_id: "provider-call-1",
+                      name: "read_file",
+                      arguments: "",
+                    },
+                  },
+                  {
+                    type: "response.function_call_arguments.delta",
+                    item_id: "provider-tool-1",
+                    delta: '{"path":"a.txt"}',
+                  },
+                  {
+                    type: "response.output_item.done",
+                    output_index: 0,
+                    item: {
+                      type: "function_call",
+                      id: "provider-tool-1",
+                      call_id: "provider-call-1",
+                      name: "read_file",
+                      arguments: '{"path":"a.txt"}',
+                    },
+                  },
+                  { type: "response.completed", response: { id: "response-1", status: "completed" } },
+                ]
+              : [
+                  { type: "response.created", response: { id: "response-2" } },
+                  { type: "response.output_text.done", item_id: "text-1", text: "final from openai" },
+                  { type: "response.completed", response: { id: "response-2", status: "completed" } },
+                ];
+          return {
+            status: 200,
+            requestId: null,
+            retryAfterMs: null,
+            events: (async function* () {
+              yield* events;
+            })(),
+          };
         },
       },
     });
