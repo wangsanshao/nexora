@@ -141,6 +141,8 @@ export type ModelProviderFailure =
       readonly requestId: string | null;
       /** Provider-specific error code when the transport can extract one. */
       readonly providerCode?: string | null;
+      /** Server-requested delay before another attempt, already clamped. */
+      readonly retryAfterMs?: number;
     }
   | {
       readonly kind: "stream_failed";

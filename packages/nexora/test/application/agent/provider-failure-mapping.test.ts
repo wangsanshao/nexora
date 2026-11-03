@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { domainFailureFromProviderError } from "../../../src/application/agent/agent-turn-runner.js";
+import { parseFailure } from "../../../src/application/agent/model-stream-event-parser.js";
 import {
   ModelProviderError,
   classifyModelProviderFailure,
@@ -36,6 +37,67 @@ describe("classifyModelProviderFailure", () => {
     expect(classifyModelProviderFailure({ kind: "http", status: 429, retryable: true, requestId: null })).toBe("other");
     expect(classifyModelProviderFailure({ kind: "stream_failed", providerCode: "rate_limit_exceeded", requestId: null })).toBe("other");
     expect(classifyModelProviderFailure({ kind: "transport", retryable: true })).toBe("other");
+  });
+});
+
+describe("parseFailure", () => {
+  it("keeps optional HTTP hints", () => {
+    expect(
+      parseFailure({
+        kind: "http",
+        status: 429,
+        retryable: true,
+        requestId: "req-1",
+        providerCode: "rate_limit_exceeded",
+        retryAfterMs: 2_000,
+      }),
+    ).toEqual({
+      kind: "http",
+      status: 429,
+      retryable: true,
+      requestId: "req-1",
+      providerCode: "rate_limit_exceeded",
+      retryAfterMs: 2_000,
+    });
+  });
+
+  it("accepts an HTTP failure without hints", () => {
+    expect(parseFailure({ kind: "http", status: 500, retryable: true, requestId: null })).toEqual({
+      kind: "http",
+      status: 500,
+      retryable: true,
+      requestId: null,
+    });
+  });
+
+  it("rejects unknown keys and invalid hints", () => {
+    expect(() =>
+      parseFailure({
+        kind: "http",
+        status: 500,
+        retryable: true,
+        requestId: null,
+        attempt: 2,
+      }),
+    ).toThrow();
+    expect(() =>
+      parseFailure({
+        kind: "http",
+        status: 500,
+        retryable: true,
+        requestId: null,
+        retryAfterMs: -1,
+      }),
+    ).toThrow();
+    expect(() =>
+      parseFailure({
+        kind: "http",
+        status: 500,
+        retryable: true,
+        requestId: null,
+        providerCode: "bad code",
+      }),
+    ).toThrow();
   });
 });
 

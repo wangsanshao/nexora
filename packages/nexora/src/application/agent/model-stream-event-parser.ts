@@ -181,12 +181,24 @@ export function parseFailure(value: unknown): ModelProviderFailure {
       exactKeys(failure, ["kind", "retryable"]);
       return { kind, retryable: requiredBoolean(failure, "retryable") };
     case "http":
-      exactKeys(failure, ["kind", "status", "retryable", "requestId"]);
+      // `providerCode` and `retryAfterMs` are optional so a transport can carry
+      // what the wire actually reported without every producer inventing values.
+      allowedKeys(
+        failure,
+        ["kind", "status", "retryable", "requestId"],
+        ["providerCode", "retryAfterMs"],
+      );
       return {
         kind,
         status: positiveSafeInteger(failure, "status"),
         retryable: requiredBoolean(failure, "retryable"),
         requestId: nullableStableMetadata(failure, "requestId"),
+        ...(failure.providerCode === undefined
+          ? {}
+          : { providerCode: nullableStableMetadata(failure, "providerCode") }),
+        ...(failure.retryAfterMs === undefined
+          ? {}
+          : { retryAfterMs: nonNegativeSafeInteger(failure, "retryAfterMs") }),
       };
     case "stream_failed":
       exactKeys(failure, ["kind", "providerCode", "requestId"]);
@@ -260,6 +272,25 @@ function exactKeys(value: Record<string, unknown>, expected: readonly string[]):
   }
   const keys = new Set(actual);
   if (expected.some((key) => !keys.has(key))) {
+    throw new ParsedEventError("protocol", "invalid_event");
+  }
+}
+
+function allowedKeys(
+  value: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[],
+): void {
+  const actual = Object.keys(value);
+  if (actual.length < required.length || actual.length > required.length + optional.length) {
+    throw new ParsedEventError("protocol", "invalid_event");
+  }
+  const allowed = new Set([...required, ...optional]);
+  if (actual.some((key) => !allowed.has(key))) {
+    throw new ParsedEventError("protocol", "invalid_event");
+  }
+  const present = new Set(actual);
+  if (required.some((key) => !present.has(key))) {
     throw new ParsedEventError("protocol", "invalid_event");
   }
 }
