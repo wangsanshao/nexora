@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Box, Text, render, useApp, useInput, useStdout } from "ink";
 
 import { formatUpdatedAt } from "./catalog.js";
-import { formatCompactionLine, formatContextLine, separatorWidth, truncateToColumns } from "./status.js";
+import { formatCompactionLine, formatContextLine, formatUsageLine, separatorWidth, truncateToColumns } from "./status.js";
 import type { TuiEntry } from "./transcript.js";
 import type { TuiSessionView } from "./session.js";
 
@@ -58,6 +58,7 @@ export function TuiApp({ session, onExit, columns: fixedColumns }: TuiAppProps) 
   const columns = fixedColumns ?? terminalColumns;
   const separator = "-".repeat(separatorWidth(columns));
   const contextLine = formatContextLine(view.usage, columns);
+  const usageLine = formatUsageLine(view.usage, columns);
   const compactionLine = formatCompactionLine(view.usage, columns);
 
   useInput((input, key) => {
@@ -161,6 +162,7 @@ export function TuiApp({ session, onExit, columns: fixedColumns }: TuiAppProps) 
       <Text>{`${"> "}${composer}`}</Text>
       <Text>{truncateToColumns(`status: ${view.status} · projection: ${view.projection ? "on" : "off"} · durability: ${view.durabilityVerified ? "verified" : "unverified"}`, columns)}</Text>
       <Text>{contextLine}</Text>
+      {usageLine === null ? null : <Text>{usageLine}</Text>}
       {compactionLine === null ? null : <Text>{compactionLine}</Text>}
       <Text>{truncateToColumns("Execution backend: host (readonly)", columns)}</Text>
       <Text>{truncateToColumns("OS isolation: unavailable - this is not an OS sandbox", columns)}</Text>

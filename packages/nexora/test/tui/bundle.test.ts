@@ -20,7 +20,7 @@ function view(): TuiSessionView {
     picker: null,
     projection: true,
     durabilityVerified: false,
-    usage: { modelName: "scripted-chat", estimatedTokens: null, availableTokens: null, compactAtRatio: null, compaction: null },
+    usage: { modelName: "scripted-chat", estimatedTokens: null, availableTokens: null, compactAtRatio: null, compaction: null, exact: null },
   };
 }
 

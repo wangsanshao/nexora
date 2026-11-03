@@ -23,6 +23,7 @@ function baseUsage(overrides: Partial<TuiSessionView["usage"]> = {}): TuiSession
     availableTokens: null,
     compactAtRatio: null,
     compaction: null,
+    exact: null,
     ...overrides,
   };
 }
@@ -368,6 +369,33 @@ describe("TuiApp", () => {
     expect(frame).toContain("context: ~12.3k / 119.8k (10%) · compact at 80%");
     expect(frame).toContain("compaction: summarized pre_turn (context_limit) 12.3k → 4.1k · target 4.1k");
     expect(frame).toContain("status: compacting");
+    app.unmount();
+  });
+
+  it("renders exact token spend as its own status line", () => {
+    const session = new FakeSession(
+      baseView({
+        usage: baseUsage({
+          estimatedTokens: 1_200,
+          availableTokens: 119_808,
+          exact: {
+            inputTokens: 400,
+            outputTokens: 120,
+            totalTokens: 520,
+            cachedInputTokens: 300,
+            reasoningOutputTokens: 60,
+            serviceTier: "flex",
+          },
+        }),
+      }),
+    );
+    const app = render(<TuiApp session={session} onExit={() => undefined} />);
+    const frame = app.lastFrame() ?? "";
+
+    expect(frame).toContain("context: ~1.2k / 119.8k (1%) · compact at 80%");
+    expect(frame).toContain(
+      "tokens: 400 in (300 cached) · 120 out (60 reasoning) · 520 total · tier flex",
+    );
     app.unmount();
   });
 

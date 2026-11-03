@@ -40,6 +40,38 @@ const streamedModel: ResolvedModel = {
   opaqueStateCompatibilityKey: null,
 };
 
+function usageProvider(): ModelProvider {
+  return {
+    id: "scripted",
+    async resolveModel() {
+      return streamedModel;
+    },
+    sample(): AsyncIterable<ModelStreamEvent> {
+      const events: ModelStreamEvent[] = [
+        { type: "response.started", responseId: "response-1", requestId: "req-app-server" },
+        { type: "output_text.done", providerItemId: "provider-text-1", text: "priced" },
+        {
+          type: "usage",
+          serviceTier: "default",
+          usage: {
+            inputTokens: 40,
+            outputTokens: 10,
+            totalTokens: 50,
+            cachedInputTokens: 8,
+            reasoningOutputTokens: 2,
+          },
+        },
+        { type: "response.completed", responseId: "response-1" },
+      ];
+      return {
+        async *[Symbol.asyncIterator]() {
+          for (const event of events) yield event;
+        },
+      };
+    },
+  };
+}
+
 function gatedProvider(gate: Promise<void>): ModelProvider {
   return {
     id: "scripted",
@@ -204,6 +236,37 @@ describe("AppServer", () => {
       expect(snapshot.turns.at(-1)?.status).toBe("completed");
       expect(snapshot.items.length).toBeGreaterThanOrEqual(2);
       expect(snapshot.lastSequence).toBe(seqs.at(-1));
+    } finally {
+      await env.close();
+    }
+  }, 30_000);
+
+  it("exposes exact usage on thread/read turns", async () => {
+    const env = await setup({ provider: usageProvider() });
+    try {
+      env.input.push(request(1, "initialize", {}));
+      await waitFor(() => resultFor(env.output, 1) !== undefined);
+
+      env.input.push(request(2, "turn/start", { prompt: "price this" }));
+      await waitFor(() => notifications(env.output).some((message) => message["method"] === "turn/completed"));
+
+      env.input.push(request(3, "thread/read"));
+      await waitFor(() => resultFor(env.output, 3) !== undefined);
+
+      const snapshot = resultFor(env.output, 3)?.["result"] as {
+        turns: Array<Record<string, unknown>>;
+      };
+      expect(snapshot.turns.at(-1)).toMatchObject({
+        status: "completed",
+        usage: {
+          inputTokens: 40,
+          outputTokens: 10,
+          totalTokens: 50,
+          cachedInputTokens: 8,
+          reasoningOutputTokens: 2,
+          serviceTier: "default",
+        },
+      });
     } finally {
       await env.close();
     }

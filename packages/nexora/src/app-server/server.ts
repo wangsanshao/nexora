@@ -438,10 +438,22 @@ function extractId(value: unknown): string | number | null {
 
 export function snapshotFor(state: ThreadState | null, threadId: string, lastSequence: number) {
   if (!state) return { threadId, lastSequence, turns: [], items: [] };
-  const turns = state.turns.slice(-appServerLimits.maxSnapshotTurns).map((turn) => ({
-    turnId: turn.id,
-    status: turn.status,
-  }));
+  // The latest step of a Turn carries the request that produced its current
+  // context; older steps are history, not the Turn's standing numbers.
+  const usageByTurn = new Map<string, NonNullable<(typeof state.samplingSteps)[number]["usage"]>>();
+  for (const step of state.samplingSteps) {
+    if (step.usage) usageByTurn.set(step.turnId, step.usage);
+  }
+  const turns = state.turns.slice(-appServerLimits.maxSnapshotTurns).map((turn) => {
+    const usage = usageByTurn.get(turn.id);
+    return {
+      turnId: turn.id,
+      status: turn.status,
+      // Omitted entirely when the provider reported nothing, so a client can
+      // distinguish "unknown" from zero.
+      ...(usage ? { usage } : {}),
+    };
+  });
   const items: Array<Record<string, unknown>> = [];
   for (const item of state.modelItems) {
     if (items.length >= appServerLimits.maxSnapshotItems) break;

@@ -7,6 +7,7 @@ import {
   formatCompactionLine,
   formatContextLine,
   formatTokens,
+  formatUsageLine,
   sanitize,
   separatorWidth,
   truncateToColumns,
@@ -20,6 +21,7 @@ function usageView(overrides: Partial<TuiUsageView> = {}): TuiUsageView {
     availableTokens: null,
     compactAtRatio: null,
     compaction: null,
+    exact: null,
     ...overrides,
   };
 }
@@ -59,6 +61,7 @@ describe("tui status projection", () => {
     );
     expect(view).toEqual({
       modelName: "scripted-chat",
+      exact: null,
       estimatedTokens: 4_100,
       availableTokens: 119_808,
       compactAtRatio: 0.8,
@@ -104,6 +107,99 @@ describe("tui status projection", () => {
     expect(truncateToColumns("abcdef", 10)).toBe("abcdef");
     expect(truncateToColumns("abcdef", 4)).toBe("abc…");
     expect(displayWidth("你好 world")).toBe(10);
+  });
+
+  it("reads exact usage from the latest sampling step only", () => {
+    const view = buildUsageView(
+      {
+        samplingSteps: [
+          {
+            snapshot: { context: { estimatedTokens: 900 } },
+            usage: {
+              inputTokens: 10,
+              outputTokens: 5,
+              totalTokens: 15,
+              cachedInputTokens: null,
+              reasoningOutputTokens: null,
+              serviceTier: null,
+            },
+          },
+          {
+            snapshot: { context: { estimatedTokens: 1_200 } },
+            usage: {
+              inputTokens: 400,
+              outputTokens: 120,
+              totalTokens: 520,
+              cachedInputTokens: 300,
+              reasoningOutputTokens: 60,
+              serviceTier: "flex",
+            },
+          },
+        ],
+        checkpoints: [],
+      } as never,
+      { contextWindowTokens: 128_000, reserveOutputTokens: 8_192 },
+      "scripted-chat",
+    );
+
+    expect(view.estimatedTokens).toBe(1_200);
+    expect(view.exact).toEqual({
+      inputTokens: 400,
+      outputTokens: 120,
+      totalTokens: 520,
+      cachedInputTokens: 300,
+      reasoningOutputTokens: 60,
+      serviceTier: "flex",
+    });
+  });
+
+  it("formats exact usage separately from the context estimate", () => {
+    expect(formatUsageLine(usageView(), 80)).toBeNull();
+    expect(
+      formatUsageLine(
+        usageView({
+          exact: {
+            inputTokens: 400,
+            outputTokens: 120,
+            totalTokens: 520,
+            cachedInputTokens: 300,
+            reasoningOutputTokens: 60,
+            serviceTier: "flex",
+          },
+        }),
+        80,
+      ),
+    ).toBe("tokens: 400 in (300 cached) · 120 out (60 reasoning) · 520 total · tier flex");
+    expect(
+      formatUsageLine(
+        usageView({
+          exact: {
+            inputTokens: 1_000,
+            outputTokens: 50,
+            totalTokens: 1_050,
+            cachedInputTokens: null,
+            reasoningOutputTokens: null,
+            serviceTier: null,
+          },
+        }),
+        80,
+      ),
+    ).toBe("tokens: 1k in · 50 out · 1.1k total");
+    expect(
+      formatUsageLine(
+        usageView({
+          exact: {
+            inputTokens: 400,
+            outputTokens: 120,
+            totalTokens: 520,
+            cachedInputTokens: 300,
+            reasoningOutputTokens: 60,
+            serviceTier: "flex",
+          },
+        }),
+        24,
+      ),
+    ).toBe("tokens: 400 in (300 cac…");
   });
 
   it("strips control characters that would corrupt a frame", () => {

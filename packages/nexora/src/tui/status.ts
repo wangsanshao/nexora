@@ -10,12 +10,21 @@ export interface TuiCompactionView {
   readonly target: number;
 }
 
+export interface TuiExactUsage {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly totalTokens: number;
+  readonly cachedInputTokens: number | null;
+  readonly reasoningOutputTokens: number | null;
+  readonly serviceTier: string | null;
+}
+
 /**
  * Context/usage summary for the status panel.
  *
- * Only durable state is used: the last sampling-step estimate and the most
- * recent compaction checkpoint. Provider exact usage is not persisted yet, so
- * every value here is an estimate and the panel labels it as such.
+ * Context pressure stays an estimate: only the last sampling-step snapshot and
+ * the most recent compaction checkpoint know the window. Token spend is exact
+ * when the provider reported it, and the two are never merged into one number.
  */
 export interface TuiUsageView {
   readonly modelName: string;
@@ -23,6 +32,7 @@ export interface TuiUsageView {
   readonly availableTokens: number | null;
   readonly compactAtRatio: number | null;
   readonly compaction: TuiCompactionView | null;
+  readonly exact: TuiExactUsage | null;
 }
 
 const defaultCompactAtRatio = 0.8;
@@ -36,8 +46,10 @@ export function buildUsageView(
   modelName: string,
 ): TuiUsageView {
   const checkpoint = state?.checkpoints.at(-1) ?? null;
-  const stepEstimate = state?.samplingSteps.at(-1)?.snapshot.context.estimatedTokens ?? null;
+  const latestStep = state?.samplingSteps.at(-1) ?? null;
+  const stepEstimate = latestStep?.snapshot.context.estimatedTokens ?? null;
   const estimatedTokens = stepEstimate ?? checkpoint?.tokenAccounting.estimatedTokensAfter ?? null;
+  const exact = latestStep?.usage ?? null;
   return {
     modelName,
     estimatedTokens,
@@ -51,6 +63,16 @@ export function buildUsageView(
           before: checkpoint.tokenAccounting.estimatedTokensBefore,
           after: checkpoint.tokenAccounting.estimatedTokensAfter,
           target: checkpoint.tokenAccounting.targetTokens,
+        }
+      : null,
+    exact: exact
+      ? {
+          inputTokens: exact.inputTokens,
+          outputTokens: exact.outputTokens,
+          totalTokens: exact.totalTokens,
+          cachedInputTokens: exact.cachedInputTokens,
+          reasoningOutputTokens: exact.reasoningOutputTokens,
+          serviceTier: exact.serviceTier,
         }
       : null,
   };
@@ -83,6 +105,27 @@ export function formatContextLine(usage: TuiUsageView, columns: number): string 
     parts.push(`context: ~${formatTokens(used)} / ${formatTokens(usage.availableTokens)} (${Math.round(ratio * 100)}%)`);
     parts.push(`compact at ${Math.round((usage.compactAtRatio ?? defaultCompactAtRatio) * 100)}%`);
   }
+  return truncateToColumns(parts.join(" · "), columns);
+}
+
+/**
+ * Exact token spend for the last sampling step, or null when the provider
+ * reported nothing. Kept separate from the context estimate so a surface never
+ * presents estimated and measured numbers as the same thing.
+ */
+export function formatUsageLine(usage: TuiUsageView, columns: number): string | null {
+  const exact = usage.exact;
+  if (!exact) return null;
+  const input =
+    exact.cachedInputTokens === null
+      ? `${formatTokens(exact.inputTokens)} in`
+      : `${formatTokens(exact.inputTokens)} in (${formatTokens(exact.cachedInputTokens)} cached)`;
+  const output =
+    exact.reasoningOutputTokens === null
+      ? `${formatTokens(exact.outputTokens)} out`
+      : `${formatTokens(exact.outputTokens)} out (${formatTokens(exact.reasoningOutputTokens)} reasoning)`;
+  const parts = [`tokens: ${input}`, output, `${formatTokens(exact.totalTokens)} total`];
+  if (exact.serviceTier !== null) parts.push(`tier ${exact.serviceTier}`);
   return truncateToColumns(parts.join(" · "), columns);
 }
 
