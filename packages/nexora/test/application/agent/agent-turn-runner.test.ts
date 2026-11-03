@@ -508,28 +508,40 @@ describe("AgentTurnRunner", () => {
         async *stream() {
           requestCount += 1;
           if (requestCount === 1) {
-            yield { type: "response.created", response_id: "response-1", request_id: "request-1" };
+            yield { type: "response.created", response: { id: "response-1" } };
             yield {
-              type: "response.tool_call.started",
-              item_id: "provider-tool-1",
-              call_id: "provider-call-1",
+              type: "response.output_item.added",
               output_index: 0,
-              name: "read_file",
+              item: {
+                type: "function_call",
+                id: "provider-tool-1",
+                call_id: "provider-call-1",
+                name: "read_file",
+                arguments: "",
+              },
             };
             yield {
-              type: "response.function_call_arguments.done",
+              type: "response.function_call_arguments.delta",
               item_id: "provider-tool-1",
-              call_id: "provider-call-1",
-              output_index: 0,
-              name: "read_file",
-              arguments: '{"path":"a.txt"}',
+              delta: '{"path":"a.txt"}',
             };
-            yield { type: "response.completed", response_id: "response-1" };
+            yield {
+              type: "response.output_item.done",
+              output_index: 0,
+              item: {
+                type: "function_call",
+                id: "provider-tool-1",
+                call_id: "provider-call-1",
+                name: "read_file",
+                arguments: '{"path":"a.txt"}',
+              },
+            };
+            yield { type: "response.completed", response: { id: "response-1", status: "completed" } };
             return;
           }
-          yield { type: "response.created", response_id: "response-2", request_id: "request-2" };
+          yield { type: "response.created", response: { id: "response-2" } };
           yield { type: "response.output_text.done", item_id: "text-1", text: "final from openai" };
-          yield { type: "response.completed", response_id: "response-2" };
+          yield { type: "response.completed", response: { id: "response-2", status: "completed" } };
         },
       },
     });

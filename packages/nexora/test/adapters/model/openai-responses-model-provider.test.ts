@@ -1,12 +1,28 @@
 import { describe, expect, it } from "vitest";
 
-import { OpenAiResponsesModelProvider } from "../../../src/adapters/model/openai-responses-model-provider.js";
+import {
+  HANDLED_OPENAI_EVENT_TYPES,
+  OpenAiResponsesModelProvider,
+  mapOpenAiResponsesEvent,
+  type OpenAiResponsesMappingContext,
+  type OpenAiResponsesRawEvent,
+} from "../../../src/adapters/model/openai-responses-model-provider.js";
 import { collectCompletedModelResponse } from "../../../src/application/agent/model-response-collector.js";
 import { modelItemId } from "../../../src/domain/model.js";
 import { parseStepSnapshot } from "../../../src/domain/step-snapshot.js";
 import { createModelRequest, ModelProviderError } from "../../../src/ports/model-provider.js";
 import { createStepSnapshotInput, TEST_STEP_SNAPSHOT_LIMITS } from "../../fixtures/step-snapshot-fixture.js";
 import { requestFixture } from "../../application/agent/model-response-collector-fixture.js";
+
+const mappingContext: OpenAiResponsesMappingContext = {
+  opaqueStateCompatibilityKey: "openai:gpt-test:responses",
+  requestId: "req-header",
+  providerOpaqueStateEnabled: true,
+};
+
+function map(event: OpenAiResponsesRawEvent, context: OpenAiResponsesMappingContext = mappingContext) {
+  return mapOpenAiResponsesEvent(event, context);
+}
 
 function openAiRequest(providerOpaqueState = false) {
   const base = requestFixture({ capabilities: { providerOpaqueState } });
@@ -35,34 +51,287 @@ function openAiRequest(providerOpaqueState = false) {
   });
 }
 
+describe("mapOpenAiResponsesEvent", () => {
+  it("reads the response id from the nested response object", () => {
+    expect(map({ type: "response.created", response: { id: "resp-1" } })).toEqual({
+      type: "response.started",
+      responseId: "resp-1",
+      requestId: "req-header",
+    });
+  });
+
+  it("fails closed instead of inventing a response id", () => {
+    expect(() => map({ type: "response.created", response: {} })).toThrow(ModelProviderError);
+  });
+
+  it("starts a tool call from output_item.added", () => {
+    expect(
+      map({
+        type: "response.output_item.added",
+        output_index: 1,
+        item: { type: "function_call", id: "fc-1", call_id: "call-1", name: "read_file", arguments: "" },
+      }),
+    ).toEqual({
+      type: "tool_call.started",
+      providerItemId: "fc-1",
+      providerCallId: "call-1",
+      providerOutputIndex: 1,
+      name: "read_file",
+    });
+  });
+
+  it("ignores non-call items", () => {
+    expect(
+      map({ type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg-1" } }),
+    ).toBeNull();
+  });
+
+  it("completes a tool call only on output_item.done", () => {
+    expect(
+      map({
+        type: "response.output_item.done",
+        output_index: 0,
+        item: {
+          type: "function_call",
+          id: "fc-1",
+          call_id: "call-1",
+          name: "read_file",
+          arguments: '{"path":"a.ts"}',
+        },
+      }),
+    ).toEqual({
+      type: "tool_call.done",
+      providerItemId: "fc-1",
+      providerCallId: "call-1",
+      providerOutputIndex: 0,
+      name: "read_file",
+      argumentsJson: '{"path":"a.ts"}',
+    });
+    expect(
+      map({
+        type: "response.function_call_arguments.done",
+        item_id: "fc-1",
+        call_id: "call-1",
+        output_index: 0,
+        name: "read_file",
+        arguments: "{}",
+      }),
+    ).toBeNull();
+  });
+
+  it("turns a finished reasoning item into opaque state", () => {
+    expect(
+      map({
+        type: "response.output_item.done",
+        output_index: 0,
+        item: { type: "reasoning", id: "rs-1", encrypted_content: "ciphertext", summary: [] },
+      }),
+    ).toEqual({
+      type: "provider_opaque_state",
+      providerItemId: "rs-1",
+      provider: "openai",
+      compatibilityKey: "openai:gpt-test:responses",
+      payloadVersion: 1,
+      payload: { encrypted_content: "ciphertext" },
+    });
+  });
+
+  it("drops opaque state when the model does not support it", () => {
+    expect(
+      map(
+        {
+          type: "response.output_item.done",
+          output_index: 0,
+          item: { type: "reasoning", id: "rs-1", encrypted_content: "ciphertext" },
+        },
+        { ...mappingContext, providerOpaqueStateEnabled: false, opaqueStateCompatibilityKey: null },
+      ),
+    ).toBeNull();
+  });
+
+  it("keeps summary parts apart by summary index", () => {
+    const first = map({
+      type: "response.reasoning_summary_text.delta",
+      item_id: "rs-1",
+      summary_index: 0,
+      delta: "a",
+    });
+    const second = map({
+      type: "response.reasoning_summary_text.delta",
+      item_id: "rs-1",
+      summary_index: 1,
+      delta: "b",
+    });
+
+    expect(first).toEqual({ type: "reasoning_summary.delta", providerItemId: "rs-1:0", delta: "a" });
+    expect(second).toEqual({ type: "reasoning_summary.delta", providerItemId: "rs-1:1", delta: "b" });
+  });
+
+  it("emits usage before completion", () => {
+    const mapped = map({
+      type: "response.completed",
+      response: {
+        id: "resp-1",
+        status: "completed",
+        usage: {
+          input_tokens: 10,
+          output_tokens: 5,
+          total_tokens: 15,
+          input_tokens_details: { cached_tokens: 4 },
+        },
+      },
+    });
+
+    expect(mapped).toEqual([
+      {
+        type: "usage",
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15, cachedInputTokens: 4 },
+      },
+      { type: "response.completed", responseId: "resp-1" },
+    ]);
+  });
+
+  it("completes without usage when the provider omits it", () => {
+    expect(map({ type: "response.completed", response: { id: "resp-1" } })).toEqual({
+      type: "response.completed",
+      responseId: "resp-1",
+    });
+  });
+
+  it("rejects a completed response whose status is not completed", () => {
+    const mapped = map({
+      type: "response.completed",
+      response: { id: "resp-1", status: "incomplete" },
+    });
+
+    expect(mapped).toEqual({
+      type: "response.failed",
+      responseId: "resp-1",
+      failure: { kind: "protocol", code: "unexpected_response_status", requestId: "req-header" },
+    });
+  });
+
+  it("reads incomplete reasons and failure codes from the nested response", () => {
+    expect(
+      map({
+        type: "response.incomplete",
+        response: { id: "resp-1", incomplete_details: { reason: "max_output_tokens" } },
+      }),
+    ).toEqual({
+      type: "response.failed",
+      responseId: "resp-1",
+      failure: { kind: "incomplete", reason: "max_output_tokens", requestId: "req-header" },
+    });
+    expect(
+      map({
+        type: "response.failed",
+        response: { id: "resp-1", error: { code: "server_error", message: "echoed prompt" } },
+      }),
+    ).toEqual({
+      type: "response.failed",
+      responseId: "resp-1",
+      failure: { kind: "stream_failed", providerCode: "server_error", requestId: "req-header" },
+    });
+  });
+
+  it("throws on a stream-level error instead of inventing a response id", () => {
+    let captured: unknown;
+    try {
+      map({ type: "error", code: "server_error" });
+    } catch (error) {
+      captured = error;
+    }
+
+    expect(captured).toBeInstanceOf(ModelProviderError);
+    expect((captured as ModelProviderError).failure).toEqual({
+      kind: "stream_failed",
+      providerCode: "server_error",
+      requestId: "req-header",
+    });
+  });
+
+  it("ignores unknown event types", () => {
+    expect(map({ type: "response.something_new" })).toBeNull();
+    expect(map({})).toBeNull();
+  });
+
+  it("keeps the handled type list free of duplicates", () => {
+    expect(new Set(HANDLED_OPENAI_EVENT_TYPES).size).toBe(HANDLED_OPENAI_EVENT_TYPES.length);
+  });
+});
+
 describe("OpenAiResponsesModelProvider", () => {
-  it("maps fixture Responses events to provider-neutral stream events", async () => {
+  it("collects text, parallel tool calls and exact usage from a real-shaped stream", async () => {
+    const events: readonly OpenAiResponsesRawEvent[] = [
+      { type: "response.created", response: { id: "resp-1" } },
+      { type: "response.in_progress", response: { id: "resp-1" } },
+      { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg-1" } },
+      { type: "response.content_part.added", item_id: "msg-1" },
+      { type: "response.output_text.delta", item_id: "msg-1", delta: "hel" },
+      { type: "response.output_text.delta", item_id: "msg-1", delta: "lo" },
+      { type: "response.output_text.done", item_id: "msg-1", text: "hello" },
+      {
+        type: "response.output_item.added",
+        output_index: 1,
+        item: { type: "function_call", id: "fc-1", call_id: "call-1", name: "read_file", arguments: "" },
+      },
+      { type: "response.function_call_arguments.delta", item_id: "fc-1", delta: '{"path"' },
+      { type: "response.function_call_arguments.delta", item_id: "fc-1", delta: ':"a.ts"}' },
+      {
+        type: "response.function_call_arguments.done",
+        item_id: "fc-1",
+        call_id: "call-1",
+        output_index: 1,
+        name: "read_file",
+        arguments: '{"path":"a.ts"}',
+      },
+      {
+        type: "response.output_item.done",
+        output_index: 1,
+        item: {
+          type: "function_call",
+          id: "fc-1",
+          call_id: "call-1",
+          name: "read_file",
+          arguments: '{"path":"a.ts"}',
+        },
+      },
+      {
+        type: "response.output_item.added",
+        output_index: 2,
+        item: { type: "function_call", id: "fc-2", call_id: "call-2", name: "list_files", arguments: "" },
+      },
+      { type: "response.function_call_arguments.delta", item_id: "fc-2", delta: '{"path":"."}' },
+      {
+        type: "response.output_item.done",
+        output_index: 2,
+        item: {
+          type: "function_call",
+          id: "fc-2",
+          call_id: "call-2",
+          name: "list_files",
+          arguments: '{"path":"."}',
+        },
+      },
+      {
+        type: "response.completed",
+        response: {
+          id: "resp-1",
+          status: "completed",
+          usage: {
+            input_tokens: 20,
+            output_tokens: 8,
+            total_tokens: 28,
+            input_tokens_details: { cached_tokens: 16 },
+          },
+        },
+      },
+    ];
     const provider = new OpenAiResponsesModelProvider({
       model: "gpt-test",
       client: {
         async *stream() {
-          yield { type: "response.created", response_id: "response-1", request_id: "request-1" };
-          yield { type: "response.output_text.delta", item_id: "text-1", delta: "hel" };
-          yield { type: "response.output_text.delta", item_id: "text-1", delta: "lo" };
-          yield { type: "response.output_text.done", item_id: "text-1", text: "hello" };
-          yield {
-            type: "response.tool_call.started",
-            item_id: "tool-1",
-            call_id: "provider-call-1",
-            output_index: 0,
-            name: "read_file",
-          };
-          yield { type: "response.function_call_arguments.delta", item_id: "tool-1", delta: "{}" };
-          yield {
-            type: "response.function_call_arguments.done",
-            item_id: "tool-1",
-            call_id: "provider-call-1",
-            output_index: 0,
-            name: "read_file",
-            arguments: "{}",
-          };
-          yield { type: "usage", input_tokens: 2, output_tokens: 3, total_tokens: 5 };
-          yield { type: "response.completed", response_id: "response-1" };
+          yield* events;
         },
       },
     });
@@ -74,24 +343,28 @@ describe("OpenAiResponsesModelProvider", () => {
         signal: new AbortController().signal,
       }),
     ).resolves.toMatchObject({
-      responseId: "response-1",
+      responseId: "resp-1",
       textItems: [{ text: "hello" }],
-      toolCalls: [{ name: "read_file", argumentsJson: "{}" }],
-      usage: { inputTokens: 2, outputTokens: 3, totalTokens: 5 },
+      toolCalls: [
+        { name: "read_file", argumentsJson: '{"path":"a.ts"}' },
+        { name: "list_files", argumentsJson: '{"path":"."}' },
+      ],
+      usage: { inputTokens: 20, outputTokens: 8, totalTokens: 28, cachedInputTokens: 16 },
     });
   });
 
-  it("emits opaque state before completion when present", async () => {
+  it("keeps opaque state per reasoning item when the request allows it", async () => {
     const provider = new OpenAiResponsesModelProvider({
       model: "gpt-test",
       client: {
         async *stream() {
-          yield { type: "response.created", response_id: "response-opaque", request_id: "request-opaque" };
+          yield { type: "response.created", response: { id: "resp-opaque" } };
           yield {
-            type: "response.completed",
-            response_id: "response-opaque",
-            opaqueState: { cursor: "opaque-cursor" },
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { type: "reasoning", id: "rs-1", encrypted_content: "cipher-one" },
           };
+          yield { type: "response.completed", response: { id: "resp-opaque", status: "completed" } };
         },
       },
     });
@@ -103,9 +376,46 @@ describe("OpenAiResponsesModelProvider", () => {
         signal: new AbortController().signal,
       }),
     ).resolves.toMatchObject({
-      responseId: "response-opaque",
-      opaqueStateItems: [{ payload: { cursor: "opaque-cursor" } }],
+      responseId: "resp-opaque",
+      opaqueStateItems: [
+        { providerItemId: "rs-1", payload: { encrypted_content: "cipher-one" } },
+      ],
     });
+  });
+
+  it("refuses to execute a call that never finished its item", async () => {
+    const provider = new OpenAiResponsesModelProvider({
+      model: "gpt-test",
+      client: {
+        async *stream() {
+          yield { type: "response.created", response: { id: "resp-partial" } };
+          yield {
+            type: "response.output_item.added",
+            output_index: 0,
+            item: { type: "function_call", id: "fc-1", call_id: "call-1", name: "read_file", arguments: "" },
+          };
+          yield { type: "response.function_call_arguments.delta", item_id: "fc-1", delta: "{}" };
+          yield {
+            type: "response.function_call_arguments.done",
+            item_id: "fc-1",
+            call_id: "call-1",
+            output_index: 0,
+            name: "read_file",
+            arguments: "{}",
+          };
+          yield { type: "response.completed", response: { id: "resp-partial", status: "completed" } };
+        },
+      },
+    });
+
+    const error = await collectCompletedModelResponse({
+      provider,
+      request: openAiRequest(),
+      signal: new AbortController().signal,
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(ModelProviderError);
+    expect((error as ModelProviderError).failure.kind).toBe("protocol");
   });
 
   it("maps incomplete responses to provider-neutral terminal failures", async () => {
@@ -113,7 +423,11 @@ describe("OpenAiResponsesModelProvider", () => {
       model: "gpt-test",
       client: {
         async *stream() {
-          yield { type: "response.incomplete", response_id: null, reason: "max_output_tokens", request_id: "request-1" };
+          yield { type: "response.created", response: { id: "resp-1" } };
+          yield {
+            type: "response.incomplete",
+            response: { id: "resp-1", incomplete_details: { reason: "max_output_tokens" } },
+          };
         },
       },
     });
@@ -128,7 +442,7 @@ describe("OpenAiResponsesModelProvider", () => {
     expect((error as ModelProviderError).failure).toEqual({
       kind: "incomplete",
       reason: "max_output_tokens",
-      requestId: "request-1",
+      requestId: null,
     });
   });
 
@@ -137,7 +451,7 @@ describe("OpenAiResponsesModelProvider", () => {
       model: "gpt-test",
       client: {
         async *stream() {
-          throw { status: 429, request_id: "request-1" };
+          throw { status: 429, request_id: "req-1" };
         },
       },
     });
@@ -153,7 +467,27 @@ describe("OpenAiResponsesModelProvider", () => {
       kind: "http",
       status: 429,
       retryable: true,
-      requestId: "request-1",
+      requestId: "req-1",
+    });
+  });
+
+  it("exposes the declared capabilities as the resolved model", async () => {
+    const provider = new OpenAiResponsesModelProvider({
+      model: "gpt-test",
+      client: { async *stream() {} },
+    });
+
+    await expect(provider.resolveModel("gpt-other")).resolves.toEqual({
+      provider: "openai",
+      model: "gpt-other",
+      capabilities: {
+        toolCalls: true,
+        parallelToolCalls: true,
+        reasoningSummaries: true,
+        providerOpaqueState: true,
+        structuredOutput: false,
+      },
+      opaqueStateCompatibilityKey: "openai:gpt-test:responses",
     });
   });
 });
