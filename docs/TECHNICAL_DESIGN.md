@@ -555,7 +555,7 @@ OpenAI adapter 自带零依赖 transport，不使用官方 SDK（ADR-0039）：
 - parallel tool calls。
 - 图片输入。
 - structured output。
-- token usage、cached tokens、request ID。
+- token usage、cached tokens、reasoning tokens、service tier、request ID；exact usage 与 provider request ID 随 `samplingStep.completed` 持久化，provider 未报告时为 null，不得填 0。
 - timeout、AbortSignal、429/5xx/transport retry。
 - OpenAI adapter 对未知 raw SDK event 执行版本兼容策略；一旦映射到封闭的 Provider-neutral `ModelStreamEvent`，collector 对未知 variant fail closed。
 

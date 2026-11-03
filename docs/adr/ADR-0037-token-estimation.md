@@ -10,6 +10,10 @@ ContextManager 在请求前需要判断是否接近模型窗口，但 Provider �
 
 证据见 [Tokenizer Timebox](../spikes/tokenizer.md)。
 
+## 实施状态
+
+阶段 4 已实现 estimator 与预请求预算；阶段 6 补齐 exact usage 的持久化：`samplingStep.completed` 记录 `inputTokens`/`outputTokens`/`totalTokens`/`cachedInputTokens`/`reasoningOutputTokens`/`serviceTier` 与 provider `requestId`，reducer 在持久化边界重新校验字段之间的一致性。TUI 与 app-server 分别展示 `estimatedTokens` 与 exact usage，两者不合并、不互相覆盖；provider 未报告时 exact usage 为 null 而不是 0。
+
 ## 决策
 
 - 请求前值命名并建模为 `estimatedTokens`，只用于预算、reserve 和 compaction 决策。
