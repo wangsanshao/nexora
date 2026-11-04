@@ -1,0 +1,215 @@
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { runCli, type CliRunOptions } from "../../src/cli/run-cli.js";
+import { OutputSink } from "../app-server/harness.js";
+
+const roots: string[] = [];
+const posixIt = it.runIf(process.platform !== "win32");
+
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function root(mode = 0o700): string {
+  const directory = mkdtempSync(path.join(tmpdir(), "nexora-doctor-"));
+  chmodSync(directory, mode);
+  roots.push(directory);
+  return directory;
+}
+
+interface Env {
+  readonly home: string;
+  readonly state: string;
+  readonly workspace: string;
+  readonly options: CliRunOptions;
+  readonly stdout: OutputSink;
+  readonly stderr: OutputSink;
+}
+
+function fixture(): Env {
+  const home = root();
+  const state = root();
+  const workspace = root();
+  return {
+    home,
+    state,
+    workspace,
+    options: { configuration: { homeDirectory: home, environment: {} }, projection: { enabled: false } },
+    stdout: new OutputSink(),
+    stderr: new OutputSink(),
+  };
+}
+
+async function doctor(env: Env, args: readonly string[] = []) {
+  const io = { stdout: env.stdout, stderr: env.stderr };
+  const code = await runCli(["doctor", "--state-dir", env.state, ...args], io, "9.9.9", env.options);
+  const lines = env.stdout.lines;
+  const parsed = lines.length > 0 && lines[0]!.startsWith("{") ? JSON.parse(lines[0]!) as Record<string, unknown> : null;
+  return { code, parsed };
+}
+
+function checks(report: Record<string, unknown> | null): Array<{ id: string; status: string; detail: string }> {
+  return (report?.["checks"] as Array<{ id: string; status: string; detail: string }>) ?? [];
+}
+
+function check(report: Record<string, unknown> | null, id: string) {
+  return checks(report).find((entry) => entry.id === id);
+}
+
+function thread(state: string, id: string, options: { readonly tail?: string; readonly legacy?: boolean } = {}): string {
+  const directory = path.join(state, "threads", id);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (options.legacy === true) {
+    writeFileSync(path.join(directory, "journal.jsonl"), `${JSON.stringify({ recordId: "r1" })}\n`);
+    return directory;
+  }
+  mkdirSync(path.join(directory, "journal-segments"), { mode: 0o700 });
+  const segment = path.join(directory, "journal-segments", "segment-000001.jsonl");
+  writeFileSync(segment, `${JSON.stringify({ recordId: "r1" })}\n`);
+  if (options.tail !== undefined) writeFileSync(segment, options.tail, { flag: "a" });
+  writeFileSync(path.join(directory, "journal.manifest.json"), JSON.stringify({
+    kind: "nexora.threadJournal.manifest",
+    layout: "jsonl-segments",
+    schemaVersion: 1,
+    threadId: id,
+    highestDurableRecordSequence: 1,
+    segments: [{
+      closed: false,
+      firstRecordSequence: 1,
+      lastRecordSequence: null,
+      relativePath: "journal-segments/segment-000001.jsonl",
+      schemaVersion: 1,
+      segmentId: "segment-000001",
+    }],
+  }));
+  return directory;
+}
+
+describe("doctor diagnostics", () => {
+  it("reports installation, config, storage and tooling checks", async () => {
+    const env = fixture();
+    const { code, parsed } = await doctor(env);
+
+    expect(code).toBe(0);
+    expect(parsed).toMatchObject({ protocol: "nexora.public.draft", type: "doctor", ok: true });
+    const ids = checks(parsed).map((entry) => entry.id);
+    expect(ids).toEqual(expect.arrayContaining([
+      "node", "platform", "state-dir", "storage", "journal", "thread-lock", "projection", "disk",
+      "config", "credential", "credential-source", "keychain", "logs", "search", "git", "sandbox", "tui-runtime",
+    ]));
+    expect(check(parsed, "state-dir")).toMatchObject({ status: "ok", detail: "private" });
+    expect(check(parsed, "config")?.detail).toContain("provider=scripted");
+    expect(check(parsed, "config")?.detail).toContain("trust=absent");
+    expect(check(parsed, "logs")?.detail).toBe("off");
+    expect(check(parsed, "sandbox")?.status).toBe("warn");
+    expect(env.stderr.lines).toEqual([]);
+  }, 20_000);
+
+  it("renders a human report on request", async () => {
+    const env = fixture();
+    const { code } = await doctor(env, ["--human"]);
+    expect(code).toBe(0);
+    const text = env.stdout.lines.join("");
+    expect(text.startsWith("nexora doctor: ok")).toBe(true);
+    expect(text).toContain("ok   node");
+    expect(text).not.toContain("\"protocol\"");
+  }, 20_000);
+
+  it("reports an untrusted project config as a warning and never applies it", async () => {
+    const env = fixture();
+    mkdirSync(path.join(env.workspace, ".nexora"), { mode: 0o700 });
+    writeFileSync(path.join(env.workspace, ".nexora", "config.jsonc"), '{ "schemaVersion": 1, "modelName": "project-model" }\n');
+
+    const { code, parsed } = await doctor(env, ["--workspace", env.workspace]);
+
+    expect(code).toBe(0);
+    expect(check(parsed, "config")).toMatchObject({ status: "warn" });
+    expect(check(parsed, "config")?.detail).toContain("trust=untrusted");
+    expect(check(parsed, "config")?.detail).toContain("provider=scripted");
+  }, 20_000);
+
+  it("fails on an unparsable project config instead of exiting during resolution", async () => {
+    const env = fixture();
+    mkdirSync(path.join(env.workspace, ".nexora"), { mode: 0o700 });
+    writeFileSync(path.join(env.workspace, ".nexora", "config.jsonc"), "{ not jsonc\n");
+
+    const { code, parsed } = await doctor(env, ["--workspace", env.workspace]);
+
+    expect(code).toBe(1);
+    expect(parsed?.["ok"]).toBe(false);
+    expect(check(parsed, "config")).toMatchObject({ status: "fail" });
+  }, 20_000);
+
+  it("validates journal manifests, tails and legacy layouts", async () => {
+    const healthy = fixture();
+    thread(healthy.state, "thread-healthy");
+    const healthyResult = await doctor(healthy);
+    expect(healthyResult.code).toBe(0);
+    expect(check(healthyResult.parsed, "journal")).toMatchObject({ status: "ok", detail: "1 healthy, 0 legacy, 0 invalid" });
+
+    const corrupted = fixture();
+    thread(corrupted.state, "thread-corrupt", { tail: "{ broken\n" });
+    const corruptResult = await doctor(corrupted);
+    expect(corruptResult.code).toBe(1);
+    expect(check(corruptResult.parsed, "journal")).toMatchObject({ status: "fail", detail: "0 healthy, 0 legacy, 1 invalid" });
+
+    const legacy = fixture();
+    thread(legacy.state, "thread-legacy", { legacy: true });
+    const legacyResult = await doctor(legacy);
+    expect(legacyResult.code).toBe(0);
+    expect(check(legacyResult.parsed, "journal")).toMatchObject({ status: "warn", detail: "0 healthy, 1 legacy, 0 invalid" });
+  }, 20_000);
+
+  it("warns about a held Thread lock without taking it", async () => {
+    const env = fixture();
+    const directory = thread(env.state, "thread-locked");
+    mkdirSync(path.join(directory, ".nexora-lock"), { mode: 0o700 });
+
+    const { code, parsed } = await doctor(env);
+
+    expect(code).toBe(0);
+    expect(check(parsed, "thread-lock")).toMatchObject({ status: "warn", detail: "1 held (owner unknown)" });
+    expect(existsSync(path.join(directory, ".nexora-lock"))).toBe(true);
+  }, 20_000);
+
+  posixIt("writes a redacted doctor bundle outside the state directory", async () => {
+    const env = fixture();
+    const logs = path.join(env.home, ".nexora", "logs");
+    mkdirSync(logs, { recursive: true, mode: 0o700 });
+    chmodSync(logs, 0o700);
+    writeFileSync(path.join(logs, "20260101T000000000Z-inv-1.log"), [
+      JSON.stringify({ time: "2026-01-01T00:00:00.000Z", level: "warn", event: "turn.completed", invocationId: "inv-1", threadId: "thread-1", turnId: "turn-1", status: "failed", code: "model_http" }),
+      JSON.stringify({ time: "2026-01-01T00:00:01.000Z", level: "debug", event: "invocation.started", invocationId: "inv-1", mode: "exec" }),
+      "",
+    ].join("\n"));
+    const output = path.join(root(), "bundle.json");
+
+    const { code, parsed } = await doctor(env, ["--bundle", output]);
+
+    expect(code).toBe(0);
+    expect(check(parsed, "bundle")).toMatchObject({ status: "ok" });
+    const bundle = JSON.parse(readFileSync(output, "utf8")) as Record<string, unknown>;
+    expect(bundle).toMatchObject({ protocol: "nexora.doctor.bundle", schemaVersion: 1, version: "9.9.9" });
+    expect(Array.isArray(bundle["checks"])).toBe(true);
+    const entries = bundle["logs"] as Array<Record<string, unknown>>;
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ event: "turn.completed", level: "warn", invocationId: "inv-1", code: "model_http" });
+    expect(entries[0]).not.toHaveProperty("threadId");
+    expect(entries[0]).not.toHaveProperty("turnId");
+    expect(statSync(output).mode & 0o777).toBe(0o600);
+    expect(readFileSync(output, "utf8")).not.toContain("thread-1");
+  }, 20_000);
+
+  it("fails the bundle check without failing the state checks", async () => {
+    const env = fixture();
+    const { code, parsed } = await doctor(env, ["--bundle", path.join(env.state, "missing", "bundle.json")]);
+
+    expect(code).toBe(1);
+    expect(check(parsed, "bundle")).toMatchObject({ status: "fail", detail: "doctor_bundle_unavailable" });
+    expect(check(parsed, "state-dir")?.status).toBe("ok");
+  }, 20_000);
+});

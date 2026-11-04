@@ -227,7 +227,7 @@ async function runCliInner(args: readonly string[], io: CliIo, version: string, 
       return 2;
     }
   }
-  if (args[0] === "thread" || args[0] === "gc" || args[0] === "doctor") {
+  if (args[0] === "thread" || args[0] === "gc") {
     try {
       const configuration = readCliConfiguration(args.slice(1), "config", options.configuration);
       if (!args.includes("--state-dir")) args = [...args, "--state-dir", configuration.config.stateDir];
@@ -250,7 +250,11 @@ async function runCliInner(args: readonly string[], io: CliIo, version: string, 
     return runAppServerCommand(args.slice(1), io, options);
   }
   if (args[0] === "doctor") {
-    return runDoctorCommand(args.slice(1), io, options.configuration?.environment);
+    return runDoctorCommand(args.slice(1), io, {
+      ...(options.configuration?.homeDirectory ? { homeDirectory: options.configuration.homeDirectory } : {}),
+      ...(options.configuration?.environment ? { environment: options.configuration.environment } : {}),
+      version,
+    });
   }
   if (args[0] === "config") {
     return runConfigCommand(args.slice(1), io, process.cwd(), options.configuration);
