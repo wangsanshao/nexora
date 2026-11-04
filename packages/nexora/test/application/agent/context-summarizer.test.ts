@@ -25,6 +25,16 @@ describe("buildSummaryTexts", () => {
     expect(texts).toEqual(["hello", "tool read_file"]);
   });
 
+  it("marks images as omitted without paths or payload entering summary text", () => {
+    const message = userMessageFixture("look");
+    if (message.type !== "user_message") throw new Error("expected user message");
+    const image = { mediaType: "image/png" as const, width: 1, height: 1, detail: "low" as const, artifact: { schemaVersion: 1 as const, artifactId: `sha256:${"a".repeat(64)}` as const, threadId: message.threadId, relativePath: "secret-path", hash: `sha256:${"a".repeat(64)}` as const, sizeBytes: 1 } };
+    const text = buildSummaryTexts([{ ...message, images: [image, image] }], 1024);
+    expect(text).toEqual(["look\n[2 images omitted]"]);
+    expect(JSON.stringify(text)).not.toContain("secret-path");
+    expect(buildSummaryTexts([{ ...message, text: "", images: [image] }], 1024)).toEqual(["[1 images omitted]"]);
+  });
+
   it("redacts credential-like substrings", () => {
     const items = [userMessageFixture("token sk-abcdefghijklmnopqrstuvwx and Bearer abcdefghijklmnop1234")];
 
@@ -33,6 +43,13 @@ describe("buildSummaryTexts", () => {
     expect(texts[0]).toContain("[REDACTED]");
     expect(texts[0]).not.toContain("sk-abcdefghijklmnopqrstuvwx");
     expect(texts[0]).not.toContain("abcdefghijklmnop1234");
+  });
+
+  it("includes a bounded redacted prior summary before newly dropped text", () => {
+    expect(buildSummaryTexts([userMessageFixture("new")], 1024, "prior sk-abcdefghijklmnopqrstuvwx"))
+      .toEqual(["prior [REDACTED]", "new"]);
+    expect(buildSummaryTexts([userMessageFixture("new")], 6, "你你你")).toEqual(["你你"]);
+    expect(buildSummaryTexts([userMessageFixture("new")], 0, "prior")).toEqual([]);
   });
 
   it("respects the input byte cap", () => {

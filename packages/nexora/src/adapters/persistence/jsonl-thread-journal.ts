@@ -10,6 +10,7 @@ import path from "node:path";
 
 import { type DurabilitySyncHooks, syncDirectoryStrict, syncFileStrict } from "./durability-sync.js";
 import { assertNonSymlinkDirectory, assertRegularFileIfExists, type StateDirectoryPlatformHooks } from "./state-directory.js";
+import { recordContainsImages } from "../../domain/artifact-reference-extractor.js";
 import { assertNoCredentialFields } from "../../domain/credential-fields.js";
 import { cloneJsonValue } from "../../domain/json-value.js";
 import { STORED_STEP_SNAPSHOT_LIMITS } from "../../domain/step-snapshot.js";
@@ -55,23 +56,36 @@ export class JsonlThreadJournal implements ThreadJournal {
       assertJournalPathSafe(filePath, this.#stateDirectoryHooks);
       if (existsSync(filePath)) {
         const loadResult = readRecoverableJsonl(filePath);
-        for (const line of loadResult.lines) {
-          if (line.length === 0) {
-            throw new Error("JSONL journal contains an empty line");
-          }
-          const record = JSON.parse(line) as ThreadRecord;
-          assertStoredCredentialSafety(record);
+        for (const record of parseJsonlRecords(loadResult.lines)) {
           this.#appendInMemory(record);
-        }
-        if (loadResult.truncatedTail) {
-          truncateSync(filePath, loadResult.validPrefixBytes);
-          syncJournalFile(filePath, this.#durabilityHooks);
         }
         if (this.#records.length > 0) {
           replayThread(this.#records);
           this.#highestDurableRecordSequence = this.#records.at(-1)!.recordSequence;
         }
+        if (loadResult.truncatedTail) {
+          truncateSync(filePath, loadResult.validPrefixBytes);
+          syncJournalFile(filePath, this.#durabilityHooks);
+        }
       }
+    } catch (error) {
+      throw new ThreadJournalTerminalFailureError("JSONL journal failed to load", { cause: error });
+    }
+  }
+
+  static readRecords(threadId: ThreadId, filePath: string, options: Pick<JsonlThreadJournalOptions, "stateDirectoryHooks"> = {}): readonly ThreadRecord[] {
+    try {
+      assertJournalPathSafe(filePath, options.stateDirectoryHooks ?? {});
+      const records = parseJsonlRecords(readRecoverableJsonl(filePath).lines);
+      const recordsById = new Map<RecordId, ThreadRecord>();
+      const recordsByCommandId = new Map<CommandId, ThreadRecord>();
+      for (const [index, record] of records.entries()) {
+        validateNextRecord(record, threadId, index + 1, recordsById, recordsByCommandId);
+        recordsById.set(record.recordId, record);
+        if (record.causationId.type === "command") recordsByCommandId.set(record.causationId.id, record);
+      }
+      if (records.length > 0) replayThread(records);
+      return records;
     } catch (error) {
       throw new ThreadJournalTerminalFailureError("JSONL journal failed to load", { cause: error });
     }
@@ -181,22 +195,7 @@ export class JsonlThreadJournal implements ThreadJournal {
   }
 
   #validateNextRecord(record: ThreadRecord): void {
-    if (record.threadId !== this.#threadId) {
-      throw new Error("ThreadRecord belongs to another Thread journal");
-    }
-    const expectedSequence = this.#records.length + 1;
-    if (record.recordSequence !== expectedSequence) {
-      throw new Error(`recordSequence must be ${expectedSequence}; received ${record.recordSequence}`);
-    }
-    if (this.#recordsById.has(record.recordId)) {
-      throw new Error(`Duplicate recordId: ${record.recordId}`);
-    }
-    if (
-      record.causationId.type === "command" &&
-      this.#recordsByCommandId.has(record.causationId.id)
-    ) {
-      throw new Error(`Duplicate commandId: ${record.causationId.id}`);
-    }
+    validateNextRecord(record, this.#threadId, this.#records.length + 1, this.#recordsById, this.#recordsByCommandId);
   }
 
   #assertOpen(): void {
@@ -219,7 +218,30 @@ export class JsonlThreadJournal implements ThreadJournal {
   }
 }
 
+function parseJsonlRecords(lines: readonly string[]): readonly ThreadRecord[] {
+  return lines.map((line) => {
+    if (line.length === 0) throw new Error("JSONL journal contains an empty line");
+    const record = JSON.parse(line) as ThreadRecord;
+    assertStoredCredentialSafety(record);
+    return record;
+  });
+}
+
+function validateNextRecord(
+  record: ThreadRecord,
+  threadId: ThreadId,
+  expectedSequence: number,
+  recordsById: ReadonlyMap<RecordId, ThreadRecord>,
+  recordsByCommandId: ReadonlyMap<CommandId, ThreadRecord>,
+): void {
+  if (record.threadId !== threadId) throw new Error("ThreadRecord belongs to another Thread journal");
+  if (record.recordSequence !== expectedSequence) throw new Error(`recordSequence must be ${expectedSequence}; received ${record.recordSequence}`);
+  if (recordsById.has(record.recordId)) throw new Error(`Duplicate recordId: ${record.recordId}`);
+  if (record.causationId.type === "command" && recordsByCommandId.has(record.causationId.id)) throw new Error(`Duplicate commandId: ${record.causationId.id}`);
+}
+
 function assertStoredCredentialSafety(record: ThreadRecord): void {
+  if (recordContainsImages(record)) throw new Error("Legacy JSONL journals do not support image input");
   const value = cloneJsonValue(record, STORED_STEP_SNAPSHOT_LIMITS.jsonValue);
   const payload = record.payload;
   // Opaque state is an uninterpreted provider recovery protocol, not credential configuration.

@@ -1,11 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
+  constants,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
+  promises as fsPromises,
+  readSync,
   opendirSync,
+  type Stats,
   rmdirSync,
   rmSync,
   statSync,
@@ -31,6 +35,7 @@ import { renameStrict, syncDirectoryStrict, syncFileStrict } from "./durability-
 import {
   assertNonSymlinkDirectory,
   assertRegularFileIfExists,
+  assertRegularFileMetadata,
   assertStateDirectory,
   assertThreadsRootDirectory,
   ensureStateDirectory,
@@ -135,12 +140,41 @@ export class FilesystemArtifactStore implements ArtifactStore {
     }
   }
 
-  read(reference: ArtifactReference, signal?: AbortSignal): Uint8Array {
+  async read(reference: ArtifactReference, signal?: AbortSignal): Promise<Uint8Array> {
     this.#assertUsable();
     signal?.throwIfAborted();
     this.#ensureStateRoot();
-    this.verify(reference, signal);
-    return readFileSync(this.#resolveRelativePath(reference.relativePath));
+    try {
+      this.#validateReference(reference);
+      const { filePath, identity } = this.#prepareRead(reference);
+      const handle = await fsPromises.open(filePath, artifactReadFlags());
+      try {
+        signal?.throwIfAborted();
+        const before = await handle.stat();
+        this.#assertReadMetadata(reference, filePath, before);
+        assertSameArtifact(identity, before);
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        const budget = reference.sizeBytes + 1;
+        while (totalBytes < budget) {
+          signal?.throwIfAborted();
+          const chunk = Buffer.alloc(Math.min(64 * 1024, budget - totalBytes));
+          const { bytesRead } = await handle.read(chunk, 0, chunk.length, totalBytes);
+          signal?.throwIfAborted();
+          if (bytesRead === 0) break;
+          chunks.push(chunk.subarray(0, bytesRead));
+          totalBytes += bytesRead;
+        }
+        const after = await handle.stat();
+        signal?.throwIfAborted();
+        return this.#finishRead(reference, filePath, before, after, Buffer.concat(chunks, totalBytes));
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      if (signal?.aborted && error === signal.reason) throw error;
+      throw this.#failTerminal("Artifact read failed", error);
+    }
   }
 
   verify(reference: ArtifactReference, signal?: AbortSignal): ArtifactVerifyResult {
@@ -223,20 +257,62 @@ export class FilesystemArtifactStore implements ArtifactStore {
   }
 
   #verifyExisting(reference: ArtifactReference): void {
+    const { filePath, identity } = this.#prepareRead(reference);
+    const fd = openSync(filePath, artifactReadFlags());
+    try {
+      const before = fstatSync(fd);
+      this.#assertReadMetadata(reference, filePath, before);
+      assertSameArtifact(identity, before);
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      const budget = reference.sizeBytes + 1;
+      while (totalBytes < budget) {
+        const chunk = Buffer.alloc(Math.min(64 * 1024, budget - totalBytes));
+        const bytesRead = readSync(fd, chunk, 0, chunk.length, totalBytes);
+        if (bytesRead === 0) break;
+        chunks.push(chunk.subarray(0, bytesRead));
+        totalBytes += bytesRead;
+      }
+      this.#finishRead(reference, filePath, before, fstatSync(fd), Buffer.concat(chunks, totalBytes));
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  #prepareRead(reference: ArtifactReference): { readonly filePath: string; readonly identity: Stats } {
     const filePath = this.#resolveRelativePath(reference.relativePath);
     this.#assertSafeDirectoryPath(path.dirname(filePath));
     assertRegularFileIfExists(filePath, "Artifact", this.#stateDirectoryHooks);
-    const stat = statSync(filePath);
+    const identity = lstatSync(filePath);
+    this.#assertReadMetadata(reference, filePath, identity);
+    return { filePath, identity };
+  }
+
+  #assertReadMetadata(reference: ArtifactReference, filePath: string, stat: Stats): void {
+    assertRegularFileMetadata(filePath, stat, "Artifact", this.#stateDirectoryHooks);
     if (stat.size > this.#maxArtifactBytes) {
       throw new Error("Artifact exceeds the per-artifact verification byte limit");
     }
     if (stat.size !== reference.sizeBytes) {
       throw new Error("Artifact size does not match reference");
     }
-    const actualHash = artifactHash(readFileSync(filePath));
-    if (actualHash !== reference.hash) {
+  }
+
+  #finishRead(reference: ArtifactReference, filePath: string, before: Stats, after: Stats, content: Buffer): Buffer {
+    this.#assertReadMetadata(reference, filePath, after);
+    assertSameArtifact(before, after);
+    this.#assertSafeDirectoryPath(path.dirname(filePath));
+    assertRegularFileIfExists(filePath, "Artifact", this.#stateDirectoryHooks);
+    const current = lstatSync(filePath);
+    this.#assertReadMetadata(reference, filePath, current);
+    assertSameArtifact(after, current);
+    if (content.byteLength !== reference.sizeBytes) {
+      throw new Error("Artifact read size does not match reference");
+    }
+    if (artifactHash(content) !== reference.hash) {
       throw new Error("Artifact hash does not match reference");
     }
+    return content;
   }
 
   #ensureDirectoryDurable(directoryPath: string): void {
@@ -444,6 +520,18 @@ export class FilesystemArtifactStore implements ArtifactStore {
         : new ArtifactStoreTerminalFailureError(message, { cause });
     }
     return this.#terminalFailure;
+  }
+}
+
+function artifactReadFlags(): number {
+  return constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+}
+
+function assertSameArtifact(before: Stats, after: Stats): void {
+  if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size ||
+      before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs ||
+      before.mode !== after.mode || before.uid !== after.uid || before.nlink !== after.nlink) {
+    throw new Error("Artifact was changed or replaced during read");
   }
 }
 

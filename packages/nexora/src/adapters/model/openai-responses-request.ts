@@ -180,8 +180,15 @@ function mapInputItem(
   opaqueStateCompatibilityKey: string | null,
 ): JsonObject | null {
   switch (item.type) {
-    case "user_message":
-      return { role: "user", content: [{ type: "input_text", text: item.text }] };
+    case "user_message": {
+      const content: JsonValue[] = item.text.length > 0 || !item.images
+        ? [{ type: "input_text", text: item.text }]
+        : [];
+      for (const image of item.images ?? []) {
+        content.push({ type: "input_image", image_url: `data:${image.mediaType};base64,${image.base64}`, detail: "low" });
+      }
+      return { role: "user", content };
+    }
     case "assistant_message":
       return { role: "assistant", content: [{ type: "output_text", text: item.text }] };
     case "reasoning_summary":

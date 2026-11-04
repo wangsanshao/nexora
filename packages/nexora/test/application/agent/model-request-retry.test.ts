@@ -24,6 +24,7 @@ const resolved: ResolvedModel = {
     reasoningSummaries: false,
     providerOpaqueState: false,
     structuredOutput: false,
+    imageInput: false,
   },
   opaqueStateCompatibilityKey: null,
 };

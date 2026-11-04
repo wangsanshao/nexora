@@ -24,6 +24,7 @@ const resolvedModel: ResolvedModel = {
     reasoningSummaries: true,
     providerOpaqueState: true,
     structuredOutput: false,
+    imageInput: false,
   },
   opaqueStateCompatibilityKey: "scripted-model:v1",
 };
@@ -107,6 +108,10 @@ function requestFixture(
     input,
     limits: {
       maxInputItems: 16,
+      maxImages: 4,
+      maxImageBytes: 524_288,
+      maxTotalImageBytes: 1_048_576,
+      maxEncodedImageBytes: 1_398_112,
       maxInputBytes: 8_192,
       inputJson: {
         maxDepth: 8,
@@ -155,6 +160,50 @@ function deferred(): { readonly promise: Promise<void>; readonly resolve: () => 
 }
 
 describe("ModelProvider contract", () => {
+  it("requires explicit image capability on runtime resolved models while preserving legacy snapshot keys", () => {
+    const capabilities = { ...resolvedModel.capabilities };
+    Reflect.deleteProperty(capabilities, "imageInput");
+    expect(() => parseResolvedModel({ ...resolvedModel, capabilities })).toThrow("missing field imageInput");
+    expect(() => parseResolvedModel({ ...resolvedModel, capabilities: { ...capabilities, imageInput: "true" } })).toThrow("must be a boolean");
+    const source = requestFixture().snapshot;
+    const legacy = parseStepSnapshot({ ...source, model: { ...source.model, capabilities } }, snapshotLimits);
+    expect(legacy.model.capabilities.imageInput === true).toBe(false);
+    expect(Object.keys(legacy.model.capabilities)).toEqual(Object.keys(capabilities));
+    expect(JSON.stringify(legacy.model.capabilities)).toBe(JSON.stringify(capabilities));
+  });
+
+  it("owns inline images with a separate encoded budget and bounded generic metadata", () => {
+    const image = { mediaType: "image/png" as const, width: 1, height: 1, detail: "low" as const, sizeBytes: 1000, base64: Buffer.alloc(1000).toString("base64") };
+    const source = requestFixture([{ type: "user_message", itemId: modelItemId("user-item"), text: "", images: [image] }]);
+    const snapshot = parseStepSnapshot({ ...source.snapshot, model: { ...source.snapshot.model, capabilities: { ...source.snapshot.model.capabilities, imageInput: true } } }, snapshotLimits);
+    const request = createModelRequest({ ...source, snapshot, limits: { ...source.limits, maxInputBytes: 200, inputJson: { ...source.limits.inputJson, maxTotalBytes: 200 } } });
+    expect(request.input[0]).toEqual(source.input[0]);
+    expect(request.input[0]).not.toBe(source.input[0]);
+    expect(Object.isFrozen((request.input[0] as Extract<ModelInputItem, { type: "user_message" }>).images?.[0])).toBe(true);
+    expect(() => createModelRequest({ ...source, snapshot })).not.toThrow();
+    expect(() => createModelRequest({ ...source, snapshot, limits: { ...source.limits, maxEncodedImageBytes: image.base64.length - 1 } })).toThrow(/encoded/);
+    expect(() => createModelRequest({ ...source, snapshot, limits: { ...source.limits, inputJson: { ...source.limits.inputJson, maxNodes: 8 } } })).toThrow(/node/);
+  });
+
+  it.each(["AA", "AB==", "AA=", "AA==\n", "_A==", "AA==="])("rejects noncanonical inline image encoding %s", (base64) => {
+    const source = requestFixture();
+    const snapshot = parseStepSnapshot({ ...source.snapshot, model: { ...source.snapshot.model, capabilities: { ...source.snapshot.model.capabilities, imageInput: true } } }, snapshotLimits);
+    expect(() => createModelRequest({ ...source, snapshot, input: [{ ...source.input[0], images: [{ mediaType: "image/png", width: 1, height: 1, detail: "low", sizeBytes: 1, base64 }] }] })).toThrow(/base64/);
+  });
+
+  it("checks image capability, totals, content type, detail and dimensions", () => {
+    const image = { mediaType: "image/png", width: 1, height: 1, detail: "low", sizeBytes: 1, base64: "AA==" };
+    const source = requestFixture();
+    const snapshot = parseStepSnapshot({ ...source.snapshot, model: { ...source.snapshot.model, capabilities: { ...source.snapshot.model.capabilities, imageInput: true } } }, snapshotLimits);
+    const input = [{ ...source.input[0], images: [image, image] }];
+    expect(() => createModelRequest({ ...source, input })).toThrow(/capability/);
+    expect(() => createModelRequest({ ...source, snapshot, input, limits: { ...source.limits, maxTotalImageBytes: 1 } })).toThrow(/aggregate/);
+    expect(() => createModelRequest({ ...source, snapshot, input, limits: { ...source.limits, maxImages: 1 } })).toThrow(/count/);
+    for (const invalid of [{ ...image, mediaType: "image/gif" }, { ...image, detail: "high" }, { ...image, width: 8193 }, { ...image, image_url: "https://example.invalid/image.png" }]) {
+      expect(() => createModelRequest({ ...source, snapshot, input: [{ ...source.input[0], images: [invalid] }] })).toThrow();
+    }
+  });
+
   it("rejects resolved models with unusable opaque compatibility", () => {
     expect(() =>
       parseResolvedModel({ ...resolvedModel, opaqueStateCompatibilityKey: "" }),
@@ -265,6 +314,8 @@ describe("ModelProvider contract", () => {
     expect(Object.isFrozen(request.limits)).toBe(true);
     expect(Object.isFrozen(request.limits.inputJson)).toBe(true);
     expect(Object.isFrozen(request.limits.outputJson)).toBe(true);
+    expect(createModelRequest(request)).toBe(request);
+    expect(createModelRequest(Object.freeze({ ...source }))).not.toBe(source);
   });
 
   it("rejects malformed input variants and sparse request arrays", () => {

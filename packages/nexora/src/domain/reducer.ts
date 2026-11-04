@@ -18,6 +18,7 @@ import {
 } from "./compaction.js";
 import { assertPositiveSafeSequence } from "./envelopes.js";
 import { assertThreadInvariants } from "./invariants.js";
+import { parseArtifactReference, parseUserImages } from "./image-input.js";
 import {
   DomainRecordError,
   assertSamplingStepUsage,
@@ -517,11 +518,6 @@ export class ThreadRecordReducer {
         "SamplingStep consumed steer item IDs must match its StepSnapshot",
       );
     }
-    if (snapshot.configRevision !== state.thread.configRevision) {
-      throw new DomainRecordError(
-        "StepSnapshot configRevision must match the current Thread revision",
-      );
-    }
     if (turn.status !== "sampling") {
       throw new DomainRecordError("SamplingStep can only start while Turn is sampling");
     }
@@ -675,8 +671,12 @@ export class ThreadRecordReducer {
         }
       }
     }
+    const imageReferences = item.type === "user_message"
+      ? this.#stageArtifactReferences((item.images ?? []).map((image) => image.artifact))
+      : [];
     this.#modelItems.set(item.id, item);
     state.modelItems.push(item);
+    state.artifactReferences.push(...imageReferences);
   }
 
   #startToolExecution(
@@ -813,7 +813,27 @@ export class ThreadRecordReducer {
     if (state.artifactReferences.some((existing) => existing.artifactId === reference.artifactId)) {
       throw new DomainRecordError(`Duplicate Artifact reference: ${reference.artifactId}`);
     }
-    state.artifactReferences.push(structuredClone(reference) as ArtifactReference);
+    state.artifactReferences.push(...this.#stageArtifactReferences([reference]));
+  }
+
+  #stageArtifactReferences(references: readonly ArtifactReference[]): ArtifactReference[] {
+    const state = this.#requireState();
+    const known = new Map(state.artifactReferences.map((reference) => [reference.artifactId, reference]));
+    const additions: ArtifactReference[] = [];
+    for (const reference of references) {
+      let parsed: ArtifactReference;
+      try { parsed = parseArtifactReference(reference, state.thread.id); }
+      catch { throw new DomainRecordError("Invalid ArtifactReference"); }
+      const existing = known.get(parsed.artifactId);
+      if (existing && !isDeepStrictEqual(existing, parsed)) {
+        throw new DomainRecordError("Conflicting ArtifactReference");
+      }
+      if (!existing) {
+        known.set(parsed.artifactId, parsed);
+        additions.push(parsed);
+      }
+    }
+    return additions;
   }
 
   #requestApproval(payload: Extract<ThreadRecordPayload, { readonly type: "approval.requested" }>, recordedAt: string): void {
@@ -1010,7 +1030,10 @@ export function replayThread(records: readonly ThreadRecord[]): ThreadState {
 
 function projectModelItem(item: ModelItemRecordData, recordSequence: number): ModelItem {
   switch (item.itemType) {
-    case "user_message":
+    case "user_message": {
+      let images;
+      try { images = parseUserImages(item.images, item.threadId); }
+      catch { throw new DomainRecordError("Invalid user image input"); }
       return {
         type: item.itemType,
         id: item.itemId,
@@ -1018,7 +1041,9 @@ function projectModelItem(item: ModelItemRecordData, recordSequence: number): Mo
         turnId: item.turnId,
         appendedRecordSequence: recordSequence,
         text: item.text,
+        ...(images.length > 0 ? { images } : {}),
       };
+    }
     case "assistant_message":
     case "reasoning_summary":
       return {

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { InMemoryProjectionStore } from "../../../src/adapters/persistence/in-memory-projection-store.js";
 import { createProductionThreadStorage, type ProductionThreadStorageOptions } from "../../../src/adapters/persistence/production-thread-storage.js";
+import { ensureThreadDirectory, threadJournalPath } from "../../../src/adapters/persistence/state-directory.js";
 import { threadId } from "../../../src/domain/model.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "./test-state-directory-hooks.js";
 
@@ -115,6 +116,7 @@ describe("createProductionThreadStorage", () => {
       journalSegmentLimits: { maxSegmentRecords: 1 },
     });
     await expect(segmented.journal.readAll()).resolves.toEqual([]);
+    expect(segmented.supportsImageInput).toBe(true);
 
     const legacy = createStorage({
       threadId: THREAD_ID,
@@ -124,6 +126,16 @@ describe("createProductionThreadStorage", () => {
       journalLayout: "legacy-jsonl",
     });
     await expect(legacy.journal.readAll()).resolves.toEqual([]);
+    expect(legacy.supportsImageInput).toBe(false);
+  });
+
+  it("disables images when auto layout resolves an existing legacy journal", async () => {
+    const root = tempRoot();
+    ensureThreadDirectory(root, THREAD_ID, testStateDirectoryHooks);
+    writeFileSync(threadJournalPath(root, THREAD_ID), "", { mode: 0o600 });
+    const storage = createStorage({ threadId: THREAD_ID, stateRoot: root, ownerLabel: "auto-owner", artifactLimits: { minFreeBytes: 0 } });
+    expect(storage.supportsImageInput).toBe(false);
+    await expect(storage.journal.readAll()).resolves.toEqual([]);
   });
 
   it("retains normal orphan crash-window artifacts without disabling startup", async () => {

@@ -144,6 +144,24 @@ describe("StepSnapshot compaction checkpoint references", () => {
     expect(checkThreadInvariants(state)).toEqual([]);
   });
 
+  it("requires retained items plus every later item preceding the step, without resurrecting dropped history", () => {
+    const { records, checkpoint, firstItemId, retainedItemId } = fixture();
+    const newItemId = modelItemId("post-checkpoint");
+    const last = records.at(-1)!;
+    const appended: ThreadRecord = { ...last, recordId: recordId("post-checkpoint-record"), recordSequence: last.recordSequence + 1,
+      payload: { type: "modelItem.appended", item: { itemType: "user_message", itemId: newItemId,
+        threadId: THREAD_ID, turnId: TURN_ID, text: "later input" } } };
+    const prefix = [...records, appended];
+    expect(() => replayThread(withStep(prefix, snapshotFor(checkpoint.checkpointId, [retainedItemId])))).toThrow("must match");
+    expect(() => replayThread(withStep(prefix, snapshotFor(checkpoint.checkpointId, [firstItemId, retainedItemId, newItemId])))).toThrow("must match");
+    const valid = withStep(prefix, snapshotFor(checkpoint.checkpointId, [retainedItemId, newItemId]));
+    const later: ThreadRecord = { ...appended, recordId: recordId("after-step-record"), recordSequence: valid.at(-1)!.recordSequence + 1,
+      payload: { type: "modelItem.appended", item: { itemType: "user_message", itemId: modelItemId("after-step"),
+        threadId: THREAD_ID, turnId: TURN_ID, text: "not in this snapshot" } } };
+    const state = replayThread([...valid, later]);
+    expect(checkThreadInvariants(state)).toEqual([]);
+  });
+
   it("rejects a snapshot that references an unknown checkpoint", () => {
     const { records, retainedItemId } = fixture();
 

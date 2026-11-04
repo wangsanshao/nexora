@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
+import { artifactReferencesInRecord, recordContainsImages } from "../../domain/artifact-reference-extractor.js";
 import { assertNoCredentialFields } from "../../domain/credential-fields.js";
 import { cloneJsonValue } from "../../domain/json-value.js";
 import type { CommandId, RecordId, ThreadId } from "../../domain/model.js";
@@ -21,6 +22,7 @@ import {
   assertNonSymlinkDirectory,
   assertRegularFileIfExists,
   ensureThreadDirectory,
+  threadDirectoryPath,
   threadJournalManifestPath,
   threadJournalSegmentPath,
   threadJournalSegmentsDirectoryPath,
@@ -34,12 +36,12 @@ export interface SegmentedThreadJournalOptions {
   readonly stateDirectoryHooks?: StateDirectoryPlatformHooks;
 }
 
-interface ThreadJournalManifestV1 {
+interface ThreadJournalManifest {
   readonly activeSegmentId: string;
   readonly highestDurableRecordSequence: number;
   readonly kind: "nexora.threadJournal.manifest";
   readonly layout: "jsonl-segments";
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 1 | 2;
   readonly segments: readonly ThreadJournalSegmentManifestV1[];
   readonly threadId: ThreadId;
 }
@@ -81,7 +83,7 @@ export class SegmentedThreadJournal implements ThreadJournal {
   #activeSegmentByteLength = 0;
   #activeSegmentRecordCount = 0;
   #highestDurableRecordSequence = 0;
-  #manifest: ThreadJournalManifestV1;
+  #manifest: ThreadJournalManifest;
   #terminalFailure: ThreadJournalTerminalFailureError | null = null;
 
   constructor(threadId: ThreadId, stateRoot: string, options: SegmentedThreadJournalOptions = {}) {
@@ -107,6 +109,41 @@ export class SegmentedThreadJournal implements ThreadJournal {
     }
   }
 
+  static readRecords(
+    threadId: ThreadId,
+    stateRoot: string,
+    options: { readonly durableOnly?: boolean; readonly stateDirectoryHooks?: StateDirectoryPlatformHooks } = {},
+  ): readonly ThreadRecord[] {
+    const hooks = options.stateDirectoryHooks ?? {};
+    try {
+      assertNonSymlinkDirectory(threadDirectoryPath(stateRoot, threadId), "Thread directory", hooks);
+      const manifest = readManifest(threadJournalManifestPath(stateRoot, threadId), threadId, hooks);
+      assertNonSymlinkDirectory(threadJournalSegmentsDirectoryPath(stateRoot, threadId), "Journal segments directory", hooks);
+      const records: ThreadRecord[] = [];
+      const recordsById = new Map<RecordId, ThreadRecord>();
+      const recordsByCommandId = new Map<CommandId, ThreadRecord>();
+      for (const segment of manifest.segments) {
+        const loaded = loadSegment(threadJournalSegmentPath(stateRoot, threadId, segment.segmentId), segment.closed, hooks);
+        const count = options.durableOnly
+          ? Math.max(0, Math.min(loaded.count, manifest.highestDurableRecordSequence - records.length))
+          : loaded.count;
+        for (const record of parseSegmentRecords(loaded, segment, manifest.schemaVersion, count)) {
+          validateNextRecord(record, threadId, records.length + 1, recordsById, recordsByCommandId);
+          records.push(record);
+          recordsById.set(record.recordId, record);
+          if (record.causationId.type === "command") recordsByCommandId.set(record.causationId.id, record);
+        }
+      }
+      if (manifest.highestDurableRecordSequence > records.length) {
+        throw new Error("Journal manifest durable sequence exceeds recovered records");
+      }
+      if (records.length > 0) replayThread(records);
+      return records;
+    } catch (error) {
+      throw new ThreadJournalTerminalFailureError("Segmented thread journal failed to load", { cause: error });
+    }
+  }
+
   append(record: ThreadRecord, signal?: AbortSignal): JournalAppendAck {
     this.#assertUsable();
     this.#assertOpen();
@@ -115,8 +152,14 @@ export class SegmentedThreadJournal implements ThreadJournal {
     this.#validateNextRecord(snapshot);
     try {
       assertStoredCredentialSafety(snapshot);
+      artifactReferencesInRecord(snapshot);
       const line = `${JSON.stringify(snapshot)}\n`;
       const lineBytes = Buffer.byteLength(line, "utf8");
+      if (recordContainsImages(snapshot) && this.#manifest.schemaVersion === 1) {
+        const upgraded: ThreadJournalManifest = { ...this.#manifest, schemaVersion: 2 };
+        this.#publishManifest(upgraded);
+        this.#manifest = upgraded;
+      }
       if (this.#shouldRotate(lineBytes)) {
         this.#rotateSegment(snapshot.recordSequence);
       }
@@ -225,7 +268,7 @@ export class SegmentedThreadJournal implements ThreadJournal {
     assertNonSymlinkDirectory(this.#segmentsDirectory, "Journal segments directory", this.#stateDirectoryHooks);
     const first = segmentId(1);
     this.#ensureEmptyUnpublishedSegment(first);
-    const manifest: ThreadJournalManifestV1 = {
+    const manifest: ThreadJournalManifest = {
       activeSegmentId: first,
       highestDurableRecordSequence: 0,
       kind: "nexora.threadJournal.manifest",
@@ -237,29 +280,21 @@ export class SegmentedThreadJournal implements ThreadJournal {
     this.#publishManifest(manifest);
   }
 
-  #loadManifest(): ThreadJournalManifestV1 {
-    assertRegularFileIfExists(this.#manifestPath, "Journal manifest", this.#stateDirectoryHooks);
-    const parsed = JSON.parse(readFileSync(this.#manifestPath, "utf8")) as ThreadJournalManifestV1;
-    validateManifest(parsed, this.#threadId);
-    return parsed;
+  #loadManifest(): ThreadJournalManifest {
+    return readManifest(this.#manifestPath, this.#threadId, this.#stateDirectoryHooks);
   }
 
   #loadSegments(): void {
     mkdirSync(this.#segmentsDirectory, { recursive: true, mode: 0o700 });
     assertNonSymlinkDirectory(this.#segmentsDirectory, "Journal segments directory", this.#stateDirectoryHooks);
+    let tailRepair: { readonly path: string; readonly validPrefixBytes: number } | undefined;
     for (const segment of this.#manifest.segments) {
       const loaded = loadSegment(this.#segmentPath(segment.segmentId), segment.closed, this.#stateDirectoryHooks);
-      if (segment.closed && loaded.truncatedTail) throw new Error("Closed journal segment has an unterminated tail line");
-      if (segment.closed && segment.lastRecordSequence !== segment.firstRecordSequence + loaded.count - 1) {
-        throw new Error("Closed journal segment record count does not match manifest range");
-      }
+      const records = parseSegmentRecords(loaded, segment, this.#manifest.schemaVersion);
       if (!segment.closed && loaded.truncatedTail) {
-        truncateSync(this.#segmentPath(segment.segmentId), loaded.validPrefixBytes);
-        syncFileStrict(this.#segmentPath(segment.segmentId), this.#durabilityHooks);
-        syncDirectoryStrict(this.#segmentsDirectory, this.#durabilityHooks);
+        tailRepair = { path: this.#segmentPath(segment.segmentId), validPrefixBytes: loaded.validPrefixBytes };
       }
-      for (const line of loaded.lines) {
-        const record = JSON.parse(line) as ThreadRecord;
+      for (const record of records) {
         this.#appendInMemory(record);
       }
       if (segment.segmentId === this.#manifest.activeSegmentId) {
@@ -271,10 +306,15 @@ export class SegmentedThreadJournal implements ThreadJournal {
       throw new Error("Journal manifest durable sequence exceeds recovered records");
     }
     if (this.#records.length > 0) replayThread(this.#records);
+    if (tailRepair) {
+      truncateSync(tailRepair.path, tailRepair.validPrefixBytes);
+      syncFileStrict(tailRepair.path, this.#durabilityHooks);
+      syncDirectoryStrict(this.#segmentsDirectory, this.#durabilityHooks);
+    }
     this.#highestDurableRecordSequence = this.#manifest.highestDurableRecordSequence;
   }
 
-  #publishManifest(manifest: ThreadJournalManifestV1): void {
+  #publishManifest(manifest: ThreadJournalManifest): void {
     const tempPath = `${this.#manifestPath}.${process.pid}.${Date.now()}.tmp`;
     writeFileSync(tempPath, `${JSON.stringify(manifest, null, 2)}\n`, { flag: "wx", mode: 0o600 });
     syncFileStrict(tempPath, this.#durabilityHooks);
@@ -339,12 +379,49 @@ export class SegmentedThreadJournal implements ThreadJournal {
   }
 
   #validateNextRecord(record: ThreadRecord): void {
-    if (record.threadId !== this.#threadId) throw new Error("ThreadRecord belongs to another Thread journal");
-    const expectedSequence = this.#records.length + 1;
-    if (record.recordSequence !== expectedSequence) throw new Error(`recordSequence must be ${expectedSequence}; received ${record.recordSequence}`);
-    if (this.#recordsById.has(record.recordId)) throw new Error(`Duplicate recordId: ${record.recordId}`);
-    if (record.causationId.type === "command" && this.#recordsByCommandId.has(record.causationId.id)) throw new Error(`Duplicate commandId: ${record.causationId.id}`);
+    validateNextRecord(record, this.#threadId, this.#records.length + 1, this.#recordsById, this.#recordsByCommandId);
   }
+}
+
+function readManifest(filePath: string, threadId: ThreadId, hooks: StateDirectoryPlatformHooks): ThreadJournalManifest {
+  assertRegularFileIfExists(filePath, "Journal manifest", hooks);
+  const manifest = JSON.parse(readFileSync(filePath, "utf8")) as ThreadJournalManifest;
+  validateManifest(manifest, threadId);
+  return manifest;
+}
+
+function parseSegmentRecords(
+  loaded: LoadedSegment,
+  segment: ThreadJournalSegmentManifestV1,
+  schemaVersion: ThreadJournalManifest["schemaVersion"],
+  count = loaded.count,
+): readonly ThreadRecord[] {
+  if (segment.closed && loaded.truncatedTail) throw new Error("Closed journal segment has an unterminated tail line");
+  if (segment.closed && segment.lastRecordSequence !== segment.firstRecordSequence + loaded.count - 1) {
+    throw new Error("Closed journal segment record count does not match manifest range");
+  }
+  const records = loaded.lines.slice(0, count).map((line) => JSON.parse(line) as ThreadRecord);
+  if (schemaVersion === 1 && records.some(recordContainsImages)) {
+    throw new Error("Image records require journal manifest schema version 2");
+  }
+  for (const record of records) {
+    assertStoredCredentialSafety(record);
+    artifactReferencesInRecord(record);
+  }
+  return records;
+}
+
+function validateNextRecord(
+  record: ThreadRecord,
+  threadId: ThreadId,
+  expectedSequence: number,
+  recordsById: ReadonlyMap<RecordId, ThreadRecord>,
+  recordsByCommandId: ReadonlyMap<CommandId, ThreadRecord>,
+): void {
+  if (record.threadId !== threadId) throw new Error("ThreadRecord belongs to another Thread journal");
+  if (record.recordSequence !== expectedSequence) throw new Error(`recordSequence must be ${expectedSequence}; received ${record.recordSequence}`);
+  if (recordsById.has(record.recordId)) throw new Error(`Duplicate recordId: ${record.recordId}`);
+  if (record.causationId.type === "command" && recordsByCommandId.has(record.causationId.id)) throw new Error(`Duplicate commandId: ${record.causationId.id}`);
 }
 
 function assertPositiveLimit(value: number, label: string): void {
@@ -387,8 +464,8 @@ function segmentId(value: number): string {
   return String(value).padStart(16, "0");
 }
 
-function validateManifest(manifest: ThreadJournalManifestV1, threadId: ThreadId): void {
-  if (manifest.schemaVersion !== 1 || manifest.kind !== "nexora.threadJournal.manifest" || manifest.layout !== "jsonl-segments") throw new Error("Unsupported journal manifest");
+function validateManifest(manifest: ThreadJournalManifest, threadId: ThreadId): void {
+  if ((manifest.schemaVersion !== 1 && manifest.schemaVersion !== 2) || manifest.kind !== "nexora.threadJournal.manifest" || manifest.layout !== "jsonl-segments") throw new Error("Unsupported journal manifest");
   if (manifest.threadId !== threadId) throw new Error("Journal manifest threadId mismatch");
   if (!Number.isSafeInteger(manifest.highestDurableRecordSequence) || manifest.highestDurableRecordSequence < 0) throw new Error("Journal manifest durable sequence is invalid");
   if (manifest.segments.length === 0) throw new Error("Journal manifest must contain at least one segment");

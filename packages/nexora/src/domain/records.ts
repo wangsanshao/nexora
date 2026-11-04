@@ -3,6 +3,7 @@ import type { ArtifactReference } from "./artifacts.js";
 import type { CanonicalIntentHash, CanonicalIntentV2 } from "./canonical-intent.js";
 import type { DurableEnvelope } from "./envelopes.js";
 import type { JsonValue } from "./json-value.js";
+import { parseUserImages, type UserImage } from "./image-input.js";
 import type {
   ActiveTurnStatus,
   AgentItem,
@@ -28,6 +29,7 @@ export type ModelItemRecordData =
       readonly threadId: ThreadId;
       readonly turnId: TurnId;
       readonly text: string;
+      readonly images?: readonly UserImage[];
     }
   | {
       readonly itemType: "assistant_message" | "reasoning_summary";
@@ -186,14 +188,17 @@ export type ThreadRecord = DurableEnvelope<ThreadRecordPayload>;
 
 export function toModelItemRecordData(item: ModelItem): ModelItemRecordData {
   switch (item.type) {
-    case "user_message":
+    case "user_message": {
+      const images = parseUserImages(item.images, item.threadId);
       return {
         itemType: item.type,
         itemId: item.id,
         threadId: item.threadId,
         turnId: item.turnId,
         text: item.text,
+        ...(images.length > 0 ? { images } : {}),
       };
+    }
     case "assistant_message":
     case "reasoning_summary":
       return {

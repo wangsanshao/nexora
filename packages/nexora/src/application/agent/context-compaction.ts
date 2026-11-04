@@ -1,4 +1,5 @@
 import type { ModelItem, ModelItemId } from "../../domain/model.js";
+import { imageInputsFitBudget, type ImageInputBudget } from "../../domain/image-input.js";
 import type { TokenEstimator } from "../../ports/token-estimator.js";
 
 export interface ContextCompactionInput {
@@ -10,6 +11,8 @@ export interface ContextCompactionInput {
   readonly keepLatestItems?: number;
   /** Items that must stay in the window regardless of budget (for example pending steer). */
   readonly requiredItemIds?: readonly ModelItemId[];
+  /** Hard image limits override soft newest-item retention. */
+  readonly imageBudget?: ImageInputBudget;
 }
 
 export interface ContextCompactionPlan {
@@ -47,13 +50,24 @@ export function planContextCompaction(input: ContextCompactionInput): ContextCom
   }
 
   const retained = new Set<ModelItemId>();
+  const imageSizes: number[] = [];
   let estimatedTokens = 0;
-  for (const item of items) {
-    if (!input.requiredItemIds?.includes(item.id) || retained.has(item.id)) {
-      continue;
-    }
+  const retain = (item: ModelItem): void => {
+    if (retained.has(item.id)) return;
     retained.add(item.id);
     estimatedTokens += input.estimator.estimateItem(item);
+    if (item.type === "user_message") imageSizes.push(...(item.images ?? []).map((image) => image.artifact.sizeBytes));
+  };
+  for (const item of items) {
+    if (!input.requiredItemIds?.includes(item.id)) continue;
+    retain(item);
+    if (item.type === "tool_output") {
+      const call = callsByCallId.get(item.callId);
+      if (call) retain(call);
+    }
+  }
+  if (input.imageBudget && !imageInputsFitBudget(imageSizes, input.imageBudget)) {
+    throw new RangeError("image_request_limits_exceeded");
   }
   for (let index = items.length - 1; index >= 0; index -= 1) {
     const item = items[index]!;
@@ -67,12 +81,14 @@ export function planContextCompaction(input: ContextCompactionInput): ContextCom
     if (!mustRetain && estimatedTokens + cost > input.targetTokens) {
       break;
     }
-    retained.add(item.id);
-    estimatedTokens += cost;
-    if (dependency) {
-      retained.add(dependency.id);
+    const addedSizes = item.type === "user_message" ? (item.images ?? []).map((image) => image.artifact.sizeBytes) : [];
+    if (input.imageBudget && !imageInputsFitBudget([...imageSizes, ...addedSizes], input.imageBudget)) {
+      break;
     }
+    retain(item);
+    if (dependency) retain(dependency);
   }
+  if (retained.size === 0) throw new RangeError("image_request_limits_exceeded");
   if (retained.size === items.length) {
     return null;
   }

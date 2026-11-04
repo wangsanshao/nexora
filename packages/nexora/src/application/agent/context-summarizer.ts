@@ -34,9 +34,14 @@ const credentialPattern =
  * Tool outputs and opaque state never enter the summary, and credential-like
  * substrings are redacted before the text leaves the process.
  */
-export function buildSummaryTexts(items: readonly ModelItem[], maxInputBytes: number): readonly string[] {
+export function buildSummaryTexts(items: readonly ModelItem[], maxInputBytes: number, previousSummary?: string): readonly string[] {
   const texts: string[] = [];
   let remaining = maxInputBytes;
+  if (previousSummary && remaining > 0) {
+    const prefix = truncateToBytes(previousSummary.replace(credentialPattern, "[REDACTED]"), remaining);
+    texts.push(prefix);
+    remaining -= Buffer.byteLength(prefix, "utf8");
+  }
   for (const item of items) {
     if (remaining <= 0) {
       break;
@@ -44,6 +49,7 @@ export function buildSummaryTexts(items: readonly ModelItem[], maxInputBytes: nu
     const text = (() => {
       switch (item.type) {
         case "user_message":
+          return item.images ? `${item.text}${item.text.length > 0 ? "\n" : ""}[${item.images.length} images omitted]` : item.text;
         case "assistant_message":
         case "reasoning_summary":
           return item.text;

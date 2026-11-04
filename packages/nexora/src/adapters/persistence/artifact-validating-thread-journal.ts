@@ -1,3 +1,4 @@
+import { artifactReferencesInRecords } from "../../domain/artifact-reference-extractor.js";
 import type { CommandId, RecordId, ThreadId } from "../../domain/model.js";
 import type { ThreadRecord } from "../../domain/records.js";
 import { ArtifactStoreTerminalFailureError, type ArtifactOrphanScanReport, type ArtifactStore } from "../../ports/artifact-store.js";
@@ -38,9 +39,10 @@ export class ArtifactValidatingThreadJournal implements ThreadJournal {
   }
 
   async append(record: ThreadRecord, signal?: AbortSignal): Promise<JournalAppendAck> {
-    this.#assertThread([record]);
-    await verifyArtifactReferencesInRecords([record], this.#artifactStore, signal);
-    return this.#journal.append(record, signal);
+    const snapshot = structuredClone(record) as ThreadRecord;
+    this.#assertThread([snapshot]);
+    await verifyArtifactReferencesInRecords([snapshot], this.#artifactStore, signal);
+    return this.#journal.append(snapshot, signal);
   }
 
   barrier(request: JournalBarrierRequest, signal?: AbortSignal): Awaitable<JournalBarrierAck> {
@@ -56,8 +58,8 @@ export class ArtifactValidatingThreadJournal implements ThreadJournal {
   }
 
   #assertThread(records: readonly ThreadRecord[]): void {
-    if (records.some((record) => record.threadId !== this.#threadId ||
-        record.payload.type === "artifact.referenced" && record.payload.reference.threadId !== this.#threadId)) {
+    if (records.some((record) => record.threadId !== this.#threadId) ||
+        artifactReferencesInRecords(records).some((reference) => reference.threadId !== this.#threadId)) {
       throw new ArtifactStoreTerminalFailureError("Artifact journal records and references must match their thread");
     }
   }
@@ -72,14 +74,8 @@ export async function verifyArtifactReferencesInRecords(
   artifactStore: Pick<ArtifactStore, "verify">,
   signal?: AbortSignal,
 ): Promise<void> {
-  for (const record of records) {
+  for (const reference of artifactReferencesInRecords(records)) {
     signal?.throwIfAborted();
-    if (record.payload.type === "artifact.referenced") {
-      await artifactStore.verify(record.payload.reference, signal);
-    }
+    await artifactStore.verify(reference, signal);
   }
-}
-
-function artifactReferencesInRecords(records: readonly ThreadRecord[]) {
-  return records.flatMap((record) => record.payload.type === "artifact.referenced" ? [record.payload.reference] : []);
 }

@@ -40,7 +40,10 @@ export function buildTranscript(state: ThreadState | null, options: TranscriptOp
     if (item.type === "user_message") {
       entries.push({
         sequence: item.appendedRecordSequence,
-        entry: { id: item.id, kind: "user", title: "user", text: truncate(item.text, maxTextChars) },
+        entry: {
+          id: item.id, kind: "user", title: "user", text: truncate(item.text, maxTextChars),
+          ...(item.images?.length ? { details: [`[${item.images.length} image${item.images.length === 1 ? "" : "s"} attached]`] } : {}),
+        },
       });
     } else if (item.type === "tool_call") {
       const details = buildToolCard(item.name, item.argumentsJson);

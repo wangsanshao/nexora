@@ -45,6 +45,52 @@ describe("JsonlThreadJournal", () => {
     expect(openJournal(file).readAll()).toHaveLength(2);
   });
 
+  it.each(["modelItem.appended", "turn.steerQueued"] as const)("rejects %s image fields on append before writing legacy JSONL", (type) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "nexora-jsonl-"));
+    try {
+      const file = path.join(dir, "thread.jsonl");
+      const factory = createRecordFactory();
+      const journal = openJournal(file);
+      const created = factory.record({ type: "thread.created", configRevision: "config-1" });
+      const queued = factory.record({ type: "turn.queued", turnId: turnId("turn-1") });
+      journal.append(created);
+      journal.append(queued);
+      const item = {
+        itemType: "user_message" as const, itemId: modelItemId("image-1"), threadId: FIXTURE_THREAD_ID, turnId: turnId("turn-1"), text: "Describe", images: [],
+      };
+      const image = factory.record(type === "turn.steerQueued" ? { type, turnId: item.turnId, item } : { type, item });
+      expect(() => replayThread([created, queued, image])).not.toThrow();
+      expect(() => journal.append(image)).toThrow("JSONL journal append failed");
+      expect(readFileSync(file, "utf8")).toBe(`${JSON.stringify(created)}\n${JSON.stringify(queued)}\n`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["modelItem.appended", "turn.steerQueued"] as const)("rejects %s image fields on read before truncating the legacy tail", (type) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "nexora-jsonl-"));
+    try {
+      const file = path.join(dir, "thread.jsonl");
+      const factory = createRecordFactory();
+      const created = factory.record({ type: "thread.created", configRevision: "config-1" });
+      const queued = factory.record({ type: "turn.queued", turnId: turnId("turn-1") });
+      const item = {
+        itemType: "user_message" as const, itemId: modelItemId("image-1"), threadId: FIXTURE_THREAD_ID, turnId: turnId("turn-1"), text: "Describe", images: [],
+      };
+      const image = factory.record(type === "turn.steerQueued" ? { type, turnId: item.turnId, item } : { type, item });
+      expect(() => replayThread([created, queued, image])).not.toThrow();
+      const bytes = `${JSON.stringify(created)}\n${JSON.stringify(queued)}\n${JSON.stringify(image)}\n{partial`;
+      writeFileSync(file, bytes, { mode: 0o600 });
+      expect(() => openJournal(file)).toThrow(expect.objectContaining({
+        message: "JSONL journal failed to load",
+        cause: expect.objectContaining({ message: "Legacy JSONL journals do not support image input" }),
+      }));
+      expect(readFileSync(file, "utf8")).toBe(bytes);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("rejects duplicate command IDs and keeps existing records", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "nexora-jsonl-"));
     const file = path.join(dir, "thread.jsonl");

@@ -31,6 +31,16 @@ describe("HeuristicTokenEstimator", () => {
     );
   });
 
+  it("adds a fixed conservative image allowance independent of artifact bytes", () => {
+    const estimator = new HeuristicTokenEstimator();
+    const message = userMessageFixture("look");
+    if (message.type !== "user_message") throw new Error("expected user message");
+    const image = { mediaType: "image/png" as const, width: 1, height: 1, detail: "low" as const, artifact: { schemaVersion: 1 as const, artifactId: `sha256:${"a".repeat(64)}` as const, threadId: message.threadId, relativePath: "unused", hash: `sha256:${"a".repeat(64)}` as const, sizeBytes: 1 } };
+    const baseline = estimator.estimateItem(message);
+    expect(estimator.estimateItem({ ...message, images: [image] })).toBe(baseline + 1024);
+    expect(estimator.estimateItem({ ...message, images: [image, { ...image, artifact: { ...image.artifact, sizeBytes: 524288 } }] })).toBe(baseline + 2048);
+  });
+
   it("estimates tool output and opaque payloads from their JSON", () => {
     const estimator = new HeuristicTokenEstimator();
     const output = toolOutputFixture("call-1", { content: "hello 世界" });

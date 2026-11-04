@@ -1,14 +1,20 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync, writeSync } from "node:fs";
 import path from "node:path";
 
 import type { ThreadId } from "../../domain/model.js";
 import type { ThreadRecord } from "../../domain/records.js";
+import type { ArtifactReference } from "../../domain/artifacts.js";
+import { artifactReferencesInRecords } from "../../domain/artifact-reference-extractor.js";
+import { ThreadLockHeldError } from "../../ports/thread-lock.js";
+import { DirectoryThreadLockManager } from "./directory-thread-lock.js";
+import { FilesystemArtifactStore } from "./filesystem-artifact-store.js";
 import type { DurabilitySyncHooks } from "./durability-sync.js";
 import { JsonlThreadJournal } from "./jsonl-thread-journal.js";
 import { SegmentedThreadJournal } from "./segmented-thread-journal.js";
 import {
   threadArtifactPath,
+  threadDirectoryPath,
   threadJournalManifestPath,
   threadJournalPath,
   type StateDirectoryPlatformHooks,
@@ -74,7 +80,7 @@ export async function exportThreadStorage(options: ExportThreadStorageOptions): 
     throw new ThreadExportError("export_target_exists", "Export target already exists");
   }
 
-  const records = readConfirmedRecords(stateRoot, options);
+  const records = await readConfirmedRecords(stateRoot, options);
   const filtered = records.filter(isOpaqueStateRecord);
   const exported = records.filter((record) => !isOpaqueStateRecord(record));
   const recordBytes = exported.reduce((total, record) => total + Buffer.byteLength(JSON.stringify(record), "utf8") + 1, 0);
@@ -82,7 +88,8 @@ export async function exportThreadStorage(options: ExportThreadStorageOptions): 
     throw new ThreadExportError("export_too_large", "Export exceeds the configured byte limit");
   }
 
-  const artifacts = options.includeArtifacts ? collectArtifacts(exported, options.threadId) : [];
+  const references = collectArtifacts(exported, options.threadId);
+  const artifacts = options.includeArtifacts ? references : [];
   if (artifacts.length > maxExportArtifacts) {
     throw new ThreadExportError("export_too_large", "Export exceeds the configured artifact limit");
   }
@@ -104,14 +111,19 @@ export async function exportThreadStorage(options: ExportThreadStorageOptions): 
   mkdirSync(staging, { mode: 0o700 });
   try {
     writeFileDurable(path.join(staging, recordsFileName), `${exported.map((record) => JSON.stringify(record)).join("\n")}${exported.length > 0 ? "\n" : ""}`);
-    const manifestArtifacts = artifacts.map((artifact) => {
+    const manifestArtifacts: Array<{ hash: string; sizeBytes: number; relativePath: string }> = [];
+    const artifactStore = new FilesystemArtifactStore({
+      stateRoot, maxArtifactBytes: maxExportBytes, maxTotalArtifactBytes: maxExportBytes, minFreeBytes: 0,
+      ...(options.stateDirectoryHooks ? { stateDirectoryHooks: options.stateDirectoryHooks } : {}),
+    });
+    for (const artifact of artifacts) {
       const hex = artifact.hash.slice("sha256:".length);
       const relativePath = path.posix.join("artifacts", `${hex}.bin`);
       const target = path.join(staging, relativePath);
       mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
-      writeFileDurable(target, readFileSync(threadArtifactPath(stateRoot, options.threadId, artifact.hash)));
-      return { hash: artifact.hash, sizeBytes: artifact.sizeBytes, relativePath };
-    });
+      writeFileDurable(target, await artifactStore.read(artifact));
+      manifestArtifacts.push({ hash: artifact.hash, sizeBytes: artifact.sizeBytes, relativePath });
+    }
     writeFileDurable(path.join(staging, manifestFileName), `${JSON.stringify({
       protocol: "nexora.export",
       version: 1,
@@ -119,6 +131,7 @@ export async function exportThreadStorage(options: ExportThreadStorageOptions): 
       exportedAt: new Date((options.now ?? Date.now)()).toISOString(),
       recordCount: exported.length,
       canonical: filtered.length === 0,
+      selfContained: filtered.length === 0 && (references.length === 0 || options.includeArtifacts === true),
       filtered: filtered.length === 0 ? [] : ["provider_opaque_state"],
       includeArtifacts: options.includeArtifacts === true,
       artifacts: manifestArtifacts,
@@ -146,32 +159,35 @@ export async function exportThreadStorage(options: ExportThreadStorageOptions): 
   };
 }
 
-function readConfirmedRecords(stateRoot: string, options: ExportThreadStorageOptions): readonly ThreadRecord[] {
+async function readConfirmedRecords(stateRoot: string, options: ExportThreadStorageOptions): Promise<readonly ThreadRecord[]> {
   const manifestPath = threadJournalManifestPath(stateRoot, options.threadId);
   const jsonlPath = threadJournalPath(stateRoot, options.threadId);
-  let journal: JsonlThreadJournal | SegmentedThreadJournal;
-  if (existsSync(manifestPath)) {
-    journal = new SegmentedThreadJournal(options.threadId, stateRoot, {
-      ...(options.durabilityHooks ? { durabilityHooks: options.durabilityHooks } : {}),
-      ...(options.stateDirectoryHooks ? { stateDirectoryHooks: options.stateDirectoryHooks } : {}),
-    });
-  } else if (existsSync(jsonlPath)) {
-    journal = new JsonlThreadJournal(options.threadId, jsonlPath, {
-      ...(options.durabilityHooks ? { durabilityHooks: options.durabilityHooks } : {}),
-      ...(options.stateDirectoryHooks ? { stateDirectoryHooks: options.stateDirectoryHooks } : {}),
-    });
-  } else {
-    throw new ThreadExportError("export_thread_not_found", "Export Thread journal does not exist");
-  }
+  const hooks = options.stateDirectoryHooks ? { stateDirectoryHooks: options.stateDirectoryHooks } : {};
   try {
-    const records = journal.readAll();
-    if (records.length === 0) {
-      return [];
+    if (existsSync(manifestPath)) {
+      return SegmentedThreadJournal.readRecords(options.threadId, stateRoot, { ...hooks, durableOnly: true });
     }
-    const ack = journal.barrier({ throughRecordSequence: records.at(-1)!.recordSequence });
-    return records.filter((record) => record.recordSequence <= ack.highestDurableRecordSequence);
-  } finally {
-    journal.close();
+    if (!existsSync(jsonlPath)) {
+      throw new ThreadExportError("export_thread_not_found", "Export Thread journal does not exist");
+    }
+    // Legacy journals have no published durable watermark, so capture their
+    // recoverable prefix only while no writer can append to it.
+    const lock = new DirectoryThreadLockManager(options.stateDirectoryHooks).acquire({
+      threadId: options.threadId,
+      threadDirectory: threadDirectoryPath(stateRoot, options.threadId),
+      ownerLabel: "nexora-export",
+    });
+    try {
+      return await lock.withMutation(() => JsonlThreadJournal.readRecords(options.threadId, jsonlPath, hooks));
+    } finally {
+      await lock.release();
+    }
+  } catch (error) {
+    if (error instanceof ThreadExportError) throw error;
+    if (error instanceof ThreadLockHeldError) {
+      throw new ThreadExportError("export_thread_locked", "Export legacy Thread journal is locked", { cause: error });
+    }
+    throw new ThreadExportError("export_journal_invalid", "Export Thread journal is unreadable or invalid", { cause: error });
   }
 }
 
@@ -182,19 +198,17 @@ function isOpaqueStateRecord(record: ThreadRecord): boolean {
 function collectArtifacts(
   records: readonly ThreadRecord[],
   threadId: ThreadId,
-): readonly { readonly hash: `sha256:${string}`; readonly sizeBytes: number }[] {
-  const artifacts = new Map<string, { hash: `sha256:${string}`; sizeBytes: number }>();
-  for (const record of records) {
-    if (record.payload.type !== "artifact.referenced") {
-      continue;
-    }
-    const reference = record.payload.reference;
-    if (reference.threadId !== threadId) {
-      throw new ThreadExportError("export_artifact_invalid", "Export artifact belongs to another Thread");
-    }
-    artifacts.set(reference.hash, { hash: reference.hash, sizeBytes: reference.sizeBytes });
+): readonly ArtifactReference[] {
+  let references: readonly ArtifactReference[];
+  try {
+    references = artifactReferencesInRecords(records);
+  } catch {
+    throw new ThreadExportError("export_artifact_invalid", "Export artifact references are invalid");
   }
-  return [...artifacts.values()].sort((left, right) => left.hash.localeCompare(right.hash));
+  if (references.some((reference) => reference.threadId !== threadId)) {
+    throw new ThreadExportError("export_artifact_invalid", "Export artifact belongs to another Thread");
+  }
+  return [...references].sort((left, right) => left.hash.localeCompare(right.hash));
 }
 
 function writeFileDurable(filePath: string, contents: string | Uint8Array): void {

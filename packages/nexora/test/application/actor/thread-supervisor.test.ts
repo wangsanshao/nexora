@@ -35,6 +35,7 @@ const deterministicMaterialSource: StepSnapshotMaterialSource = ({ state }) => (
       reasoningSummaries: false,
       providerOpaqueState: false,
       structuredOutput: false,
+      imageInput: false,
     },
     opaqueStateCompatibilityKey: null,
     parameters: {},

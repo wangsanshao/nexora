@@ -494,6 +494,11 @@ describe("OpenAiResponsesModelProvider", () => {
     });
   });
 
+  it("allows explicit image input disablement without inferring model names", async () => {
+    const provider = new OpenAiResponsesModelProvider({ model: "image-looking-name", client: streamOf([]), capabilities: { imageInput: false } });
+    expect((await provider.resolveModel("another-name")).capabilities.imageInput).toBe(false);
+  });
+
   it("exposes the declared capabilities as the resolved model", async () => {
     const provider = new OpenAiResponsesModelProvider({
       model: "gpt-test",
@@ -509,6 +514,7 @@ describe("OpenAiResponsesModelProvider", () => {
         reasoningSummaries: true,
         providerOpaqueState: true,
         structuredOutput: true,
+        imageInput: true,
       },
       opaqueStateCompatibilityKey: "openai:gpt-test:responses",
     });

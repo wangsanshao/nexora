@@ -2,6 +2,7 @@ import type { ApprovalAuditSummary, ApprovalPurpose, ApprovalStatus } from "../.
 import type { ArtifactReference } from "../../domain/artifacts.js";
 import type { CanonicalIntentHash, CanonicalIntentV2 } from "../../domain/canonical-intent.js";
 import type { JsonValue } from "../../domain/json-value.js";
+import { parseUserImages, type UserImage } from "../../domain/image-input.js";
 import type {
   ActiveTurnStatus,
   ActivityRef,
@@ -32,6 +33,7 @@ export type ModelItemCommandData =
       readonly threadId: ThreadId;
       readonly turnId: TurnId;
       readonly text: string;
+      readonly images?: readonly UserImage[];
     }
   | {
       readonly itemType: "assistant_message" | "reasoning_summary";
@@ -233,6 +235,11 @@ export function threadCommandTurnId(command: ThreadCommand): TurnId | null {
 }
 
 function cloneModelItemCommandData(item: ModelItemCommandData): ModelItemCommandData {
+  if (item.itemType === "user_message") {
+    const images = parseUserImages(item.images, item.threadId);
+    return { itemType: item.itemType, itemId: item.itemId, threadId: item.threadId,
+      turnId: item.turnId, text: item.text, ...(images.length > 0 ? { images } : {}) };
+  }
   return structuredClone(item) as ModelItemCommandData;
 }
 
@@ -248,13 +255,7 @@ export function threadCommandToRecordPayload(command: ThreadCommand): ThreadReco
       return {
         type: "turn.steerQueued",
         turnId: command.turnId,
-        item: {
-          itemType: "user_message",
-          itemId: command.item.itemId,
-          threadId: command.item.threadId,
-          turnId: command.item.turnId,
-          text: command.item.text,
-        },
+        item: cloneModelItemCommandData(command.item) as Extract<ModelItemCommandData, { itemType: "user_message" }>,
       };
     case "turn.changePhase":
       return {

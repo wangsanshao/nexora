@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, constants, existsSync, linkSync, mkdirSync, mkdtempSync, promises as fsPromises, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { FilesystemArtifactStore } from "../../../src/adapters/persistence/filesystem-artifact-store.js";
 import { threadArtifactPath } from "../../../src/adapters/persistence/state-directory.js";
@@ -22,6 +23,7 @@ const THREAD_ID = threadId("thread-1");
 let tempRoots: string[] = [];
 
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const root of tempRoots) {
     rmSync(root, { recursive: true, force: true });
   }
@@ -54,6 +56,23 @@ function sha256(content: Uint8Array): ArtifactHash {
   return `sha256:${createHash("sha256").update(content).digest("hex")}`;
 }
 
+function interceptReads(onRead: (buffer: Buffer, bytesRead: number, requested: number) => void) {
+  const handles: FileHandle[] = [];
+  const originalOpen = fsPromises.open;
+  const open = vi.spyOn(fsPromises, "open").mockImplementation(async (filePath, flags, mode) => {
+    const handle = await originalOpen(filePath, flags, mode);
+    handles.push(handle);
+    const originalRead = handle.read.bind(handle);
+    vi.spyOn(handle, "read").mockImplementation((async (buffer: Buffer, offset: number, length: number, position: number) => {
+      const result = await originalRead(buffer, offset, length, position);
+      onRead(buffer, result.bytesRead, length);
+      return result;
+    }) as typeof handle.read);
+    return handle;
+  });
+  return { handles, open };
+}
+
 describe("FilesystemArtifactStore", () => {
   it("rejects symlink state roots and invokes Windows ACL hooks", () => {
     const parent = tempRoot();
@@ -73,7 +92,7 @@ describe("FilesystemArtifactStore", () => {
     expect(aclCalls).toBeGreaterThanOrEqual(3);
   });
 
-  it("rejects operations after state root is replaced by a symlink", () => {
+  it("rejects operations after state root is replaced by a symlink", async () => {
     const parent = tempRoot();
     const state = path.join(parent, "state");
     const artifactStore = store(state);
@@ -87,11 +106,11 @@ describe("FilesystemArtifactStore", () => {
       ArtifactStoreTerminalFailureError,
     );
     expect(() => artifactStore.verify(reference)).toThrow(ArtifactStoreTerminalFailureError);
-    expect(() => artifactStore.read(reference)).toThrow(ArtifactStoreTerminalFailureError);
+    await expect(artifactStore.read(reference)).rejects.toBeInstanceOf(ArtifactStoreTerminalFailureError);
     expect(() => artifactStore.scanOrphans({ threadId: THREAD_ID, referencedArtifacts: [] })).toThrow(ArtifactStoreTerminalFailureError);
   });
 
-  it("writes, syncs, renames, syncs the parent directory, and verifies before returning", () => {
+  it("writes, syncs, renames, syncs the parent directory, and verifies before returning", async () => {
     const root = tempRoot();
     const events: string[] = [];
     const artifactStore = store(root, {
@@ -118,7 +137,123 @@ describe("FilesystemArtifactStore", () => {
     expect(events.some((event) => event.startsWith("rename:"))).toBe(true);
     expect(events).toContain(`syncDirectory:${path.basename(path.dirname(path.resolve(root, reference.relativePath)))}`);
     expect(events.at(-1)).toBe(`syncDirectory:${path.basename(root)}`);
-    expect(Buffer.from(artifactStore.read(reference)).toString("utf8")).toBe("hello");
+    expect(Buffer.from(await artifactStore.read(reference)).toString("utf8")).toBe("hello");
+  });
+
+  it("reads bounded descriptor chunks and returns the exact bytes that were hashed", async () => {
+    const content = Buffer.alloc(128 * 1024, 0x61);
+    const artifactStore = store(tempRoot(), { maxArtifactBytes: content.length, maxTotalArtifactBytes: content.length });
+    const reference = artifactStore.put({ threadId: THREAD_ID, content });
+    const requests: number[] = [];
+    const { handles, open } = interceptReads((_buffer, _bytes, requested) => { requests.push(requested); });
+
+    expect(Buffer.from(await artifactStore.read(reference))).toEqual(content);
+    expect(requests).toEqual([64 * 1024, 64 * 1024, 1]);
+    expect(open).toHaveBeenCalledTimes(1);
+    if (constants.O_NOFOLLOW) expect(Number(open.mock.calls[0]![1]) & constants.O_NOFOLLOW).toBe(constants.O_NOFOLLOW);
+    expect(handles[0]!.fd).toBe(-1);
+  });
+
+  it("hashes the returned descriptor buffer, not an earlier pathname read", async () => {
+    const artifactStore = store();
+    const reference = artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
+    const { handles } = interceptReads((buffer, bytesRead) => { if (bytesRead > 0) buffer[0] = 0x78; });
+    await expect(artifactStore.read(reference)).rejects.toBeInstanceOf(ArtifactStoreTerminalFailureError);
+    expect(handles[0]!.fd).toBe(-1);
+    expect(() => artifactStore.verify(reference)).toThrow(ArtifactStoreTerminalFailureError);
+  });
+
+  it("rejects artifact growth during a chunk read without exceeding cap plus one", async () => {
+    const root = tempRoot();
+    const artifactStore = store(root, { maxArtifactBytes: 5 });
+    const reference = artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
+    let totalBytes = 0;
+    const { handles } = interceptReads((_buffer, bytesRead) => {
+      totalBytes += bytesRead;
+      if (totalBytes === 5) appendFileSync(path.resolve(root, reference.relativePath), "oversized");
+    });
+    await expect(artifactStore.read(reference)).rejects.toBeInstanceOf(ArtifactStoreTerminalFailureError);
+    expect(totalBytes).toBe(6);
+    expect(handles[0]!.fd).toBe(-1);
+  });
+
+  it("rejects same-content pathname replacement while the descriptor is open", async () => {
+    const root = tempRoot();
+    const artifactStore = store(root);
+    const reference = artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
+    const filePath = path.resolve(root, reference.relativePath);
+    let replaced = false;
+    const { handles } = interceptReads(() => {
+      if (replaced) return;
+      replaced = true;
+      renameSync(filePath, `${filePath}.retained`);
+      writeFileSync(filePath, "hello", { mode: 0o600 });
+    });
+    await expect(artifactStore.read(reference)).rejects.toBeInstanceOf(ArtifactStoreTerminalFailureError);
+    expect(handles[0]!.fd).toBe(-1);
+  });
+
+  it("rejects hard links introduced while reading", async () => {
+    const root = tempRoot();
+    const artifactStore = store(root);
+    const reference = artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
+    const filePath = path.resolve(root, reference.relativePath);
+    let linked = false;
+    const { handles } = interceptReads(() => {
+      if (!linked) { linked = true; linkSync(filePath, `${filePath}.linked`); }
+    });
+    await expect(artifactStore.read(reference)).rejects.toBeInstanceOf(ArtifactStoreTerminalFailureError);
+    expect(handles[0]!.fd).toBe(-1);
+  });
+
+  it.runIf(process.platform !== "win32")("rejects descriptor privacy changes while reading", async () => {
+    const root = tempRoot();
+    const artifactStore = store(root);
+    const reference = artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
+    const { handles } = interceptReads(() => { chmodSync(path.resolve(root, reference.relativePath), 0o644); });
+    await expect(artifactStore.read(reference)).rejects.toBeInstanceOf(ArtifactStoreTerminalFailureError);
+    expect(handles[0]!.fd).toBe(-1);
+  });
+
+  it("rejects a symlink introduced between pathname checks and open", async () => {
+    const root = tempRoot();
+    const artifactStore = store(root);
+    const reference = artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
+    const filePath = path.resolve(root, reference.relativePath);
+    const originalOpen = fsPromises.open;
+    vi.spyOn(fsPromises, "open").mockImplementation(async (targetPath, flags, mode) => {
+      renameSync(filePath, `${filePath}.retained`);
+      symlinkSync(`${filePath}.retained`, filePath);
+      return originalOpen(targetPath, flags, mode);
+    });
+    await expect(artifactStore.read(reference)).rejects.toBeInstanceOf(ArtifactStoreTerminalFailureError);
+  });
+
+  it("honors abort between chunks, closes the descriptor and does not poison the store", async () => {
+    const artifactStore = store();
+    const reference = artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
+    const controller = new AbortController();
+    const reason = new Error("caller cancelled");
+    const { handles } = interceptReads(() => { controller.abort(reason); });
+    await expect(artifactStore.read(reference, controller.signal)).rejects.toBe(reason);
+    expect(handles[0]!.fd).toBe(-1);
+    vi.restoreAllMocks();
+    expect(Buffer.from(await artifactStore.read(reference)).toString()).toBe("hello");
+    const alreadyAborted = AbortSignal.abort(reason);
+    await expect(artifactStore.read(reference, alreadyAborted)).rejects.toBe(reason);
+    expect(artifactStore.verify(reference).verified).toBe(true);
+  });
+
+  it("rejects oversized files before descriptor read in async and synchronous verification", async () => {
+    const root = tempRoot();
+    const writer = store(root);
+    const reference = writer.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
+    const limited = store(root, { maxArtifactBytes: 4 });
+    const open = vi.spyOn(fsPromises, "open");
+    await expect(limited.read(reference)).rejects.toBeInstanceOf(ArtifactStoreTerminalFailureError);
+    expect(open).not.toHaveBeenCalled();
+    const syncLimited = store(root, { maxArtifactBytes: 4 });
+    expect(() => syncLimited.verify(reference)).toThrow(ArtifactStoreTerminalFailureError);
   });
 
   it("reuses an existing artifact with matching hash and size", () => {
@@ -354,12 +489,12 @@ describe("FilesystemArtifactStore", () => {
     expect(() => artifactStore.scanOrphans({ threadId: THREAD_ID, referencedArtifacts: [] })).toThrow(ArtifactStoreTerminalFailureError);
   });
 
-  it("fails closed when verifying a missing artifact", () => {
+  it("fails closed when verifying a missing artifact", async () => {
     const artifactStore = store();
     const reference = artifactStore.put({ threadId: THREAD_ID, content: Buffer.from("hello") });
     rmSync(path.resolve(tempRoots[0]!, reference.relativePath));
 
     expect(() => artifactStore.verify(reference)).toThrow(ArtifactStoreTerminalFailureError);
-    expect(() => artifactStore.read(reference)).toThrow(ArtifactStoreTerminalFailureError);
+    await expect(artifactStore.read(reference)).rejects.toBeInstanceOf(ArtifactStoreTerminalFailureError);
   });
 });

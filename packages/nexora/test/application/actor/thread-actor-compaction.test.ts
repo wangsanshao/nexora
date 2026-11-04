@@ -1,7 +1,8 @@
 import { DeterministicIdSource, FakeClock } from "@nexora-codeworks/testkit";
 import { describe, expect, it } from "vitest";
 
-import { ThreadActor } from "../../../src/application/actor/thread-actor.js";
+import { ThreadActor, type ThreadActorOptions } from "../../../src/application/actor/thread-actor.js";
+import { imageInputLimits } from "../../../src/domain/image-input.js";
 import type { StepSnapshotMaterialSource } from "../../../src/application/actor/step-snapshot-capture.js";
 import type { TurnTaskContext } from "../../../src/application/actor/turn-task.js";
 import type { ContextSummarizer } from "../../../src/application/agent/context-summarizer.js";
@@ -51,6 +52,7 @@ const materialSource: StepSnapshotMaterialSource = ({ state, stepId }) => ({
       reasoningSummaries: false,
       providerOpaqueState: false,
       structuredOutput: false,
+      imageInput: false,
     },
     opaqueStateCompatibilityKey: null,
     parameters: {},
@@ -94,6 +96,7 @@ function createActor(
   } = {},
   source: StepSnapshotMaterialSource = materialSource,
   summarizer?: ContextSummarizer,
+  imageInputBudget?: ThreadActorOptions["imageInputBudget"],
 ): ThreadActor {
   return new ThreadActor({
     threadId: THREAD_ID,
@@ -109,6 +112,7 @@ function createActor(
     maxPendingSteerBytes: 1024,
     maxSteerItemBytes: 256,
     ...(summarizer === undefined ? {} : { contextSummarizer: summarizer }),
+    ...(imageInputBudget ? { imageInputBudget } : {}),
     ...(contextWindowTokens === undefined
       ? {}
       : {
@@ -126,7 +130,7 @@ function createActor(
   });
 }
 
-async function prepareTurn(actor: ThreadActor): Promise<void> {
+async function prepareTurn(actor: ThreadActor, withImage = false): Promise<void> {
   await actor.start();
   await actor.submit(submission("create", { type: "thread.create", configRevision: "config-1" }));
   await actor.submit(submission("queue", { type: "turn.queue", turnId: TURN_ID }));
@@ -141,6 +145,12 @@ async function prepareTurn(actor: ThreadActor): Promise<void> {
           threadId: THREAD_ID,
           turnId: TURN_ID,
           text: `steer ${index}`,
+          ...(withImage && index === 1 ? { images: [{
+            mediaType: "image/png" as const, width: 1, height: 1, detail: "low" as const,
+            artifact: { schemaVersion: 1 as const, artifactId: `sha256:${"a".repeat(64)}` as const,
+              hash: `sha256:${"a".repeat(64)}` as const, threadId: THREAD_ID, sizeBytes: 69,
+              relativePath: `threads/thread-1/artifacts/sha256/aa/${"a".repeat(64)}.bin` },
+          }] } : {}),
         },
       }),
     );
@@ -191,7 +201,34 @@ const switchingMaterialSource: StepSnapshotMaterialSource = (request) => {
   };
 };
 
+const imageMaterialSource: StepSnapshotMaterialSource = (request) => {
+  const base = materialSource(request);
+  return { ...base, model: { ...base.model, capabilities: { ...base.model.capabilities, imageInput: true } } };
+};
+const imageBudget = { limits: { ...imageInputLimits, maxImageStringBytes: 1_048_576 }, estimator };
+
 describe("ThreadActor pre-turn compaction", () => {
+  it("retains current images after the first sampling consumed their steer", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const actor = createActor(journal, 350, {}, imageMaterialSource, undefined, imageBudget);
+    await prepareTurn(actor, true);
+    await runTurn(actor);
+    expect(actor.state()!.samplingSteps).toHaveLength(2);
+    expect(actor.state()!.checkpoints[0]!.retainedItemIds).toContain(modelItemId("steer-1"));
+    expect(actor.state()!.samplingSteps[1]!.snapshot.context.itemIds).toContain(modelItemId("steer-1"));
+    expect(actor.state()!.pendingSteers).toHaveLength(0);
+    await actor.stop();
+  });
+
+  it("never starts the next image sampling when its checkpoint barrier fails", async () => {
+    const journal = new BarrierFailingCheckpointJournal(new InMemoryThreadJournal(THREAD_ID));
+    const actor = createActor(journal, 350, {}, imageMaterialSource, undefined, imageBudget);
+    await prepareTurn(actor, true);
+    await runTurn(actor);
+    expect(journal.delegate.readAll().some((record) => record.payload.type === "context.compacted")).toBe(true);
+    expect(journal.delegate.readAll().filter((record) => record.payload.type === "samplingStep.started")).toHaveLength(1);
+    expect(actor.runtimeState).toBe("faulted");
+  });
   it("compacts before a sampling step and records a durable checkpoint", async () => {
     const journal = new InMemoryThreadJournal(THREAD_ID);
     const actor = createActor(journal, 250);

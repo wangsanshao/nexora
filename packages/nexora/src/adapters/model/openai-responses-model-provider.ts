@@ -93,6 +93,7 @@ export class OpenAiResponsesModelProvider implements ModelProvider {
       // disabling the capability. Pass `capabilities.structuredOutput: false`
       // for endpoints that do not support it.
       structuredOutput: true,
+      imageInput: true,
       ...options.capabilities,
     };
     this.#opaqueStateCompatibilityKey =

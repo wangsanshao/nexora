@@ -60,6 +60,25 @@ function captureError(run: () => unknown): ModelProviderError {
 }
 
 describe("buildOpenAiResponsesBody", () => {
+  it.each(["describe these", ""])("maps ordered low-detail inline images after optional user text %s", (text) => {
+    const first = { mediaType: "image/png" as const, width: 1, height: 1, detail: "low" as const, sizeBytes: 1, base64: "AA==" };
+    const second = { ...first, mediaType: "image/webp" as const, base64: "AQ==" };
+    const source = createStepSnapshotInput();
+    const body = buildOpenAiResponsesBody(build({
+      items: [{ type: "user_message", itemId: modelItemId("user-1"), text, images: [first, second] }],
+      model: { capabilities: { ...source.model.capabilities, imageInput: true } },
+    }));
+    expect(body.input).toEqual([
+      { role: "developer", content: [{ type: "input_text", text: "Keep changes focused." }] },
+      { role: "user", content: [
+        ...(text ? [{ type: "input_text", text }] : []),
+        { type: "input_image", image_url: "data:image/png;base64,AA==", detail: "low" },
+        { type: "input_image", image_url: "data:image/webp;base64,AQ==", detail: "low" },
+      ] },
+    ]);
+    expect(JSON.stringify(body)).not.toContain("artifact");
+  });
+
   it("emits a stable key order with streaming and no stored response", () => {
     const body = buildOpenAiResponsesBody(build());
 

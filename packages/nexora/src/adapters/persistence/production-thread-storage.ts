@@ -47,6 +47,7 @@ export interface ProductionThreadStorageOptions {
 export interface ProductionThreadStorage {
   readonly journal: ThreadJournal;
   readonly artifactStore: ArtifactStore;
+  readonly supportsImageInput: boolean;
   readonly durability: StateDurabilityCapability;
   readonly projectionStore: ProjectionStore | null;
   readonly projectionSync: ThreadProjectionSync | null;
@@ -105,6 +106,7 @@ export function createProductionThreadStorage(options: ProductionThreadStorageOp
   const projectionStore = options.projectionStore ?? null;
   return {
     artifactStore,
+    supportsImageInput: layout === "manifested-segments",
     durability,
     journal,
     projectionStore,

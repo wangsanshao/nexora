@@ -1,4 +1,8 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
+
+import type { UserImage } from "../../../src/domain/image-input.js";
+import { PNG_IMAGE, JPEG_IMAGE, WEBP_IMAGE } from "../../fixtures/image-input-fixture.js";
 
 import { ContextManager } from "../../../src/application/agent/context-manager.js";
 import { hashCanonicalJson } from "../../../src/domain/canonical-hash.js";
@@ -24,6 +28,10 @@ const CALL_ID = toolCallId("call-1");
 
 const limits: ModelRequestLimits = {
   maxInputItems: 16,
+  maxImages: 4,
+  maxImageBytes: 524_288,
+  maxTotalImageBytes: 1_048_576,
+  maxEncodedImageBytes: 1_398_112,
   maxInputBytes: 8_192,
   inputJson: {
     maxDepth: 8,
@@ -95,7 +103,86 @@ function itemFixtures(): ModelItem[] {
   ];
 }
 
+function imageFixture(bytes = PNG_IMAGE, mediaType: UserImage["mediaType"] = "image/png"): UserImage {
+  const hex = createHash("sha256").update(bytes).digest("hex");
+  const hash = `sha256:${hex}` as const;
+  return { mediaType, width: 1, height: 1, detail: "low", artifact: {
+    schemaVersion: 1, artifactId: hash, threadId: THREAD_ID, hash, sizeBytes: bytes.length,
+    relativePath: `threads/thread-1/artifacts/sha256/${hex.slice(0, 2)}/${hex}.bin`,
+  } };
+}
+
+function imageRequestItems(images: readonly UserImage[]): ModelItem[] {
+  return [{ ...itemFixtures()[0]!, type: "user_message", text: "Describe", images } as ModelItem];
+}
+
+function imageSnapshot(items: readonly ModelItem[], imageInput = true) {
+  const source = createStepSnapshotInput({ itemIds: items.map((item) => item.id) });
+  return parseStepSnapshot({ ...source, model: { ...source.model, capabilities: { ...source.model.capabilities, imageInput } } }, TEST_STEP_SNAPSHOT_LIMITS);
+}
+
+const imageLimits: ModelRequestLimits = { ...limits, inputJson: { ...limits.inputJson, maxStringBytes: 1_048_576 } };
+
 describe("ContextManager", () => {
+  it.each([{ bytes: PNG_IMAGE, mediaType: "image/png" }, { bytes: JPEG_IMAGE, mediaType: "image/jpeg" }, { bytes: WEBP_IMAGE, mediaType: "image/webp" }] as const)("resolves validated $mediaType bytes into owned inline input", async ({ bytes, mediaType }) => {
+    const image = imageFixture(bytes, mediaType);
+    const items = imageRequestItems([image]);
+    const snapshot = imageSnapshot(items);
+    const manager = new ContextManager({ limits: imageLimits, threadId: THREAD_ID, artifactStore: { read: () => bytes } });
+    expect(() => manager.buildModelRequest({ snapshot, modelItems: items })).toThrow(/resolution/);
+    const request = await manager.prepareModelRequest({ snapshot, modelItems: items }, new AbortController().signal);
+    expect(request.input[0]).toEqual({ type: "user_message", itemId: items[0]!.id, text: "Describe", images: [{ mediaType, width: 1, height: 1, detail: "low", sizeBytes: bytes.length, base64: bytes.toString("base64") }] });
+    expect(Object.isFrozen(request.input[0])).toBe(true);
+    expect(JSON.stringify(request.input)).not.toContain("artifact");
+    expect(JSON.stringify(request.input)).not.toContain("relativePath");
+  });
+
+  it("captures selected descriptors/text before await and reads repeated references once", async () => {
+    const image = imageFixture();
+    const items = imageRequestItems([image, image]);
+    const ignored = { ...items[0]!, id: modelItemId("ignored"), images: [imageFixture(JPEG_IMAGE, "image/jpeg")] } as ModelItem;
+    let reads = 0;
+    let release!: (bytes: Uint8Array) => void;
+    const pending = new Promise<Uint8Array>((resolve) => { release = resolve; });
+    const manager = new ContextManager({ limits: imageLimits, threadId: THREAD_ID, artifactStore: { read: () => { reads += 1; return pending; } } });
+    const requestPromise = manager.prepareModelRequest({ snapshot: imageSnapshot(items), modelItems: [...items, ignored] }, new AbortController().signal);
+    (image as { width: number }).width = 2;
+    (image.artifact as { relativePath: string }).relativePath = "mutated";
+    (items[0] as { text: string }).text = "mutated";
+    release(PNG_IMAGE);
+    const request = await requestPromise;
+    expect(reads).toBe(1);
+    expect(request.input).toHaveLength(1);
+    expect(request.input[0]).toMatchObject({ text: "Describe", images: [{ width: 1 }, { width: 1 }] });
+  });
+
+  it("rejects capability, per-image/count/total/thread limits before artifact IO", async () => {
+    const image = imageFixture();
+    const items = imageRequestItems([image, image]);
+    let reads = 0;
+    const artifactStore = { read: () => { reads += 1; return PNG_IMAGE; } };
+    const signal = new AbortController().signal;
+    await expect(new ContextManager({ limits: imageLimits, artifactStore }).prepareModelRequest({ snapshot: imageSnapshot(items, false), modelItems: items }, signal)).rejects.toThrow(/imageInput/);
+    for (const overrides of [{ maxImages: 1 }, { maxImageBytes: image.artifact.sizeBytes - 1 }, { maxTotalImageBytes: image.artifact.sizeBytes }, { maxEncodedImageBytes: 1 }]) {
+      await expect(new ContextManager({ limits: { ...imageLimits, ...overrides }, artifactStore }).prepareModelRequest({ snapshot: imageSnapshot(items), modelItems: items }, signal)).rejects.toThrow(/limits/);
+    }
+    await expect(new ContextManager({ limits: imageLimits, threadId: threadId("other"), artifactStore }).prepareModelRequest({ snapshot: imageSnapshot(items), modelItems: items }, signal)).rejects.toThrow(/thread/);
+    expect(reads).toBe(0);
+  });
+
+  it("rejects size/hash/sniffed descriptor mismatches and observes abort after read", async () => {
+    const image = imageFixture();
+    const items = imageRequestItems([image]);
+    const input = { snapshot: imageSnapshot(items), modelItems: items };
+    for (const bytes of [PNG_IMAGE.subarray(1), Buffer.alloc(PNG_IMAGE.length)]) {
+      await expect(new ContextManager({ limits: imageLimits, artifactStore: { read: () => bytes } }).prepareModelRequest(input, new AbortController().signal)).rejects.toThrow(/mismatch/);
+    }
+    const wrongMetadata = imageRequestItems([{ ...image, width: 2 }]);
+    await expect(new ContextManager({ limits: imageLimits, artifactStore: { read: () => PNG_IMAGE } }).prepareModelRequest({ snapshot: imageSnapshot(wrongMetadata), modelItems: wrongMetadata }, new AbortController().signal)).rejects.toThrow(/metadata mismatch/);
+    const controller = new AbortController();
+    await expect(new ContextManager({ limits: imageLimits, artifactStore: { read: () => { controller.abort(new Error("stop")); return PNG_IMAGE; } } }).prepareModelRequest(input, controller.signal)).rejects.toThrow("stop");
+  });
+
   it("builds ModelRequest input exactly in snapshot context order", () => {
     const items = itemFixtures();
     const snapshot = parseStepSnapshot(

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { planContextCompaction } from "../../../src/application/agent/context-compaction.js";
 import type { ModelItem } from "../../../src/domain/model.js";
+import { imageInputLimits, type ImageInputBudget } from "../../../src/domain/image-input.js";
 import type { TokenEstimator } from "../../../src/ports/token-estimator.js";
 import {
   assistantMessageFixture,
@@ -21,7 +22,52 @@ function ids(items: readonly ModelItem[]): readonly string[] {
   return items.map((item) => item.id);
 }
 
+function imageMessage(text: string, sizeBytes = 69): ModelItem {
+  const item = userMessageFixture(text);
+  if (item.type !== "user_message") throw new Error("Expected user fixture");
+  const hash = `sha256:${"a".repeat(64)}` as const;
+  return { ...item, images: [{
+    mediaType: "image/png", width: 1, height: 1, detail: "low",
+    artifact: { schemaVersion: 1, artifactId: hash, hash, threadId: item.threadId, sizeBytes,
+      relativePath: `threads/thread-1/artifacts/sha256/aa/${"a".repeat(64)}.bin` },
+  }] };
+}
+
+const imageBudget: ImageInputBudget = { ...imageInputLimits, maxImages: 1, maxImageStringBytes: 1_048_576 };
+
 describe("planContextCompaction", () => {
+  it("lets hard image budgets override newest retention without dropping current images", () => {
+    const old = imageMessage("old");
+    const current = imageMessage("current");
+    const items = [old, current, assistantMessageFixture("reply")];
+    const plan = planContextCompaction({ items, targetTokens: 10, estimator: unitEstimator,
+      keepLatestItems: 3, requiredItemIds: [current.id], imageBudget });
+    expect(plan?.retainedItemIds).toEqual(ids(items.slice(1)));
+    expect(plan?.droppedItemIds).toEqual([old.id]);
+  });
+
+  it("refuses an over-budget required image instead of silently dropping it", () => {
+    const required = imageMessage("current", 100);
+    expect(() => planContextCompaction({ items: [imageMessage("old"), required], targetTokens: 10,
+      estimator: unitEstimator, requiredItemIds: [required.id], imageBudget: { ...imageBudget, maxImageBytes: 99 },
+    })).toThrow("image_request_limits_exceeded");
+  });
+
+  it("fails explicitly rather than returning an empty retained window", () => {
+    expect(() => planContextCompaction({ items: [userMessageFixture("old"), imageMessage("latest", 100)],
+      targetTokens: 10, estimator: unitEstimator, imageBudget: { ...imageBudget, maxImageBytes: 99 },
+    })).toThrow("image_request_limits_exceeded");
+  });
+
+  it("retains a required tool output together with its call outside the newest window", () => {
+    const call = toolCallFixture("required", "read_file", "{}");
+    const output = toolOutputFixture("required", "ok");
+    const last = assistantMessageFixture("reply");
+    const plan = planContextCompaction({ items: [userMessageFixture("old"), call, output, last],
+      targetTokens: 1, estimator: unitEstimator, keepLatestItems: 1, requiredItemIds: [output.id] });
+    expect(plan?.retainedItemIds).toEqual(ids([call, output, last]));
+    expect(plan?.estimatedTokens).toBe(3);
+  });
   it("drops the oldest items beyond the target while keeping the newest", () => {
     const items = [
       userMessageFixture("one"),

@@ -1,4 +1,5 @@
 import { createToolCallIntentV2, hashCanonicalIntent } from "./canonical-intent.js";
+import { parseArtifactReference, parseUserImages } from "./image-input.js";
 import {
   computeCompactionBaselineHash,
   computeCompactionCheckpointId,
@@ -228,8 +229,31 @@ export function checkThreadInvariants(state: ThreadState): readonly InvariantVio
     }
   }
 
+  const references = new Map<string, ThreadState["artifactReferences"][number]>();
+  for (const reference of state.artifactReferences) {
+    try {
+      const parsed = parseArtifactReference(reference, state.thread.id);
+      if (references.has(parsed.artifactId)) add("artifact.duplicateReference", "Duplicate ArtifactReference");
+      references.set(parsed.artifactId, parsed);
+    } catch { add("artifact.invalidReference", "Invalid ArtifactReference"); }
+  }
   const seenModelItemIds = new Set<string>();
   for (const item of state.modelItems) {
+    if (item.type === "user_message") {
+      try {
+        const images = parseUserImages(item.images, state.thread.id);
+        if (item.images !== undefined && images.length === 0) {
+          add("modelItem.emptyImages", "Empty user images must be omitted");
+        }
+        for (const image of images) {
+          const reference = references.get(image.artifact.artifactId);
+          if (!reference || reference.sizeBytes !== image.artifact.sizeBytes
+            || reference.relativePath !== image.artifact.relativePath) {
+            add("modelItem.missingImageArtifact", "User image must have a consistent ArtifactReference");
+          }
+        }
+      } catch { add("modelItem.invalidImages", "Invalid user image input"); }
+    }
     if (seenModelItemIds.has(item.id)) {
       add("modelItem.duplicateId", `Duplicate ModelItem ID: ${item.id}`);
     }

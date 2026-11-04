@@ -11,6 +11,7 @@ import { threadId, type ThreadState } from "../../src/domain/model.js";
 import { buildTranscript } from "../../src/tui/transcript.js";
 import type { ModelProvider, ModelRequest, ModelStreamEvent, ResolvedModel } from "../../src/ports/model-provider.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "../adapters/persistence/test-state-directory-hooks.js";
+import { JPEG_IMAGE, PNG_IMAGE, WEBP_IMAGE } from "../fixtures/image-input-fixture.js";
 
 const roots: string[] = [];
 
@@ -35,6 +36,7 @@ const resolvedModel: ResolvedModel = {
     reasoningSummaries: false,
     providerOpaqueState: false,
     structuredOutput: false,
+    imageInput: false,
   },
   opaqueStateCompatibilityKey: null,
 };
@@ -107,6 +109,39 @@ describe("buildTranscript", () => {
     expect(entries[1]?.details).toBeUndefined();
     expect(entries[2]).toMatchObject({ kind: "tool_output", title: "ok" });
     expect(entries[3]?.text).toBe("final answer");
+  }, 30_000);
+
+  it.each([
+    { prompt: "", images: [PNG_IMAGE], placeholder: "[1 image attached]" },
+    { prompt: "compare attachments", images: [PNG_IMAGE, JPEG_IMAGE, WEBP_IMAGE], placeholder: "[3 images attached]" },
+  ])("renders $placeholder without exposing image payloads or artifact metadata", async ({ prompt, images, placeholder }) => {
+    const stateRoot = tempRoot();
+    const client = await AgentClient.open({
+      ...options(stateRoot),
+      provider: {
+        ...toolCallProvider(),
+        async resolveModel() {
+          return { ...resolvedModel, capabilities: { ...resolvedModel.capabilities, imageInput: true } };
+        },
+      },
+    });
+    try {
+      expect((await client.runTurn(prompt, { images: images.map((content) => ({ content })) })).status).toBe("completed");
+      const state = client.snapshot()!;
+      const entries = buildTranscript(state);
+      expect(entries.map((entry) => entry.kind)).toEqual(["user", "tool_call", "tool_output", "agent"]);
+      expect(entries[0]).toEqual({ id: state.modelItems[0]!.id, kind: "user", title: "user", text: prompt, details: [placeholder] });
+      const serialized = JSON.stringify(entries);
+      expect(serialized).not.toContain(stateRoot);
+      expect(serialized).not.toMatch(/"(?:images|artifact|relativePath|mediaType|base64)"/);
+      for (const image of images) expect(serialized).not.toContain(image.toString("base64"));
+      for (const reference of state.artifactReferences) {
+        expect(serialized).not.toContain(reference.hash);
+        expect(serialized).not.toContain(reference.relativePath);
+      }
+    } finally {
+      await client.close();
+    }
   }, 30_000);
 
   it("truncates long text and keeps the newest entries", async () => {

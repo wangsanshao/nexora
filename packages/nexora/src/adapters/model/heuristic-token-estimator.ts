@@ -44,6 +44,8 @@ export class HeuristicTokenEstimator implements TokenEstimator {
     const body = (() => {
       switch (item.type) {
         case "user_message":
+          // Conservative low-detail allowance, not provider token usage or pricing.
+          return saturatingAdd(this.estimateText(item.text), (item.images?.length ?? 0) * 1024);
         case "assistant_message":
         case "reasoning_summary":
           return this.estimateText(item.text);

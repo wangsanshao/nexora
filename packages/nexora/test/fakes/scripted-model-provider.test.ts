@@ -21,6 +21,7 @@ const resolvedModel: ResolvedModel = {
     reasoningSummaries: true,
     providerOpaqueState: true,
     structuredOutput: false,
+    imageInput: false,
   },
   opaqueStateCompatibilityKey: "scripted-model:v1",
 };
@@ -89,6 +90,10 @@ function requestFixture(model: ResolvedModel = resolvedModel): ModelRequest {
     input,
     limits: {
       maxInputItems: 16,
+      maxImages: 4,
+      maxImageBytes: 524_288,
+      maxTotalImageBytes: 1_048_576,
+      maxEncodedImageBytes: 1_398_112,
       maxInputBytes: 8_192,
       inputJson: {
         maxDepth: 8,

@@ -2,6 +2,7 @@ import { existsSync, lstatSync, readdirSync, rmSync, statSync, unlinkSync } from
 import path from "node:path";
 
 import type { ThreadId } from "../../domain/model.js";
+import { artifactReferencesInRecords } from "../../domain/artifact-reference-extractor.js";
 import type { ProjectionStore } from "../../ports/projection-store.js";
 import { ThreadLockHeldError } from "../../ports/thread-lock.js";
 import {
@@ -9,14 +10,18 @@ import {
   readThreadDeletionMarker,
   type DeleteThreadStorageResult,
 } from "../../adapters/persistence/delete-thread-storage.js";
+import { DirectoryThreadLockManager } from "../../adapters/persistence/directory-thread-lock.js";
 import type { DurabilitySyncHooks } from "../../adapters/persistence/durability-sync.js";
 import { JsonlThreadJournal } from "../../adapters/persistence/jsonl-thread-journal.js";
 import { SegmentedThreadJournal } from "../../adapters/persistence/segmented-thread-journal.js";
 import {
+  assertNonSymlinkDirectory,
+  assertRegularFileIfExists,
   threadArtifactDirectoryPath,
   threadDirectoryPath,
   threadJournalManifestPath,
   threadJournalPath,
+  threadLockDirectoryPath,
   threadLockRepairEvidenceDirectoryPath,
   threadsRootPath,
   type StateDirectoryPlatformHooks,
@@ -78,6 +83,7 @@ export async function runThreadGc(options: ThreadGcOptions): Promise<ThreadGcRep
   const dryRun = options.dryRun === true;
   const hooks = options.stateDirectoryHooks ?? {};
   const threadsRoot = threadsRootPath(stateRoot);
+  if (existsSync(threadsRoot)) assertNonSymlinkDirectory(threadsRoot, "Thread root", hooks);
   const threadsDeleted: ThreadId[] = [];
   const skippedLocked: ThreadId[] = [];
   let projectionRowsReconciled = 0;
@@ -108,6 +114,10 @@ export async function runThreadGc(options: ThreadGcOptions): Promise<ThreadGcRep
       return false;
     }
     if (dryRun) {
+      if (existsSync(threadLockDirectoryPath(stateRoot, threadId))) {
+        if (!skippedLocked.includes(threadId)) skippedLocked.push(threadId);
+        return false;
+      }
       threadsDeleted.push(threadId);
       deletedSet.add(threadId);
       return true;
@@ -123,7 +133,7 @@ export async function runThreadGc(options: ThreadGcOptions): Promise<ThreadGcRep
       return true;
     } catch (error) {
       if (error instanceof ThreadLockHeldError) {
-        skippedLocked.push(threadId);
+        if (!skippedLocked.includes(threadId)) skippedLocked.push(threadId);
         return false;
       }
       throw error;
@@ -175,35 +185,59 @@ export async function runThreadGc(options: ThreadGcOptions): Promise<ThreadGcRep
     options.signal?.throwIfAborted();
     if (truncated) break;
     const threadId = decodeURIComponent(directoryName) as ThreadId;
-    if (deletedSet.has(threadId)) {
+    const threadDirectory = threadDirectoryPath(stateRoot, threadId);
+    if (threadDirectory !== path.join(threadsRoot, directoryName) || !existsSync(threadDirectory)) continue;
+    if (deletedSet.has(threadId) || skippedLocked.includes(threadId)) {
       continue;
     }
-    const artifacts = collectOrphanArtifacts(stateRoot, threadId, orphanCutoff, options);
-    if (artifacts.files.length > 0) {
+    const sweep = () => {
+      const artifacts = collectOrphanArtifacts(stateRoot, threadId, orphanCutoff, options);
       if (dryRun) {
         artifactsDeleted += artifacts.files.length;
         artifactBytesReclaimed += artifacts.bytes;
       } else {
         for (const file of artifacts.files) {
-          try {
-            unlinkSync(file.path);
-            artifactsDeleted += 1;
-            artifactBytesReclaimed += file.sizeBytes;
-          } catch {
-            // A concurrent delete already removed the file.
-          }
+          options.signal?.throwIfAborted();
+          unlinkSync(file.path);
+          artifactsDeleted += 1;
+          artifactBytesReclaimed += file.sizeBytes;
+          budgetBytes += file.sizeBytes;
         }
-        budgetBytes += artifacts.bytes;
       }
-    }
-    const evidence = threadLockRepairEvidenceDirectoryPath(stateRoot, threadId);
-    if (existsSync(evidence) && statSync(evidence).mtimeMs < lockEvidenceCutoff) {
+      const evidence = threadLockRepairEvidenceDirectoryPath(stateRoot, threadId);
+      if (existsSync(evidence)) {
+        assertNonSymlinkDirectory(evidence, "Thread lock repair evidence directory", hooks);
+        if (statSync(evidence).mtimeMs < lockEvidenceCutoff) {
+          if (!dryRun) rmSync(evidence, { recursive: true, force: true });
+          lockEvidenceRemoved += 1;
+        }
+      }
+    };
+    try {
       if (dryRun) {
-        lockEvidenceRemoved += 1;
+        if (existsSync(threadLockDirectoryPath(stateRoot, threadId))) {
+          skippedLocked.push(threadId);
+          continue;
+        }
+        sweep();
       } else {
-        rmSync(evidence, { recursive: true, force: true });
-        lockEvidenceRemoved += 1;
+        const lock = new DirectoryThreadLockManager(hooks).acquire({
+          threadId,
+          threadDirectory,
+          ownerLabel: "nexora-gc",
+        }, options.signal);
+        try {
+          await lock.withMutation(sweep, options.signal);
+        } finally {
+          await lock.release();
+        }
       }
+    } catch (error) {
+      if (error instanceof ThreadLockHeldError) {
+        skippedLocked.push(threadId);
+        continue;
+      }
+      throw error;
     }
     if (budgetBytes >= policy.maxBytesPerSweep) {
       truncated = true;
@@ -235,6 +269,7 @@ function collectOrphanArtifacts(
   }
   let referenced: ReadonlySet<string>;
   try {
+    assertNonSymlinkDirectory(directory, "Thread artifacts directory", options.stateDirectoryHooks ?? {});
     referenced = referencedArtifactHashes(stateRoot, threadId, options);
   } catch {
     // Unreadable journals must not turn an orphan sweep into data loss.
@@ -266,6 +301,7 @@ function collectOrphanArtifacts(
       }
       let stat;
       try {
+        assertRegularFileIfExists(entryPath, "Thread artifact", options.stateDirectoryHooks ?? {});
         stat = lstatSync(entryPath);
       } catch {
         continue;
@@ -281,38 +317,9 @@ function collectOrphanArtifacts(
 }
 
 function referencedArtifactHashes(stateRoot: string, threadId: ThreadId, options: ThreadGcOptions): ReadonlySet<string> {
-  const journal = openJournal(stateRoot, threadId, options);
-  if (!journal) {
-    return new Set();
-  }
-  try {
-    const records = journal.readAll();
-    const hashes = new Set<string>();
-    for (const record of records) {
-      if (record.payload.type === "artifact.referenced") {
-        hashes.add(record.payload.reference.hash);
-      }
-    }
-    return hashes;
-  } finally {
-    journal.close();
-  }
-}
-
-function openJournal(
-  stateRoot: string,
-  threadId: ThreadId,
-  options: ThreadGcOptions,
-): JsonlThreadJournal | SegmentedThreadJournal | null {
-  const hooks = {
-    ...(options.durabilityHooks ? { durabilityHooks: options.durabilityHooks } : {}),
-    ...(options.stateDirectoryHooks ? { stateDirectoryHooks: options.stateDirectoryHooks } : {}),
-  };
-  if (existsSync(threadJournalManifestPath(stateRoot, threadId))) {
-    return new SegmentedThreadJournal(threadId, stateRoot, hooks);
-  }
-  if (existsSync(threadJournalPath(stateRoot, threadId))) {
-    return new JsonlThreadJournal(threadId, threadJournalPath(stateRoot, threadId), hooks);
-  }
-  return null;
+  const hooks = options.stateDirectoryHooks ? { stateDirectoryHooks: options.stateDirectoryHooks } : {};
+  const records = existsSync(threadJournalManifestPath(stateRoot, threadId))
+    ? SegmentedThreadJournal.readRecords(threadId, stateRoot, hooks)
+    : JsonlThreadJournal.readRecords(threadId, threadJournalPath(stateRoot, threadId), hooks);
+  return new Set(artifactReferencesInRecords(records).map((reference) => reference.hash));
 }

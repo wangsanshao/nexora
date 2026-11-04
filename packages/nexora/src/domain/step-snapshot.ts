@@ -19,6 +19,8 @@ export interface ModelCapabilities {
   readonly reasoningSummaries: boolean;
   readonly providerOpaqueState: boolean;
   readonly structuredOutput: boolean;
+  /** Absent only in legacy stored snapshots; absence disables image input. */
+  readonly imageInput?: boolean;
 }
 
 export interface ResolvedToolRef {
@@ -297,11 +299,11 @@ export function assertStepSnapshotMatchesThreadState(
 
 /**
  * A snapshot may only reference a checkpoint recorded before it, and the
- * context window must be exactly the checkpoint's retained window.
+ * context window must be exactly its retained window plus later input preceding the step.
  */
 export function describeStepSnapshotCheckpointProblem(
   snapshot: Pick<StepSnapshot, "context">,
-  state: Pick<ThreadState, "checkpoints">,
+  state: Pick<ThreadState, "checkpoints" | "modelItems">,
   startedRecordSequence?: number,
 ): string | null {
   const checkpointId = snapshot.context.compactionCheckpointId;
@@ -312,7 +314,11 @@ export function describeStepSnapshotCheckpointProblem(
   if (!checkpoint) {
     return `StepSnapshot references unknown compaction checkpoint: ${checkpointId}`;
   }
-  const retained = checkpoint.retainedItemIds;
+  const retainedIds = new Set(checkpoint.retainedItemIds);
+  const retained = state.modelItems.filter((item) =>
+    (startedRecordSequence === undefined || item.appendedRecordSequence < startedRecordSequence)
+    && (retainedIds.has(item.id) || item.appendedRecordSequence > checkpoint.sourceRecordSequence),
+  ).map((item) => item.id);
   const contextIds = snapshot.context.itemIds;
   if (retained.length !== contextIds.length || retained.some((id, index) => id !== contextIds[index])) {
     return "StepSnapshot context must match its compaction checkpoint retained items";
@@ -340,7 +346,8 @@ function parseModel(value: JsonValue | undefined): StepSnapshot["model"] {
   const capabilities = asObject(object.capabilities, "StepSnapshot.model.capabilities");
   assertExactKeys(
     capabilities,
-    ["toolCalls", "parallelToolCalls", "reasoningSummaries", "providerOpaqueState", "structuredOutput"],
+    ["toolCalls", "parallelToolCalls", "reasoningSummaries", "providerOpaqueState", "structuredOutput",
+      ...("imageInput" in capabilities ? ["imageInput"] : [])],
     "StepSnapshot.model.capabilities",
   );
   const parsedCapabilities: ModelCapabilities = {
@@ -362,6 +369,9 @@ function parseModel(value: JsonValue | undefined): StepSnapshot["model"] {
       "capabilities.structuredOutput",
     ),
   };
+  if ("imageInput" in capabilities) {
+    Object.assign(parsedCapabilities, { imageInput: asBoolean(capabilities.imageInput, "capabilities.imageInput") });
+  }
   const opaqueStateCompatibilityKey = asNullableNonEmptyString(
     object.opaqueStateCompatibilityKey,
     "StepSnapshot.model.opaqueStateCompatibilityKey",

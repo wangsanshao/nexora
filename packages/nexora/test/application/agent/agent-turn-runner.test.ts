@@ -1,4 +1,7 @@
+import { createHash } from "node:crypto";
 import { DeterministicIdSource, FakeClock } from "@nexora-codeworks/testkit";
+import type { UserImage } from "../../../src/domain/image-input.js";
+import { PNG_IMAGE } from "../../fixtures/image-input-fixture.js";
 import { describe, expect, it } from "vitest";
 
 import { OpenAiResponsesModelProvider } from "../../../src/adapters/model/openai-responses-model-provider.js";
@@ -30,6 +33,10 @@ const CORRELATION_ID = correlationId("correlation-1");
 
 const requestLimits: ModelRequestLimits = {
   maxInputItems: 32,
+  maxImages: 4,
+  maxImageBytes: 524_288,
+  maxTotalImageBytes: 1_048_576,
+  maxEncodedImageBytes: 1_398_112,
   maxInputBytes: 16_384,
   inputJson: {
     maxDepth: 12,
@@ -69,6 +76,7 @@ function resolvedModel(): ResolvedModel {
       reasoningSummaries: true,
       providerOpaqueState: false,
       structuredOutput: false,
+      imageInput: false,
     },
     opaqueStateCompatibilityKey: null,
   };
@@ -167,7 +175,7 @@ function materialSourceFor(router: ReturnType<ToolRegistry["snapshot"]>): StepSn
   });
 }
 
-async function prepareTurn(actor: ThreadActor): Promise<void> {  await actor.submit(submission("create", { type: "thread.create", configRevision: "config-1" }));
+async function prepareTurn(actor: ThreadActor, images?: readonly UserImage[]): Promise<void> {  await actor.submit(submission("create", { type: "thread.create", configRevision: "config-1" }));
   await actor.submit(submission("queue", { type: "turn.queue", turnId: TURN_ID }));
   await actor.submit(
     submission("steer", {
@@ -179,6 +187,7 @@ async function prepareTurn(actor: ThreadActor): Promise<void> {  await actor.sub
         threadId: THREAD_ID,
         turnId: TURN_ID,
         text: "Read a.txt",
+        ...(images ? { images } : {}),
       },
     }),
   );
@@ -621,6 +630,50 @@ describe("AgentTurnRunner", () => {
     expect(state?.agentItems.findLast((item) => item.type === "agentMessage")?.text).toBe(
       "final from openai",
     );
+    await actor.stop();
+  });
+
+  it("prepares image artifacts once and reuses the same immutable request across retries", async () => {
+    const router = new ToolRegistry().snapshot();
+    const material = materialSourceFor(router);
+    const actor = createActor(THREAD_ID, (input) => {
+      const source = material(input);
+      return { ...source, model: { ...source.model, capabilities: { ...source.model.capabilities, imageInput: true } } };
+    });
+    const hex = createHash("sha256").update(PNG_IMAGE).digest("hex");
+    const hash = `sha256:${hex}` as const;
+    const image: UserImage = { mediaType: "image/png", width: 1, height: 1, detail: "low", artifact: { schemaVersion: 1, artifactId: hash, threadId: THREAD_ID, hash, sizeBytes: PNG_IMAGE.length, relativePath: `threads/thread-1/artifacts/sha256/${hex.slice(0, 2)}/${hex}.bin` } };
+    const requests: ModelRequest[] = [];
+    let reads = 0;
+    const provider: ModelProvider = {
+      id: "scripted", async resolveModel() { return resolvedModel(); },
+      sample(request) {
+        requests.push(request);
+        const attempt = requests.length;
+        return { async *[Symbol.asyncIterator]() {
+          if (attempt === 1) throw new ModelProviderError("retry", { kind: "http", status: 429, retryable: true, requestId: null, retryAfterMs: 0 });
+          yield { type: "response.started", responseId: "response", requestId: null } satisfies ModelStreamEvent;
+          yield { type: "output_text.done", providerItemId: "answer", text: "done" } satisfies ModelStreamEvent;
+          yield { type: "response.completed", responseId: "response" } satisfies ModelStreamEvent;
+        } };
+      },
+    };
+    await actor.start();
+    await prepareTurn(actor, [image]);
+    await actor.startTurnTask(TURN_ID, CORRELATION_ID, new AgentTurnRunner({
+      threadId: THREAD_ID, actor, provider, toolRouter: router,
+      contextManager: new ContextManager({ limits: requestLimits, threadId: THREAD_ID, artifactStore: { read: () => { reads += 1; if (reads > 1) throw new Error("reread"); return PNG_IMAGE; } } }),
+      ids: { samplingStepIds: new DeterministicIdSource("step", 1), commandIds: new DeterministicIdSource("command", 100), modelItemIds: new DeterministicIdSource("model", 100), agentItemIds: new DeterministicIdSource("agent", 100), toolCallIds: new DeterministicIdSource("call", 100) },
+      correlationId: CORRELATION_ID, maxSamplingSteps: 1, retryPolicy: { baseDelayMs: 0, jitterRatio: 0 },
+    }));
+    await actor.waitForTurnTask();
+    expect(actor.state()?.turns[0]?.terminalFailure).toBe(null);
+    expect(actor.state()?.turns[0]?.status).toBe("completed");
+    expect(reads).toBe(1);
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toBe(requests[1]);
+    expect(Object.isFrozen(requests[0]!.input[0])).toBe(true);
+    expect(JSON.stringify(requests[0]!.input)).toContain(PNG_IMAGE.toString("base64"));
     await actor.stop();
   });
 

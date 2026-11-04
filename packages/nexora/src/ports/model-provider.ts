@@ -1,5 +1,6 @@
 import type { JsonObject, JsonValue, JsonValueLimits } from "../domain/json-value.js";
 import { cloneJsonValue, deepFreeze } from "../domain/json-value.js";
+import { imageInputLimits, imageInputsFitBudget } from "../domain/image-input.js";
 import {
   modelItemId,
   toolCallId,
@@ -29,10 +30,11 @@ export function parseResolvedModel(input: unknown): ResolvedModel {
   const rawCapabilities = asObject(object.capabilities, "ResolvedModel.capabilities");
   assertExactKeys(
     rawCapabilities,
-    ["toolCalls", "parallelToolCalls", "reasoningSummaries", "providerOpaqueState", "structuredOutput"],
+    ["toolCalls", "parallelToolCalls", "reasoningSummaries", "providerOpaqueState", "structuredOutput", "imageInput"],
     "ResolvedModel.capabilities",
   );
   const capabilities: ModelCapabilities = {
+    imageInput: asBoolean(rawCapabilities.imageInput, "ResolvedModel.capabilities.imageInput"),
     toolCalls: asBoolean(rawCapabilities.toolCalls, "ResolvedModel.capabilities.toolCalls"),
     parallelToolCalls: asBoolean(
       rawCapabilities.parallelToolCalls,
@@ -71,8 +73,17 @@ export function parseResolvedModel(input: unknown): ResolvedModel {
   });
 }
 
+export interface ModelInputImage {
+  readonly mediaType: "image/png" | "image/jpeg" | "image/webp";
+  readonly width: number;
+  readonly height: number;
+  readonly detail: "low";
+  readonly sizeBytes: number;
+  readonly base64: string;
+}
+
 export type ModelInputItem =
-  | { readonly type: "user_message"; readonly itemId: ModelItemId; readonly text: string }
+  | { readonly type: "user_message"; readonly itemId: ModelItemId; readonly text: string; readonly images?: readonly ModelInputImage[] }
   | { readonly type: "assistant_message"; readonly itemId: ModelItemId; readonly text: string }
   | { readonly type: "reasoning_summary"; readonly itemId: ModelItemId; readonly text: string }
   | {
@@ -112,6 +123,10 @@ export interface ModelUsage {
 export interface ModelRequestLimits {
   readonly maxInputItems: number;
   readonly maxInputBytes: number;
+  readonly maxImages: number;
+  readonly maxImageBytes: number;
+  readonly maxTotalImageBytes: number;
+  readonly maxEncodedImageBytes: number;
   readonly inputJson: JsonValueLimits;
   readonly outputJson: JsonValueLimits;
   readonly maxEvents: number;
@@ -287,7 +302,10 @@ export interface ModelProvider {
   estimateTokens?(items: readonly ModelInputItem[]): Promise<number>;
 }
 
+const validatedRequests = new WeakSet<object>();
+
 export function createModelRequest(input: unknown): ModelRequest {
+  if (typeof input === "object" && input !== null && validatedRequests.has(input)) return input as ModelRequest;
   const root = asObject(input, "ModelRequest");
   assertExactKeys(root, ["snapshot", "input", "limits"], "ModelRequest");
   const snapshot = root.snapshot;
@@ -307,7 +325,21 @@ export function createModelRequest(input: unknown): ModelRequest {
   let inputNodes = 1;
   let opaqueStateItems = 0;
   let opaqueStateBytes = 0;
+  const imageSizes: number[] = [];
+  let encodedImageBytes = 0;
   for (const [index, rawItem] of rawInput.entries()) {
+    const rawObject = asObject(rawItem, `ModelRequest.input[${index}]`);
+    const images = rawObject.images === undefined ? undefined : parseModelInputImages(rawObject.images, limits);
+    if (images) {
+      if (rawObject.type !== "user_message" || snapshot.model.capabilities.imageInput !== true) {
+        throw new TypeError("Image input requires user_message and imageInput capability");
+      }
+      imageSizes.push(...images.map((image) => image.sizeBytes));
+      encodedImageBytes += images.reduce((total, image) => total + image.base64.length, 0);
+      if (!imageInputsFitBudget(imageSizes, { ...limits, maxImageStringBytes: limits.inputJson.maxStringBytes })) {
+        throw new RangeError("ModelRequest image input exceeds aggregate limits");
+      }
+    }
     const separatorBytes = index === 0 ? 0 : 1;
     const remainingBytes = limits.maxInputBytes - inputBytes - separatorBytes;
     const remainingNodes = limits.inputJson.maxNodes - inputNodes;
@@ -321,8 +353,12 @@ export function createModelRequest(input: unknown): ModelRequest {
       ...limits.inputJson,
       maxNodes: remainingNodes,
       maxTotalBytes: Math.min(limits.inputJson.maxTotalBytes, remainingBytes),
-    });
-    inputBytes += separatorBytes + serializedBytes(item);
+    }, images);
+    const encodedBytes = images?.reduce((total, image) => total + image.base64.length, 0) ?? 0;
+    inputBytes += separatorBytes + serializedBytes(item) - encodedBytes;
+    if (inputBytes > limits.maxInputBytes || inputBytes + encodedImageBytes > limits.maxInputBytes + limits.maxEncodedImageBytes) {
+      throw new RangeError(`ModelRequest input exceeds byte limit ${limits.maxInputBytes}`);
+    }
     inputNodes += countJsonNodes(item);
     if (item.type === "provider_opaque_state") {
       opaqueStateItems += 1;
@@ -360,7 +396,9 @@ export function createModelRequest(input: unknown): ModelRequest {
       throw new TypeError("Provider opaque state is incompatible with the StepSnapshot model");
     }
   }
-  return deepFreeze({ snapshot, input: items, limits });
+  const request = deepFreeze({ snapshot, input: items, limits });
+  validatedRequests.add(request);
+  return request;
 }
 
 export function assertModelRequestLimits(limits: ModelRequestLimits): void {
@@ -372,12 +410,18 @@ function parseModelInputItem(
   index: number,
   limits: ModelRequestLimits,
   jsonLimits: JsonValueLimits,
+  images?: readonly ModelInputImage[],
 ): ModelInputItem {
-  const object = asObject(cloneJsonValue(value, jsonLimits), `ModelRequest.input[${index}]`);
+  const source = asObject(value, `ModelRequest.input[${index}]`);
+  // Charge metadata to ordinary JSON budgets; encoded payload has its own bounded budget.
+  const metadata = images ? { ...source, images: images.map((image) => ({ ...image, base64: "" })) } : value;
+  const object = asObject(cloneJsonValue(metadata, jsonLimits), `ModelRequest.input[${index}]`);
   const type = asString(object.type, `ModelRequest.input[${index}].type`);
   const itemId = modelItemId(asNonEmptyString(object.itemId, `ModelRequest.input[${index}].itemId`));
   switch (type) {
     case "user_message":
+      assertExactKeys(object, ["type", "itemId", "text", ...(images ? ["images"] : [])], `ModelRequest.input[${index}]`);
+      return { type, itemId, text: asString(object.text, `ModelRequest.input[${index}].text`), ...(images ? { images } : {}) };
     case "assistant_message":
     case "reasoning_summary":
       assertExactKeys(object, ["type", "itemId", "text"], `ModelRequest.input[${index}]`);
@@ -475,11 +519,72 @@ function parseModelInputItem(
   }
 }
 
+function parseModelInputImages(value: unknown, limits: ModelRequestLimits): readonly ModelInputImage[] {
+  const raw = asDenseArray(value, "ModelRequest images");
+  if (raw.length === 0 || raw.length > Math.min(limits.maxImages, imageInputLimits.maxImages)) {
+    throw new RangeError("ModelRequest images exceed image count limit");
+  }
+  if (Object.getPrototypeOf(raw) !== Array.prototype || Reflect.ownKeys(raw).length !== raw.length + 1) {
+    throw new TypeError("ModelRequest images must be a plain JSON array");
+  }
+  return Array.from({ length: raw.length }, (_, index) => {
+    const entry = Object.getOwnPropertyDescriptor(raw, String(index));
+    if (!entry || !("value" in entry) || !entry.enumerable) throw new TypeError("Invalid ModelRequest image entry");
+    const source = asObject(entry.value, "ModelRequest image");
+    const prototype = Object.getPrototypeOf(source) as object | null;
+    if (prototype !== Object.prototype && prototype !== null) throw new TypeError("ModelRequest image must be plain JSON");
+    const names = ["mediaType", "width", "height", "detail", "sizeBytes", "base64"];
+    assertExactKeys(source, names, "ModelRequest image");
+    if (Reflect.ownKeys(source).length !== names.length) throw new TypeError("Invalid ModelRequest image fields");
+    const image: Record<string, JsonValue> = {};
+    for (const name of names) {
+      const property = Object.getOwnPropertyDescriptor(source, name);
+      if (!property || !("value" in property) || !property.enumerable) throw new TypeError("Invalid ModelRequest image field");
+      image[name] = property.value as JsonValue;
+    }
+    const mediaType = image.mediaType;
+    if (mediaType !== "image/png" && mediaType !== "image/jpeg" && mediaType !== "image/webp") {
+      throw new TypeError("Unsupported ModelRequest image media type");
+    }
+    if (image.detail !== "low") throw new TypeError("ModelRequest image detail must be low");
+    const width = asPositiveSafeInteger(image.width, "image.width");
+    const height = asPositiveSafeInteger(image.height, "image.height");
+    if (width > imageInputLimits.maxDimension || height > imageInputLimits.maxDimension || width * height > imageInputLimits.maxPixels) {
+      throw new RangeError("ModelRequest image dimensions exceed limit");
+    }
+    const sizeBytes = asPositiveSafeInteger(image.sizeBytes, "image.sizeBytes");
+    if (sizeBytes > Math.min(limits.maxImageBytes, imageInputLimits.maxImageBytes)) {
+      throw new RangeError("ModelRequest image exceeds byte limit");
+    }
+    const base64 = asString(image.base64, "image.base64");
+    const expectedLength = 4 * Math.ceil(sizeBytes / 3);
+    if (base64.length !== expectedLength || base64.length > limits.maxEncodedImageBytes || base64.length > limits.inputJson.maxStringBytes) {
+      throw new RangeError("ModelRequest image base64 exceeds encoded byte limit or declared size");
+    }
+    const padding = sizeBytes % 3 === 0 ? 0 : 3 - sizeBytes % 3;
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (let index = 0; index < base64.length; index += 1) {
+      if (index >= base64.length - padding ? base64[index] !== "=" : alphabet.indexOf(base64[index]!) < 0) {
+        throw new TypeError("ModelRequest image base64 must use canonical encoding");
+      }
+    }
+    const last = alphabet.indexOf(base64[base64.length - padding - 1]!);
+    if ((padding === 2 && (last & 15) !== 0) || (padding === 1 && (last & 3) !== 0)) {
+      throw new TypeError("ModelRequest image base64 must use canonical padding bits");
+    }
+    return { mediaType, width, height, detail: "low", sizeBytes, base64 };
+  });
+}
+
 function parseRequestLimits(value: unknown): ModelRequestLimits {
   const object = asObject(value, "ModelRequest.limits");
   const names = [
     "maxInputItems",
     "maxInputBytes",
+    "maxImages",
+    "maxImageBytes",
+    "maxTotalImageBytes",
+    "maxEncodedImageBytes",
     "inputJson",
     "outputJson",
     "maxEvents",
@@ -497,6 +602,10 @@ function parseRequestLimits(value: unknown): ModelRequestLimits {
   return {
     maxInputItems: asPositiveSafeInteger(object.maxInputItems, "maxInputItems"),
     maxInputBytes: asPositiveSafeInteger(object.maxInputBytes, "maxInputBytes"),
+    maxImages: asPositiveSafeInteger(object.maxImages, "maxImages"),
+    maxImageBytes: asPositiveSafeInteger(object.maxImageBytes, "maxImageBytes"),
+    maxTotalImageBytes: asPositiveSafeInteger(object.maxTotalImageBytes, "maxTotalImageBytes"),
+    maxEncodedImageBytes: asPositiveSafeInteger(object.maxEncodedImageBytes, "maxEncodedImageBytes"),
     inputJson: parseJsonValueLimits(object.inputJson, "ModelRequest.limits.inputJson"),
     outputJson: parseJsonValueLimits(object.outputJson, "ModelRequest.limits.outputJson"),
     maxEvents: asPositiveSafeInteger(object.maxEvents, "maxEvents"),

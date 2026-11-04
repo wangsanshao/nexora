@@ -2,6 +2,7 @@ import type { ApprovalAuditSummary, ApprovalPurpose, ApprovalStatus } from "./ap
 import type { ArtifactReference } from "./artifacts.js";
 import type { CanonicalIntentHash, CanonicalIntentV2 } from "./canonical-intent.js";
 import type { JsonValue } from "./json-value.js";
+import type { UserImage } from "./image-input.js";
 import type { ValidatedStepSnapshot } from "./step-snapshot.js";
 
 declare const idBrand: unique symbol;
@@ -139,6 +140,7 @@ export type ModelItem =
       readonly turnId: TurnId;
       readonly appendedRecordSequence: number;
       readonly text: string;
+      readonly images?: readonly UserImage[];
     }
   | {
       readonly type: "assistant_message";

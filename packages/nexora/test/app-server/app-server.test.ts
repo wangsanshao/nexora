@@ -36,6 +36,7 @@ const streamedModel: ResolvedModel = {
     reasoningSummaries: false,
     providerOpaqueState: false,
     structuredOutput: false,
+    imageInput: false,
   },
   opaqueStateCompatibilityKey: null,
 };

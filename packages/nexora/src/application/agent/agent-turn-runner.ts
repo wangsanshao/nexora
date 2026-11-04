@@ -62,7 +62,7 @@ export class AgentTurnRunner implements TurnTaskRunner {
         stepActive = true;
         const state = this.#options.actor.state();
         if (!state) throw new Error("Thread state is unavailable");
-        const request = this.#options.contextManager.buildModelRequest({ snapshot, modelItems: state.modelItems });
+        const request = await this.#options.contextManager.prepareModelRequest({ snapshot, modelItems: state.modelItems }, context.signal);
         const onDelta = this.#options.onDelta;
         const response = await collectModelResponseWithRetry({
           provider: this.#options.provider,
