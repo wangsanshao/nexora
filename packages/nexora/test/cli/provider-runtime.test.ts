@@ -1,0 +1,364 @@
+import { getEventListeners } from "node:events";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { inspect } from "node:util";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { defaultCredentialTimeoutMs, SafeCredentialProvider } from "../../src/adapters/credentials/safe-credential-provider.js";
+import { HeuristicTokenEstimator } from "../../src/adapters/model/heuristic-token-estimator.js";
+import { OpenAiResponsesHttpTransport } from "../../src/adapters/model/openai-responses-http-transport.js";
+import type { OpenAiResponsesStreamClient } from "../../src/adapters/model/openai-responses-model-provider.js";
+import { createDefaultConfig, resolveConfig } from "../../src/application/config/resolver.js";
+import type { ConfigPatch } from "../../src/application/config/schema.js";
+import { createProviderRuntime, type ProviderRuntime } from "../../src/cli/provider-runtime.js";
+import { createToolCallIntentV1 } from "../../src/domain/canonical-intent.js";
+import { samplingStepId, threadId, toolCallId, turnId } from "../../src/domain/model.js";
+import { parseStepSnapshot, STORED_STEP_SNAPSHOT_LIMITS } from "../../src/domain/step-snapshot.js";
+import { CredentialProviderError, type CredentialProvider } from "../../src/ports/credential-provider.js";
+import { createModelRequest, ModelProviderError, type ModelRequest, type ModelStreamEvent } from "../../src/ports/model-provider.js";
+import { expectFailure, providerFromValues, requestFixture } from "../application/agent/model-response-collector-fixture.js";
+import { startFakeSseServer, type FakeSseServer } from "../fakes/fake-sse-server.js";
+
+const secret = "sk-dummy-runtime-test";
+const roots: string[] = [];
+let server: FakeSseServer | undefined;
+
+afterEach(async () => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  await server?.close();
+  server = undefined;
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function runtimeInput(patch: ConfigPatch = {}) {
+  const root = mkdtempSync(path.join(tmpdir(), "nexora-provider-runtime-"));
+  roots.push(root);
+  return {
+    config: resolveConfig({ defaults: createDefaultConfig({ stateDir: path.join(root, "state") }), cli: patch }),
+    workspaceRoot: root,
+    cwd: ".",
+    allowModelNetwork: true,
+    signal: new AbortController().signal,
+    environment: { OPENAI_API_KEY: secret },
+    scriptedProvider: vi.fn(() => providerFromValues([])),
+  };
+}
+
+function liveInput(modelName = "gpt-runtime-test") {
+  return runtimeInput({ provider: "openai", modelName });
+}
+
+function credentialSource(): CredentialProvider {
+  return {
+    status: vi.fn(() => ({ source: "injected", status: "available", keychain: "unavailable" }) as const),
+    resolve: vi.fn(async () => secret),
+  };
+}
+
+function clientFactory() {
+  return vi.fn((_credentials: CredentialProvider): OpenAiResponsesStreamClient => ({
+    async stream() {
+      return { status: 200, requestId: null, retryAfterMs: null, events: (async function* () {})() };
+    },
+  }));
+}
+
+async function modelRequest(runtime: ProviderRuntime): Promise<ModelRequest> {
+  const base = requestFixture();
+  const router = runtime.tools.snapshot();
+  return createModelRequest({
+    ...base,
+    snapshot: parseStepSnapshot({
+      ...base.snapshot,
+      model: { ...base.snapshot.model, ...await runtime.provider.resolveModel(runtime.modelName), parameters: runtime.modelParameters },
+      tools: { catalogRevision: router.catalogRevision, visibleSpecsHash: router.visibleSpecsHash, entries: router.entries, visibleSpecs: router.visibleSpecs },
+    }, STORED_STEP_SNAPSHOT_LIMITS),
+  });
+}
+
+async function events(runtime: ProviderRuntime, request: ModelRequest, signal = new AbortController().signal): Promise<ModelStreamEvent[]> {
+  const result: ModelStreamEvent[] = [];
+  for await (const event of runtime.provider.sample(request, signal)) result.push(event);
+  return result;
+}
+
+function assertNoState(input: { config: { config: { stateDir: string } } }): void {
+  expect(existsSync(input.config.config.stateDir)).toBe(false);
+}
+
+describe("createProviderRuntime", () => {
+  it("rejects missing network consent before touching credential or stream seams", async () => {
+    const input = { ...liveInput(), allowModelNetwork: false };
+    const credentials = credentialSource();
+    const createOpenAiStreamClient = clientFactory();
+    await expectFailure(createProviderRuntime({ ...input, overrides: { credentialProvider: credentials, createOpenAiStreamClient } }), {
+      kind: "protocol", code: "model_network_not_allowed", requestId: null,
+    });
+    expect(credentials.status).not.toHaveBeenCalled();
+    expect(credentials.resolve).not.toHaveBeenCalled();
+    expect(createOpenAiStreamClient).not.toHaveBeenCalled();
+    expect(input.scriptedProvider).not.toHaveBeenCalled();
+    assertNoState(input);
+  });
+
+  it.each(["scripted-chat", "fake-exec-model", "", "   ", "gpt-test\n", "gpt-test\u0085", "x".repeat(129)])("rejects invalid or scripted OpenAI model %j before seams", async (modelName) => {
+    const input = liveInput();
+    // Exercise the composition boundary even when handed an invalid internal config.
+    const config = { ...input.config, config: { ...input.config.config, modelName } };
+    const credentials = credentialSource();
+    const createOpenAiStreamClient = clientFactory();
+    await expectFailure(createProviderRuntime({ ...input, config, overrides: { credentialProvider: credentials, createOpenAiStreamClient } }), {
+      kind: "protocol", code: "openai_model_required", requestId: null,
+    });
+    expect(credentials.status).not.toHaveBeenCalled();
+    expect(credentials.resolve).not.toHaveBeenCalled();
+    expect(createOpenAiStreamClient).not.toHaveBeenCalled();
+    assertNoState(input);
+  });
+
+  it.each(["gpt-runtime-test", "future.model:version", "model/variant", "nonstandard model", "新模型", "x".repeat(128)])("keeps bounded explicit model IDs unchanged without a training-based allowlist: %j", async (modelName) => {
+    const input = liveInput(modelName);
+    const runtime = await createProviderRuntime({ ...input, overrides: { createOpenAiStreamClient: clientFactory() } });
+    expect(runtime.modelName).toBe(modelName);
+    expect(await runtime.provider.resolveModel(runtime.modelName)).toMatchObject({ model: modelName, opaqueStateCompatibilityKey: `openai:${modelName}:responses` });
+    assertNoState(input);
+  });
+
+  it("fails closed on an unknown internal provider without invoking seams", async () => {
+    const input = runtimeInput();
+    const config = { ...input.config, config: { ...input.config.config, provider: "unknown" } } as unknown as typeof input.config;
+    const source = credentialSource();
+    const createOpenAiStreamClient = clientFactory();
+    await expectFailure(createProviderRuntime({ ...input, config, overrides: { credentialProvider: source, createOpenAiStreamClient } }), {
+      kind: "protocol", code: "provider_runtime_unavailable", requestId: null,
+    });
+    expect(source.status).not.toHaveBeenCalled();
+    expect(source.resolve).not.toHaveBeenCalled();
+    expect(createOpenAiStreamClient).not.toHaveBeenCalled();
+    expect(input.scriptedProvider).not.toHaveBeenCalled();
+    assertNoState(input);
+  });
+
+  it("requires explicit model selection instead of inheriting a default model", async () => {
+    const input = liveInput();
+    const config = resolveConfig({ defaults: createDefaultConfig({ stateDir: input.config.config.stateDir, modelName: "gpt-runtime-test" }), cli: { provider: "openai" } });
+    const source = credentialSource();
+    const createOpenAiStreamClient = clientFactory();
+    await expectFailure(createProviderRuntime({ ...input, config, overrides: { credentialProvider: source, createOpenAiStreamClient } }), {
+      kind: "protocol", code: "openai_model_required", requestId: null,
+    });
+    expect(source.status).not.toHaveBeenCalled();
+    expect(source.resolve).not.toHaveBeenCalled();
+    expect(createOpenAiStreamClient).not.toHaveBeenCalled();
+    assertNoState(input);
+  });
+
+  it.each([undefined, "", " \t ", "bad\nkey", "dummy-秘密-key"])("rejects missing/invalid environment credentials %j before client creation", async (key) => {
+    const input = { ...liveInput(), environment: { OPENAI_API_KEY: key } };
+    const createOpenAiStreamClient = clientFactory();
+    const error = await createProviderRuntime({ ...input, overrides: { createOpenAiStreamClient } }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ModelProviderError);
+    expect((error as ModelProviderError).failure).toMatchObject({ kind: "protocol", code: key === undefined || key === "" ? "credential_missing" : "credential_invalid" });
+    expect(createOpenAiStreamClient).not.toHaveBeenCalled();
+    assertNoState(input);
+  });
+
+  it("does not trust available callback status without a successful bounded resolve", async () => {
+    const input = liveInput();
+    const source = new SafeCredentialProvider({ env: {}, injected: () => { throw new Error(secret); } });
+    const createOpenAiStreamClient = clientFactory();
+    expect(source.status("openai").status).toBe("available");
+    const error = await expectFailure(createProviderRuntime({ ...input, overrides: { credentialProvider: source, createOpenAiStreamClient } }), {
+      kind: "protocol", code: "credential_candidate_failure", requestId: null,
+    });
+    expect(inspect(error)).not.toContain(secret);
+    expect(createOpenAiStreamClient).not.toHaveBeenCalled();
+    assertNoState(input);
+  });
+
+  it.each(["status", "resolve"] as const)("sanitizes raw custom credential %s failures", async (method) => {
+    const input = liveInput();
+    const source = credentialSource();
+    vi.mocked(source[method]).mockImplementation(() => { throw new ModelProviderError(secret, { kind: "protocol", code: secret, requestId: secret }); });
+    const createOpenAiStreamClient = clientFactory();
+    const error = await expectFailure(createProviderRuntime({ ...input, overrides: { credentialProvider: source, createOpenAiStreamClient } }), {
+      kind: "protocol", code: "credential_candidate_failure", requestId: null,
+    });
+    expect(inspect(error)).not.toContain(secret);
+    expect(createOpenAiStreamClient).not.toHaveBeenCalled();
+    assertNoState(input);
+  });
+
+  it("keeps stable credential error codes without copying their causes", async () => {
+    const input = liveInput();
+    const source = credentialSource();
+    vi.mocked(source.resolve).mockRejectedValue(new CredentialProviderError("denied"));
+    await expectFailure(createProviderRuntime({ ...input, overrides: { credentialProvider: source } }), {
+      kind: "protocol", code: "credential_denied", requestId: null,
+    });
+    assertNoState(input);
+  });
+
+  it("independently bounds custom credential providers that ignore cancellation", async () => {
+    vi.useFakeTimers();
+    const input = liveInput();
+    const source = credentialSource();
+    let providerSignal: AbortSignal | undefined;
+    vi.mocked(source.resolve).mockImplementation((_ref, signal) => {
+      providerSignal = signal;
+      return new Promise<string>(() => {});
+    });
+    const createOpenAiStreamClient = clientFactory();
+    const failure = expectFailure(createProviderRuntime({ ...input, overrides: { credentialProvider: source, createOpenAiStreamClient } }), {
+      kind: "protocol", code: "credential_timeout", requestId: null,
+    });
+    await vi.advanceTimersByTimeAsync(defaultCredentialTimeoutMs);
+    await failure;
+    expect(providerSignal?.aborted).toBe(true);
+    expect(getEventListeners(input.signal, "abort")).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(createOpenAiStreamClient).not.toHaveBeenCalled();
+    assertNoState(input);
+  });
+
+  it("aborts a pending custom credential resolve with no stream client or leaked listeners", async () => {
+    const input = liveInput();
+    const controller = new AbortController();
+    const source = credentialSource();
+    let providerSignal: AbortSignal | undefined;
+    vi.mocked(source.resolve).mockImplementation((_ref, signal) => {
+      providerSignal = signal;
+      return new Promise<string>(() => {});
+    });
+    const createOpenAiStreamClient = clientFactory();
+    const failure = expectFailure(createProviderRuntime({ ...input, signal: controller.signal, overrides: { credentialProvider: source, createOpenAiStreamClient } }), { kind: "aborted" });
+    controller.abort(new Error(secret));
+    await failure;
+    expect(providerSignal?.aborted).toBe(true);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    expect(createOpenAiStreamClient).not.toHaveBeenCalled();
+    assertNoState(input);
+  });
+
+  it("checks pre-abort before either provider branch or credential seam", async () => {
+    const controller = new AbortController();
+    controller.abort(new Error(secret));
+    for (const input of [runtimeInput(), liveInput()]) {
+      const source = credentialSource();
+      const createOpenAiStreamClient = clientFactory();
+      const error = await expectFailure(createProviderRuntime({ ...input, signal: controller.signal, overrides: { credentialProvider: source, createOpenAiStreamClient } }), { kind: "aborted" });
+      expect(inspect(error)).not.toContain(secret);
+      expect(source.status).not.toHaveBeenCalled();
+      expect(source.resolve).not.toHaveBeenCalled();
+      expect(createOpenAiStreamClient).not.toHaveBeenCalled();
+      expect(input.scriptedProvider).not.toHaveBeenCalled();
+      assertNoState(input);
+    }
+  });
+
+  it("checks cancellation after client creation and sanitizes seam failures", async () => {
+    const input = liveInput();
+    const controller = new AbortController();
+    const createOpenAiStreamClient = vi.fn(() => { controller.abort(new Error(secret)); throw new Error(secret); });
+    await expectFailure(createProviderRuntime({ ...input, signal: controller.signal, overrides: { createOpenAiStreamClient } }), { kind: "aborted" });
+    const error = await expectFailure(createProviderRuntime({ ...input, overrides: { createOpenAiStreamClient: () => { throw new Error(secret); } } }), {
+      kind: "protocol", code: "provider_runtime_unavailable", requestId: null,
+    });
+    expect(inspect(error)).not.toContain(secret);
+    assertNoState(input);
+  });
+
+  it("composes OpenAI model identity, only real read tools, effective policy and budgets without storage/network IO", async () => {
+    const input = runtimeInput({ provider: "openai", modelName: "gpt-runtime-test-2", permissionProfile: "workspace-write", approvalMode: "always", modelParameters: { temperature: 0.2, max_output_tokens: 128 }, retryPolicy: { maxAttempts: 2 }, contextBudget: { contextWindowTokens: 32_768, reserveOutputTokens: 256, compactAtRatio: 0.5 } });
+    mkdirSync(path.join(input.workspaceRoot, "sub"));
+    writeFileSync(path.join(input.workspaceRoot, "sub", "hello.txt"), "hello workspace");
+    const runtime = await createProviderRuntime({ ...input, cwd: "sub" });
+    expect(runtime.modelName).toBe(input.config.config.modelName);
+    expect(await runtime.provider.resolveModel(runtime.modelName)).toMatchObject({
+      provider: "openai", model: runtime.modelName, opaqueStateCompatibilityKey: `openai:${runtime.modelName}:responses`,
+    });
+    const router = runtime.tools.snapshot();
+    expect(router.entries.map(({ name }) => name)).toEqual(["list_files", "read_file", "search_text"]);
+    for (const entry of router.entries) expect(router.resolve(entry.name)).toMatchObject({ sideEffect: "read", backend: { kind: "file" } });
+    for (const name of ["apply_patch", "exec", "network", "mcp"]) expect(router.resolve(name)).toBeNull();
+    const tool = router.resolve("read_file")!;
+    expect(await tool.execute(tool.input.parse({ path: "hello.txt" }), { signal: input.signal })).toMatchObject({ content: "hello workspace" });
+    const intent = createToolCallIntentV1({
+      call: { threadId: threadId("runtime"), turnId: turnId("runtime"), stepId: samplingStepId("runtime"), callId: toolCallId("runtime"), callIndex: 0 },
+      tool: { name: tool.name, revision: tool.revision }, arguments: { path: "hello.txt" }, argumentsHash: "sha256:args",
+      snapshot: { toolCatalogRevision: router.catalogRevision, visibleSpecsHash: router.visibleSpecsHash },
+      environment: { cwd: input.workspaceRoot, workspaceRoots: [input.workspaceRoot], platform: process.platform }, policyRevision: runtime.policyRevision,
+    });
+    expect(runtime.toolPolicy.evaluate({ intent, tool })).toMatchObject({ outcome: "needs_approval", permissionProfile: "workspace-write", approvalMode: "always", policyRevision: input.config.revision });
+    expect(runtime.toolPolicy.evaluate({ intent: { ...intent, policyRevision: "stale" }, tool })).toMatchObject({ outcome: "deny", reasonCode: "policy_revision_mismatch" });
+    expect(runtime.policyRevision).toBe(input.config.revision);
+    expect(runtime.modelParameters).toEqual(input.config.config.modelParameters);
+    expect(runtime.retryPolicy).toEqual(input.config.config.retryPolicy);
+    expect(runtime.contextBudget).toMatchObject(input.config.config.contextBudget);
+    expect(runtime.contextBudget.estimator).toBeInstanceOf(HeuristicTokenEstimator);
+    expect(input.scriptedProvider).not.toHaveBeenCalled();
+    assertNoState(input);
+  });
+
+  it("creates stateful scripted providers independently and never uses credential seams", async () => {
+    const input = runtimeInput({ modelName: "fake-exec-model" });
+    const counts: number[] = [];
+    const scriptedProvider = vi.fn(() => {
+      const index = counts.push(0) - 1;
+      return providerFromValues([], { sample: () => { counts[index]! += 1; } });
+    });
+    const source = credentialSource();
+    const createOpenAiStreamClient = clientFactory();
+    const options = { ...input, allowModelNetwork: false, scriptedProvider, overrides: { credentialProvider: source, createOpenAiStreamClient } };
+    const first = await createProviderRuntime(options);
+    const second = await createProviderRuntime(options);
+    expect(first.provider).not.toBe(second.provider);
+    expect(first.modelName).toBe("fake-exec-model");
+    await events(first, requestFixture());
+    await events(second, requestFixture());
+    expect(counts).toEqual([1, 1]);
+    expect(scriptedProvider).toHaveBeenCalledTimes(2);
+    expect(source.status).not.toHaveBeenCalled();
+    expect(source.resolve).not.toHaveBeenCalled();
+    expect(createOpenAiStreamClient).not.toHaveBeenCalled();
+    assertNoState(input);
+  });
+
+  it("prechecks credentials without caching them and resolves rotated environment keys for every model request", async () => {
+    server = await startFakeSseServer([1, 2].map((index) => ({ chunks: [
+      `data: {"type":"response.created","response":{"id":"resp-${index}"}}\n\n`,
+      `data: {"type":"response.output_text.done","item_id":"text-${index}","text":"local success"}\n\n`,
+      `data: {"type":"response.completed","response":{"id":"resp-${index}","status":"completed"}}\n\n`,
+    ] })));
+    const input = liveInput();
+    const environment = { OPENAI_API_KEY: secret, OPENAI_BASE_URL: "ignored-untrusted-endpoint" };
+    const source = new SafeCredentialProvider({ env: environment });
+    const resolve = vi.spyOn(source, "resolve");
+    const createOpenAiStreamClient = vi.fn((credentials: CredentialProvider) => new OpenAiResponsesHttpTransport({ baseUrl: server!.baseUrl, credentialProvider: credentials }));
+    const runtime = await createProviderRuntime({ ...input, environment, overrides: { credentialProvider: source, createOpenAiStreamClient } });
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(server.requests).toHaveLength(0);
+    const request = await modelRequest(runtime);
+    environment.OPENAI_API_KEY = "sk-dummy-rotation-one";
+    expect(await events(runtime, request)).toContainEqual({ type: "output_text.done", providerItemId: "text-1", text: "local success" });
+    environment.OPENAI_API_KEY = "sk-dummy-rotation-two";
+    expect(await events(runtime, request)).toContainEqual({ type: "response.completed", responseId: "resp-2" });
+    expect(resolve).toHaveBeenCalledTimes(3);
+    environment.OPENAI_API_KEY = "";
+    await expectFailure(events(runtime, request), { kind: "protocol", code: "credential_missing", requestId: null });
+    expect(resolve).toHaveBeenCalledTimes(4);
+    expect(server.requests).toHaveLength(2);
+    expect(inspect(runtime)).not.toContain(secret);
+    expect(createOpenAiStreamClient).toHaveBeenCalledTimes(1);
+    expect(server.requests.map((request) => request.headers.authorization)).toEqual(["Bearer sk-dummy-rotation-one", "Bearer sk-dummy-rotation-two"]);
+    for (const captured of server.requests) {
+      const body = JSON.parse(captured.body) as { model: string; tools: { name: string }[]; store: boolean };
+      expect(body.model).toBe(runtime.modelName);
+      expect(body.store).toBe(false);
+      expect(body.tools.map(({ name }) => name)).toEqual(["list_files", "read_file", "search_text"]);
+    }
+    assertNoState(input);
+  });
+});

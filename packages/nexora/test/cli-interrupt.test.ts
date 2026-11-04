@@ -1,7 +1,10 @@
 import { EventEmitter } from "node:events";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { CliInterruptCoordinator, CliInterruptedError } from "../src/cli/interrupt-coordinator.js";
-import { runCli } from "../src/cli/run-cli.js";
+import { runCli } from "./fixtures/isolated-cli.js";
 import { commandId, correlationId, turnId } from "../src/domain/model.js";
 
 const request = { commandId: commandId("interrupt"), correlationId: correlationId("correlation"), turnId: turnId("turn-1"), reason: "user" as const };
@@ -29,6 +32,46 @@ describe("CLI interrupt lifecycle", () => {
     expect(stderr.text()).toContain("Shutdown requested");
     coordinator.dispose();
     expect(signals.listenerCount("SIGINT")).toBe(0);
+  });
+
+  it.each(["exec", "tui", "app-server"] as const)("cancels %s during credential preflight without opening storage or HTTP", async (mode) => {
+    const root = mkdtempSync(path.join(tmpdir(), "nexora-provider-preflight-"));
+    const stateRoot = path.join(root, "not-created");
+    const signals = new EventEmitter();
+    let started!: () => void;
+    const lookupStarted = new Promise<void>((resolve) => { started = resolve; });
+    let release!: (key: string) => void;
+    const pending = new Promise<string>((resolve) => { release = resolve; });
+    let sourceSignal: AbortSignal | undefined;
+    const clientFactory = vi.fn();
+    let stdout = "";
+    const stderr = createStderr();
+    try {
+      const args = [mode, "--workspace", root, "--state-dir", stateRoot,
+        "--provider", "openai", "--model", "fixture-model", "--allow-model-network", ...(mode === "exec" ? ["hello"] : [])];
+      const running = runCli(args, { stdout: { write(text) { stdout += text; } }, stderr,
+        stdin: { isTTY: true } as unknown as NodeJS.ReadStream }, "0.0.0", {
+        signals, projection: { enabled: false }, configuration: { homeDirectory: root, environment: {} },
+        providerRuntime: {
+          credentialProvider: {
+            status: () => ({ source: "injected", status: "available", keychain: "unavailable" }),
+            resolve: (_ref, signal) => { sourceSignal = signal; started(); return pending; },
+          },
+          createOpenAiStreamClient: clientFactory,
+        },
+      });
+      await lookupStarted;
+      signals.emit("SIGINT");
+      expect(await running).toBe(130);
+      expect(sourceSignal?.aborted).toBe(true);
+      expect(clientFactory).not.toHaveBeenCalled();
+      expect(existsSync(stateRoot)).toBe(false);
+      expect(stdout).toBe("");
+      expect(signals.listenerCount("SIGINT")).toBe(0);
+      release("dummy-late-key");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(clientFactory).not.toHaveBeenCalled();
+    } finally { release?.("dummy-cleanup-key"); rmSync(root, { recursive: true, force: true }); }
   });
 
   it("prevents new setup work after an early interrupt", async () => {

@@ -1,0 +1,124 @@
+import { validateHeaderValue } from "node:http";
+import { SafeCredentialProvider } from "../adapters/credentials/safe-credential-provider.js";
+import { HeuristicTokenEstimator } from "../adapters/model/heuristic-token-estimator.js";
+import { OpenAiResponsesHttpTransport } from "../adapters/model/openai-responses-http-transport.js";
+import { OpenAiResponsesModelProvider, type OpenAiResponsesStreamClient } from "../adapters/model/openai-responses-model-provider.js";
+import { createNodeListFilesTool } from "../adapters/tools/node-list-files-tool.js";
+import { createNodeReadFileTool } from "../adapters/tools/node-read-file-tool.js";
+import { createNodeSearchTextTool } from "../adapters/tools/node-search-text-tool.js";
+import type { ModelRetryPolicy } from "../application/agent/model-request-retry.js";
+import type { ResolvedConfig } from "../application/config/resolver.js";
+import type { ConfigContextBudget } from "../application/config/schema.js";
+import { PolicyEngine } from "../application/tools/policy-engine.js";
+import { ToolRegistry } from "../application/tools/tool-registry.js";
+import type { JsonObject } from "../domain/json-value.js";
+import { CredentialProviderError, type CredentialProvider } from "../ports/credential-provider.js";
+import { ModelProviderError, type ModelProvider } from "../ports/model-provider.js";
+import type { TokenEstimator } from "../ports/token-estimator.js";
+
+/** Internal composition seams; never populated from configuration or RPC input. */
+export interface ProviderRuntimeOverrides {
+  readonly credentialProvider?: CredentialProvider;
+  readonly createOpenAiStreamClient?: (credentials: CredentialProvider) => OpenAiResponsesStreamClient;
+}
+
+export interface ProviderRuntime {
+  readonly provider: ModelProvider;
+  readonly modelName: string;
+  readonly tools: ToolRegistry;
+  readonly toolPolicy: PolicyEngine;
+  readonly policyRevision: string;
+  readonly modelParameters: JsonObject;
+  readonly retryPolicy: ModelRetryPolicy;
+  readonly contextBudget: ConfigContextBudget & { readonly estimator: TokenEstimator };
+}
+
+export async function createProviderRuntime(input: {
+  readonly config: ResolvedConfig;
+  readonly allowModelNetwork: boolean;
+  readonly workspaceRoot: string;
+  readonly cwd: string;
+  readonly scriptedProvider: () => ModelProvider;
+  readonly signal: AbortSignal;
+  readonly environment?: Readonly<Record<string, string | undefined>>;
+  readonly overrides?: ProviderRuntimeOverrides;
+}): Promise<ProviderRuntime> {
+  assertNotAborted(input.signal);
+  const effective = input.config.config;
+  let provider: ModelProvider;
+  if (effective.provider === "openai") {
+    if (!input.allowModelNetwork) throw protocolFailure("model_network_not_allowed");
+    if (input.config.origins.modelName?.layer === "defaults"
+      || typeof effective.modelName !== "string" || effective.modelName.length > 128 || effective.modelName.trim().length === 0
+      || /[\u0000-\u001f\u007f-\u009f]/u.test(effective.modelName)
+      || effective.modelName === "scripted-chat" || effective.modelName === "fake-exec-model") {
+      throw protocolFailure("openai_model_required");
+    }
+    assertNotAborted(input.signal);
+    const source = input.overrides?.credentialProvider ?? new SafeCredentialProvider({ env: input.environment ?? process.env });
+    const credentials = new SafeCredentialProvider({ env: {}, injected: (signal) => source.resolve("openai", signal) });
+    try {
+      const status = source.status("openai");
+      assertNotAborted(input.signal);
+      if (status.status === "missing" || status.status === "invalid") throw new CredentialProviderError(status.status);
+      // Validate before any client/storage composition, but never retain this secret.
+      try {
+        validateHeaderValue("authorization", `Bearer ${await credentials.resolve("openai", input.signal)}`);
+      } catch (error) {
+        if (error instanceof CredentialProviderError) throw error;
+        throw new CredentialProviderError("invalid");
+      }
+      assertNotAborted(input.signal);
+    } catch (error) {
+      if (input.signal.aborted || (error instanceof CredentialProviderError && error.code === "aborted")) throw abortedFailure();
+      const code = error instanceof CredentialProviderError ? error.code : "candidate_failure";
+      throw protocolFailure(`credential_${code}`);
+    }
+    try {
+      const client = input.overrides?.createOpenAiStreamClient?.(credentials)
+        ?? new OpenAiResponsesHttpTransport({ baseUrl: "https://api.openai.com/v1", credentialProvider: credentials });
+      assertNotAborted(input.signal);
+      provider = new OpenAiResponsesModelProvider({ model: effective.modelName, client });
+    } catch {
+      assertNotAborted(input.signal);
+      throw protocolFailure("provider_runtime_unavailable");
+    }
+  } else if (effective.provider === "scripted") {
+    // Stateful exec previews need an independent provider for every client.
+    provider = input.scriptedProvider();
+  } else {
+    throw protocolFailure("provider_runtime_unavailable");
+  }
+  assertNotAborted(input.signal);
+  const tools = new ToolRegistry();
+  tools.register(createNodeReadFileTool({ workspaceRoot: input.workspaceRoot, cwd: input.cwd }));
+  tools.register(createNodeListFilesTool({ workspaceRoot: input.workspaceRoot, cwd: input.cwd }));
+  tools.register(createNodeSearchTextTool({ workspaceRoot: input.workspaceRoot, cwd: input.cwd }));
+  assertNotAborted(input.signal);
+  return {
+    provider,
+    modelName: effective.modelName,
+    tools,
+    toolPolicy: new PolicyEngine({
+      policyRevision: input.config.revision,
+      permissionProfile: effective.permissionProfile,
+      approvalMode: effective.approvalMode,
+    }),
+    policyRevision: input.config.revision,
+    modelParameters: { ...effective.modelParameters },
+    retryPolicy: effective.retryPolicy,
+    contextBudget: { estimator: new HeuristicTokenEstimator(), ...effective.contextBudget },
+  };
+}
+
+function assertNotAborted(signal: AbortSignal): void {
+  if (signal.aborted) throw abortedFailure();
+}
+
+function abortedFailure(): ModelProviderError {
+  return new ModelProviderError("Provider runtime aborted", { kind: "aborted" });
+}
+
+function protocolFailure(code: string): ModelProviderError {
+  return new ModelProviderError("Provider runtime rejected the request", { kind: "protocol", code, requestId: null });
+}

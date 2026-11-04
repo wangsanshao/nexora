@@ -13,10 +13,14 @@ const packageJson = JSON.parse(readFileSync(path.join(packageRoot, "package.json
 };
 
 function executeCli(args: readonly string[]) {
+  const home = mkdtempSync(path.join(tmpdir(), "nexora-process-home-"));
   const result = spawnSync(process.execPath, [cliPath, ...args], {
     encoding: "utf8",
     env: {
       ...process.env,
+      HOME: home,
+      USERPROFILE: home,
+      NEXORA_MODEL: undefined,
       FORCE_COLOR: "0",
       NO_COLOR: "1",
     },
@@ -24,6 +28,7 @@ function executeCli(args: readonly string[]) {
     windowsHide: true,
   });
 
+  rmSync(home, { recursive: true, force: true });
   if (result.error) {
     throw result.error;
   }

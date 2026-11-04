@@ -18,6 +18,7 @@ export class CliInterruptCoordinator {
   readonly #signals: CliSignalSource | undefined;
   readonly #stderr: { write(text: string): unknown };
   readonly #shutdownTimeoutMs: number;
+  readonly #controller = new AbortController();
   #target: InterruptTarget | null = null;
   #request: ThreadInterruptRequest | null = null;
   #running = false;
@@ -32,6 +33,10 @@ export class CliInterruptCoordinator {
     this.#stderr = stderr;
     this.#shutdownTimeoutMs = shutdownTimeoutMs;
     signals?.on("SIGINT", this.#onInterrupt);
+  }
+
+  get signal(): AbortSignal {
+    return this.#controller.signal;
   }
 
   get interrupted(): boolean {
@@ -66,6 +71,7 @@ export class CliInterruptCoordinator {
   readonly #onInterrupt = (): void => {
     this.#interruptCount += 1;
     if (this.#interruptCount === 1) {
+      this.#controller.abort(new CliInterruptedError());
       this.#stderr.write("Interrupt requested; press Ctrl+C again to shut down.\n");
       if (this.#running && this.#target && this.#request) {
         // Completion may have won mailbox ordering; stop still joins the actual task.

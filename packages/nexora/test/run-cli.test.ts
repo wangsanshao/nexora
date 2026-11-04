@@ -5,7 +5,8 @@ import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { runCli, type CliIo } from "../src/cli/run-cli.js";
+import type { CliIo } from "../src/cli/run-cli.js";
+import { runCli } from "./fixtures/isolated-cli.js";
 import { createProductionThreadStorage, openProductionThreadProjection } from "../src/adapters/persistence/production-thread-storage.js";
 import { hashCanonicalJson } from "../src/domain/canonical-hash.js";
 import { projectionDatabasePath } from "../src/adapters/persistence/state-directory.js";

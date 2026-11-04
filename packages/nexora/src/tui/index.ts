@@ -15,6 +15,9 @@ export interface RunTuiOptions {
   readonly stdin?: NodeJS.ReadStream;
   readonly stdout?: NodeJS.WriteStream;
   readonly stderr?: NodeJS.WriteStream;
+  /** Startup ownership remains active until Ink has installed input handling. */
+  readonly startupSignal?: AbortSignal;
+  readonly onReady?: () => void;
 }
 
 /**
@@ -33,6 +36,7 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     return 2;
   }
 
+  if (options.startupSignal?.aborted) return 130;
   let app: typeof import("./app.js");
   try {
     app = await import("./app.js");
@@ -42,6 +46,7 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     return 1;
   }
 
+  if (options.startupSignal?.aborted) return 130;
   const session = new TuiSession(options.client, {
     projection: options.projection,
     ...(options.approval ? { approval: options.approval } : {}),
@@ -49,7 +54,10 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     ...(options.openThread ? { openThread: options.openThread } : {}),
   });
   try {
-    return await app.renderTui({ session, stdin, stdout, stderr });
+    return await app.renderTui({ session, stdin, stdout, stderr,
+      ...(options.startupSignal ? { startupSignal: options.startupSignal } : {}),
+      ...(options.onReady ? { onReady: options.onReady } : {}),
+    });
   } finally {
     await session.close();
   }

@@ -44,6 +44,10 @@ import { AppServer, type AppServerThreadSummary } from "../app-server/server.js"
 import { runAuthCommand } from "./commands/auth.js";
 import { runConfigCommand } from "./commands/config.js";
 import { runDoctorCommand } from "./commands/doctor.js";
+import { readCliConfiguration, requireRunnableConfiguration, configFailureMessage, type CliConfigurationOptions } from "./configuration.js";
+import type { ResolvedConfig } from "../application/config/resolver.js";
+import { createProviderRuntime, type ProviderRuntimeOverrides } from "./provider-runtime.js";
+import { ModelProviderError } from "../ports/model-provider.js";
 
 export interface CliIo {
   stdout: { write(text: string): unknown };
@@ -55,6 +59,12 @@ export interface CliIo {
 export interface CliRunOptions {
   readonly signals?: CliSignalSource;
   readonly shutdownTimeoutMs?: number;
+  readonly configuration?: CliConfigurationOptions;
+  /** Resolved once per invocation, never re-read during a Turn. */
+  readonly resolvedConfig?: ResolvedConfig;
+  readonly allowModelNetwork?: boolean;
+  /** Internal composition seam for offline loopback tests, not a CLI endpoint option. */
+  readonly providerRuntime?: ProviderRuntimeOverrides;
   /** SQLite projection is rebuildable; disabling it keeps the journal-only path. */
   readonly projection?: {
     readonly enabled?: boolean;
@@ -67,6 +77,9 @@ const HELP_TEXT = `Nexora Code
 Usage:
   nexora [options]
   nexora exec --fake <prompt>
+  nexora exec --provider openai --model <id> --allow-model-network [--workspace <path>] <task>
+  nexora tui --provider openai --model <id> --allow-model-network [--workspace <path>]
+  nexora app-server --provider openai --model <id> --allow-model-network [--workspace <path>]
   nexora exec [--workspace <path>] [--cwd <path>] [--state-dir <path>] <path>
   nexora exec --allow-apply-patch --scripted-tool-call <json> [--workspace <path>] [--cwd <path>] [--state-dir <path>]
   nexora tui [--workspace <path>] [--cwd <path>] [--state-dir <path>] [--thread <id>]
@@ -75,6 +88,13 @@ Usage:
 Options:
   -h, --help      Show help
   -v, --version   Show version
+  --provider <scripted|openai>  Select the provider (default scripted)
+  --model <name>  Select an explicit model ID for the chosen provider
+  --allow-model-network  Permit model data transfer and billing for this invocation only
+  --temperature <n>  Override sampling temperature
+  --max-output-tokens <n>  Override the model output token limit
+  --retry-attempts <n>  Override the bounded model request attempt budget
+  --context-window-tokens <n>  Override the context window budget
 
 Commands:
   exec --jsonl    Stream stable-candidate jsonl/v1 lines before the final result line
@@ -83,8 +103,11 @@ Commands:
   tui             Start the interactive surface (requires a TTY; scripted echo model)
   app-server      Serve the experimental JSON-RPC/NDJSON app-server over stdio
   doctor          Check node, state directory, projection and TUI runtime [--state-dir <path>]
-  config          Print the effective configuration (defaults only) [--state-dir <path>]
-  auth status     Report whether credentials come from the environment, never their value
+  config [read]   Print layered configuration, origins and project trust [--workspace <path>] [--state-dir <path>]
+  config schema   Print the strict JSONC configuration schema
+  config trust    Trust the inspected project config --workspace <path> --hash <sha256>
+  config revoke   Revoke project config trust --workspace <path>
+  auth status     Report local credential status, never the value or remote validity
   thread list     List projected Threads [--state-dir <path>] [--limit <n>]
   thread search   Search projected Thread text and tool names <query> [--state-dir <path>] [--limit <n>]
   thread show     Show one projected Thread summary <threadId> [--state-dir <path>]
@@ -129,6 +152,7 @@ const requestLimits: ModelRequestLimits = {
   maxEvents: 10_000, maxEventBytes: 524_288, maxResponseBytes: 8_388_608, maxTextBytes: 1_048_576,
   maxReasoningSummaryBytes: 262_144, maxToolCalls: 64, maxToolArgumentsBytes: 262_144,
   maxOpaqueStateItems: 32, maxOpaqueStateBytes: 262_144, maxTotalOpaqueStateBytes: 4_194_304,
+  maxImages: 4, maxImageBytes: 524_288, maxTotalImageBytes: 1_048_576, maxEncodedImageBytes: 1_398_112,
 };
 
 const cliStepSnapshotLimits: StepSnapshotLimits = Object.freeze({
@@ -151,6 +175,28 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
     io.stdout.write(`${version}\n`);
     return 0;
   }
+  if (args[0] === "tui" || args[0] === "app-server" || args[0] === "exec") {
+    try {
+      const mode = args[0];
+      const configuration = readCliConfiguration(args.slice(1), mode, options.configuration);
+      requireRunnableConfiguration(configuration, mode);
+      args = [mode, ...configuration.args];
+      options = { ...options, resolvedConfig: configuration, allowModelNetwork: configuration.allowModelNetwork };
+    } catch (error) {
+      io.stderr.write(`${configFailureMessage(error)}\n`);
+      return 2;
+    }
+  }
+  if (args[0] === "thread" || args[0] === "gc" || args[0] === "doctor") {
+    try {
+      const configuration = readCliConfiguration(args.slice(1), "config", options.configuration);
+      if (!args.includes("--state-dir")) args = [...args, "--state-dir", configuration.config.stateDir];
+      options = { ...options, resolvedConfig: configuration };
+    } catch (error) {
+      io.stderr.write(`${configFailureMessage(error)}\n`);
+      return 2;
+    }
+  }
   if (args[0] === "thread") {
     return runThreadCommand(args.slice(1), io, options);
   }
@@ -164,13 +210,13 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
     return runAppServerCommand(args.slice(1), io, options);
   }
   if (args[0] === "doctor") {
-    return runDoctorCommand(args.slice(1), io);
+    return runDoctorCommand(args.slice(1), io, options.configuration?.environment);
   }
   if (args[0] === "config") {
-    return runConfigCommand(args.slice(1), io, process.cwd());
+    return runConfigCommand(args.slice(1), io, process.cwd(), options.configuration);
   }
   if (args[0] === "auth") {
-    return runAuthCommand(args.slice(1), io);
+    return runAuthCommand(args.slice(1), io, options.configuration?.environment);
   }
   if (args[0] !== "exec") {
     io.stderr.write("Unknown argument. Run 'nexora --help' for usage.\n");
@@ -178,8 +224,15 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
   }
   const jsonlRequested = args[0] === "exec" && args.includes("--jsonl");
   const commandArgs = jsonlRequested ? args.filter((arg) => arg !== "--jsonl") : args;
-  if (commandArgs[1] === "--fake" && typeof commandArgs[2] === "string" && commandArgs[2].length > 0) {
-    const prompt = commandArgs.slice(2).join(" ");
+  if (commandArgs.includes("--fake")) {
+    const promptParts: string[] = [];
+    for (let index = 1; index < commandArgs.length; index += 1) {
+      const arg = commandArgs[index]!;
+      if (arg === "--workspace" || arg === "--state-dir") { index += 1; continue; }
+      if (arg !== "--fake") promptParts.push(arg);
+    }
+    const prompt = promptParts.join(" ");
+    if (!prompt || promptParts.some((part) => part.startsWith("--"))) { io.stderr.write("Fake exec requires a prompt and supported options\n"); return 2; }
     if (Buffer.byteLength(prompt) > requestLimits.maxTextBytes) {
       io.stderr.write("Fake prompt exceeds the configured byte limit\n");
       return 2;
@@ -260,10 +313,11 @@ interface SurfaceCommandArgs {
 function parseSurfaceArgs(
   args: readonly string[],
   command: "tui" | "app-server",
+  configuredStateRoot?: string,
 ): SurfaceCommandArgs | { readonly ok: false; readonly error: string } {
   let workspaceRoot = process.cwd();
   let cwd = ".";
-  let stateRoot = process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), `nexora-${command}-state`);
+  let stateRoot = configuredStateRoot ?? process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), `nexora-${command}-state`);
   let thread: ThreadId | null = null;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
@@ -285,31 +339,31 @@ function parseSurfaceArgs(
 }
 
 /**
- * Scripted surface client shared by `tui` and `app-server`: no network, no
- * side-effecting tools, one approval queue per process.
+ * Provider-neutral surface composition: only read tools, one approval queue per process.
  */
-function scriptedSurfaceOptions(
+async function surfaceOptions(
   parsed: SurfaceCommandArgs,
   approvals: ApprovalQueue,
   options: CliRunOptions,
   idPrefix: string,
   onProjectionUnavailable: () => void,
+  signal: AbortSignal,
 ) {
-  const registry = new ToolRegistry();
-  registry.register(createNodeReadFileTool({ workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd }));
-  registry.register(createNodeListFilesTool({ workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd }));
-  registry.register(createNodeSearchTextTool({ workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd }));
+  const effective = options.resolvedConfig!;
+  const runtime = await createProviderRuntime({
+    config: effective, allowModelNetwork: options.allowModelNetwork === true,
+    workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd,
+    scriptedProvider: createScriptedChatProvider, signal,
+    ...(options.configuration?.environment ? { environment: options.configuration.environment } : {}),
+    ...(options.providerRuntime ? { overrides: options.providerRuntime } : {}),
+  });
   return {
     stateRoot: parsed.stateRoot,
     workspaceRoot: parsed.workspaceRoot,
     cwd: parsed.cwd,
-    provider: createScriptedChatProvider(),
-    tools: registry,
-    toolPolicy: new PolicyEngine({ policyRevision: "policy-1", permissionProfile: "untrusted", approvalMode: "on-risk" }),
+    ...runtime,
     approvalResolver: approvals.resolver,
-    modelName: "scripted-chat",
-    configRevision: "config-1",
-    contextBudget: cliContextBudget,
+    configRevision: effective.revision,
     requestLimits,
     maxSamplingSteps: 4,
     mailboxCapacity: 64,
@@ -320,7 +374,7 @@ function scriptedSurfaceOptions(
 }
 
 async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRunOptions): Promise<number> {
-  const parsed = parseSurfaceArgs(args, "tui");
+  const parsed = parseSurfaceArgs(args, "tui", options.resolvedConfig?.config.stateDir);
   if ("ok" in parsed) {
     io.stderr.write(`${parsed.error}\n`);
     return 2;
@@ -334,14 +388,19 @@ async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRun
   let projectionAvailable = options.projection?.enabled !== false;
   let client: AgentClient | null = null;
   const approvals = new InProcessApprovalController();
+  const startup = new CliInterruptCoordinator(options.signals, io.stderr, options.shutdownTimeoutMs);
   try {
-    const sharedOptions = scriptedSurfaceOptions(parsed, approvals, options, "cli-tui", () => {
+    reportModelNetwork(options, io);
+    const sharedOptions = await surfaceOptions(parsed, approvals, options, "cli-tui", () => {
       projectionAvailable = false;
-    });
-    // The scripted provider is stateless, so a new client per Thread is safe.
+    }, startup.signal);
+    startup.throwIfInterrupted();
     const openThread = (threadId: ThreadId): Promise<AgentClient> => AgentClient.open({ ...sharedOptions, threadId });
-    client = await openThread(thread);
+    client = await AgentClient.open({ ...sharedOptions, threadId: thread, signal: startup.signal });
+    startup.throwIfInterrupted();
     return await runTui({
+      startupSignal: startup.signal,
+      onReady: () => startup.dispose(),
       client,
       projection: projectionAvailable,
       approval: approvals,
@@ -350,9 +409,11 @@ async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRun
       stdin,
     });
   } catch (error) {
+    if (startup.interrupted) return 130;
     io.stderr.write(`${formatCliError(error)}\n`);
     return 1;
   } finally {
+    startup.dispose();
     approvals.close();
     await client?.close().catch(() => undefined);
   }
@@ -391,7 +452,7 @@ function createCliThreadCatalog(
 }
 
 async function runAppServerCommand(args: readonly string[], io: CliIo, options: CliRunOptions): Promise<number> {
-  const parsed = parseSurfaceArgs(args, "app-server");
+  const parsed = parseSurfaceArgs(args, "app-server", options.resolvedConfig?.config.stateDir);
   if ("ok" in parsed) {
     io.stderr.write(`${parsed.error}\n`);
     return 2;
@@ -405,13 +466,17 @@ async function runAppServerCommand(args: readonly string[], io: CliIo, options: 
   let projectionAvailable = options.projection?.enabled !== false;
   let client: AgentClient | null = null;
   const approvals = new ApprovalQueue();
+  const startup = new CliInterruptCoordinator(options.signals, io.stderr, options.shutdownTimeoutMs);
   try {
-    const sharedOptions = scriptedSurfaceOptions(parsed, approvals, options, "cli-app-server", () => {
+    reportModelNetwork(options, io);
+    const sharedOptions = await surfaceOptions(parsed, approvals, options, "cli-app-server", () => {
       projectionAvailable = false;
-    });
-    // The scripted provider is stateless, so a new client per Thread is safe.
+    }, startup.signal);
+    startup.throwIfInterrupted();
     const openThread = (threadId: ThreadId): Promise<AgentClient> => AgentClient.open({ ...sharedOptions, threadId });
-    client = await openThread(thread);
+    client = await AgentClient.open({ ...sharedOptions, threadId: thread, signal: startup.signal });
+    startup.throwIfInterrupted();
+    startup.dispose();
     const catalog = createCliThreadCatalog(parsed.stateRoot, io, options);
     const server = new AppServer({
       client,
@@ -424,9 +489,11 @@ async function runAppServerCommand(args: readonly string[], io: CliIo, options: 
     });
     return await server.run();
   } catch (error) {
+    if (startup.interrupted) return 130;
     io.stderr.write(`${formatCliError(error)}\n`);
     return 1;
   } finally {
+    startup.dispose();
     approvals.close();
     await client?.close().catch(() => undefined);
   }
@@ -996,23 +1063,27 @@ function parseScriptedToolCall(value: string): { readonly ok: true; readonly cal
 }
 
 async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, io: CliIo, runOptions: CliRunOptions, jsonl = false): Promise<number> {
-  const lifecycle = new CliInterruptCoordinator(runOptions.signals, io.stderr, runOptions.shutdownTimeoutMs);
   let client: AgentClient | null = null;
   let transport: InProcessTransport | null = null;
   let jsonlStream: Promise<JsonlStreamOutcome> | null = null;
   let cleanupError: unknown;
   let exitCode = 1;
   let summary: { status: string; threadId: string; turnId: string } | null = null;
+  let finalText: string | null = null;
+  const openai = runOptions.resolvedConfig?.config.provider === "openai";
+  const lifecycle = new CliInterruptCoordinator(runOptions.signals, io.stderr, runOptions.shutdownTimeoutMs);
   try {
     lifecycle.throwIfInterrupted();
     const runId = process.env.NEXORA_FAKE_THREAD_ID ?? `${process.pid}-${Date.now()}`;
-    const kind = options ? "readonly" : "fake";
+    const kind = openai ? "openai" : options ? "readonly" : "fake";
     const thread = threadId(`thread-${kind}-exec-${runId}`);
     const turn = turnId(`turn-${kind}-exec-${runId}`);
     const correlation = correlationId(`correlation-${kind}-exec-${runId}`);
     const workspaceRoot = options?.workspaceRoot ?? "/fake";
     const registry = new ToolRegistry();
-    if (options) {
+    if (openai) {
+      reportModelNetwork(runOptions, io);
+    } else if (options) {
       registry.register(createNodeReadFileTool({ workspaceRoot, cwd: options.cwd }));
       registry.register(createNodeListFilesTool({ workspaceRoot, cwd: options.cwd }));
       registry.register(createNodeSearchTextTool({ workspaceRoot, cwd: options.cwd }));
@@ -1021,25 +1092,41 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
     } else {
       registry.register(createFakeReadFileTool({ files: { "prompt.txt": prompt } }));
     }
-    const stateRoot = options?.stateRoot ?? process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), options ? "nexora-readonly-state" : "nexora-stage2-state");
+    const effective = runOptions.resolvedConfig;
+    const stateRoot = effective?.config.stateDir ?? options?.stateRoot ?? process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), options ? "nexora-readonly-state" : "nexora-stage2-state");
+    const runtime = openai ? await createProviderRuntime({
+      config: effective!, allowModelNetwork: runOptions.allowModelNetwork === true,
+      workspaceRoot, cwd: options?.cwd ?? ".", signal: lifecycle.signal,
+      scriptedProvider: () => createFakeExecProvider(),
+      ...(runOptions.configuration?.environment ? { environment: runOptions.configuration.environment } : {}),
+      ...(runOptions.providerRuntime ? { overrides: runOptions.providerRuntime } : {}),
+    }) : null;
+    lifecycle.throwIfInterrupted();
     client = await AgentClient.open({
+      signal: lifecycle.signal,
       stateRoot,
       threadId: thread,
       workspaceRoot,
       ...(options ? { cwd: options.cwd } : {}),
       provider: createFakeExecProvider(options ? prompt : "prompt.txt", options?.scriptedToolCall ?? null),
       tools: registry,
-      modelName: `${kind}-exec-model`,
-      configRevision: "config-1",
-      contextBudget: cliContextBudget,
+      modelName: "fake-exec-model",
+      modelParameters: { ...effective?.config.modelParameters },
+      configRevision: effective?.revision ?? "config-1",
+      policyRevision: effective?.revision ?? "policy-1",
+      ...(effective ? { retryPolicy: effective.config.retryPolicy } : {}),
+      contextBudget: effective ? { estimator: tokenEstimator, ...effective.config.contextBudget } : cliContextBudget,
       requestLimits,
       maxSamplingSteps: 4,
       mailboxCapacity: 64,
       idPrefix: `cli-${kind}`,
       enableProjection: runOptions.projection?.enabled !== false,
       onProjectionUnavailable: () => io.stderr.write("Projection: unavailable (sqlite_projection_unavailable)\n"),
-      ...(options ? {
-        toolPolicy: new PolicyEngine({ policyRevision: "policy-1", permissionProfile: options.allowApplyPatch ? "workspace-write" : "untrusted", approvalMode: "on-risk" }),
+      toolPolicy: new PolicyEngine({ policyRevision: effective?.revision ?? "policy-1", permissionProfile: effective?.config.permissionProfile ?? (options?.allowApplyPatch ? "workspace-write" : "untrusted"), approvalMode: effective?.config.approvalMode ?? "on-risk" }),
+      ...(openai && runtime ? {
+        ...runtime,
+        approvalResolver: createCliApprovalResolver({ allowApplyPatch: false }),
+      } : options ? {
         approvalResolver: createCliApprovalResolver({ allowApplyPatch: options.allowApplyPatch }),
         sideEffectSafetyGate: (durability: ProductionDurabilityCapability) => new ProductionSideEffectSafetyGate({ durability, allowedWriteTools: ["apply_patch"] }),
       } : {}),
@@ -1054,10 +1141,15 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
     const state = client.snapshot();
     const failure = findToolOutputFailure(state?.modelItems ?? []);
     if (failure) io.stderr.write(`${failure}\n`);
+    if (openai) {
+      finalText = (state?.modelItems ?? []).filter((item) => item.type === "assistant_message" && item.turnId === turn)
+        .map((item) => item.type === "assistant_message" ? item.text : "").join("\n");
+      if (result.failure) io.stderr.write("model_turn_failed\n");
+    }
     summary = { status: result.status, threadId: thread, turnId: turn };
     exitCode = result.status === "interrupted" && lifecycle.interrupted ? 130 : result.status === "completed" && !failure ? 0 : 1;
   } catch (error) {
-    if (error instanceof CliInterruptedError) exitCode = 130;
+    if (error instanceof CliInterruptedError || lifecycle.interrupted) exitCode = 130;
     else io.stderr.write(`${formatCliError(error)}\n`);
   } finally {
     try { await lifecycle.stop(); }
@@ -1093,7 +1185,9 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
     });
     io.stdout.write(`${encodeJsonlV1Event(result)}\n`);
   } else if (summary && !jsonl) {
-    io.stdout.write(`${JSON.stringify({ protocol: "nexora.public.draft", version: 0, type: "turn", ...summary })}\n`);
+    if (openai) {
+      if (finalText) io.stdout.write(`${finalText}\n`);
+    } else io.stdout.write(`${JSON.stringify({ protocol: "nexora.public.draft", version: 0, type: "turn", ...summary })}\n`);
   }
   return exitCode;
 }
@@ -1152,6 +1246,11 @@ function findToolOutputFailure(items: readonly ModelItem[]): string | null {
 }
 
 function formatCliError(error: unknown): string {
+  if (error instanceof ModelProviderError) {
+    const code = "code" in error.failure ? error.failure.code : error.failure.kind;
+    return typeof code === "string" && /^(?:credential_(?:missing|unavailable|interaction_required|denied|timeout|invalid|candidate_failure)|model_network_not_allowed|openai_model_required|provider_runtime_unavailable|aborted)$/.test(code)
+      ? code : "model_request_failed";
+  }
   const messages: string[] = [];
   const seen = new Set<Error>();
   let current = error;
@@ -1165,6 +1264,11 @@ function formatCliError(error: unknown): string {
   return messages.length ? messages.join(": ") : "CLI execution failed; no sensitive error content was emitted";
 }
 
+function reportModelNetwork(options: CliRunOptions, io: CliIo): void {
+  if (options.resolvedConfig?.config.provider !== "openai") return;
+  io.stderr.write("Model network: explicitly enabled; prompts, history and read workspace content may be sent to OpenAI and incur charges.\nExecution backend: file (read-only)\nOS isolation: unavailable; policy and approval are not an OS sandbox.\n");
+}
+
 function createFakeExecProvider(toolPath = "prompt.txt", scriptedToolCall: ScriptedToolCall | null = null): ModelProvider {
   let callCount = 0;
   return {
@@ -1172,7 +1276,7 @@ function createFakeExecProvider(toolPath = "prompt.txt", scriptedToolCall: Scrip
     async resolveModel(): Promise<ResolvedModel> {
       return {
         provider: "scripted", model: "fake-exec-model",
-        capabilities: { toolCalls: true, parallelToolCalls: true, reasoningSummaries: true, providerOpaqueState: false, structuredOutput: false },
+        capabilities: { toolCalls: true, parallelToolCalls: true, reasoningSummaries: true, providerOpaqueState: false, structuredOutput: false, imageInput: false },
         opaqueStateCompatibilityKey: null,
       };
     },

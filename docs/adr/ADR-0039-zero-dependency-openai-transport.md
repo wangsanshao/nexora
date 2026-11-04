@@ -10,6 +10,10 @@ Accepted
 
 已实现 `adapters/model/openai-responses-sse.ts`（有界 SSE 分帧）、`openai-responses-request.ts`（`ModelRequest` → `/v1/responses` body）、`openai-responses-error.ts`（HTTP 状态与 `retry-after` 分类）、`openai-responses-http-transport.ts`（`node:https` 流式传输）与真实事件名映射；loopback fake SSE 契约测试、transport/provider/collector 端到端测试与受保护的 live smoke 均已接入。
 
+### 阶段 6 产品装配补充（2026-11-04）
+
+CLI/TUI/app-server 共用 OpenAI provider 装配，默认仍为 scripted；用户配置/环境/CLI 可选择 provider，但项目与 per-turn 不可选择。OpenAI 必须明确模型 ID 和本次 `--allow-model-network`，不能由项目 trust 或凭据存在授权。产品固定官方 Responses endpoint，不增加项目 URL/重定向能力。启动时有界预检 CredentialProvider（不缓存 secret），每次请求仍重新解析；取消/缺失授权/凭据失败不产生新网络请求。仅装配 read_file/list_files/search_text，真实修改、进程和 MCP 不在范围。普通回归仅 loopback fake SSE，产品接入不代表新增 live 或跨平台验证证据。
+
 ## 背景
 
 ADR-0006 允许官方 SDK 停留在 adapter 边界，阶段 0 的 spike 也证明 `openai@7.7.0` 可以完成 Responses 流式解析（见 `docs/spikes/openai-responses.md`）。但阶段 5 结束时 `packages/nexora/src` 中没有任何 HTTP 客户端、SSE 解析或 `fetch` 调用，OpenAI adapter 只是对注入 client 的事件名映射器。
