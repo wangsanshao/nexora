@@ -509,7 +509,11 @@ queued → preparing → sampling
 >
 > 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（120 个文件，1625 passed / 5 skipped）、loopback SSE 图片端到端与 app-server 超 1 MiB 行预算回归通过；未访问真实模型 API，未执行 live 或新的跨平台 CI。
 >
-> 剩余：配置版本迁移及独立 ADR-0016、正式 keychain adapter、日志与 audience-aware redaction、OTel、完整 doctor、protocol schema 生成、pack 元数据与 provenance 门槛交接。真实副作用仍须独立 durability 门槛，不据本次模型入口接入宣告 Alpha。
+> 第九批「本地结构化日志与受众脱敏」已落地（2026-11-04）：新增 `ports/logger.ts`、`domain/log-record.ts`、`application/observability/log-policy.ts` 与 `adapters/logging/{redaction,ndjson-file-logger}.ts`。日志默认关闭，仅由 `NEXORA_LOG_LEVEL` 开启（项目配置不能开启/关闭/重定向）；每次 invocation 一个 NDJSON 文件，目录 0700、文件 0600，单文件 1 MiB 后停止写入而不是轮转，目录内保留 20 个文件；目录不安全或写入失败只关闭日志并记录固定诊断码，不影响 Turn 与退出码。内容类键（prompt/text/output/patch/arguments/base64/images 等）在任意层级丢弃，凭据类键丢弃，普通字符串中的 Bearer/sk-/私钥/base64 data URL 被擦除；深度、条目、数组、字符串与整条记录均有上限，错误只保留 name 与固定 code。受众策略区分 `local-log`（id + 脱敏字段）、`otel`（无 id、白名单操作字段）、`doctor-bundle`（仅 invocationId、事件名、级别、白名单字段与 errorCode）；公开 JSONL 与 app-server 继续使用各自 DTO 投影。接入点为 invocation、Turn、model request、retry、tool execution 与 sampling failure；retry 观察者抛错不改变重试行为。决策记录见 ADR-0041（Accepted）。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（124 个文件，1650 passed / 5 skipped）与 verify-pack 零依赖断言通过；未执行 live API 或新的跨平台 CI。
+>
+> 剩余：配置版本迁移及独立 ADR-0016、正式 keychain adapter、OTel、完整 doctor、protocol schema 生成、pack 元数据与 provenance 门槛交接。真实副作用仍须独立 durability 门槛，不据本次模型入口接入宣告 Alpha。
 
 ### 目标
 
@@ -526,7 +530,7 @@ queued → preparing → sampling
 - retry budget 和错误分类。
 - JSONC config layering、origin、trust、migration。
 - CredentialProvider 和 OS keychain 结论。
-- Pino 本地日志，以及覆盖日志、公开 JSONL、OTel 和 doctor bundle 的 audience-aware redaction；canonical storage 的已知凭据脱敏已在更早阶段启用。
+- 本地结构化日志（自带 NDJSON，ADR-0041），以及覆盖日志、公开 JSONL、OTel 和 doctor bundle 的 audience-aware redaction；canonical storage 的已知凭据脱敏已在更早阶段启用。
 - OTel traces/metrics opt-in。
 - 完整 `nexora doctor`。
 - npm pack、provenance 和 install smoke pipeline。

@@ -8,7 +8,7 @@ Nexora 是一个面向生产级可靠性建设的 Coding Agent CLI，目标是�
 
 阶段 5（产品 Surface）已完成：`nexora exec --jsonl` 输出稳定候选 `jsonl/v1`，`nexora tui` 提供交互界面（含审批、diff/命令卡片、resume picker、usage/context 面板与宽度自适应），`nexora app-server` 提供 experimental JSON-RPC/NDJSON 服务，`doctor`/`config`/`auth status` 提供只读运维入口。阶段 3/4 的持久化、恢复与上下文治理能力已落地，真实副作用仍受 durability、policy 与 approval 门槛约束；目前仍没有可发布版本。
 
-阶段 6（OpenAI 完整化与运维）进行中：OpenAI Responses 已接入 CLI/TUI/app-server 的统一装配，具备零依赖 HTTP/SSE、usage、重试、structured output 与图片输入（三个入口均可提交）。六层 JSONC 配置、内容绑定项目 trust 和环境/显式注入 CredentialProvider 已接入。默认仍为 scripted/fake；真实模型必须显式选择模型并在本次运行确认数据出站。OS keychain、完整运维与发布门槛仍待补齐。
+阶段 6（OpenAI 完整化与运维）进行中：OpenAI Responses 已接入 CLI/TUI/app-server 的统一装配，具备零依赖 HTTP/SSE、usage、重试、structured output 与图片输入（三个入口均可提交）。六层 JSONC 配置、内容绑定项目 trust、环境/显式注入 CredentialProvider 以及默认关闭的本地结构化日志已接入。默认仍为 scripted/fake；真实模型必须显式选择模型并在本次运行确认数据出站。OS keychain、OTel、完整 doctor 与发布门槛仍待补齐。
 
 ## OpenAI 入口
 
@@ -43,6 +43,19 @@ nexora tui --provider openai --model <模型ID> --allow-model-network --workspac
 - app-server 的 `turn/start` 接受 `images: [{ "dataBase64": "..." }]`，要求 canonical base64；非图片字节、超量或模型无图片能力都会在创建 Turn 前拒绝。
 - 图片预算超限会触发既有的 durable compaction，只保留当前 Turn 的图片与工具调用配对；没有 summarizer 时不生成视觉摘要。
 - 结构检查不解码像素，也不构成对恶意图片内容的保证；GC、export、公开 JSONL 与 app-server 快照都不会输出图片 bytes、路径或 hash。
+
+## 本地日志
+
+日志默认关闭，并且从不写入 stdout/stderr：
+
+```bash
+export NEXORA_LOG_LEVEL=debug   # off（默认）| debug | info | warn | error
+```
+
+- 每次 invocation 一个文件：`~/.nexora/logs/<时间戳>-<invocationId>.log`；目录 0700、文件 0600，单文件 1 MiB 后停止写入，目录内保留 20 个文件。
+- 不记录 prompt、文件正文、patch、工具参数/输出或图片 bytes；`authorization`、`apiKey`、`token` 等键与 `Bearer …`、`sk-…`、私钥块、base64 data URL 会被擦除。
+- 项目配置不能开启、关闭或重定向日志；日志目录不安全或写入失败只会关闭本次日志，不影响 Turn 或退出码。
+- 受众策略区分本地日志、OTel 属性与之后的 doctor bundle；公开 JSONL 与 app-server 仍使用各自的脱敏 DTO，不消费日志字段。
 
 ## 设计目标
 

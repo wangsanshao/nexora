@@ -28,12 +28,21 @@ export const defaultModelRetryPolicy: ModelRetryPolicy = Object.freeze({
   jitterRatio: 0.2,
 });
 
+export interface ModelRetryObservation {
+  readonly attempt: number;
+  readonly delayMs: number;
+  readonly kind: ModelProviderFailure["kind"];
+  readonly code: string | null;
+}
+
 export interface CollectModelResponseWithRetryOptions {
   readonly provider: ModelProvider;
   readonly request: ModelRequest;
   readonly signal: AbortSignal;
   readonly policy?: Partial<ModelRetryPolicy>;
   readonly onDelta?: (delta: ModelResponseDelta) => void | Promise<void>;
+  /** Observability hook; a throwing observer must not change retry behavior. */
+  readonly onRetry?: (observation: ModelRetryObservation) => void;
   /** Test seams: deterministic waiting and jitter. */
   readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   readonly random?: () => number;
@@ -79,6 +88,13 @@ export async function collectModelResponseWithRetry(
       if (failure === null) throw error;
       const delayMs = retryDelayMs(failure, attempt, policy, random);
       if (delayMs === null) throw error;
+      if (options.onRetry) {
+        try {
+          options.onRetry({ attempt, delayMs, kind: failure.kind, code: "code" in failure ? failure.code : null });
+        } catch {
+          // Observability must not change whether a retry happens.
+        }
+      }
       await sleep(delayMs, options.signal);
     }
   }

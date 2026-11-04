@@ -94,7 +94,7 @@ Nexora 1.0 应具备：
 | 持久化 | JSONL + SQLite | JSONL 是事实源，SQLite 是可重建投影 |
 | SQLite 驱动 | 阶段 0 六格比较后选择 `node:sqlite`，见 ADR-0018 | 同步连接由单 worker 独占；只使用 Node 22.13.1 已验证的窄 API |
 | 配置 | JSONC | 注释、尾逗号、Schema 和来源诊断较自然 |
-| 日志 | Pino | 本地结构化日志，stdout 与协议输出隔离 |
+| 日志 | 自带 NDJSON（ADR-0041） | 本地结构化日志，保持零运行依赖；stdout 与协议输出隔离 |
 | 遥测 | OpenTelemetry traces/metrics | opt-in；不以 OTel Logs 作为首发日志底座 |
 | 测试 | Vitest + fast-check | 单元、集成、快照、性质和故障注入测试 |
 | 构建 | `tsc -b` | 首版不 bundling，减少 worker/native addon/动态加载问题 |
@@ -168,7 +168,7 @@ domain ← ports ← application ← adapters/client/transports ← cli/exec/tui
 
 约束：
 
-- `domain` 不导入 OpenAI、Ink、Pino、SQLite、Commander。
+- `domain` 不导入 OpenAI、Ink、SQLite、Commander 或任何日志实现。
 - `application` 只依赖 domain 和 ports。
 - adapters 之间不互相依赖。
 - `tui` 只能依赖 `client` 和稳定的公共事件投影。
@@ -1161,15 +1161,24 @@ Skills 是：
 
 ## 16. 日志、遥测与诊断
 
-### 16.1 Pino 日志
+### 16.1 本地结构化日志
 
-- stdout 留给 UI 和机器协议。
-- debug 日志写 `~/.nexora/logs/`。
-- 每次 invocation/session 有结构化日志。
-- child logger 绑定 threadId、turnId、stepId、callId。
-- 默认 redact authorization、cookie、API key、环境变量值和 OAuth token。
-- 默认不记录 prompt、文件正文、patch 全文和工具输出。
-- 日志有保留期和总容量上限。
+- stdout 留给 UI 和机器协议；日志只写文件，从不进入 stdout/stderr。
+- 自带 NDJSON sink，不引入运行时依赖（ADR-0041）；`verify-pack` 的零依赖断言不变。
+- 默认关闭，`NEXORA_LOG_LEVEL` 是唯一开关（`debug|info|warn|error|off`，非法值按 `off`）。项目配置不能开启、关闭或重定向日志。
+- 每次 invocation 一个文件：`<home>/.nexora/logs/<时间戳>-<invocationId>.log`，目录 0700、文件 0600。
+- child logger 绑定 invocationId、threadId、turnId、stepId、callId；id 只在允许的受众投影里出现。
+- 单文件上限 1 MiB，达到后停止写入而不轮转；目录内最多保留 20 个文件，按时间戳删除最旧的。
+- 失败只降级：目录不安全、不可创建或写入失败时关闭本次日志并记录固定诊断码，不影响 Turn 与退出码。
+- 内容类键在任意层级丢弃（`prompt`/`text`/`content`/`output`/`patch`/`diff`/`arguments`/`base64`/`images` 等），凭据类键同样丢弃；普通字符串里的 `Bearer …`、`sk-…`、私钥块与 `data:image/…;base64,…` 被擦除。
+- 上限：深度 4、每层 32 键、数组 24 项、字符串 512 字节、整条记录 8 KiB；错误对象只保留 `name` 与固定 `code`。
+- 受众投影（`application/observability/log-policy.ts`）：
+  - `local-log`：id + 全部已脱敏字段，最低 `debug`。
+  - `otel`：无 id、只保留操作字段白名单，最低 `info`。
+  - `doctor-bundle`：只保留 invocationId、事件名、级别、白名单字段与 `errorCode`，最低 `warn`。
+- 公开 JSONL 与 app-server 使用各自的 allowlist DTO 投影（ADR-0034），不消费日志策略。
+
+当前记录的事件：`invocation.started/completed/failed`、`turn.started/completed/failed`、`model.request.completed`（时长、重试次数、exact usage）、`model.request.retried`、`tool.execution.completed`（名称由事件携带，不记录参数与输出）、`sampling.step.failed`、`log.cap_reached`。
 
 ### 16.2 OpenTelemetry
 

@@ -50,6 +50,7 @@ import { imageInputsFitBudget, type UserImage } from "../../domain/image-input.j
 import { HeuristicTokenEstimator } from "../../adapters/model/heuristic-token-estimator.js";
 import { compactionSummaryFragmentKey } from "../../domain/compaction.js";
 import type { IdSource } from "../../ports/id-source.js";
+import { nullLogger, type Logger } from "../../ports/logger.js";
 import type { CommittedCommandResult } from "../actor/thread-actor.js";
 import type { AgentStreamDelta } from "../agent/stream-delta.js";
 
@@ -92,6 +93,8 @@ export interface AgentClientOptions {
   readonly modelParameters?: JsonObject;
   /** Structured-output schema captured into every StepSnapshot. */
   readonly outputSchema?: JsonObject | null;
+  /** Operational logging only; never content, and never allowed to fail a Turn. */
+  readonly logger?: Logger;
 }
 
 export interface AgentClientTurnResult {
@@ -169,6 +172,7 @@ export class AgentClient {
     readonly eventIds: CounterIdSource;
   };
   readonly #artifacts: ArtifactReferenceProtocol;
+  readonly #logger: Logger;
   readonly #listeners = new Set<(event: PublicDraftEvent) => void>();
   readonly #deltaListeners = new Set<(delta: AgentStreamDelta) => void>();
   #activitySequence = 0;
@@ -190,6 +194,7 @@ export class AgentClient {
   ) {
     this.#options = options;
     this.#model = model;
+    this.#logger = (options.logger ?? nullLogger).child({ threadId: options.threadId });
     this.#threadId = options.threadId;
     this.#storage = storage;
     this.#projection = projection;
@@ -382,6 +387,9 @@ export class AgentClient {
     const currentTurn = options.turnId ?? turnId(`${this.#threadId}-turn-${this.#instanceId.slice(0, 8)}-${this.#turnCounter}`);
     const correlation = options.correlationId ?? correlationId(`${currentTurn}-correlation`);
     this.#activeTurn = { turnId: currentTurn, correlationId: correlation };
+    const turnLogger = this.#logger.child({ turnId: currentTurn });
+    const turnStartedMs = Date.now();
+    turnLogger.info("turn.started", { imageCount: uploads.length });
     let resolvePreparation!: () => void;
     const preparation = {
       controller: new AbortController(),
@@ -429,6 +437,7 @@ export class AgentClient {
       const router = this.#router;
       await this.#actor.startTurnTask(currentTurn, correlation, new AgentTurnRunner({
         threadId: this.#threadId,
+        logger: turnLogger,
         actor: this.#actor,
         provider: this.#options.provider,
         contextManager: new ContextManager({ limits: this.#requestLimits, artifactStore: this.#storage.artifactStore, threadId: this.#threadId }),
@@ -476,6 +485,11 @@ export class AgentClient {
       await this.#actor.waitForTurnTask();
       const state = this.#actor.state();
       const turn = state?.turns.find((candidate) => candidate.id === currentTurn) ?? null;
+      turnLogger.info("turn.completed", {
+        status: turn?.status ?? "unknown",
+        code: turn?.terminalFailure?.code ?? null,
+        durationMs: Date.now() - turnStartedMs,
+      });
       return {
         threadId: this.#threadId,
         turnId: currentTurn,
@@ -483,6 +497,10 @@ export class AgentClient {
         failure: turn?.terminalFailure ?? null,
       };
     } catch (error) {
+      turnLogger.error("turn.failed", {
+        code: error instanceof ModelProviderError ? error.failure.kind : "internal",
+        durationMs: Date.now() - turnStartedMs,
+      }, error);
       if (!queued || runnerStarted) {
         if (signal.aborted && !queued) {
           throw new ModelProviderError("Image preparation aborted", { kind: "aborted" });

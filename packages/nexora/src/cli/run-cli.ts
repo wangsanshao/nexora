@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 
 import { deleteThreadStorage } from "../adapters/persistence/delete-thread-storage.js";
 import { exportThreadStorage } from "../adapters/persistence/export-thread-storage.js";
@@ -49,6 +49,8 @@ import { runDoctorCommand } from "./commands/doctor.js";
 import { readCliConfiguration, requireRunnableConfiguration, configFailureMessage, type CliConfigurationOptions } from "./configuration.js";
 import type { ResolvedConfig } from "../application/config/resolver.js";
 import { createProviderRuntime, type ProviderRuntimeOverrides } from "./provider-runtime.js";
+import { createFileLogger, defaultLogDirectory, parseLogLevel } from "../adapters/logging/ndjson-file-logger.js";
+import type { Logger } from "../ports/logger.js";
 import { ModelProviderError } from "../ports/model-provider.js";
 
 export interface CliIo {
@@ -67,6 +69,8 @@ export interface CliRunOptions {
   readonly allowModelNetwork?: boolean;
   /** Internal composition seam for offline loopback tests, not a CLI endpoint option. */
   readonly providerRuntime?: ProviderRuntimeOverrides;
+  /** Set by the invocation wrapper; a caller may inject one for in-process tests. */
+  readonly logger?: Logger;
   /** SQLite projection is rebuildable; disabling it keeps the journal-only path. */
   readonly projection?: {
     readonly enabled?: boolean;
@@ -166,7 +170,39 @@ const cliStepSnapshotLimits: StepSnapshotLimits = Object.freeze({
   jsonValue: Object.freeze({ ...requestLimits.inputJson, maxArrayItems: 64, maxObjectEntries: 64, maxStringBytes: 4_096, maxTotalBytes: 8_192, maxNodes: 512 }),
 });
 
+/**
+ * One invocation, one bounded log sink. Logging is opt-in through
+ * `NEXORA_LOG_LEVEL`; project configuration cannot enable or redirect it, and a
+ * sink failure only disables logging.
+ */
 export async function runCli(args: readonly string[], io: CliIo, version: string, options: CliRunOptions = {}): Promise<number> {
+  const startedAt = Date.now();
+  const environment = options.configuration?.environment ?? process.env;
+  const sink = createFileLogger({
+    directory: defaultLogDirectory(options.configuration?.homeDirectory ?? homedir()),
+    invocationId: `inv-${process.pid}-${Date.now().toString(36)}`,
+    level: parseLogLevel(environment.NEXORA_LOG_LEVEL),
+  });
+  const logger = sink.logger;
+  const mode = args[0] ?? "help";
+  logger.debug("invocation.started", { mode });
+  try {
+    const code = await runCliInner(args, io, version, { ...options, logger });
+    logger.debug("invocation.completed", { mode, code, durationMs: Date.now() - startedAt });
+    const diagnostics = sink.diagnostics();
+    if (diagnostics.droppedForCap > 0) {
+      logger.warn("log.cap_reached", { mode, droppedCount: diagnostics.droppedForCap });
+    }
+    return code;
+  } catch (error) {
+    logger.error("invocation.failed", { mode, durationMs: Date.now() - startedAt }, error);
+    throw error;
+  } finally {
+    sink.close();
+  }
+}
+
+async function runCliInner(args: readonly string[], io: CliIo, version: string, options: CliRunOptions = {}): Promise<number> {
   if (args.length > 256 || args.reduce((bytes, arg) => bytes + Buffer.byteLength(arg, "utf8"), 0) > 64 * 1024) {
     io.stderr.write("CLI arguments exceed the configured limit\n");
     return 2;
@@ -366,6 +402,7 @@ async function surfaceOptions(
     stateRoot: parsed.stateRoot,
     workspaceRoot: parsed.workspaceRoot,
     cwd: parsed.cwd,
+    ...(options.logger ? { logger: options.logger } : {}),
     ...runtime,
     approvalResolver: approvals.resolver,
     configRevision: effective.revision,
@@ -1151,6 +1188,7 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
     lifecycle.throwIfInterrupted();
     client = await AgentClient.open({
       signal: lifecycle.signal,
+      ...(runOptions.logger ? { logger: runOptions.logger } : {}),
       stateRoot,
       threadId: thread,
       workspaceRoot,

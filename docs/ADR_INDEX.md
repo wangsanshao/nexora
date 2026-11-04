@@ -54,6 +54,7 @@
 | [ADR-0038](./adr/ADR-0038-session-retention-and-deletion.md) | Session Retention、删除与导出 | Accepted | 4 | 六格 contract 通过；marker-first 可重入删除、显式 gc 与导出过滤已实现 |
 | [ADR-0039](./adr/ADR-0039-zero-dependency-openai-transport.md) | 零依赖 OpenAI Transport | Accepted | 6 | 六格 CI 通过；自实现 `node:https` + 有界 SSE，拒绝 SDK 与全局 `fetch`，重试留给 Turn 层 |
 | [ADR-0040](./adr/ADR-0040-image-input.md) | 图片输入 | Accepted | 6 | 只保存 artifact 引用不保存 base64；固定预算与结构检查（不解码像素）；CLI/app-server/TUI 三入口共用同一校验，超限复用 durable compaction |
+| [ADR-0041](./adr/ADR-0041-local-structured-logs.md) | 本地结构化日志与受众脱敏 | Accepted | 6 | 自带 NDJSON sink 保持零依赖；默认关闭、invocation 级文件与硬上限；内容默认不记录，local-log/otel/doctor-bundle 三套投影 |
 
 ## 阶段 2 当前实施状态
 

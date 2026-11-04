@@ -76,6 +76,7 @@ function run(
     delays?: number[];
     random?: () => number;
     signal?: AbortSignal;
+    onRetry?: Parameters<typeof collectModelResponseWithRetry>[0]["onRetry"];
   } = {},
 ): Promise<unknown> {
   const request: ModelRequest = requestFixture();
@@ -85,6 +86,7 @@ function run(
     signal: options.signal ?? new AbortController().signal,
     ...(options.policy ? { policy: options.policy } : {}),
     ...(options.random ? { random: options.random } : {}),
+    ...(options.onRetry ? { onRetry: options.onRetry } : {}),
     sleep: async (ms) => {
       options.delays?.push(ms);
     },
@@ -104,6 +106,24 @@ describe("collectModelResponseWithRetry", () => {
     expect(response.textItems.map((item) => item.text)).toEqual(["recovered"]);
     expect(provider.attempts).toBe(2);
     expect(delays).toEqual([1_000]);
+  });
+
+  it("reports each retry and keeps working when the observer throws", async () => {
+    const provider = scriptedProvider([
+      { kind: "fail", failure: { kind: "http", status: 429, retryable: true, requestId: "req-1", retryAfterMs: 1_000 } },
+      { kind: "succeed", text: "recovered" },
+    ]);
+    const observations: Array<Record<string, unknown>> = [];
+
+    const response = (await run(provider, {
+      onRetry: (observation) => {
+        observations.push(observation as unknown as Record<string, unknown>);
+        throw new Error("observer exploded");
+      },
+    })) as { textItems: Array<{ text: string }> };
+
+    expect(response.textItems.map((item) => item.text)).toEqual(["recovered"]);
+    expect(observations).toEqual([{ attempt: 1, delayMs: 1_000, kind: "http", code: null }]);
   });
 
   it("falls back to exponential backoff with downward-only jitter", async () => {

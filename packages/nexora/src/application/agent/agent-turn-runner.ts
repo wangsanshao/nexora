@@ -1,6 +1,7 @@
 import type { CorrelationId, DomainFailure, SamplingStepId, SamplingStepUsage, ThreadId } from "../../domain/model.js";
 import { commandId, samplingStepId } from "../../domain/model.js";
 import type { IdSource } from "../../ports/id-source.js";
+import { nullLogger, type Logger } from "../../ports/logger.js";
 import { ModelProviderError, classifyModelProviderFailure, type ModelProvider } from "../../ports/model-provider.js";
 import type { CommittedCommandResult } from "../actor/thread-actor.js";
 import type { ThreadCommand, ThreadCommandSubmission } from "../actor/thread-command.js";
@@ -40,20 +41,27 @@ export interface AgentTurnRunnerOptions {
   readonly retryPolicy?: Partial<ModelRetryPolicy>;
   /** Advisory stream text for interactive surfaces; never persisted. */
   readonly onDelta?: (delta: AgentStreamDelta) => void;
+  /** Operational logging only; never content, and never allowed to fail the Turn. */
+  readonly logger?: Logger;
 }
 
 export class AgentTurnRunner implements TurnTaskRunner {
   readonly #options: AgentTurnRunnerOptions;
+  readonly #logger: Logger;
 
   constructor(options: AgentTurnRunnerOptions) {
     if (!Number.isSafeInteger(options.maxSamplingSteps) || options.maxSamplingSteps <= 0) throw new RangeError("maxSamplingSteps must be a positive safe integer");
     this.#options = options;
+    this.#logger = options.logger ?? nullLogger;
   }
 
   async run(context: TurnTaskContext): Promise<TurnTaskOutcome> {
     for (let ordinal = 1; ordinal <= this.#options.maxSamplingSteps; ordinal += 1) {
       if (context.signal.aborted) return { type: "cancelled" };
       const stepId = nextSamplingStepId(this.#options.ids.samplingStepIds);
+      const stepLogger = this.#logger.child({ stepId });
+      const requestStartedMs = Date.now();
+      let retries = 0;
       let snapshot;
       let stepActive = false;
       const acceptedCalls: NormalizedToolCall[] = [];
@@ -69,6 +77,16 @@ export class AgentTurnRunner implements TurnTaskRunner {
           request,
           signal: context.signal,
           ...(this.#options.retryPolicy ? { policy: this.#options.retryPolicy } : {}),
+          onRetry: (observation) => {
+            retries += 1;
+            stepLogger.warn("model.request.retried", {
+              attempt: observation.attempt,
+              delayMs: observation.delayMs,
+              kind: observation.kind,
+              code: observation.code,
+              stepOrdinal: ordinal,
+            });
+          },
           ...(onDelta
             ? {
                 onDelta: (event) => {
@@ -82,6 +100,12 @@ export class AgentTurnRunner implements TurnTaskRunner {
                 },
               }
             : {}),
+        });
+        stepLogger.info("model.request.completed", {
+          stepOrdinal: ordinal,
+          durationMs: Date.now() - requestStartedMs,
+          retries,
+          ...usageLogFields(response),
         });
         const normalized = normalizeCompletedModelResponse({ threadId: this.#options.threadId, turnId: context.turnId, stepId, response, ids: this.#options.ids });
         for (const command of normalized.modelItemCommands) {
@@ -103,15 +127,23 @@ export class AgentTurnRunner implements TurnTaskRunner {
         await context.completeSamplingStep(stepId, samplingUsage(response), response.requestId);
         stepActive = false;
         if (acceptedCalls.length === 0) return context.signal.aborted ? { type: "cancelled" } : { type: "completed" };
+        const toolStartedMs = Date.now();
         const toolResult = await this.#scheduler(context).executeToolCalls({
           threadId: this.#options.threadId, turnId: context.turnId, calls: acceptedCalls, snapshot,
           correlationId: this.#options.correlationId, signal: context.signal,
+        });
+        stepLogger.info("tool.execution.completed", {
+          stepOrdinal: ordinal,
+          toolCount: acceptedCalls.length,
+          durationMs: Date.now() - toolStartedMs,
+          status: toolResult.type,
         });
         if (toolResult.type !== "completed") return toolResult;
         if (context.signal.aborted) return { type: "cancelled" };
         await this.#submit(context, { type: "turn.changePhase", turnId: context.turnId, from: "executingTools", to: "sampling" });
       } catch (error) {
         const failure = failureFromError(error);
+        stepLogger.error("sampling.step.failed", { stepOrdinal: ordinal, code: failure.code }, error);
         if (stepActive) {
           try {
             if (acceptedCalls.length > 0 && snapshot) {
@@ -155,6 +187,19 @@ export class AgentTurnRunner implements TurnTaskRunner {
 }
 
 function nextSamplingStepId(source: IdSource): SamplingStepId { return samplingStepId(source.next()); }
+
+/** Exact counts only; a provider that reported nothing logs no numbers. */
+function usageLogFields(response: CompletedModelResponse): Readonly<Record<string, number | null>> {
+  const usage = response.usage;
+  if (!usage) return {};
+  return {
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    totalTokens: usage.totalTokens,
+    cachedInputTokens: usage.cachedInputTokens,
+    reasoningOutputTokens: usage.reasoningOutputTokens,
+  };
+}
 
 /**
  * Exact accounting only. A provider that reports nothing leaves the step's
