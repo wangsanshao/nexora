@@ -55,6 +55,7 @@
 | [ADR-0039](./adr/ADR-0039-zero-dependency-openai-transport.md) | 零依赖 OpenAI Transport | Accepted | 6 | 六格 CI 通过；自实现 `node:https` + 有界 SSE，拒绝 SDK 与全局 `fetch`，重试留给 Turn 层 |
 | [ADR-0040](./adr/ADR-0040-image-input.md) | 图片输入 | Accepted | 6 | 只保存 artifact 引用不保存 base64；固定预算与结构检查（不解码像素）；CLI/app-server/TUI 三入口共用同一校验，超限复用 durable compaction |
 | [ADR-0041](./adr/ADR-0041-local-structured-logs.md) | 本地结构化日志与受众脱敏 | Accepted | 6 | 自带 NDJSON sink 保持零依赖；默认关闭、invocation 级文件与硬上限；内容默认不记录，local-log/otel/doctor-bundle 三套投影 |
+| [ADR-0042](./adr/ADR-0042-doctor-diagnostics-and-bundle.md) | Doctor 诊断与可分享 bundle | Accepted | 6 | 17 项只读检查；不打开 SQLite、不取锁、不 spawn；bundle 使用 doctor-bundle 投影、0600、有界 |
 
 ## 阶段 2 当前实施状态
 

@@ -1209,21 +1209,18 @@ Thread ID、文件路径和 call ID 不作为 metric label，避免高基数。
 
 ### 16.3 Doctor
 
-检查：
+阶段 6 已实现 17 项只读检查（ADR-0042）：`node`、`platform`、`state-dir`、`storage`、`journal`、`thread-lock`、`projection`、`disk`、`config`、`credential`、`credential-source`、`keychain`、`logs`、`search`、`git`、`sandbox`、`tui-runtime`。
 
-- Node、平台和版本。
-- config parse/origin。
-- credential availability。
-- state 目录权限。
-- JSONL 尾部。
-- SQLite integrity/projection lag。
-- Thread exclusive lock/fencing。
-- Git、shell、rg。
-- sandbox backend。
-- MCP server 状态。
-- 磁盘、代理和 TLS。
+边界：
 
-支持 human 和 `--json` 输出，默认脱敏。
+- 不打开/迁移/重建 SQLite，不解析或验证远端凭据，不获取 Thread lock，不 spawn `rg`/`git`，不写 state 目录。
+- journal 检查验证 manifest 结构、分段路径与存在性，并读取最后一个分段的尾部确认末行是 JSON 对象；不重放记录。上限：50 Thread、512 分段、1 MiB manifest、64 KiB 尾部。
+- 细节只含计数、固定状态词、模式位、provider/model 名与 trust；不含正文、凭据、Thread/Turn ID 或错误 message，失败映射到固定码。
+- 配置错误由 doctor 报告为 `config: fail`（exit 1），不再在解析阶段提前 exit 2；生效 `stateDir` 来自解析后的配置，`--state-dir` 可覆盖。
+- 输出默认是单行 `nexora.public.draft`；`--human` 输出可读排版，`--json` 是默认行为的显式别名。
+- `--bundle <path>` 写 `nexora.doctor.bundle`（0600）：environment 仅 node/platform/arch，configuration 仅 provider/model/revision/trust/layers，logs 使用 `doctor-bundle` 投影二次过滤（上限 200 条 / 256 KiB，超出置 `logsTruncated`）。bundle 写入失败只让 `bundle` 检查失败，其余结果仍输出。
+
+尚未纳入：MCP server 状态（阶段 7）、代理/TLS 探测、projection lag 与 SQLite integrity（需要修改只读边界）、依赖真实进程的 sandbox 探测。
 
 ## 17. 取消、超时与关闭
 

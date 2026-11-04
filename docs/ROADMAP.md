@@ -513,7 +513,11 @@ queued → preparing → sampling
 >
 > 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（124 个文件，1650 passed / 5 skipped）与 verify-pack 零依赖断言通过；未执行 live API 或新的跨平台 CI。
 >
-> 剩余：配置版本迁移及独立 ADR-0016、正式 keychain adapter、OTel、完整 doctor、protocol schema 生成、pack 元数据与 provenance 门槛交接。真实副作用仍须独立 durability 门槛，不据本次模型入口接入宣告 Alpha。
+> 第十批「完整 doctor 与可分享 bundle」已落地（2026-11-04）：`nexora doctor` 扩展为 17 项只读检查（node/platform/state-dir/storage/journal/thread-lock/projection/disk/config/credential/credential-source/keychain/logs/search/git/sandbox/tui-runtime）。journal 检查验证 manifest 结构、分段路径存在性并读取最后分段尾部，不重放记录；不打开/迁移 SQLite、不解析远端凭据、不获取 Thread lock、不 spawn `rg`/`git`、不写 state 目录。配置错误由 doctor 报告为 `config: fail`（exit 1）而不是解析阶段 exit 2；生效 stateDir 来自解析后的配置，`--state-dir` 可覆盖。输出默认保持单行 `nexora.public.draft`，新增 `--human` 可读排版与 `--json` 别名；`--bundle <path>` 写出 0600 的 `nexora.doctor.bundle`，environment 只含 node/platform/arch、configuration 只含 provider/model/revision/trust/layers、logs 用 `doctor-bundle` 投影二次过滤（200 条 / 256 KiB 上限，超出置 `logsTruncated`），bundle 写入失败只让该检查失败。决策记录见 ADR-0042（Accepted）。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（125 个文件，1658 passed / 5 skipped）与 verify-pack 零依赖断言通过；未执行 live API 或新的跨平台 CI。
+>
+> 剩余：配置版本迁移及独立 ADR-0016、正式 keychain adapter、OTel、protocol schema 生成、pack 元数据与 provenance 门槛交接。真实副作用仍须独立 durability 门槛，不据本次模型入口接入宣告 Alpha。
 
 ### 目标
 
