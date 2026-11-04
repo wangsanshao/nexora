@@ -17,6 +17,9 @@ export interface TuiSessionPort {
   movePicker(delta: number): boolean | void;
   closePicker(): void;
   confirmPicker(): Promise<boolean> | Promise<void> | void;
+  /** Optional so read-only render fakes do not need attachments. */
+  attachImages?(paths: readonly string[]): boolean | void;
+  detachImages?(): void;
   close(): Promise<void> | void;
   onChange(listener: () => void): () => void;
 }
@@ -24,6 +27,7 @@ export interface TuiSessionPort {
 export interface TuiAppProps {
   readonly session: TuiSessionPort;
   readonly onExit: (code: number) => void;
+  readonly onReady?: () => void;
   /** Fixed width for deterministic renders; defaults to the live terminal. */
   readonly columns?: number;
 }
@@ -36,7 +40,7 @@ const entryPrefixes: Readonly<Record<TuiEntry["kind"], string>> = {
   tool_output: "= ",
 };
 
-export function TuiApp({ session, onExit, columns: fixedColumns }: TuiAppProps) {
+export function TuiApp({ session, onExit, onReady, columns: fixedColumns }: TuiAppProps) {
   const { exit } = useApp();
   const { stdout } = useStdout();
   const [view, setView] = useState<TuiSessionView>(() => session.view());
@@ -91,7 +95,21 @@ export function TuiApp({ session, onExit, columns: fixedColumns }: TuiAppProps) 
       // A paste can arrive as one chunk that ends with a newline.
       const head = input.split(/[\r\n]/, 1)[0] ?? "";
       const text = `${composer}${head}`.trim();
-      if (text.length === 0 || view.running) return;
+      if (text === "/detach") {
+        setComposer("");
+        session.detachImages?.();
+        return;
+      }
+      if (text.startsWith("/attach ")) {
+        const target = text.slice("/attach ".length).trim();
+        if (target.length > 0) {
+          setComposer("");
+          session.attachImages?.([target]);
+        }
+        return;
+      }
+      // An image-only Turn is valid; empty text without attachments is not.
+      if ((text.length === 0 && view.attachments.length === 0) || view.running) return;
       setComposer("");
       void session.submit(text);
       return;
@@ -107,6 +125,9 @@ export function TuiApp({ session, onExit, columns: fixedColumns }: TuiAppProps) 
       setComposer((value) => value + input);
     }
   });
+
+  // This effect follows useInput's setup, so startup can safely hand off SIGINT ownership.
+  useEffect(() => { onReady?.(); }, [onReady]);
 
   return (
     <Box flexDirection="column">
@@ -155,10 +176,18 @@ export function TuiApp({ session, onExit, columns: fixedColumns }: TuiAppProps) 
               ? "approval pending · y/n"
               : view.running
                 ? "running · Ctrl+C interrupts"
-                : "ready · Enter sends · Ctrl+R resume",
+                : "ready · Enter sends · Ctrl+R resume · /attach <path>",
           columns,
         )}
       </Text>
+      {view.attachments.length === 0 ? null : (
+        <Text>
+          {truncateToColumns(
+            `attachments: ${view.attachments.length} image(s) · ${view.attachments.join(", ")} · /detach clears`,
+            columns,
+          )}
+        </Text>
+      )}
       <Text>{`${"> "}${composer}`}</Text>
       <Text>{truncateToColumns(`status: ${view.status} · projection: ${view.projection ? "on" : "off"} · durability: ${view.durabilityVerified ? "verified" : "unverified"}`, columns)}</Text>
       <Text>{contextLine}</Text>
@@ -181,6 +210,10 @@ export interface RenderTuiOptions {
    * drive a fake TTY and must opt in explicitly.
    */
   readonly interactive?: boolean;
+  /** Fake terminals must not replace the test runner's console. */
+  readonly patchConsole?: boolean;
+  readonly startupSignal?: AbortSignal;
+  readonly onReady?: () => void;
 }
 
 function resolveColumns(columns: number | undefined): number {
@@ -189,14 +222,32 @@ function resolveColumns(columns: number | undefined): number {
 }
 
 export async function renderTui(options: RenderTuiOptions): Promise<number> {
+  if (options.startupSignal?.aborted) return 130;
   const result = { code: 0 };
-  const instance = render(<TuiApp session={options.session} onExit={(code) => (result.code = code)} />, {
-    exitOnCtrlC: false,
-    ...(options.interactive === undefined ? {} : { interactive: options.interactive }),
-    ...(options.stdin ? { stdin: options.stdin } : {}),
-    ...(options.stdout ? { stdout: options.stdout } : {}),
-    ...(options.stderr ? { stderr: options.stderr } : {}),
-  });
-  await instance.waitUntilExit();
-  return result.code;
+  let instance: ReturnType<typeof render> | undefined;
+  const onAbort = (): void => {
+    result.code = 130;
+    instance?.unmount();
+  };
+  const onReady = (): void => {
+    if (options.startupSignal?.aborted) { onAbort(); return; }
+    options.startupSignal?.removeEventListener("abort", onAbort);
+    options.onReady?.();
+  };
+  options.startupSignal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    instance = render(<TuiApp session={options.session} onExit={(code) => (result.code = code)} onReady={onReady} />, {
+      exitOnCtrlC: false,
+      ...(options.patchConsole === undefined ? {} : { patchConsole: options.patchConsole }),
+      ...(options.interactive === undefined ? {} : { interactive: options.interactive }),
+      ...(options.stdin ? { stdin: options.stdin } : {}),
+      ...(options.stdout ? { stdout: options.stdout } : {}),
+      ...(options.stderr ? { stderr: options.stderr } : {}),
+    });
+    if (options.startupSignal?.aborted) onAbort();
+    await instance.waitUntilExit();
+    return result.code;
+  } finally {
+    options.startupSignal?.removeEventListener("abort", onAbort);
+  }
 }

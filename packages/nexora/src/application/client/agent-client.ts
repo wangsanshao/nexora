@@ -17,6 +17,7 @@ import {
   type TurnStatus,
 } from "../../domain/model.js";
 import { projectThreadRecordToCoreEvent, type CoreEvent } from "../../domain/core-events.js";
+import type { ModelCapabilities } from "../../domain/step-snapshot.js";
 import type { ThreadRecord } from "../../domain/records.js";
 import { AgentTurnRunner } from "../agent/agent-turn-runner.js";
 import { ContextManager } from "../agent/context-manager.js";
@@ -288,6 +289,11 @@ export class AgentClient {
 
   get modelName(): string {
     return this.#model.model;
+  }
+
+  /** Surfaces reject unsupported input before a Turn exists. */
+  get modelCapabilities(): ModelCapabilities {
+    return { ...this.#model.capabilities };
   }
 
   get configRevision(): string {

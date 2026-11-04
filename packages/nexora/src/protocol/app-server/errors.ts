@@ -21,6 +21,7 @@ export const appServerErrorCodes = Object.freeze({
   serverBusy: "server_busy",
   serverClosed: "server_closed",
   notInitialized: "not_initialized",
+  imageInputNotSupported: "image_input_not_supported",
 });
 
 export type AppServerErrorCode = (typeof appServerErrorCodes)[keyof typeof appServerErrorCodes];

@@ -1,4 +1,5 @@
 import type { AgentClient } from "../application/client/agent-client.js";
+import { copyImageInputs } from "../application/agent/image-input.js";
 import type { ApprovalQueue } from "../application/approval/approval-queue.js";
 import type { PublicDraftEvent } from "../application/projection/public-draft-events.js";
 import type { ThreadId, ThreadState, TurnStatus } from "../domain/model.js";
@@ -286,7 +287,20 @@ export class AppServer {
           return { jsonrpc: "2.0", id, error: applicationError(appServerErrorCodes.turnInProgress, "A Turn is already running") };
         }
         const client = this.#client;
-        void client.runTurn(params.value.prompt).catch((error: unknown) => {
+        const images = params.value.images.map((content) => Object.freeze({ content }));
+        if (images.length > 0) {
+          if (!client.modelCapabilities.imageInput) {
+            return { jsonrpc: "2.0", id, error: applicationError(appServerErrorCodes.imageInputNotSupported, "The selected model does not accept images") };
+          }
+          try {
+            // Encoding is validated with the protocol; structure is validated
+            // here so a non-image payload is rejected before a Turn exists.
+            copyImageInputs(images);
+          } catch {
+            return { jsonrpc: "2.0", id, error: invalidParams("images must be static PNG, JPEG or WebP within limits") };
+          }
+        }
+        void client.runTurn(params.value.prompt, images.length > 0 ? { images } : {}).catch((error: unknown) => {
           this.#diagnostic(`app-server Turn failed: ${error instanceof Error ? error.message : String(error)}`);
         });
         return { jsonrpc: "2.0", id, result: { threadId: client.threadId, accepted: true } };

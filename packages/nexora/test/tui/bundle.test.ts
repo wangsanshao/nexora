@@ -21,6 +21,7 @@ function view(): TuiSessionView {
     projection: true,
     durabilityVerified: false,
     usage: { modelName: "scripted-chat", estimatedTokens: null, availableTokens: null, compactAtRatio: null, compaction: null, exact: null },
+    attachments: [],
   };
 }
 

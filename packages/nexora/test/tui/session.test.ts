@@ -5,6 +5,7 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
+import { ImageFileError } from "../../src/adapters/images/node-image-file-reader.js";
 import { AgentClient } from "../../src/application/client/agent-client.js";
 import { PolicyEngine } from "../../src/application/tools/policy-engine.js";
 import { ToolRegistry } from "../../src/application/tools/tool-registry.js";
@@ -17,6 +18,7 @@ import { TuiSession, type TuiDeltaScheduler } from "../../src/tui/session.js";
 import type { ModelProvider, ModelRequest, ModelStreamEvent, ResolvedModel } from "../../src/ports/model-provider.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "../adapters/persistence/test-state-directory-hooks.js";
 import { approvalResolverInput } from "./approval-fixture.js";
+import { JPEG_IMAGE, PNG_IMAGE } from "../fixtures/image-input-fixture.js";
 
 function patchProvider(argumentsJson: string): ModelProvider {
   let call = 0;
@@ -114,6 +116,7 @@ const streamedModel: ResolvedModel = {
     reasoningSummaries: false,
     providerOpaqueState: false,
     structuredOutput: false,
+    imageInput: false,
   },
   opaqueStateCompatibilityKey: null,
 };
@@ -523,6 +526,117 @@ describe("TuiSession", () => {
       expect(session.view().entries.filter((entry) => entry.pending === true)).toEqual([]);
     } finally {
       await session.close();
+    }
+  }, 30_000);
+});
+
+describe("TuiSession image attachments", () => {
+  function imageProvider(requests: ModelRequest[]): ModelProvider {
+    return {
+      id: "scripted",
+      async resolveModel() {
+        return { ...streamedModel, model: "tui-image", capabilities: { ...streamedModel.capabilities, imageInput: true } };
+      },
+      sample(input: ModelRequest): AsyncIterable<ModelStreamEvent> {
+        requests.push(input);
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: "response.started", responseId: "response-image", requestId: "request-image" } satisfies ModelStreamEvent;
+            yield { type: "output_text.done", providerItemId: "text-image", text: "described" } satisfies ModelStreamEvent;
+            yield { type: "response.completed", responseId: "response-image" } satisfies ModelStreamEvent;
+          },
+        };
+      },
+    };
+  }
+
+  async function openImageSession(
+    stateRoot: string,
+    readImages?: (paths: readonly string[]) => readonly { readonly content: Uint8Array }[],
+  ) {
+    const requests: ModelRequest[] = [];
+    const client = await AgentClient.open({
+      stateRoot,
+      threadId: threadId("thread-tui-image"),
+      workspaceRoot: stateRoot,
+      provider: imageProvider(requests),
+      tools: new ToolRegistry(),
+      modelName: "tui-image",
+      stateDirectoryHooks: testStateDirectoryHooks,
+      durabilityHooks: testDurabilityHooks,
+      enableProjection: false,
+      idPrefix: "tui-image",
+    });
+    const session = new TuiSession(client, { projection: false, ...(readImages ? { readImages } : {}) });
+    return { session, requests };
+  }
+
+  it("attaches, forwards and then clears bounded image bytes", async () => {
+    const env = await openImageSession(tempRoot(), (paths) => paths.map((file) => ({
+      content: file.endsWith(".png") ? new Uint8Array(PNG_IMAGE) : new Uint8Array(JPEG_IMAGE),
+    })));
+    try {
+      expect(env.session.attachImages(["images/one.png", "images/two.jpg"])).toBe(true);
+      expect(env.session.view().attachments).toEqual(["one.png", "two.jpg"]);
+
+      await env.session.submit("Describe both.");
+
+      expect(env.requests).toHaveLength(1);
+      const user = env.requests[0]!.input.find((item) => item.type === "user_message");
+      if (user?.type !== "user_message") throw new Error("missing user message");
+      expect(user.text).toBe("Describe both.");
+      expect(user.images?.map((image) => image.base64)).toEqual([PNG_IMAGE.toString("base64"), JPEG_IMAGE.toString("base64")]);
+      expect(env.session.view().attachments).toEqual([]);
+    } finally {
+      await env.session.close();
+    }
+  }, 30_000);
+
+  it("supports an image-only Turn and detaching without sending", async () => {
+    const env = await openImageSession(tempRoot(), () => [{ content: new Uint8Array(PNG_IMAGE) }]);
+    try {
+      expect(env.session.attachImages(["one.png"])).toBe(true);
+      await env.session.submit("");
+      const user = env.requests[0]!.input.find((item) => item.type === "user_message");
+      expect(user?.type === "user_message" ? user.text : null).toBe("");
+      expect(env.session.view().attachments).toEqual([]);
+
+      expect(env.session.attachImages(["one.png"])).toBe(true);
+      env.session.detachImages();
+      expect(env.session.view().attachments).toEqual([]);
+      expect(env.requests).toHaveLength(1);
+    } finally {
+      await env.session.close();
+    }
+  }, 30_000);
+
+  it("refuses attachments when the model cannot accept images", async () => {
+    const stateRoot = tempRoot();
+    const client = await openClient(stateRoot, "thread-tui-text-only");
+    const session = new TuiSession(client, { projection: false, readImages: () => [{ content: new Uint8Array(PNG_IMAGE) }] });
+    try {
+      expect(session.attachImages(["one.png"])).toBe(false);
+      expect(session.view().attachments).toEqual([]);
+      expect(session.view().notice).toBe("The selected model does not accept images");
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("keeps the previous set when a new attachment cannot be read", async () => {
+    let fail = false;
+    const env = await openImageSession(tempRoot(), () => {
+      if (fail) throw new ImageFileError("image_file_unreadable");
+      return [{ content: new Uint8Array(PNG_IMAGE) }];
+    });
+    try {
+      expect(env.session.attachImages(["one.png"])).toBe(true);
+      fail = true;
+      expect(env.session.attachImages(["missing.png"])).toBe(false);
+      expect(env.session.view().attachments).toEqual(["one.png"]);
+      expect(env.session.view().notice).toBe("Image could not be read");
+    } finally {
+      await env.session.close();
     }
   }, 30_000);
 });

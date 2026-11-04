@@ -51,8 +51,11 @@ export const appServerCapabilities = Object.freeze({
 });
 
 export const appServerLimits = Object.freeze({
-  /** One NDJSON line, including the newline. */
-  maxLineBytes: 1_048_576,
+  /**
+   * One NDJSON line, including the newline. Sized for one Turn with the full
+   * bounded image budget encoded as base64 (4 * ceil(1 MiB / 3) plus JSON).
+   */
+  maxLineBytes: 2_097_152,
   maxPendingRequests: 8,
   /** Queued notifications before the connection faults and asks for resync. */
   maxQueuedNotifications: 256,

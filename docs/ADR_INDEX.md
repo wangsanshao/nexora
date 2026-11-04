@@ -29,8 +29,8 @@
 | [ADR-0013](./adr/ADR-0013-context-budget-and-compaction.md) | Context 预算与 Compaction | Accepted | 4 | 六格 contract 通过；head-drop/summarized/mid-turn/model_switch 与 context-limit 映射已实现 |
 | [ADR-0014](./adr/ADR-0014-public-jsonl-and-journal-separation.md) | Public JSONL v1 与 Internal Journal 分离 | Accepted | 4/5 | 六格 contract 通过；独立 `jsonl/v1` 版本空间、allowlist DTO、有界 transport、显式 backpressure fault 与公开 export path |
 | [ADR-0015](./adr/ADR-0015-agent-client-and-app-server.md) | AgentClient 和 stdio app-server | Accepted | 5 | 六格 CI 通过；AgentClient/TUI/headless/app-server 共用同一门面，app-server 首批方法与通知、golden fixture 已落地 |
-| ADR-0016 | JSONC 配置与项目 Trust | 已确定 | 6 | 项目配置不可信，不能放宽权限或设置敏感 endpoint/命令 |
-| [ADR-0017](./adr/ADR-0017-credential-storage.md) | 凭据存储 | Accepted | 0/6 | 环境变量优先、无明文 fallback；六格 Keychain/headless 分类通过 |
+| ADR-0016 | JSONC 配置与项目 Trust | 已确定 | 6 | 六层 JSONC/逐叶 origin/内容绑定 trust 安全基线已实现（技术方案 §14.1）；项目不提权、不设置敏感 endpoint/命令，正式 ADR 与版本迁移待补 |
+| [ADR-0017](./adr/ADR-0017-credential-storage.md) | 凭据存储 | Accepted | 0/6 | env/显式注入 CredentialProvider 已实现，无明文 fallback；六格 Keychain spike 通过不等于正式 adapter，运行时 OS backend 仍 unavailable |
 | [ADR-0018](./adr/ADR-0018-sqlite-driver-and-worker.md) | SQLite Driver 与 Worker | Accepted | 0/4 | 六格 contract/native clean-install 通过；首选 node:sqlite，未选 native 候选已移除 |
 | [ADR-0019](./adr/ADR-0019-ink-tui.md) | Ink TUI | Accepted | 0/5 | 六格 CJK、无颜色、resize、Ctrl+C contract 通过；阶段 5 骨架已接入 transport，含 usage/context 面板、宽度/resize、delta 帧级合并与 esbuild 自足 bundle |
 | ADR-0020 | 结构化命令与 Raw Shell 分离 | 已确定 | 3 | 默认 `program + args[]`；raw shell 是独立高风险工具 |
@@ -53,6 +53,7 @@
 | [ADR-0037](./adr/ADR-0037-token-estimation.md) | Token Estimate 与 Exact Usage 分离 | Accepted | 0/4 | 请求前 estimate 与 Provider exact usage 分离；未知 encoding 的 byte heuristic 不宣称绝对上界 |
 | [ADR-0038](./adr/ADR-0038-session-retention-and-deletion.md) | Session Retention、删除与导出 | Accepted | 4 | 六格 contract 通过；marker-first 可重入删除、显式 gc 与导出过滤已实现 |
 | [ADR-0039](./adr/ADR-0039-zero-dependency-openai-transport.md) | 零依赖 OpenAI Transport | Accepted | 6 | 六格 CI 通过；自实现 `node:https` + 有界 SSE，拒绝 SDK 与全局 `fetch`，重试留给 Turn 层 |
+| [ADR-0040](./adr/ADR-0040-image-input.md) | 图片输入 | Accepted | 6 | 只保存 artifact 引用不保存 base64；固定预算与结构检查（不解码像素）；CLI/app-server/TUI 三入口共用同一校验，超限复用 durable compaction |
 
 ## 阶段 2 当前实施状态
 

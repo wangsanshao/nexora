@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { getEventListeners } from "node:events";
 import { render } from "ink-testing-library";
 import { render as renderInk } from "ink";
 
-import { TuiApp, type TuiSessionPort } from "../../src/tui/app.js";
+import { renderTui, TuiApp, type TuiSessionPort } from "../../src/tui/app.js";
 import type { TuiSessionView } from "../../src/tui/session.js";
 import type { TuiApprovalRequest } from "../../src/tui/approval-controller.js";
 import type { TuiThreadSummary } from "../../src/tui/catalog.js";
@@ -40,6 +41,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     projection: true,
     durabilityVerified: false,
     usage: baseUsage(),
+    attachments: [],
     ...overrides,
   };
 }
@@ -73,6 +75,7 @@ class FakeSession implements TuiSessionPort {
   ];
   interrupts = 0;
   closed = false;
+  readonly attached: string[] = [];
 
   constructor(view: TuiSessionView) {
     this.#view = view;
@@ -150,6 +153,21 @@ class FakeSession implements TuiSessionPort {
     this.#notify();
   }
 
+  attachImages(paths: readonly string[]): void {
+    this.attached.push(...paths);
+    this.#view = {
+      ...this.#view,
+      attachments: this.attached.map((file) => file.split("/").at(-1) ?? file),
+    };
+    this.#notify();
+  }
+
+  detachImages(): void {
+    this.attached.length = 0;
+    this.#view = { ...this.#view, attachments: [] };
+    this.#notify();
+  }
+
   close(): void {
     this.closed = true;
   }
@@ -160,6 +178,26 @@ class FakeSession implements TuiSessionPort {
 }
 
 describe("TuiApp", () => {
+  it("hands startup cancellation over only after raw input is installed", async () => {
+    const session = new FakeSession(baseView());
+    const stdin = new FakeStdin();
+    const stdout = new FakeStdout(80);
+    const controller = new AbortController();
+    let ready!: () => void;
+    const mounted = new Promise<void>((resolve) => { ready = resolve; });
+    const running = renderTui({ session, interactive: true, patchConsole: false,
+      stdin: stdin as unknown as NodeJS.ReadStream, stdout: stdout as unknown as NodeJS.WriteStream,
+      stderr: new FakeStdout(80) as unknown as NodeJS.WriteStream,
+      startupSignal: controller.signal, onReady: () => { expect(stdin.isRaw).toBe(true); ready(); },
+    });
+    await mounted;
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    controller.abort();
+    // Startup abort no longer owns an already-mounted interactive session.
+    stdin.feed("\u0003");
+    expect(await running).toBe(130);
+    expect(stdin.isRaw).toBe(false);
+  });
   it("renders the transcript, composer and degraded sandbox notice", () => {
     const session = new FakeSession(
       baseView({
@@ -195,6 +233,26 @@ describe("TuiApp", () => {
     expect(frame).toContain("status: completed · projection: on · durability: unverified");
     expect(frame).toContain("OS isolation: unavailable");
     expect(frame).not.toContain("\u001b[");
+    app.unmount();
+  });
+
+  it("attaches and detaches images without sending them as prompt text", async () => {
+    const session = new FakeSession(baseView());
+    const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+    app.stdin.write("/attach images/one.png\r");
+    await flush();
+    expect(session.attached).toEqual(["images/one.png"]);
+    expect(session.submissions).toEqual([]);
+    expect(app.lastFrame()).toContain("attachments: 1 image(s) · one.png");
+
+    app.stdin.write("\r");
+    await flush();
+    expect(session.submissions).toEqual([""]);
+
+    session.detachImages();
+    await flush();
+    expect(app.lastFrame()).not.toContain("attachments:");
     app.unmount();
   });
 
@@ -274,7 +332,7 @@ describe("TuiApp", () => {
     app.stdin.write("\u001b");
     await flush();
     expect(app.lastFrame()).not.toContain("resume · 2 thread(s)");
-    expect(app.lastFrame()).toContain("ready · Enter sends · Ctrl+R resume");
+    expect(app.lastFrame()).toContain("ready · Enter sends · Ctrl+R resume · /attach <path>");
     app.unmount();
   });
 

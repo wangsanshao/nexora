@@ -573,9 +573,29 @@ OpenAI adapter 自带零依赖 transport，不使用官方 SDK（ADR-0039）：
 
 可重试失败 = `http`/`transport` 且 `retryable` 为真，或 `timeout`。`aborted`、`stream_failed`、`incomplete`、`unexpected_eof`、`protocol`、`output_validation` 一律不重试。等待时间优先使用 `retry-after`（超过策略上限则直接放弃而不是提前重试），否则指数退避 + 只向下的抖动，上限 `maxDelayMs`。默认最多 3 次尝试、500ms 起步、8s 上限、20% 抖动；每次等待都挂在 Turn 的 signal 上，中断不会等完退避。
 
-阶段 2 的目标范围是闭环必需子集：text、reasoning summary、tool call/output、parallel calls、completion gate、AbortSignal、request ID、基础 usage、fake SSE 错误合同和受保护 opaque state。当前 Provider-neutral event/error、scripted fake、bounded collector/completion gate、OpenAI fixture adapter、response normalizer、Actor/TurnTask 接入、canonical response records、ToolRegistry/scheduler、executable fake-tool gate 与整个 fake-only model-tool loop 已实现。structured output 的请求与校验已在阶段 6 落地；图片输入与面向用户的 structured-output 入口仍在阶段 6 范围内。
+阶段 2 的目标范围是闭环必需子集：text、reasoning summary、tool call/output、parallel calls、completion gate、AbortSignal、request ID、基础 usage、fake SSE 错误合同和受保护 opaque state。当前 Provider-neutral event/error、scripted fake、bounded collector/completion gate、OpenAI fixture adapter、response normalizer、Actor/TurnTask 接入、canonical response records、ToolRegistry/scheduler、executable fake-tool gate 与整个 fake-only model-tool loop 已实现。structured output 与图片输入已在阶段 6 落地，CLI/TUI/app-server 三个入口均可提交图片。
 
-### 8.4 第二 Provider
+### 8.4 图片输入
+
+图片与文本走同一条 Turn 通道，但"请求内容"与"持久化内容"不同：
+
+- 入口只提交 bytes，不提交 metadata。`AgentClient.runTurn(..., { images })` 在异步准备前复制并校验 bytes，随后只把 metadata 与 artifact reference 写入 canonical `user_message`；base64 不进入 journal、SQLite projection、公开 JSONL、app-server 快照、日志或 doctor。
+- artifact 先提交，再 append 引用记录。segmented journal 在第一条含图片的记录 append 前 durable 升级到 manifest v2；legacy JSONL 拒绝图片字段（包括空数组），而不是静默丢弃。
+- 每轮上限：4 张、单张 512 KiB、合计 1 MiB raw、编码后 1,398,112 字节、单边 8192、总像素 16,000,000、结构条目 4096。超出按 `image_*` 固定错误 fail closed，不截断、不降采样。
+- 只接受静态 PNG/JPEG/WebP。结构检查解析 chunk/段/marker 顺序与 CRC，拒绝动画与不支持变体；它不解码像素，因此不构成对图像内容的恶意数据保证。
+- 发送前 `ContextManager` 重新按 artifact size/hash/结构校验，避免存储被外部修改后仍按旧元数据发送。OpenAI 请求使用有序 inline `input_image`（与文本同序）和固定 `detail: low`，整个 HTTP body 另有独立上限。
+- 历史图片超限复用 durable compaction：保留当前 Turn 的图片与 call/output 配对，checkpoint 窗口和滚动摘要跨 sampling/Turn/reopen 延续；没有 summarizer 时退化为既有 head-drop，不生成视觉摘要。
+- 无图片能力的模型或 legacy 存储直接拒绝（`image_input_not_supported` / `image_storage_not_supported`），不静默忽略图片。
+
+Surface 提交口径：
+
+- `nexora exec --image <path>`（可重复，仅 OpenAI）：在读文件前先按上限检查 count/单张/合计，用描述符 fstat 判定 regular file、固定 size 读取，并检测读取期间增长；结构校验在创建 storage 与任何出站请求之前完成。空 prompt + 图片是合法 Turn。
+- `nexora app-server` 的 `turn/start` 接受 `images: [{ dataBase64 }]`：严格 canonical base64、逐项与合计字节上限，NDJSON 单行上限提升到 2 MiB 以容纳完整图片预算；结构校验在创建 Turn 前完成，失败返回 `invalid_params`。模型无图片能力返回 `image_input_not_supported`。
+- `nexora tui` 用 `/attach <path>` 与 `/detach`：attach 时立即做同样的有界读取与结构校验，失败只设置 notice 并保留原有集合；submit 后清空附件。附件只显示 basename 与数量，不显示 artifact 路径或 hash。
+
+生命周期：GC 从用户消息与 steer 提取图片引用，在 Thread ownership 内扫描并删除 orphan，活动 writer 跳过，dry-run 不写源存储；export 用只读 journal reader 捕获 manifested durable prefix，不修尾、不回写 manifest，不把未 barrier 的新图片当成已确认记录。
+
+### 8.5 第二 Provider
 
 第二 Provider 在 1.0 后引入，用于验证抽象，而不是提前设计一个未经验证的万能接口。允许调整内部 Provider API，但不得破坏 Thread/Turn/Item 和 public JSONL v1。
 
@@ -874,6 +894,7 @@ TUI、headless 和 app-server 共用该接口，但不直接序列化同一个�
 - approval modal。
 - status、usage、context indicator。
 - resume/thread picker。
+- `/attach`、`/detach` 附件入口：attach 时有界读取与结构校验，submit 后清空，只显示 basename 与数量。
 - degraded sandbox 常驻提示。
 
 首版不做完整终端模拟器、交互式 stdin 和多 pane IDE。
@@ -918,7 +939,7 @@ turn/interrupted
 
 - initialize 协商 protocol major 和 capabilities。
 - 每条输入 runtime validation。
-- 单消息、单行和 pending request 有硬上限。
+- 单消息、单行和 pending request 有硬上限。`turn/start` 的 `images: [{ dataBase64 }]` 使用严格 canonical base64 与逐项/合计字节上限，单行上限按完整图片预算放宽到 2 MiB；结构校验在创建 Turn 前完成，模型无图片能力返回 `image_input_not_supported`。
 - delta 可以合并；terminal/durable event 不得静默丢弃，拥塞时显式 fault/断开并要求 resync。
 - sequence gap 后通过 `thread/read` 重同步；不承诺慢消费者、断连或进程崩溃下绝对无损。
 - 1.0 中 app-server 仍为 experimental，不纳入稳定兼容承诺；使用独立 `nexora/app-server/experimental` export path。首个稳定面是 CLI、exit code、AgentClient 和 `nexora/jsonl/v1`。只有后续 ADR 明确提升后，app-server 才进入稳定 v1。
@@ -1072,13 +1093,31 @@ built-in defaults
 - 生成 `config.schema.json`。
 - migration 先备份再原子替换。
 
+阶段 6 已实现的安全基线（2026-11-04）：
+
+- 用户文件为 `~/.nexora/config.jsonc`，项目文件为显式 workspace 根的 `.nexora/config.jsonc`，不搜索父目录。HOME 本身作为 workspace 时，同一文件只承担用户配置角色。
+- 磁盘文档要求 `schemaVersion: 1`；首批字段为 `provider`（scripted/openai）、`stateDir`、`modelName`、`modelParameters`（temperature/top_p/max_output_tokens）、`retryPolicy`、`contextBudget`、`permissionProfile`、`approvalMode`。项目还禁止 `provider` 与 `stateDir`；权限只可收紧，`never` 按真实 policy 的拒绝语义比较，不视为免审批。
+- 解析有 128 KiB、32 层、4096 节点及字符串上限；支持 JSONC 注释和尾逗号，重复键、危险键、非法 UTF-8、未知字段及秘密字段拒绝。每层先校验，再按叶覆盖；来源逐叶保留，revision 对有效值计算 canonical hash。`stateDir` 相对路径按 invocation cwd 解释。
+- `config [read]` 报告有效值、来源及项目 hash/trust；未信任项目不应用。运行入口遇到未信任项目配置拒绝启动。`config trust --workspace <path> --hash <已查看hash>` 复核内容后写入用户 `.nexora/trust.json`；内容或 realpath 变化重新授权。`config revoke` 不要求项目配置仍然可解析。
+- 配置读取不创建/修复文件；有界 fd 读取复核 inode/size/mtime/ctime，拒绝 symlink 和不安全类型。用户配置和 trust 在 POSIX 检查私有权限/ownership；Windows 目前执行路径/类型检查，不把它宣称为 OS keychain 或新 ACL 证据。
+- trust 写入独占锁、备份、同目录同步及原子替换。回滚不能确认时保留锁和证据，所有读者 fail closed；不自动 stale takeover。
+- 环境层首批支持 `NEXORA_STATE_DIR`、`NEXORA_PROVIDER`、`NEXORA_MODEL`；CLI 提供 state-dir/provider/model/temperature/max-output-tokens/retry-attempts/context-window-tokens 覆盖。内部 per-turn 仅允许 modelParameters/retryPolicy，不改变模型身份、存储、权限或公开协议。
+- Thread 创建 revision 不变；新采样使用 invocation/per-turn 的有效 revision，旧 journal 不重写。既有 provider-specific runtime 参数在安全 turn 覆写时保留，不因文件 schema 子集而被拒绝。
+- schema 与运行校验同源，`config schema` 输出供保存为 `config.schema.json`。没有已定义的旧版本转换，未知 schemaVersion fail closed；真实 migration 仍待实现，不虚构 legacy 迁移。
+- CLI/TUI/app-server 共用 `createProviderRuntime` 的 OpenAI/只读工具装配；默认 scripted。OpenAI 必须明确 provider、非默认模型 ID，并在每次 invocation 提供 `--allow-model-network`；配置、环境、trust 与凭据存在不能代替出站许可。生产使用固定官方 Responses endpoint，内部 loopback 测试 seam 不属于用户配置。
+- 模型许可与凭据预检在 storage 前执行；运行期每请求重新解析凭据。任务、历史及工具读取的仓库内容可能出站并计费，stderr 明示该边界。OpenAI 只提供 read/list/search，拒绝 patch/scripted-call 选项，不放宽工具 policy，不宣称 OS sandbox。
+- OpenAI exec 位置参数为任务，plain 输出本轮最终回答，JSONL 仍为纯协议；旧 scripted exec 保留路径预览。`--fake` 将有效 provider/model 覆写为离线模式并重算 revision，显式 fake/OpenAI 冲突报错；无参数继续 help。
+- startup AbortSignal 覆盖凭据等待与模型解析；TUI 动态导入前后检查取消，直到 Ink 安装 raw/input handler 后才交接 SIGINT；取消/失败时清理 session、client、监听与定时器。
+
 ### 14.2 凭据
 
 优先级：
 
-1. `OPENAI_API_KEY`。
-2. OS keychain 的 CredentialProvider。
-3. 若 keychain spike 不通过，1.0 不提供默认明文持久化。
+1. 调用方显式进程/内存注入；未注入时使用 `OPENAI_API_KEY`，失败不自动改用另一来源。
+2. 经过正式 adapter 与发行矩阵验证的 OS keychain CredentialProvider。
+3. 不可用时要求环境注入、重新授权或停止；不提供默认明文持久化。
+
+阶段 6 当前实现 `CredentialProvider.status/resolve` 与 env/显式注入 adapter；`available` 只表示本地配置/格式可用，不验证远端凭据。OS backend 固定报告 unavailable，不引入 native 运行依赖。解析默认 5 秒硬 deadline，向来源转发独立子 AbortSignal，超时和取消都终止来源并处理迟到 promise；固定错误不带原异常、秘密或秘密 hash。HTTP 的 legacy apiKey 与 CredentialProvider 输入互斥，凭据失败使用非重试 `credential_*` 分类（不是可重试模型 timeout），失败/取消不会产生新 HTTP 请求。auth 与只读 doctor 共用元数据状态；doctor 不打开、迁移或重建 SQLite。
 
 若未来提供不安全文件存储，必须显式启用、二次确认、设置严格文件权限，并确保配置、journal、日志和 doctor bundle 不包含 secret。
 

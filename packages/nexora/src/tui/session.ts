@@ -1,7 +1,10 @@
 import type { AgentClient } from "../application/client/agent-client.js";
 import type { AgentStreamDelta } from "../application/agent/stream-delta.js";
+import { copyImageInputs } from "../application/agent/image-input.js";
+import { ImageFileError, readImageFiles } from "../adapters/images/node-image-file-reader.js";
 import type { PublicDraftEvent } from "../application/projection/public-draft-events.js";
 import { threadId as brandedThreadId, type ThreadId, type TurnStatus } from "../domain/model.js";
+import { ModelProviderError } from "../ports/model-provider.js";
 import { InProcessTransport } from "../transports/in-process/in-process-transport.js";
 import type { TuiApprovalController, TuiApprovalRequest } from "./approval-controller.js";
 import type { ThreadCatalog, TuiThreadSummary } from "./catalog.js";
@@ -21,6 +24,8 @@ export interface TuiSessionView {
   readonly projection: boolean;
   readonly durabilityVerified: boolean;
   readonly usage: TuiUsageView;
+  /** Display names of the images that the next Turn will send. */
+  readonly attachments: readonly string[];
 }
 
 export interface TuiPickerState {
@@ -52,6 +57,53 @@ export interface TuiSessionOptions {
   readonly deltaScheduler?: TuiDeltaScheduler;
   readonly maxEntries?: number;
   readonly maxTextChars?: number;
+  /** Test seam: replaces bounded file reads for `/attach`. */
+  readonly readImages?: (paths: readonly string[]) => readonly { readonly content: Uint8Array }[];
+}
+
+const maxAttachmentNameChars = 64;
+
+function defaultReadImages(paths: readonly string[]): readonly { readonly content: Uint8Array }[] {
+  const read = readImageFiles(paths, { cwd: process.cwd() });
+  // Attaching validates structure as well as bounds, so an unsupported file is
+  // refused in the composer instead of failing the Turn after it is queued.
+  copyImageInputs(read);
+  return read.map((file) => ({ content: file.content }));
+}
+
+function attachmentName(filePath: string): string {
+  const base = filePath.split(/[\\/]/).filter((part) => part.length > 0).at(-1) ?? filePath;
+  return base.length > maxAttachmentNameChars ? `${base.slice(0, maxAttachmentNameChars - 1)}…` : base;
+}
+
+function attachmentFailureNotice(error: unknown): string {
+  if (error instanceof ImageFileError) {
+    if (error.code === "image_file_count_exceeded") return "At most 4 images per Turn";
+    if (error.code === "image_file_too_large" || error.code === "image_file_total_bytes_exceeded") {
+      return "Images exceed the per-Turn size limit";
+    }
+    if (error.code === "image_file_empty" || error.code === "image_file_changed") return "Image could not be read";
+  }
+  if (error instanceof ModelProviderError) {
+    const code = "code" in error.failure ? error.failure.code : "";
+    if (code === "image_bytes_exceeded" || code === "image_request_limits_exceeded") return "Images exceed the per-Turn size limit";
+    if (code === "image_count_exceeded") return "At most 4 images per Turn";
+    if (code === "image_dimensions_exceeded") return "Image dimensions are too large";
+    return "Only static PNG, JPEG or WebP images are supported";
+  }
+  return "Image could not be read";
+}
+
+function turnFailureNotice(error: unknown): string {
+  if (error instanceof ModelProviderError) {
+    const code = "code" in error.failure ? error.failure.code : "";
+    if (code === "image_input_not_supported") return "The selected model does not accept images";
+    if (code === "image_storage_not_supported") return "This Thread cannot store images";
+    if (code === "image_request_limits_exceeded" || code === "image_bytes_exceeded") return "Images exceed the per-Turn size limit";
+    if (code === "image_count_exceeded") return "At most 4 images per Turn";
+    if (typeof code === "string" && code.startsWith("image_")) return "Images could not be attached";
+  }
+  return "Turn failed before it could be persisted";
 }
 
 const activeStatuses: ReadonlySet<TurnStatus> = new Set<TurnStatus>([
@@ -111,11 +163,15 @@ export class TuiSession {
   #picker: TuiPickerState | null = null;
   readonly #deltaScheduler: TuiDeltaScheduler;
   #flushPending = false;
+  readonly #readImages: (paths: readonly string[]) => readonly { readonly content: Uint8Array }[];
+  #attachmentPaths: readonly string[] = [];
+  #attachments: readonly { readonly name: string; readonly content: Uint8Array }[] = [];
 
   constructor(client: AgentClient, options: TuiSessionOptions) {
     this.#client = client;
     this.#transport = new InProcessTransport(client);
     this.#options = options;
+    this.#readImages = options.readImages ?? defaultReadImages;
     this.#deltaScheduler = options.deltaScheduler ?? createTimerScheduler(options.notifyIntervalMs ?? defaultNotifyIntervalMs);
     this.#approvalUnsubscribe = this.#options.approval?.onChange(() => this.#notify()) ?? null;
     this.#bindTransport();
@@ -147,6 +203,7 @@ export class TuiSession {
       projection: this.#options.projection,
       durabilityVerified: durability.verified,
       usage: buildUsageView(state, this.#client.contextWindow, this.#client.modelName),
+      attachments: this.#attachments.map((attachment) => attachment.name),
     };
   }
 
@@ -164,20 +221,66 @@ export class TuiSession {
       this.#notify();
       return;
     }
+    const images = this.#attachments.map((attachment) => ({ content: attachment.content }));
+    if (text.length === 0 && images.length === 0) return;
     this.#notice = null;
     this.#notify();
     try {
-      const result = await this.#transport.runTurn(text);
+      const result = await this.#transport.runTurn(text, images.length > 0 ? { images } : {});
       if (result.status === "failed") {
         this.#notice = `Turn failed: ${result.failure?.code ?? "unknown"}`;
       } else if (result.status === "recoverable") {
         this.#notice = "Turn is recoverable; rerun 'nexora thread resume'";
       }
-    } catch {
-      this.#notice = "Turn failed before it could be persisted";
+    } catch (error) {
+      this.#notice = turnFailureNotice(error);
     } finally {
+      this.#attachments = [];
+      this.#attachmentPaths = [];
       this.#notify();
     }
+  }
+
+  /**
+   * Attaches caller-named images for the next Turn. The whole set is re-read on
+   * every call so the aggregate count and byte budget stay enforced.
+   */
+  attachImages(paths: readonly string[]): boolean {
+    if (this.#closed) return false;
+    if (this.view().running) {
+      this.#notice = "Interrupt the Turn before attaching images";
+      this.#notify();
+      return false;
+    }
+    if (!this.#client.modelCapabilities.imageInput) {
+      this.#notice = "The selected model does not accept images";
+      this.#notify();
+      return false;
+    }
+    const next = [...this.#attachmentPaths, ...paths];
+    try {
+      const images = this.#readImages(next);
+      this.#attachmentPaths = next;
+      this.#attachments = images.map((image, index) => ({
+        name: attachmentName(next[index] ?? "image"),
+        content: image.content,
+      }));
+      this.#notice = null;
+      this.#notify();
+      return true;
+    } catch (error) {
+      this.#notice = attachmentFailureNotice(error);
+      this.#notify();
+      return false;
+    }
+  }
+
+  detachImages(): void {
+    if (this.#closed) return;
+    this.#attachmentPaths = [];
+    this.#attachments = [];
+    this.#notice = null;
+    this.#notify();
   }
 
   approve(): boolean {

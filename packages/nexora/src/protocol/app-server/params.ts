@@ -1,3 +1,5 @@
+import { imageInputLimits } from "../../domain/image-input.js";
+
 import { appServerLimits } from "./experimental.js";
 
 export type Validation<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: string };
@@ -21,6 +23,8 @@ export interface ThreadListParams {
 
 export interface TurnStartParams {
   readonly prompt: string;
+  /** Inline image bytes; an empty prompt is only accepted with images. */
+  readonly images: readonly Uint8Array[];
 }
 
 export interface ApprovalRespondParams {
@@ -102,16 +106,58 @@ export function validateThreadListParams(value: unknown): Validation<ThreadListP
 
 export function validateTurnStartParams(value: unknown): Validation<TurnStartParams> {
   if (!isPlainObject(value)) return { ok: false, error: "params must be an object" };
-  const unknown = rejectUnknown(value, ["prompt"]);
+  const unknown = rejectUnknown(value, ["prompt", "images"]);
   if (unknown) return { ok: false, error: unknown };
   const prompt = value["prompt"];
   if (typeof prompt !== "string") return { ok: false, error: "prompt must be a string" };
   const trimmed = prompt.trim();
-  if (trimmed.length === 0) return { ok: false, error: "prompt must not be empty" };
   if (Buffer.byteLength(trimmed, "utf8") > appServerLimits.maxPromptBytes) {
     return { ok: false, error: `prompt exceeds ${appServerLimits.maxPromptBytes} bytes` };
   }
-  return { ok: true, value: { prompt: trimmed } };
+  const images = validateTurnStartImages(value["images"]);
+  if (!images.ok) return images;
+  if (trimmed.length === 0 && images.value.length === 0) {
+    return { ok: false, error: "prompt must not be empty without images" };
+  }
+  return { ok: true, value: { prompt: trimmed, images: images.value } };
+}
+
+/** Strict canonical base64; each entry owns at most one image's bytes. */
+const base64Pattern = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function validateTurnStartImages(value: unknown): Validation<readonly Uint8Array[]> {
+  if (value === undefined) return { ok: true, value: [] };
+  if (!Array.isArray(value)) return { ok: false, error: "images must be an array" };
+  if (value.length === 0) return { ok: false, error: "images must not be empty" };
+  if (value.length > imageInputLimits.maxImages) {
+    return { ok: false, error: `images accepts at most ${imageInputLimits.maxImages} entries` };
+  }
+  const decoded: Uint8Array[] = [];
+  let totalBytes = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const entry: unknown = value[index];
+    if (!isPlainObject(entry)) return { ok: false, error: `images[${index}] must be an object` };
+    const fields = rejectUnknown(entry, ["dataBase64"]);
+    if (fields) return { ok: false, error: `images[${index}]: ${fields}` };
+    const data = entry["dataBase64"];
+    if (typeof data !== "string" || data.length === 0) {
+      return { ok: false, error: `images[${index}].dataBase64 must be a non-empty string` };
+    }
+    if (data.length % 4 !== 0 || data.length > 4 * Math.ceil(imageInputLimits.maxImageBytes / 3) + 4
+      || !base64Pattern.test(data)) {
+      return { ok: false, error: `images[${index}].dataBase64 must be canonical base64` };
+    }
+    const bytes = Buffer.from(data, "base64");
+    if (bytes.byteLength === 0 || bytes.byteLength > imageInputLimits.maxImageBytes) {
+      return { ok: false, error: `images[${index}] exceeds ${imageInputLimits.maxImageBytes} bytes` };
+    }
+    totalBytes += bytes.byteLength;
+    if (totalBytes > imageInputLimits.maxTotalImageBytes) {
+      return { ok: false, error: `images exceed ${imageInputLimits.maxTotalImageBytes} total bytes` };
+    }
+    decoded.push(new Uint8Array(bytes));
+  }
+  return { ok: true, value: decoded };
 }
 
 export function validateApprovalRespondParams(value: unknown): Validation<ApprovalRespondParams> {

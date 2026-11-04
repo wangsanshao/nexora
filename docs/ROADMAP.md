@@ -481,7 +481,7 @@ queued → preparing → sampling
 
 ## 阶段 6：OpenAI 完整化、配置与运维
 
-> 当前实施状态：进行中（2026-11-03）。第一批「OpenAI 真实传输」已落地：零依赖 `node:https` 流式 transport 与有界 SSE 分帧、`ModelRequest` → `/v1/responses` body 构造（含 fragments、opaque 回放、tool strict 判定）、真实事件名映射（`output_item.added/done`、`reasoning_summary_text`、`response.completed.response.usage`）、HTTP 错误分类与 `retry-after` 透传（尚未执行重试）、`AgentClient` 启动时解析 provider 能力、production request/steer 上限提升到真实大小；决策记录见 ADR-0039（Accepted）。受保护 live smoke 已接入 `test/live`，需显式出站确认。
+> 当前实施状态：进行中（2026-11-04）。第一批「OpenAI 真实传输」已落地：零依赖 `node:https` 流式 transport 与有界 SSE 分帧、`ModelRequest` → `/v1/responses` body 构造（含 fragments、opaque 回放、tool strict 判定）、真实事件名映射（`output_item.added/done`、`reasoning_summary_text`、`response.completed.response.usage`）、HTTP 错误分类与 `retry-after` 透传（尚未执行重试）、`AgentClient` 启动时解析 provider 能力、production request/steer 上限提升到真实大小；决策记录见 ADR-0039（Accepted）。受保护 live smoke 已接入 `test/live`，需显式出站确认。
 >
 > 第二批「usage 持久化」已落地：`ModelUsage` 增加 reasoning tokens，usage 事件增加 service tier；`samplingStep.completed` 记录 exact usage 与 provider request ID，reducer 在持久化边界重新校验，TUI 用独立 `tokens:` 行展示、app-server `thread/read` 按 Turn 暴露（provider 未报告时省略）。estimate 与 exact usage 始终分开（ADR-0037）。
 >
@@ -489,7 +489,27 @@ queued → preparing → sampling
 >
 > 第四批「structured output」已落地：严格子集从 adapter 启发式升级为领域概念（`domain/json-schema.ts`），collector 在返回终态文本前按快照 schema 校验，失败报 `structured_output_invalid_json` / `structured_output_mismatch`；无法校验的关键字在请求构造阶段直接拒绝，不允许"表面 strict、实际不校验"；含工具调用的响应不算终态、不校验；OpenAI provider 默认声明 `structuredOutput: true`。
 >
-> 剩余：image input、ADR-0016 配置分层、CredentialProvider、日志与 audience-aware redaction、OTel、完整 doctor、config/protocol schema 生成、pack 元数据与 provenance 门槛交接。
+> 第五批「image input 核心」已落地：`AgentClient.runTurn(..., { images })` 在异步准备前拥有输入 bytes，仅接受有界的静态 PNG/JPEG/WebP，canonical 用户消息保存 metadata 与 artifact reference，不保存 base64；artifact 先提交，segmented journal 在图片记录 append 前 durable 升级 manifest v2，legacy JSONL 拒绝图片字段（包括空数组）。ContextManager 在发送前重新验证 artifact size/hash/结构，OpenAI 请求使用有序 inline `input_image` 与固定 `detail: low`，完整 HTTP body 有独立上限。单轮上传按有效请求图片限额预检；历史图片数量/raw bytes/encoded bytes 超限复用 durable compaction，保留当前图片与 call/output 配对，checkpoint 窗口和滚动摘要跨 sampling/Turn/reopen 延续；无 summarizer 时仍采用既有 head-drop，不生成视觉摘要。异步取 key 期间取消即时返回，迟到 key 不触发出站。
+>
+> 图片生命周期同时补齐：GC/export 从用户消息和 steer 提取图片引用；GC 在 Thread ownership 内扫描及删除 orphan，活动 writer 跳过，dry-run 不写源存储；export 使用只读 journal reader 捕获 manifested durable prefix，不修尾、不回写 manifest，不把未 barrier 的新图片当作已确认记录。测试覆盖真实 filesystem artifact、SQLite projection 开启后的 close/reopen、OpenAI adapter/HTTP 与 loopback fake SSE、图片省略占位，以及公开 JSONL/app-server 投影不泄露图片 bytes/metadata/path/hash。
+>
+> 本地验收（macOS，2026-11-04）：`pnpm typecheck`、完整普通 Vitest（107 个文件，1281 passed / 5 skipped）、`pnpm verify:pack`（空缓存离线安装与公开入口 smoke）及 `git diff --check` 通过；未执行 live API 或新的跨平台 CI，因此不据本地结果宣称支持矩阵验收完成。
+>
+> 第六批「配置分层与 CredentialProvider 安全基线」已落地（2026-11-04）：严格 JSONC/schemaVersion 1，defaults/user/trusted project/env/CLI/per-turn 六层、逐叶 origin 和有效配置 hash；用户/项目配置固定为 `~/.nexora/config.jsonc` 与 workspace `.nexora/config.jsonc`，同 HOME 文件不重复承担项目角色。项目 trust 通过显式 hash 确认绑定 realpath/内容，变化重新授权；项目不能修改存储位置、凭据、敏感 endpoint/命令或提权。只读 fd/UTF-8/路径与容量校验，以及带备份/独占锁/原子替换/未确认回滚 fail-closed 的 trust 存储均有回归。`config read/schema/trust/revoke`、CLI/TUI/app-server 的参数/预算/权限装配已接入；旧 Thread 保留创建 revision，新 SamplingStep 记录当前 invocation/per-turn revision，已有 provider-specific base 参数在 turn 覆写时保留。内部 per-turn 仅支持 modelParameters/retryPolicy，不扩展公共协议。
+>
+> CredentialProvider 首批支持显式进程注入和 `OPENAI_API_KEY`，无明文 fallback；status 不执行凭据回调或验证远端，available 仅表示本地配置/格式可用。resolve 有默认 5 秒 deadline、子 signal 超时/取消传播与迟到 promise 处理，秘密/原异常不进入固定错误；HTTP credential_* 失败不可重试，零出站回归覆盖。auth/doctor 共用元数据状态，doctor 不再打开/迁移/重建 SQLite。正式 OS keychain adapter 未纳入本批，运行时明确 unavailable，保留零运行依赖和空缓存离线安装合同。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（113 个文件，1518 passed / 5 skipped）、真实 PTY 配置生效、app-server config/read 与 sampling 一致性、空缓存离线 pack/install（含安装后 config schema）及 diff check 通过。独立复核发现的 HOME 配置角色冲突、首次 trust 未发布失败锁遗留、runtime provider 参数被文件 schema 误拒均已修正并回归；未访问真实凭据或外部模型 API，未执行新跨平台 CI。
+>
+> 第七批「OpenAI 产品入口统一」已落地（2026-11-04）：严格 `provider: scripted/openai`、`NEXORA_PROVIDER`/`--provider`，项目与 per-turn 禁止选择 provider；OpenAI 必须明确模型 ID 和本次 `--allow-model-network`。统一 factory 构造 OpenAI Responses transport/provider、凭据预检、只读工具、policy、模型参数与 context/retry 预算；CLI/TUI/app-server 共用该装配，modelName 与 opaque compatibility key 一致。缺许可/模型/凭据在 storage 前 fail closed，预检超时/取消可终止，HTTP 请求仍重新解析凭据。仅 read_file/list_files/search_text，OpenAI 拒绝 patch/scripted-call，不开放真实修改/进程/MCP。默认和 `--fake` 保持离线；OpenAI exec 解释位置参数为任务，plain 输出最终回答，JSONL/app-server 保持协议 stdout。
+>
+> 本地 loopback 回归覆盖 CLI 模型→真实读取→模型、usage/request ID、JSONL、TUI 流式显示/恢复、app-server 跨 Thread/config/read/model/list、缺许可/凭据/模型零 HTTP/存储以及三入口启动 SIGINT。独立复核补齐了 TUI 动态导入到 raw input 挂载的取消交接；HTTP header 不兼容凭据也在预检阶段拒绝，不留到创建会话后的第一请求。
+>
+> 第八批「图片输入产品入口」已落地（2026-11-04）：新增 `adapters/images/node-image-file-reader.ts`，对显式路径按描述符 fstat 判定 regular file、固定 size 读取并检测读取期间增长，count/单张/合计超限与非法路径均为固定错误码且不泄露路径。`nexora exec --image <path>`（可重复、仅 OpenAI）在创建 storage 与任何出站请求之前完成有界读取与结构校验，支持空 prompt + 图片，`--fake` 与 scripted 入口拒绝图片；plain 与 `--jsonl` 均转发同一批 bytes。app-server `turn/start` 接受 `images: [{ dataBase64 }]`，要求严格 canonical base64 与逐项/合计字节上限，NDJSON 单行上限提升到 2 MiB 以容纳完整图片预算；结构校验在创建 Turn 前完成，模型无图片能力返回 `image_input_not_supported`。TUI 新增 `/attach <path>`、`/detach` 与附件行，attach 时立即有界读取并校验，失败只更新 notice 并保留原集合，submit 后清空且只显示 basename。`AgentClient.modelCapabilities` 作为只读能力信号供 surface 预检。决策记录见 ADR-0040（Accepted）。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（120 个文件，1625 passed / 5 skipped）、loopback SSE 图片端到端与 app-server 超 1 MiB 行预算回归通过；未访问真实模型 API，未执行 live 或新的跨平台 CI。
+>
+> 剩余：配置版本迁移及独立 ADR-0016、正式 keychain adapter、日志与 audience-aware redaction、OTel、完整 doctor、protocol schema 生成、pack 元数据与 provenance 门槛交接。真实副作用仍须独立 durability 门槛，不据本次模型入口接入宣告 Alpha。
 
 ### 目标
 

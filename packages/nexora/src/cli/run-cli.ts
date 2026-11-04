@@ -12,6 +12,8 @@ import { assertStateDirectory, threadJournalManifestPath, threadJournalPath } fr
 import type { SqliteProjectionStore } from "../adapters/persistence/sqlite-projection-store.js";
 import { ensureStateDirectory } from "../adapters/persistence/state-directory.js";
 import { HeuristicTokenEstimator } from "../adapters/model/heuristic-token-estimator.js";
+import { ImageFileError, readImageFiles, type ReadImageFile } from "../adapters/images/node-image-file-reader.js";
+import { copyImageInputs } from "../application/agent/image-input.js";
 import { createNodeApplyPatchTool } from "../adapters/tools/node-apply-patch-tool.js";
 import { createNodeListFilesTool } from "../adapters/tools/node-list-files-tool.js";
 import { createNodeReadFileTool } from "../adapters/tools/node-read-file-tool.js";
@@ -78,6 +80,7 @@ Usage:
   nexora [options]
   nexora exec --fake <prompt>
   nexora exec --provider openai --model <id> --allow-model-network [--workspace <path>] <task>
+  nexora exec --provider openai --model <id> --allow-model-network --image <path> [--image <path>] [<task>]
   nexora tui --provider openai --model <id> --allow-model-network [--workspace <path>]
   nexora app-server --provider openai --model <id> --allow-model-network [--workspace <path>]
   nexora exec [--workspace <path>] [--cwd <path>] [--state-dir <path>] <path>
@@ -95,6 +98,7 @@ Options:
   --max-output-tokens <n>  Override the model output token limit
   --retry-attempts <n>  Override the bounded model request attempt budget
   --context-window-tokens <n>  Override the context window budget
+  --image <path>  Attach a bounded PNG/JPEG/WebP file to this Turn (repeatable, OpenAI only)
 
 Commands:
   exec --jsonl    Stream stable-candidate jsonl/v1 lines before the final result line
@@ -229,6 +233,7 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
     for (let index = 1; index < commandArgs.length; index += 1) {
       const arg = commandArgs[index]!;
       if (arg === "--workspace" || arg === "--state-dir") { index += 1; continue; }
+      if (arg === "--image") { io.stderr.write("Fake exec does not accept images\n"); return 2; }
       if (arg !== "--fake") promptParts.push(arg);
     }
     const prompt = promptParts.join(" ");
@@ -1002,6 +1007,7 @@ interface ReadonlyExecArgs {
   readonly stateRoot: string | null;
   readonly allowApplyPatch: boolean;
   readonly scriptedToolCall: ScriptedToolCall | null;
+  readonly imagePaths: readonly string[];
 }
 
 function parseReadonlyExecArgs(args: readonly string[]): ReadonlyExecArgs | { readonly ok: false; readonly error: string } {
@@ -1011,6 +1017,7 @@ function parseReadonlyExecArgs(args: readonly string[]): ReadonlyExecArgs | { re
   let allowApplyPatch = false;
   let scriptedToolCall: ScriptedToolCall | null = null;
   const promptParts: string[] = [];
+  const imagePaths: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
     if (arg === "--workspace" || arg === "--cwd" || arg === "--state-dir") {
@@ -1019,6 +1026,10 @@ function parseReadonlyExecArgs(args: readonly string[]): ReadonlyExecArgs | { re
       if (arg === "--workspace") workspaceRoot = value;
       else if (arg === "--cwd") cwd = value;
       else stateRoot = value;
+    } else if (arg === "--image") {
+      const value = args[++index];
+      if (!value || value.includes("\0")) return { ok: false, error: "--image requires a valid path" };
+      imagePaths.push(value);
     } else if (arg === "--allow-apply-patch") {
       allowApplyPatch = true;
     } else if (arg === "--scripted-tool-call") {
@@ -1038,8 +1049,13 @@ function parseReadonlyExecArgs(args: readonly string[]): ReadonlyExecArgs | { re
     return { ok: false, error: "Workspace path exceeds the configured input limit" };
   }
   if (scriptedToolCall && !allowApplyPatch) return { ok: false, error: "--scripted-tool-call requires --allow-apply-patch" };
-  if (!prompt && !scriptedToolCall) return { ok: false, error: "nexora exec requires a path, --fake <prompt>, or --scripted-tool-call JSON" };
-  return { ok: true, prompt: prompt || "apply_patch scripted call", workspaceRoot: path.resolve(workspaceRoot), cwd, stateRoot, allowApplyPatch, scriptedToolCall };
+  if (scriptedToolCall && imagePaths.length > 0) return { ok: false, error: "--image cannot be combined with --scripted-tool-call" };
+  if (!prompt && !scriptedToolCall && imagePaths.length === 0) {
+    return { ok: false, error: "nexora exec requires a path, --fake <prompt>, --image <path>, or --scripted-tool-call JSON" };
+  }
+  // An image-only Turn has no prompt; a scripted tool call keeps its placeholder.
+  const effectivePrompt = prompt || (scriptedToolCall ? "apply_patch scripted call" : "");
+  return { ok: true, prompt: effectivePrompt, workspaceRoot: path.resolve(workspaceRoot), cwd, stateRoot, allowApplyPatch, scriptedToolCall, imagePaths };
 }
 
 function parseScriptedToolCall(value: string): { readonly ok: true; readonly call: ScriptedToolCall } | { readonly ok: false; readonly error: string } {
@@ -1071,6 +1087,37 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
   let summary: { status: string; threadId: string; turnId: string } | null = null;
   let finalText: string | null = null;
   const openai = runOptions.resolvedConfig?.config.provider === "openai";
+  // Image bytes are owned before any asynchronous preparation so a later Turn
+  // cannot observe a different file than the one the user named.
+  let images: readonly ReadImageFile[] = [];
+  if (options && options.imagePaths.length > 0) {
+    if (!openai) {
+      io.stderr.write("--image requires an image-capable provider (--provider openai)\n");
+      return 2;
+    }
+    try {
+      // Structure is validated before storage exists, so an unsupported or
+      // animated image never creates a Thread or reaches the network.
+      const read = readImageFiles(options.imagePaths, { cwd: path.resolve(options.workspaceRoot, options.cwd) });
+      copyImageInputs(read);
+      // The turn option owns bytes only; metadata is derived again inside the
+      // client from the same bytes.
+      images = read.map((file) => Object.freeze({ content: file.content }));
+    } catch (error) {
+      if (error instanceof ImageFileError) {
+        io.stderr.write(`${error.code}\n`);
+        return 2;
+      }
+      if (error instanceof ModelProviderError) {
+        const code = "code" in error.failure ? error.failure.code : null;
+        if (typeof code === "string" && /^image_[a-z_]{1,64}$|^invalid_image_input$|^unsupported_image_format$/.test(code)) {
+          io.stderr.write(`${code}\n`);
+          return 2;
+        }
+      }
+      throw error;
+    }
+  }
   const lifecycle = new CliInterruptCoordinator(runOptions.signals, io.stderr, runOptions.shutdownTimeoutMs);
   try {
     lifecycle.throwIfInterrupted();
@@ -1137,7 +1184,11 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
     }
     lifecycle.attach(client.interruptTarget(), { commandId: commandId("cli-user-interrupt"), turnId: turn, reason: "user", correlationId: correlation });
     lifecycle.markRunning();
-    const result = await transport.runTurn(prompt, { turnId: turn, correlationId: correlation });
+    const result = await transport.runTurn(prompt, {
+      turnId: turn,
+      correlationId: correlation,
+      ...(images.length > 0 ? { images } : {}),
+    });
     const state = client.snapshot();
     const failure = findToolOutputFailure(state?.modelItems ?? []);
     if (failure) io.stderr.write(`${failure}\n`);

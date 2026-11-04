@@ -8,7 +8,41 @@ Nexora 是一个面向生产级可靠性建设的 Coding Agent CLI，目标是�
 
 阶段 5（产品 Surface）已完成：`nexora exec --jsonl` 输出稳定候选 `jsonl/v1`，`nexora tui` 提供交互界面（含审批、diff/命令卡片、resume picker、usage/context 面板与宽度自适应），`nexora app-server` 提供 experimental JSON-RPC/NDJSON 服务，`doctor`/`config`/`auth status` 提供只读运维入口。阶段 3/4 的持久化、恢复与上下文治理能力已落地，真实副作用仍受 durability、policy 与 approval 门槛约束；目前仍没有可发布版本。
 
-阶段 6（OpenAI 完整化与运维）进行中：OpenAI adapter 已具备零依赖 `node:https` 流式 transport、有界 SSE 分帧、真实事件映射与 HTTP 错误分类（ADR-0039），并有受保护的 live smoke；但 CLI flag、配置分层与凭据选择尚未接入，因此 `nexora` 目前仍只能运行 scripted/fake provider。
+阶段 6（OpenAI 完整化与运维）进行中：OpenAI Responses 已接入 CLI/TUI/app-server 的统一装配，具备零依赖 HTTP/SSE、usage、重试、structured output 与图片输入（三个入口均可提交）。六层 JSONC 配置、内容绑定项目 trust 和环境/显式注入 CredentialProvider 已接入。默认仍为 scripted/fake；真实模型必须显式选择模型并在本次运行确认数据出站。OS keychain、完整运维与发布门槛仍待补齐。
+
+## OpenAI 入口
+
+先通过环境变量 `OPENAI_API_KEY` 提供凭据，不把值写入配置文件或命令参数。三个入口使用同一 OpenAI Responses adapter：
+
+```bash
+nexora exec --provider openai --model <模型ID> --allow-model-network --workspace <仓库路径> "解释项目的主要模块"
+nexora exec --jsonl --provider openai --model <模型ID> --allow-model-network --workspace <仓库路径> "查找相关实现"
+nexora tui --provider openai --model <模型ID> --allow-model-network --workspace <仓库路径>
+nexora app-server --provider openai --model <模型ID> --allow-model-network --workspace <仓库路径>
+```
+
+- 必须明确模型 ID，没有隐式 OpenAI 默认模型。生产 endpoint 固定为官方 Responses 服务，不接受项目配置重定向。
+- `--allow-model-network` 仅授权本次模型数据出站/计费，不能由配置、环境变量、项目 trust 或凭据存在替代。任务、历史以及工具读取的仓库内容可能发送给模型。
+- OpenAI 模式仅提供 `read_file`、`list_files`、`search_text`，仍经过 policy/approval；不开放文件修改、进程或 MCP。文件权限约束不是 OS sandbox。
+- OpenAI `exec` 把位置参数解释为任务，plain 模式输出最终回答，`--jsonl` 只输出协议行。旧 scripted `exec` 保留文件路径预览语义，`exec --fake` 强制离线，不受用户配置的 OpenAI 选择影响。
+- 用户配置位于 `~/.nexora/config.jsonc`；可设置 `provider`、`modelName` 和采样参数，但授权 flag 不持久化。项目不能设置 provider/端点/凭据或提权，未信任的项目配置须先通过 `config read/trust` 检查。
+
+## 图片输入
+
+图片只在一次请求中携带 base64；会话事实源保存 artifact 引用与 metadata，不保存 base64。三个入口共用同一套上限与结构校验：每轮最多 4 张、单张 512 KiB、合计 1 MiB，只接受静态 PNG/JPEG/WebP，且要求模型具备图片能力。
+
+```bash
+# 可重复 --image；有图片时可以省略任务文本
+nexora exec --provider openai --model <模型ID> --allow-model-network --workspace <仓库路径> \
+  --image docs/architecture.png "解释这张图里的模块关系"
+nexora tui --provider openai --model <模型ID> --allow-model-network --workspace <仓库路径>
+# TUI 内：/attach docs/architecture.png  → 回车发送；/detach 清空
+```
+
+- `nexora exec --image` 仅适用于 OpenAI provider；文件在创建 storage 与任何出站请求之前完成有界读取与结构校验，失败退出码为 2。
+- app-server 的 `turn/start` 接受 `images: [{ "dataBase64": "..." }]`，要求 canonical base64；非图片字节、超量或模型无图片能力都会在创建 Turn 前拒绝。
+- 图片预算超限会触发既有的 durable compaction，只保留当前 Turn 的图片与工具调用配对；没有 summarizer 时不生成视觉摘要。
+- 结构检查不解码像素，也不构成对恶意图片内容的保证；GC、export、公开 JSONL 与 app-server 快照都不会输出图片 bytes、路径或 hash。
 
 ## 设计目标
 
