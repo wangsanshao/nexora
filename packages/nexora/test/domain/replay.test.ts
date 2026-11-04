@@ -227,14 +227,10 @@ describe("Thread replay", () => {
       ),
     ).toThrow("SamplingStep consumed steer item IDs must match its StepSnapshot");
 
-    expect(() =>
-      replayThread(
-        replaceSnapshot({
-          ...storedSnapshot,
-          configRevision: "stale-config",
-        }),
-      ),
-    ).toThrow("StepSnapshot configRevision must match the current Thread revision");
+    const changedConfig = replayThread(replaceSnapshot({ ...storedSnapshot, configRevision: "sampling-config-2" }));
+    expect(changedConfig.thread.configRevision).toBe(records[0]!.payload.type === "thread.created" ? records[0]!.payload.configRevision : undefined);
+    expect(changedConfig.samplingSteps[0]!.snapshot.configRevision).toBe("sampling-config-2");
+    expect(() => replayThread(replaceSnapshot({ ...storedSnapshot, configRevision: "" }))).toThrow();
 
     const unknownItemId = modelItemId("unknown-context-item");
     expect(() =>

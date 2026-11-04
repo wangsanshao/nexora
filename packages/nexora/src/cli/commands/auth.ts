@@ -1,13 +1,13 @@
 import { writeReport, type CommandIo } from "./shared.js";
+import { SafeCredentialProvider } from "../../adapters/credentials/safe-credential-provider.js";
 
 /**
  * Credential status probe.
  *
- * Reports only *whether* a supported environment variable is set. It never
- * reads, prints or hashes the value, and keychain storage is not implemented
- * yet (stage 6, ADR-0017).
+ * Uses the same local status as CredentialProvider without querying a remote
+ * service or printing credential values. OS keychain remains unavailable.
  */
-export async function runAuthCommand(args: readonly string[], io: CommandIo): Promise<number> {
+export async function runAuthCommand(args: readonly string[], io: CommandIo, environment: Readonly<Record<string, string | undefined>> = process.env): Promise<number> {
   const subject = args[0] ?? "status";
   if (subject !== "status") {
     io.stderr.write(`Unknown auth command: ${subject}\n`);
@@ -20,13 +20,14 @@ export async function runAuthCommand(args: readonly string[], io: CommandIo): Pr
     }
   }
   const envNames = ["OPENAI_API_KEY"] as const;
-  const configured = envNames.filter((name) => (process.env[name]?.trim().length ?? 0) > 0);
+  const status = new SafeCredentialProvider({ env: environment }).status("openai");
   writeReport(io, {
     type: "auth",
     provider: "openai",
-    credential: configured.length > 0 ? "env" : "missing",
+    credential: status.status === "available" ? "env" : status.status,
+    status: status.status,
     envNames: [...envNames],
-    keychain: "unavailable",
+    keychain: status.keychain,
   });
   return 0;
 }

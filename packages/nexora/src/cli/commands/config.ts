@@ -1,26 +1,64 @@
-import { parseStateDirArgs, writeReport, type CommandIo } from "./shared.js";
+import { trustProjectConfig, revokeProjectConfig } from "../../adapters/config/trust-store.js";
+import { configSchema } from "../../application/config/schema.js";
+import { readCliConfiguration, configFailureMessage, type CliConfigurationOptions } from "../configuration.js";
+import { writeReport, type CommandIo } from "./shared.js";
 
-/**
- * Read-only view of the effective configuration.
- *
- * JSONC layering, origin tracking and project trust belong to stage 6
- * (ADR-0016); until then the only source is built-in defaults, which the report
- * states explicitly so consumers do not infer file-backed configuration.
- */
-export async function runConfigCommand(args: readonly string[], io: CommandIo, cwd: string): Promise<number> {
-  const parsed = parseStateDirArgs(args);
-  if (!parsed.ok) {
-    io.stderr.write(`${parsed.error}\n`);
+/** Reads never persist trust; only a hash-confirmed trust command changes it. */
+export async function runConfigCommand(args: readonly string[], io: CommandIo, cwd: string, options: CliConfigurationOptions = {}): Promise<number> {
+  const command = args[0] && !args[0].startsWith("--") ? args[0] : "read";
+  const arguments_ = command === args[0] ? args.slice(1) : args;
+  if (command === "schema") {
+    if (arguments_.length !== 0) { io.stderr.write("config_schema_invalid_arguments\n"); return 2; }
+    io.stdout.write(`${JSON.stringify(configSchema)}\n`);
+    return 0;
+  }
+  if (!["read", "trust", "revoke"].includes(command)) { io.stderr.write("config_unknown_command\n"); return 2; }
+  try {
+    let workspaceRoot = cwd;
+    let expectedHash: string | undefined;
+    const readArgs: string[] = [];
+    for (let index = 0; index < arguments_.length; index += 1) {
+      const arg = arguments_[index]!;
+      if (arg === "--hash") {
+        if (command !== "trust" || expectedHash !== undefined) throw new Error();
+        expectedHash = arguments_[++index];
+        if (!expectedHash || !/^[0-9a-f]{64}$/.test(expectedHash)) throw new Error();
+      } else if (arg === "--workspace") {
+        const value = arguments_[++index];
+        if (!value || value.includes("\0")) throw new Error();
+        workspaceRoot = value;
+        readArgs.push(arg, value);
+      } else if (command === "read") {
+        readArgs.push(arg);
+        if (["--state-dir", "--provider", "--model", "--temperature", "--max-output-tokens", "--retry-attempts", "--context-window-tokens"].includes(arg)) {
+          const value = arguments_[++index];
+          if (!value) throw new Error();
+          readArgs.push(value);
+        } else throw new Error();
+      } else throw new Error();
+    }
+    if (!readArgs.includes("--workspace")) readArgs.push("--workspace", workspaceRoot);
+    if (command === "revoke") {
+      revokeProjectConfig({ workspaceRoot, ...(options.homeDirectory ? { homeDirectory: options.homeDirectory } : {}) });
+      writeReport(io, { type: "config_trust", trust: "revoked" });
+      return 0;
+    }
+    const configuration = readCliConfiguration(readArgs, "config", options);
+    if (command === "trust") {
+      if (!expectedHash) { io.stderr.write("config_trust_requires_hash\n"); return 2; }
+      const identity = trustProjectConfig({ workspaceRoot, expectedHash, ...(options.homeDirectory ? { homeDirectory: options.homeDirectory } : {}) });
+      writeReport(io, { type: "config_trust", trust: "trusted", project: identity });
+    } else {
+      writeReport(io, {
+        type: "config", source: "layered", ...configuration.config,
+        workspaceRoot: configuration.workspaceRoot, configRevision: configuration.revision,
+        origins: configuration.origins, project: configuration.files.projectIdentity,
+        trust: configuration.files.trust, configFileLayering: "available",
+      });
+    }
+    return 0;
+  } catch (error) {
+    io.stderr.write(`${configFailureMessage(error)}\n`);
     return 2;
   }
-  writeReport(io, {
-    type: "config",
-    source: "defaults",
-    stateDir: parsed.stateRoot,
-    workspaceRoot: cwd,
-    configRevision: "config-1",
-    modelName: "scripted-chat",
-    configFileLayering: "unavailable",
-  });
-  return 0;
 }

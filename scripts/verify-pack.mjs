@@ -244,6 +244,12 @@ try {
 
   assert(help.includes("Usage:"), "Installed nexora --help output is invalid");
   assert(version === installedPackage.version, "Installed nexora --version does not match package version");
+  const installedSchema = JSON.parse(run(process.execPath, [
+    path.join(installDirectory, "node_modules", "@nexora-codeworks", "nexora-code", "dist", "bin", "nexora.js"),
+    "config", "schema",
+  ], { cwd: installDirectory }));
+  assert(installedSchema.additionalProperties === false && installedSchema.properties.schemaVersion.const === 1,
+    "Installed config schema command is missing or invalid");
 
   console.log(`Verified ${packResult.filename}`);
   console.log(`Files: ${filePaths.length}`);

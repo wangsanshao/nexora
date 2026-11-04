@@ -8,6 +8,10 @@ Accepted
 
 `StepSnapshot` capture functional core 已接入 Thread actor：完整 Snapshot、SamplingStep 创建与 pending steer 消费由同一条 `samplingStep.started` DurableRecord 原子提交，append acknowledgment 后才返回；replay 会重新验证并恢复 validated/frozen identity。`visibleSpecsHash` 与 fragment `contentHash` 的 canonical producer/verification、基础 ContextManager/ToolRegistry 与最小 JSONL persistence 已实现；本 ADR 在阶段 2 验证范围内 Accepted。
 
+### 阶段 6 配置 revision 补充（2026-11-04）
+
+Thread 保留创建时的 config revision；每次 sampling 的 `StepSnapshot.configRevision` 保存本次 invocation/per-turn 实际生效的配置标识，不再要求等于 Thread 初始值。该标识由已校验、冻结的应用层配置同步提供给 MaterialSource，经 actor 捕获并随完整 Snapshot 持久化；未提供独立运行配置时使用 Thread 初始值。历史 journal 不重写，replay 仍严格验证 Snapshot 的形状、非空 revision、Step ID、steer、context 顺序和 hash。模型、工具或公共协议不能直接修改配置标识。
+
 ## 背景
 
 一次 SamplingStep 从捕获输入到模型响应完成之间会跨越多个 `await`。在此期间，用户可能提交 steer，工具 registry、配置、策略或工作区状态也可能变化。如果 Agent loop 在请求构造、响应解释和工具执行时反复读取“最新状态”，同一次模型请求就会同时依赖多个时间点，无法确定性重放，也无法说明模型实际看到了什么。
@@ -23,11 +27,11 @@ Accepted
 1. 校验目标 Turn 和 task token；
 2. 在单一定序点读取一次 detached/frozen ThreadState view 和 `Clock`；
 3. 同步调用注入的 `MaterialSource`，取得 model、tools、environment、context 与 policy 的非权威纯材料；
-4. 由 actor/state 权威注入 Step ID、捕获时间、`configRevision` 与 consumed steer，组装最终 StepSnapshot；
+4. 由 actor/state 权威注入 Step ID、捕获时间与 consumed steer，并采用同步应用配置提供的当前 `configRevision`（未提供时为 Thread 初始值），组装最终 StepSnapshot；
 5. 用同一条 `samplingStep.started` DurableRecord 原子保存完整 Snapshot、consumed steer 和 Step 创建事实；不得另写 `stepCaptured` 记录；
 6. 等待 append acknowledgment，成功后才返回 detached、deep-frozen Snapshot 给 Turn task。
 
-`MaterialSource` 必须同步、无 I/O、无 `await`，不能返回最终 Snapshot，也不能决定 `configRevision` 或 consumed steer。它提供的 `visibleSpecsHash`/`contentHash` 必须匹配 canonical hash，parse/replay 会 fail closed。
+`MaterialSource` 必须同步、无 I/O、无 `await`，不能返回最终 Snapshot或决定 consumed steer。阶段 6 允许其转发已经校验、冻结的应用配置 revision，不能读取最新配置文件或凭据；其他身份和 steer 仍由 actor/state 注入。它提供的 `visibleSpecsHash`/`contentHash` 必须匹配 canonical hash，parse/replay 会 fail closed。
 
 后台 task 不得通过多次 `actor.state()` 调用自行拼接 Snapshot；外部 sampling lifecycle command 也不能绕过该入口，Thread actor 与 supervisor 均会拒绝它们。
 

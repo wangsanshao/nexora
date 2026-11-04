@@ -33,7 +33,7 @@ export type StepSnapshotMaterial = {
   readonly policyRevision: string;
   readonly id?: never;
   readonly capturedAt?: never;
-  readonly configRevision?: never;
+  readonly configRevision?: string;
   readonly limits?: never;
 };
 
@@ -70,7 +70,7 @@ export function captureStepSnapshot(
         estimatedTokens: material.context.estimatedTokens,
         compactionCheckpointId: material.context.compactionCheckpointId,
       },
-      configRevision: request.state.thread.configRevision,
+      configRevision: material.configRevision ?? request.state.thread.configRevision,
       policyRevision: material.policyRevision,
     },
     limits,

@@ -1,4 +1,13 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { getEventListeners } from "node:events";
+import { inspect } from "node:util";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { SafeCredentialProvider, defaultCredentialTimeoutMs } from "../../../src/adapters/credentials/safe-credential-provider.js";
+import { CredentialProviderError, type CredentialProvider } from "../../../src/ports/credential-provider.js";
+
+import { buildOpenAiResponsesBody } from "../../../src/adapters/model/openai-responses-request.js";
+import { parseStepSnapshot, STORED_STEP_SNAPSHOT_LIMITS } from "../../../src/domain/step-snapshot.js";
+import { createModelRequest } from "../../../src/ports/model-provider.js";
 
 import { OpenAiResponsesHttpTransport } from "../../../src/adapters/model/openai-responses-http-transport.js";
 import type { OpenAiResponsesStreamResponse } from "../../../src/adapters/model/openai-responses-model-provider.js";
@@ -9,11 +18,12 @@ import { startFakeSseServer, type FakeSseScenario, type FakeSseServer } from "..
 let server: FakeSseServer | undefined;
 
 afterEach(async () => {
+  vi.useRealTimers();
   await server?.close();
   server = undefined;
 });
 
-function transport(baseUrl: string, options: Partial<ConstructorParameters<typeof OpenAiResponsesHttpTransport>[0]> = {}) {
+function transport(baseUrl: string, options: Partial<Omit<ConstructorParameters<typeof OpenAiResponsesHttpTransport>[0], "credentialProvider" | "credentialRef">> = {}) {
   return new OpenAiResponsesHttpTransport({ baseUrl, apiKey: "sk-test", ...options });
 }
 
@@ -39,6 +49,35 @@ async function start(scenarios: readonly FakeSseScenario[]): Promise<FakeSseServ
 }
 
 describe("OpenAiResponsesHttpTransport", () => {
+  it("checks the complete escaped body before JSON stringify, credential lookup or network IO", async () => {
+    const fake = await start([]);
+    const base = requestFixture();
+    const request = createModelRequest({ ...base, input: [{ ...base.input[0], text: '\u0001\"\\\\世界\ud800' }] });
+    const byteLength = Buffer.byteLength(JSON.stringify(buildOpenAiResponsesBody(request)));
+    const key = vi.fn(() => "sk-test");
+    const stringify = vi.spyOn(JSON, "stringify");
+    try {
+      const error = await captureFailure(() => transport(fake.baseUrl, { apiKey: key, maxRequestBodyBytes: byteLength - 1 }).stream(request, new AbortController().signal));
+      expect(error.failure).toMatchObject({ kind: "protocol", code: "request_body_too_large" });
+      expect(stringify).not.toHaveBeenCalled();
+      expect(key).not.toHaveBeenCalled();
+      expect(fake.requests).toHaveLength(0);
+    } finally { stringify.mockRestore(); }
+  });
+
+  it("sends ordered low-detail inline images with exact body-size boundary", async () => {
+    const fake = await start([{ chunks: [] }]);
+    const base = requestFixture();
+    const snapshot = parseStepSnapshot({ ...base.snapshot, model: { ...base.snapshot.model, capabilities: { ...base.snapshot.model.capabilities, imageInput: true } } }, STORED_STEP_SNAPSHOT_LIMITS);
+    const image = { mediaType: "image/png", width: 1, height: 1, detail: "low", sizeBytes: 1, base64: "AA==" };
+    const request = createModelRequest({ ...base, snapshot, input: [{ ...base.input[0], images: [image] }] });
+    const expectedBody = JSON.stringify(buildOpenAiResponsesBody(request));
+    const response = await transport(fake.baseUrl, { maxRequestBodyBytes: Buffer.byteLength(expectedBody) }).stream(request, new AbortController().signal);
+    await collectEvents(response);
+    expect(fake.requests[0]?.body).toBe(expectedBody);
+    expect(expectedBody).toContain("data:image/png;base64,AA==");
+  });
+
   it("streams parsed events and exposes the request id", async () => {
     const fake = await start([
       {
@@ -233,7 +272,7 @@ describe("OpenAiResponsesHttpTransport", () => {
       transport(fake.baseUrl, { apiKey: "" }).stream(requestFixture(), new AbortController().signal),
     );
 
-    expect(error.failure).toEqual({ kind: "protocol", code: "missing_api_key", requestId: null });
+    expect(error.failure).toEqual({ kind: "protocol", code: "credential_missing", requestId: null });
     expect(fake.requests).toHaveLength(0);
   });
 
@@ -244,6 +283,192 @@ describe("OpenAiResponsesHttpTransport", () => {
     expect(() => transport("https://example.test/v1", { headers: { authorization: "x" } })).toThrow(
       ModelProviderError,
     );
+  });
+
+  it.each(["resolve", "reject"] as const)("aborts while awaiting a credential without sending image bytes after late %s", async (settlement) => {
+    const fake = await start([]);
+    const controller = new AbortController();
+    const base = requestFixture();
+    const snapshot = parseStepSnapshot({ ...base.snapshot, model: { ...base.snapshot.model, capabilities: { ...base.snapshot.model.capabilities, imageInput: true } } }, STORED_STEP_SNAPSHOT_LIMITS);
+    const image = { mediaType: "image/png", width: 1, height: 1, detail: "low", sizeBytes: 1, base64: "AA==" };
+    const request = createModelRequest({ ...base, snapshot, input: [{ ...base.input[0], images: [image] }] });
+    let resolveCredential!: (value: string) => void;
+    let rejectCredential!: (reason: Error) => void;
+    const credential = new Promise<string>((resolve, reject) => {
+      resolveCredential = resolve;
+      rejectCredential = reject;
+    });
+    const apiKey = vi.fn(() => credential);
+    const failure = captureFailure(() => transport(fake.baseUrl, { apiKey }).stream(request, controller.signal));
+    expect(apiKey).toHaveBeenCalledOnce();
+
+    controller.abort();
+    expect((await failure).failure).toEqual({ kind: "aborted" });
+    expect(fake.requests).toHaveLength(0);
+
+    if (settlement === "resolve") resolveCredential("sk-test");
+    else rejectCredential(new Error("credential lookup failed"));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(fake.requests).toHaveLength(0);
+  });
+
+  it("keeps synchronous credential failures after cancellation classified as aborted", async () => {
+    const fake = await start([]);
+    const controller = new AbortController();
+    const error = await captureFailure(() => transport(fake.baseUrl, { apiKey: () => {
+      controller.abort();
+      throw new Error("credential lookup failed");
+    } }).stream(requestFixture(), controller.signal));
+    expect(error.failure).toEqual({ kind: "aborted" });
+    expect(fake.requests).toHaveLength(0);
+  });
+
+  it("uses a credential provider per request without invoking status or caching", async () => {
+    const fake = await start([{ chunks: [] }, { chunks: [] }]);
+    const provider: CredentialProvider = {
+      status: vi.fn(() => ({ source: "injected", status: "available", keychain: "unavailable" } as const)),
+      resolve: vi.fn().mockResolvedValueOnce("sk-dummy-first").mockResolvedValueOnce("sk-dummy-second"),
+    };
+    const client = new OpenAiResponsesHttpTransport({ baseUrl: fake.baseUrl, credentialProvider: provider });
+    const signal = new AbortController().signal;
+    await collectEvents(await client.stream(requestFixture(), signal));
+    await collectEvents(await client.stream(requestFixture(), signal));
+    expect(provider.resolve).toHaveBeenCalledWith("openai", expect.any(AbortSignal));
+    expect(provider.resolve).not.toHaveBeenCalledWith("openai", signal);
+    expect(provider.resolve).toHaveBeenCalledTimes(2);
+    expect(provider.status).not.toHaveBeenCalled();
+    expect(fake.requests.map((request) => request.headers.authorization)).toEqual(["Bearer sk-dummy-first", "Bearer sk-dummy-second"]);
+    expect(getEventListeners(signal, "abort")).toHaveLength(0);
+  });
+
+  it("rejects conflicting, missing or malformed credential inputs at construction", () => {
+    const credentialProvider = new SafeCredentialProvider({ env: {} });
+    for (const options of [
+      { apiKey: "sk-dummy", credentialProvider },
+      {},
+      { apiKey: "sk-dummy", credentialRef: "openai" },
+      { credentialProvider, credentialRef: "other" },
+      { credentialProvider: null },
+      { credentialProvider: {} },
+      { apiKey: 42 },
+    ]) {
+      expect(() => new OpenAiResponsesHttpTransport({ baseUrl: "http://127.0.0.1/v1", ...options } as unknown as ConstructorParameters<typeof OpenAiResponsesHttpTransport>[0]))
+        .toThrow("OpenAI transport rejected the request");
+    }
+  });
+
+  it.each(["missing", "unavailable", "interaction_required", "denied", "timeout", "invalid", "candidate_failure"] as const)("maps credential %s failures to non-retryable protocol errors with zero HTTP requests", async (code) => {
+    const fake = await start([]);
+    const credentialProvider = new SafeCredentialProvider({ env: {}, injected: () => { throw new CredentialProviderError(code); } });
+    const error = await captureFailure(() => new OpenAiResponsesHttpTransport({ baseUrl: fake.baseUrl, credentialProvider, credentialRef: "openai" }).stream(requestFixture(), new AbortController().signal));
+    expect(error.failure).toEqual({ kind: "protocol", code: `credential_${code}`, requestId: null });
+    expect(error).not.toHaveProperty("cause");
+    expect(fake.requests).toHaveLength(0);
+  });
+
+  it.each(["sync", "async"] as const)("sanitizes %s legacy callback errors rather than treating them as retryable transport failures", async (mode) => {
+    const fake = await start([]);
+    const dummySecret = "sk-dummy-secret-never-live";
+    const raw = Object.assign(new Error(`lookup failed ${dummySecret}`, { cause: dummySecret }), { code: "ETIMEDOUT" });
+    const apiKey = () => { if (mode === "sync") throw raw; return Promise.reject(raw); };
+    const error = await captureFailure(() => transport(fake.baseUrl, { apiKey }).stream(requestFixture(), new AbortController().signal));
+    expect(error.failure).toEqual({ kind: "protocol", code: "credential_candidate_failure", requestId: null });
+    expect(inspect(error)).not.toContain(dummySecret);
+    expect(JSON.stringify(error)).not.toContain(dummySecret);
+    expect(error).not.toHaveProperty("cause");
+    expect(fake.requests).toHaveLength(0);
+  });
+
+  it.each(["sk-dummy\nheader", "a".repeat(8_193), "sk-dummy-世界", 42, null])("validates legacy and provider credentials before Node can surface secret-bearing header errors", async (value) => {
+    const fake = await start([]);
+    const apiKey = (() => value) as () => string;
+    const provider = new SafeCredentialProvider({ env: {}, injected: apiKey });
+    const clients = [transport(fake.baseUrl, { apiKey }), new OpenAiResponsesHttpTransport({ baseUrl: fake.baseUrl, credentialProvider: provider })];
+    for (const client of clients) {
+      const error = await captureFailure(() => client.stream(requestFixture(), new AbortController().signal));
+      expect(error.failure).toEqual({ kind: "protocol", code: "credential_invalid", requestId: null });
+      expect(error.message).toBe("OpenAI transport rejected the request");
+    }
+    expect(fake.requests).toHaveLength(0);
+  });
+
+  it.each(["legacy", "provider"] as const)("independently bounds a %s resolver ignoring signal and handles its late rejection without HTTP", async (kind) => {
+    const fake = await start([]);
+    vi.useFakeTimers();
+    let rejectCredential!: (error: Error) => void;
+    const candidate = new Promise<string>((_resolve, reject) => { rejectCredential = reject; });
+    let sourceSignal!: AbortSignal;
+    const resolve = vi.fn((_ref: "openai", signal: AbortSignal) => { sourceSignal = signal; return candidate; });
+    const provider: CredentialProvider = { status: () => ({ source: "injected", status: "available", keychain: "unavailable" }), resolve };
+    const apiKey = vi.fn(() => candidate);
+    const client = kind === "legacy" ? transport(fake.baseUrl, { apiKey }) : new OpenAiResponsesHttpTransport({ baseUrl: fake.baseUrl, credentialProvider: provider });
+    const controller = new AbortController();
+    const rejected = captureFailure(() => client.stream(requestFixture(), controller.signal));
+    await vi.advanceTimersByTimeAsync(defaultCredentialTimeoutMs);
+    const error = await rejected;
+    expect(error.failure).toEqual({ kind: "protocol", code: "credential_timeout", requestId: null });
+    if (kind === "provider") {
+      expect(resolve).toHaveBeenCalledOnce();
+      expect(sourceSignal).not.toBe(controller.signal);
+      expect(sourceSignal.aborted).toBe(true);
+      expect(sourceSignal.reason).toMatchObject({ code: "timeout" });
+      expect(controller.signal.aborted).toBe(false);
+    } else expect(apiKey).toHaveBeenCalledOnce();
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+    rejectCredential(new Error("sk-dummy-secret-never-live"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fake.requests).toHaveLength(0);
+  });
+
+  it.each(["resolve", "reject"] as const)("cancels a custom provider before image bytes escape and handles late %s", async (settlement) => {
+    const fake = await start([]);
+    const controller = new AbortController();
+    let resolveCredential!: (value: string) => void;
+    let rejectCredential!: (error: Error) => void;
+    const candidate = new Promise<string>((resolve, reject) => { resolveCredential = resolve; rejectCredential = reject; });
+    let sourceSignal!: AbortSignal;
+    const resolve = vi.fn((_ref: "openai", signal: AbortSignal) => { sourceSignal = signal; return candidate; });
+    const provider: CredentialProvider = { status: () => ({ source: "injected", status: "available", keychain: "unavailable" }), resolve };
+    const base = requestFixture();
+    const snapshot = parseStepSnapshot({ ...base.snapshot, model: { ...base.snapshot.model, capabilities: { ...base.snapshot.model.capabilities, imageInput: true } } }, STORED_STEP_SNAPSHOT_LIMITS);
+    const request = createModelRequest({ ...base, snapshot, input: [{ ...base.input[0], images: [{ mediaType: "image/png", width: 1, height: 1, detail: "low", sizeBytes: 1, base64: "AA==" }] }] });
+    const rejected = captureFailure(() => new OpenAiResponsesHttpTransport({ baseUrl: fake.baseUrl, credentialProvider: provider }).stream(request, controller.signal));
+    expect(resolve).toHaveBeenCalledExactlyOnceWith("openai", sourceSignal);
+    expect(sourceSignal).not.toBe(controller.signal);
+    expect(sourceSignal.aborted).toBe(false);
+    controller.abort(new Error("sk-dummy-secret-never-live"));
+    expect((await rejected).failure).toEqual({ kind: "aborted" });
+    expect(sourceSignal.aborted).toBe(true);
+    expect(sourceSignal.reason).toMatchObject({ code: "aborted" });
+    expect(inspect(sourceSignal.reason)).not.toContain("sk-dummy-secret-never-live");
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    if (settlement === "resolve") resolveCredential("sk-dummy-secret-never-live");
+    else rejectCredential(new Error("sk-dummy-secret-never-live"));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(fake.requests).toHaveLength(0);
+  });
+
+  it("checks body limits and pre-aborted signals before a provider can be invoked", async () => {
+    const fake = await start([]);
+    const resolve = vi.fn(() => Promise.resolve("sk-dummy-secret-never-live"));
+    const provider: CredentialProvider = { status: () => ({ source: "injected", status: "available", keychain: "unavailable" }), resolve };
+    const client = new OpenAiResponsesHttpTransport({ baseUrl: fake.baseUrl, credentialProvider: provider, maxRequestBodyBytes: 8 });
+    expect((await captureFailure(() => client.stream(requestFixture(), new AbortController().signal))).failure).toMatchObject({ kind: "protocol", code: "request_body_too_large" });
+    const controller = new AbortController();
+    controller.abort();
+    expect((await captureFailure(() => client.stream(requestFixture(), controller.signal))).failure).toEqual({ kind: "aborted" });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(fake.requests).toHaveLength(0);
+  });
+
+  it("maps credential-level aborts directly to the original model abort kind", async () => {
+    const fake = await start([]);
+    const injected = () => { throw new CredentialProviderError("aborted"); };
+    const credentialProvider = new SafeCredentialProvider({ env: {}, injected });
+    const error = await captureFailure(() => new OpenAiResponsesHttpTransport({ baseUrl: fake.baseUrl, credentialProvider }).stream(requestFixture(), new AbortController().signal));
+    expect(error.failure).toEqual({ kind: "aborted" });
+    expect(fake.requests).toHaveLength(0);
   });
 
   it("reports an aborted signal before opening a connection", async () => {

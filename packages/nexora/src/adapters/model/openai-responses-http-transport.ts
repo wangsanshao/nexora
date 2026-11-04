@@ -1,7 +1,9 @@
-import { request as httpRequest, type ClientRequest, type IncomingMessage, type RequestOptions } from "node:http";
+import { request as httpRequest, validateHeaderValue, type ClientRequest, type IncomingMessage, type RequestOptions } from "node:http";
 import { request as httpsRequest } from "node:https";
 
 import { deepFreeze } from "../../domain/json-value.js";
+import { CredentialProviderError, type CredentialProvider, type CredentialRef } from "../../ports/credential-provider.js";
+import { SafeCredentialProvider } from "../credentials/safe-credential-provider.js";
 import { ModelProviderError, type ModelRequest } from "../../ports/model-provider.js";
 import {
   openAiHttpFailure,
@@ -33,11 +35,9 @@ export const defaultOpenAiResponsesTimeouts: OpenAiResponsesTimeouts = deepFreez
   totalMs: 600_000,
 });
 
-export interface OpenAiResponsesHttpTransportOptions {
+interface OpenAiResponsesHttpTransportBaseOptions {
   /** Base URL such as `https://api.openai.com/v1`; must be http(s) with no query. */
   readonly baseUrl: string;
-  /** Resolved per request so a credential provider can rotate without a rebuild. */
-  readonly apiKey: string | (() => string | Promise<string>);
   readonly headers?: Readonly<Record<string, string>>;
   readonly timeouts?: Partial<OpenAiResponsesTimeouts>;
   readonly maxRequestBodyBytes?: number;
@@ -45,6 +45,20 @@ export interface OpenAiResponsesHttpTransportOptions {
   readonly userAgent?: string;
   readonly now?: () => number;
 }
+
+export type OpenAiResponsesHttpTransportOptions = OpenAiResponsesHttpTransportBaseOptions & (
+  | {
+      /** Resolved per request so credentials can rotate without a rebuild. */
+      readonly apiKey: string | (() => string | Promise<string>);
+      readonly credentialProvider?: never;
+      readonly credentialRef?: never;
+    }
+  | {
+      readonly apiKey?: never;
+      readonly credentialProvider: CredentialProvider;
+      readonly credentialRef?: CredentialRef;
+    }
+);
 
 const defaultMaxRequestBodyBytes = 4 * 1024 * 1024;
 const requestIdHeaders = ["x-request-id", "openai-request-id", "request-id"] as const;
@@ -65,7 +79,7 @@ interface OpenConnection {
  */
 export class OpenAiResponsesHttpTransport implements OpenAiResponsesStreamClient {
   readonly #url: URL;
-  readonly #apiKey: string | (() => string | Promise<string>);
+  readonly #credentials: CredentialProvider;
   readonly #headers: Readonly<Record<string, string>>;
   readonly #timeouts: OpenAiResponsesTimeouts;
   readonly #maxRequestBodyBytes: number;
@@ -87,8 +101,21 @@ export class OpenAiResponsesHttpTransport implements OpenAiResponsesStreamClient
         throw protocolFailure("invalid_transport_option");
       }
     }
+    const { apiKey, credentialProvider } = options;
+    const credentialRef = options.credentialRef ?? "openai";
+    if ((apiKey === undefined) === (credentialProvider === undefined)
+      || (apiKey !== undefined && typeof apiKey !== "string" && typeof apiKey !== "function")
+      || (credentialProvider !== undefined && (credentialProvider === null || typeof credentialProvider.resolve !== "function" || typeof credentialProvider.status !== "function"))
+      || (options.credentialRef !== undefined && credentialProvider === undefined)
+      || credentialRef !== "openai") {
+      throw protocolFailure("invalid_transport_option");
+    }
     this.#url = new URL(`${base.pathname.replace(/\/+$/, "")}/responses`, base);
-    this.#apiKey = options.apiKey;
+    // The wrapper independently bounds custom providers that ignore cancellation.
+    this.#credentials = new SafeCredentialProvider({
+      env: {},
+      injected: credentialProvider !== undefined ? (signal) => credentialProvider.resolve(credentialRef, signal) : apiKey!,
+    });
     this.#headers = extraHeaders;
     this.#timeouts = { ...defaultOpenAiResponsesTimeouts, ...options.timeouts };
     this.#maxRequestBodyBytes = options.maxRequestBodyBytes ?? defaultMaxRequestBodyBytes;
@@ -99,22 +126,34 @@ export class OpenAiResponsesHttpTransport implements OpenAiResponsesStreamClient
 
   async stream(request: ModelRequest, signal: AbortSignal): Promise<OpenAiResponsesStreamResponse> {
     if (signal.aborted) throw abortedFailure();
-    const body = Buffer.from(JSON.stringify(buildOpenAiResponsesBody(request)), "utf8");
-    if (body.length > this.#maxRequestBodyBytes) {
-      throw protocolFailure("request_body_too_large");
-    }
-    const apiKey = await this.#resolveApiKey();
+    const payload = buildOpenAiResponsesBody(request);
+    assertRequestBodyFits(payload, this.#maxRequestBodyBytes);
+    const body = Buffer.from(JSON.stringify(payload), "utf8");
+    const apiKey = await this.#resolveApiKey(signal);
+    if (signal.aborted) throw abortedFailure();
     const connection = await this.#open(body, apiKey, signal);
     return this.#toStreamResponse(connection, request, signal);
   }
 
-  async #resolveApiKey(): Promise<string> {
-    const value = typeof this.#apiKey === "string" ? this.#apiKey : await this.#apiKey();
-    if (value.length === 0) throw protocolFailure("missing_api_key");
-    return value;
+  async #resolveApiKey(signal: AbortSignal): Promise<string> {
+    try {
+      const value = await this.#credentials.resolve("openai", signal);
+      if (signal.aborted) throw abortedFailure();
+      try {
+        validateHeaderValue("authorization", `Bearer ${value}`);
+      } catch {
+        throw new CredentialProviderError("invalid");
+      }
+      return value;
+    } catch (error) {
+      if (signal.aborted || (error instanceof CredentialProviderError && error.code === "aborted")) throw abortedFailure();
+      const code = error instanceof CredentialProviderError ? error.code : "candidate_failure";
+      throw protocolFailure(`credential_${code}`);
+    }
   }
 
   #open(body: Buffer, apiKey: string, signal: AbortSignal): Promise<OpenConnection> {
+    if (signal.aborted) return Promise.reject(abortedFailure());
     const requestImpl = this.#url.protocol === "https:" ? httpsRequest : httpRequest;
     const options: RequestOptions = {
       method: "POST",
@@ -312,6 +351,54 @@ export class OpenAiResponsesHttpTransport implements OpenAiResponsesStreamClient
       teardown();
     }
   }
+}
+
+function assertRequestBodyFits(value: unknown, maxBytes: number): void {
+  let bytes = 0;
+  let nodes = 0;
+  const consume = (count: number): void => {
+    if (count > maxBytes - bytes) throw protocolFailure("request_body_too_large");
+    bytes += count;
+  };
+  const string = (value: string): void => {
+    consume(2);
+    // Every UTF-16 code unit costs at least one serialized byte.
+    if (value.length > maxBytes - bytes) throw protocolFailure("request_body_too_large");
+    for (let index = 0; index < value.length; index += 1) {
+      const code = value.charCodeAt(index);
+      if (code === 34 || code === 92 || code === 8 || code === 9 || code === 10 || code === 12 || code === 13) consume(2);
+      else if (code < 32) consume(6);
+      else if (code >= 0xd800 && code <= 0xdbff) {
+        const next = value.charCodeAt(index + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) { consume(4); index += 1; }
+        else consume(6);
+      } else if (code >= 0xdc00 && code <= 0xdfff) consume(6);
+      else consume(code < 128 ? 1 : code < 2048 ? 2 : 3);
+    }
+  };
+  const visit = (value: unknown, depth: number): void => {
+    nodes += 1;
+    if (nodes > 2_000_000 || depth > 128) throw protocolFailure("request_body_too_large");
+    if (value === null) consume(4);
+    else if (typeof value === "string") string(value);
+    else if (typeof value === "boolean") consume(value ? 4 : 5);
+    else if (typeof value === "number" && Number.isFinite(value)) consume(String(value).length);
+    else if (Array.isArray(value)) {
+      consume(2 + Math.max(0, value.length - 1));
+      for (const child of value) visit(child, depth + 1);
+    } else if (typeof value === "object" && value !== null) {
+      consume(2);
+      let count = 0;
+      for (const key in value) {
+        if (!Object.hasOwn(value, key)) continue;
+        if (count++ > 0) consume(1);
+        string(key);
+        consume(1);
+        visit((value as Record<string, unknown>)[key], depth + 1);
+      }
+    } else throw protocolFailure("invalid_request_body");
+  };
+  visit(value, 0);
 }
 
 function parseRawEvent(data: string): OpenAiResponsesRawEvent {

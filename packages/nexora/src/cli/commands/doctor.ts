@@ -1,8 +1,8 @@
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 
-import { assertStateDirectory } from "../../adapters/persistence/state-directory.js";
-import { openProductionThreadProjection } from "../../adapters/persistence/production-thread-storage.js";
+import { assertRegularFileIfExists, assertStateDirectory, projectionDatabasePath } from "../../adapters/persistence/state-directory.js";
+import { SafeCredentialProvider } from "../../adapters/credentials/safe-credential-provider.js";
 import { nodeVersionSatisfies, parseStateDirArgs, writeReport, type CommandIo } from "./shared.js";
 
 export type DoctorStatus = "ok" | "warn" | "fail";
@@ -15,9 +15,9 @@ export interface DoctorCheck {
 
 /**
  * Read-only diagnostics. Every check is deterministic, reports only paths and
- * booleans, and never reads credential values.
+ * local metadata, and never resolves credentials or opens/migrates a database.
  */
-export async function runDoctorCommand(args: readonly string[], io: CommandIo): Promise<number> {
+export async function runDoctorCommand(args: readonly string[], io: CommandIo, environment: Readonly<Record<string, string | undefined>> = process.env): Promise<number> {
   const parsed = parseStateDirArgs(args);
   if (!parsed.ok) {
     io.stderr.write(`${parsed.error}\n`);
@@ -45,8 +45,8 @@ export async function runDoctorCommand(args: readonly string[], io: CommandIo): 
         status: permissive ? "warn" : "ok",
         detail: permissive ? `mode ${result.mode?.toString(8) ?? "unknown"} allows group/other access` : "private",
       });
-    } catch (error) {
-      checks.push({ id: "state-dir", status: "fail", detail: describe(error) });
+    } catch {
+      checks.push({ id: "state-dir", status: "fail", detail: describe() });
     }
   }
 
@@ -57,19 +57,20 @@ export async function runDoctorCommand(args: readonly string[], io: CommandIo): 
     } else {
       try {
         checks.push({ id: "storage", status: "ok", detail: `${readdirSync(threadsRoot).length} thread(s)` });
-      } catch (error) {
-        checks.push({ id: "storage", status: "fail", detail: describe(error) });
+      } catch {
+        checks.push({ id: "storage", status: "fail", detail: describe() });
       }
     }
   }
 
   if (existsSync(stateRoot)) {
     try {
-      const projection = await openProductionThreadProjection({ stateRoot });
-      await projection.close();
-      checks.push({ id: "projection", status: "ok", detail: "opened and closed" });
-    } catch (error) {
-      checks.push({ id: "projection", status: "warn", detail: `unavailable: ${describe(error)}` });
+      const database = projectionDatabasePath(stateRoot);
+      assertRegularFileIfExists(database, "Projection database");
+      checks.push({ id: "projection", status: "warn", detail: existsSync(database)
+        ? "present; not opened by read-only diagnostics" : "missing; rebuilt on first use" });
+    } catch {
+      checks.push({ id: "projection", status: "warn", detail: `unavailable: ${describe()}` });
     }
   }
 
@@ -80,12 +81,14 @@ export async function runDoctorCommand(args: readonly string[], io: CommandIo): 
     detail: existsSync(tuiRuntime) ? "bundled" : "missing; 'nexora tui' will fail closed",
   });
 
+  const credential = new SafeCredentialProvider({ env: environment }).status("openai");
+  checks.push({ id: "credential", status: credential.status === "available" ? "ok" : "warn", detail: credential.status });
+  checks.push({ id: "keychain", status: "warn", detail: credential.keychain });
   const ok = checks.every((check) => check.status !== "fail");
   writeReport(io, { type: "doctor", ok, checks });
   return ok ? 0 : 1;
 }
 
-function describe(error: unknown): string {
-  if (error instanceof Error) return error.message.slice(0, 200);
-  return String(error).slice(0, 200);
+function describe(): string {
+  return "diagnostic_check_unavailable";
 }

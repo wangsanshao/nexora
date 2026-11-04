@@ -1,0 +1,227 @@
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { loadConfigFiles } from "../../src/adapters/config/config-files.js";
+import { trustProjectConfig } from "../../src/adapters/config/trust-store.js";
+import { ConfigError } from "../../src/application/config/schema.js";
+import { hashCanonicalJson } from "../../src/domain/canonical-hash.js";
+import type { JsonValue } from "../../src/domain/json-value.js";
+import { runConfigCommand } from "../../src/cli/commands/config.js";
+import { configFailureMessage, parseConfigurationArgs, readCliConfiguration, requireRunnableConfiguration } from "../../src/cli/configuration.js";
+
+const roots: string[] = [];
+
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function fixture() {
+  const root = mkdtempSync(path.join(tmpdir(), "nexora-provider-config-"));
+  roots.push(root);
+  const homeDirectory = path.join(root, "home");
+  const workspaceRoot = path.join(root, "workspace");
+  mkdirSync(homeDirectory, { mode: 0o700 });
+  mkdirSync(workspaceRoot, { mode: 0o700 });
+  return { homeDirectory, workspaceRoot, environment: {} as Record<string, string | undefined> };
+}
+
+function writeConfig(root: string, patch: object, privateFile = false): void {
+  mkdirSync(path.join(root, ".nexora"), { recursive: true, mode: privateFile ? 0o700 : 0o755 });
+  writeFileSync(path.join(root, ".nexora", "config.jsonc"), JSON.stringify({ schemaVersion: 1, ...patch }), { mode: privateFile ? 0o600 : 0o644 });
+}
+
+function read(options: ReturnType<typeof fixture>, args: readonly string[] = [], mode: "config" | "exec" | "tui" | "app-server" = "exec") {
+  return readCliConfiguration(["--workspace", options.workspaceRoot, ...args], mode, options);
+}
+
+describe("provider configuration and invocation-only consent", () => {
+  it("defaults to scripted without authorizing network and preserves strict scripted models", () => {
+    const options = fixture();
+    for (const mode of ["exec", "tui", "app-server"] as const) {
+      const configuration = read(options, [], mode);
+      expect(configuration.config.provider).toBe("scripted");
+      expect(configuration.allowModelNetwork).toBe(false);
+      expect(configuration.origins.provider).toEqual({ layer: "defaults" });
+      expect(() => requireRunnableConfiguration(configuration, mode)).not.toThrow();
+      expect(() => requireRunnableConfiguration(read(options, ["--model", "fixture-model"], mode), mode))
+        .toThrow("configured_model_not_supported_by_scripted_surface");
+    }
+    expect(readdirSync(options.homeDirectory)).toEqual([]);
+    expect(readdirSync(options.workspaceRoot)).toEqual([]);
+  });
+
+  it("removes provider/network options from remaining args and excludes consent from config and hash", () => {
+    expect(parseConfigurationArgs(["--provider", "openai", "--allow-model-network", "--model", "fixture-model", "hello"]))
+      .toMatchObject({ args: ["hello"], patch: { provider: "openai", modelName: "fixture-model" }, allowModelNetwork: true });
+    const options = fixture();
+    const denied = read(options, ["--provider", "openai", "--model", "fixture-model"]);
+    const allowed = read(options, ["--provider", "openai", "--model", "fixture-model", "--allow-model-network"]);
+    expect(allowed.config).not.toHaveProperty("allowModelNetwork");
+    expect(allowed.origins).not.toHaveProperty("allowModelNetwork");
+    expect(allowed.revision).toBe(denied.revision);
+    expect(allowed.config.permissionProfile).toBe("untrusted");
+    expect(allowed.config.approvalMode).toBe("on-risk");
+    expect(() => requireRunnableConfiguration(denied, "exec")).toThrow("model_network_not_allowed");
+    expect(() => requireRunnableConfiguration(allowed, "exec")).not.toThrow();
+    expect(() => requireRunnableConfiguration(read(options, ["--model", "fixture-model", "--allow-model-network"]), "exec"))
+      .toThrow("configured_model_not_supported_by_scripted_surface");
+  });
+
+  it.each(["exec", "tui", "app-server"] as const)("requires an explicit non-scripted model for OpenAI on %s", (mode) => {
+    const options = fixture();
+    for (const args of [[], ["--model", "fake-exec-model"], ["--model", "scripted-chat"], ["--model", "   "]]) {
+      expect(() => requireRunnableConfiguration(read(options, ["--provider", "openai", "--allow-model-network", ...args], mode), mode))
+        .toThrow("openai_model_required");
+    }
+    expect(() => requireRunnableConfiguration(read(options, ["--provider", "openai", "--model", "fixture-model", "--allow-model-network"], mode), mode))
+      .not.toThrow();
+  });
+
+  it("validates bounded model strings without restricting future IDs or looking them up remotely", () => {
+    const options = fixture();
+    for (const mode of ["exec", "tui", "app-server"] as const) {
+      for (const model of ["   ", "\u00a0", "fake-exec-model", "scripted-chat"]) {
+        expect(() => requireRunnableConfiguration(read(options, ["--provider", "openai", "--model", model, "--allow-model-network"], mode), mode))
+          .toThrow("openai_model_required");
+      }
+      for (const model of ["", "x".repeat(129), "bad\n", "bad\u007f", "bad\u0085"]) {
+        expect(() => read(options, ["--provider", "openai", "--model", model, "--allow-model-network"], mode)).toThrow(ConfigError);
+      }
+      for (const model of ["fixture-model", "fixture.model_1:revision", "x".repeat(128), "gpt-test/other", "white space", "模型-未来版本",
+        " fixture-model", "fixture-model ", "-fixture-model", "fixture-model?variant=fixture"]) {
+        const configuration = read(options, ["--provider", "openai", "--model", model, "--allow-model-network"], mode);
+        expect(configuration.config.modelName).toBe(model);
+        expect(() => requireRunnableConfiguration(configuration, mode)).not.toThrow();
+        expect(configuration.config.modelName).toBe(model);
+        expect(configuration.origins.modelName).toEqual({ layer: "cli" });
+      }
+    }
+    expect(readdirSync(options.homeDirectory)).toEqual([]);
+    expect(readdirSync(options.workspaceRoot)).toEqual([]);
+  });
+
+  it("accepts user and environment provider/model selection without granting consent", () => {
+    const options = fixture();
+    writeConfig(options.homeDirectory, { provider: "openai", modelName: "user-fixture-model" }, true);
+    const user = read(options);
+    expect(user.config).toMatchObject({ provider: "openai", modelName: "user-fixture-model" });
+    expect(user.origins.provider).toEqual({ layer: "user" });
+    expect(() => requireRunnableConfiguration(user, "exec")).toThrow("model_network_not_allowed");
+    options.environment = { NEXORA_PROVIDER: "openai", NEXORA_MODEL: "env-fixture-model", NEXORA_ALLOW_MODEL_NETWORK: "true" };
+    const environment = read(options);
+    expect(environment.origins.provider).toEqual({ layer: "environment" });
+    expect(environment.config.modelName).toBe("env-fixture-model");
+    expect(environment.allowModelNetwork).toBe(false);
+    expect(() => requireRunnableConfiguration(environment, "exec")).toThrow("model_network_not_allowed");
+    expect(() => requireRunnableConfiguration(read(options, ["--allow-model-network"]), "exec")).not.toThrow();
+    expect(read(options, ["--provider", "scripted", "--model", "fake-exec-model"]).origins.provider).toEqual({ layer: "cli" });
+  });
+
+  it("does not hide an invalid user provider or persisted consent under fake CLI selection", () => {
+    const options = fixture();
+    for (const patch of [{ provider: "unsupported-secret-fixture" }, { provider: "openai", allowModelNetwork: true }]) {
+      writeConfig(options.homeDirectory, patch, true);
+      expect(() => read(options, ["--provider", "scripted", "--fake", "hello"])).toThrow(ConfigError);
+    }
+  });
+
+  it.each(["", "OPENAI", " openai", "openai\n", "unsupported-secret-fixture"])("rejects invalid env provider even under a valid CLI override (%j)", (provider) => {
+    const options = fixture();
+    options.environment.NEXORA_PROVIDER = provider;
+    expect(() => read(options, ["--provider", "scripted", "--fake", "hello"])).toThrow(ConfigError);
+  });
+
+  it("keeps fake offline while retaining invalid-layer and untrusted-project guards", () => {
+    const options = fixture();
+    options.environment = { NEXORA_PROVIDER: "openai", NEXORA_MODEL: "invalid\nmodel" };
+    expect(() => read(options, ["--fake", "hello"])).toThrow(ConfigError);
+    options.environment = { NEXORA_PROVIDER: "openai", NEXORA_MODEL: "env-fixture-model" };
+    writeConfig(options.workspaceRoot, { modelName: "project-fixture-model" });
+    const configuration = read(options, ["--fake", "--allow-model-network", "hello"]);
+    expect(configuration.config).toMatchObject({ provider: "scripted", modelName: "fake-exec-model" });
+    expect(() => requireRunnableConfiguration(configuration, "exec")).toThrow("project_config_untrusted");
+  });
+
+  it.each(["scripted", "openai"] as const)("rejects project provider %s regardless of trust and CLI masking", (provider) => {
+    const options = fixture();
+    writeConfig(options.workspaceRoot, { provider });
+    for (const trusted of [false, true]) {
+      if (trusted) {
+        const loaded = loadConfigFiles(options);
+        trustProjectConfig({ ...options, expectedHash: loaded.projectIdentity!.hash });
+        expect(loadConfigFiles(options).trust).toBe("trusted");
+      }
+      expect(() => read(options, ["--provider", "scripted", "--fake", "hello"]))
+        .toThrow(expect.objectContaining({ code: "CONFIG_POLICY_VIOLATION" }));
+    }
+  });
+
+  it("forces fake provider/model at CLI origin and rehashes configured OpenAI values", () => {
+    const options = fixture();
+    writeConfig(options.homeDirectory, { provider: "openai", modelName: "user-fixture-model" }, true);
+    options.environment = { NEXORA_PROVIDER: "openai", NEXORA_MODEL: "env-fixture-model" };
+    const configured = read(options);
+    const fake = read(options, ["--fake", "hello"]);
+    expect(fake.config).toMatchObject({ provider: "scripted", modelName: "fake-exec-model" });
+    expect(fake.origins.provider).toEqual({ layer: "cli" });
+    expect(fake.origins.modelName).toEqual({ layer: "cli" });
+    expect(fake.revision).not.toBe(configured.revision);
+    expect(fake.revision).toBe(hashCanonicalJson(fake.config as unknown as JsonValue));
+    expect(() => requireRunnableConfiguration(fake, "exec")).not.toThrow();
+    expect(() => read(options, ["--fake", "--provider", "openai", "hello"])).toThrow("fake_provider_conflict");
+    expect(() => read(options, ["--fake", "--model", "scripted-chat", "hello"])).toThrow("fake_model_conflict");
+    expect(() => read(options, ["--fake", "--model", "secret-model-fixture", "hello"])).toThrow("fake_model_conflict");
+    expect(() => requireRunnableConfiguration(read(options, ["--fake", "--provider", "scripted", "--model", "fake-exec-model", "hello"]), "exec"))
+      .not.toThrow();
+  });
+
+  it.each(["--allow-apply-patch", "--scripted-tool-call"])("rejects OpenAI scripted option %s before provider startup", (flag) => {
+    const options = fixture();
+    const configuration = read(options, ["--provider", "openai", "--model", "fixture-model", "--allow-model-network", flag]);
+    expect(() => requireRunnableConfiguration(configuration, "exec")).toThrow("openai_scripted_options_conflict");
+  });
+
+  it.each([
+    { args: ["--provider"] }, { args: ["--provider", "OpenAI"] }, { args: ["--provider", "--allow-model-network"] },
+    { args: ["--provider", "scripted", "--provider", "openai"] },
+    { args: ["--allow-model-network", "--allow-model-network"] },
+    { args: ["--model", "fixture-model", "--model", "fixture-model"] },
+  ])("fails closed on malformed or duplicate provider/consent arguments %#", ({ args }) => {
+    expect(() => parseConfigurationArgs(args)).toThrow(ConfigError);
+  });
+
+  it("only emits fixed safe configuration diagnostics, never model or exception content", () => {
+    const options = fixture();
+    for (const args of [["--model", "secret-model-fixture"], ["--fake", "--model", "secret-model-fixture"]]) {
+      try {
+        requireRunnableConfiguration(read(options, args), "exec");
+        expect.fail("expected configuration failure");
+      } catch (error) {
+        expect(configFailureMessage(error)).not.toContain("secret-model-fixture");
+        expect(configFailureMessage(error)).toMatch(/^(?:configured_model_not_supported_by_scripted_surface|fake_model_conflict)$/);
+      }
+    }
+    expect(configFailureMessage(new Error("openai_model_required secret-fixture"))).toBe("configuration_unavailable");
+    expect(configFailureMessage(new Error("secret-fixture", { cause: new Error("model_network_not_allowed") }))).toBe("configuration_unavailable");
+    expect(configFailureMessage(Object.assign(new ConfigError(), { code: "secret-fixture" }))).toBe("configuration_unavailable");
+  });
+
+  it("config read accepts OpenAI selection without requiring consent and schema exposes the provider enum", async () => {
+    const options = fixture();
+    let stdout = "";
+    let stderr = "";
+    const io = { stdout: { write: (text: string) => { stdout += text; } }, stderr: { write: (text: string) => { stderr += text; } } };
+    expect(await runConfigCommand(["read", "--provider", "openai", "--model", "fixture-model"], io, options.workspaceRoot, options)).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({ provider: "openai", modelName: "fixture-model", origins: { provider: { layer: "cli" } } });
+    expect(JSON.parse(stdout)).not.toHaveProperty("allowModelNetwork");
+    expect(stderr).toBe("");
+    stdout = "";
+    expect(await runConfigCommand(["schema"], io, options.workspaceRoot, options)).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({ properties: { provider: { enum: ["scripted", "openai"] } } });
+    expect(readdirSync(options.homeDirectory)).toEqual([]);
+    expect(readdirSync(options.workspaceRoot)).toEqual([]);
+  });
+});

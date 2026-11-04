@@ -1,0 +1,95 @@
+import { describe, expect, it } from "vitest";
+
+import { ConfigError, configSchema, parseConfigDocument, parseConfigPatch } from "../../../src/application/config/schema.js";
+
+describe("configuration schema", () => {
+  it("requires a disk version but excludes it from in-memory patches", () => {
+    expect(parseConfigDocument({ schemaVersion: 1, modelParameters: { temperature: 0 } })).toEqual({ modelParameters: { temperature: 0 } });
+    for (const value of [{}, { schemaVersion: 2 }, { schemaVersion: "1" }, { schemaVersion: null }]) {
+      expect(() => parseConfigDocument(value)).toThrow(ConfigError);
+    }
+    expect(() => parseConfigPatch({ schemaVersion: 1 })).toThrow(ConfigError);
+    expect(configSchema).toMatchObject({ required: ["schemaVersion"], additionalProperties: false,
+      properties: { schemaVersion: { const: 1 }, modelParameters: { additionalProperties: false } } });
+    expect(Object.isFrozen(configSchema)).toBe(true);
+  });
+
+  it.each(["apiKey", "credentials", "endpoint", "baseUrl", "mcpServers", "shell", "otel", "allowModelNetwork", "unknown"])("rejects secret or unknown field %s without including the value", (key) => {
+    try {
+      parseConfigPatch({ [key]: "secret-fixture-not-for-diagnostics" });
+      expect.fail("configuration should be rejected");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ConfigError);
+      expect((error as ConfigError).message).toBe("Configuration is invalid.");
+      expect((error as ConfigError).message).not.toContain(key);
+      expect((error as ConfigError).message).not.toContain("secret-fixture");
+    }
+  });
+
+  it("uses the same strict provider enum on disk, patches, and published schema", () => {
+    for (const provider of ["scripted", "openai"] as const) {
+      expect(parseConfigDocument({ schemaVersion: 1, provider })).toEqual({ provider });
+      expect(parseConfigPatch({ provider })).toEqual({ provider });
+    }
+    for (const provider of ["", "OpenAI", " openai", "openai\n", "other", null, false, undefined]) {
+      expect(() => parseConfigPatch({ provider })).toThrow(ConfigError);
+    }
+    expect(configSchema).toMatchObject({ properties: { provider: { type: "string", enum: ["scripted", "openai"] } } });
+  });
+
+  it("rejects non-JSON objects, accessors, dangerous keys, symbols and undefined leaves", () => {
+    const getter = { get modelName(): string { throw new Error("must not run"); } };
+    const hidden = Object.defineProperty({}, "modelName", { value: "hidden" });
+    for (const value of [[], null, new Date(), Object.create({ modelName: "inherited" }), getter, hidden,
+      { [Symbol("secret")]: 1 }, { modelName: undefined }, { modelParameters: { temperature: undefined } },
+      JSON.parse('{"__proto__":{}}'), { constructor: "secret" }, { prototype: "secret" }]) {
+      expect(() => parseConfigPatch(value)).toThrow(ConfigError);
+    }
+    expect(parseConfigPatch(Object.assign(Object.create(null) as object, { modelName: "valid" }))).toEqual({ modelName: "valid" });
+  });
+
+  it("clones and freezes partial leaves and does not allow arrays in the current schema", () => {
+    const source = { modelParameters: { top_p: 0.5 } };
+    const patch = parseConfigPatch(source);
+    source.modelParameters.top_p = 1;
+    expect(patch.modelParameters?.top_p).toBe(0.5);
+    expect(Object.isFrozen(patch)).toBe(true);
+    expect(Object.isFrozen(patch.modelParameters)).toBe(true);
+    for (const field of ["stateDir", "modelName", "modelParameters", "retryPolicy", "contextBudget", "permissionProfile", "approvalMode"]) {
+      expect(() => parseConfigPatch({ [field]: [] })).toThrow(ConfigError);
+    }
+  });
+
+  it("enforces bounded path and model strings including trailing control characters", () => {
+    for (const stateDir of ["", "x".repeat(4_097), "a\0b"]) expect(() => parseConfigPatch({ stateDir })).toThrow(ConfigError);
+    for (const modelName of ["", "x".repeat(129), "bad\n", "bad\r", "a\0b", "a\u007fb", "a\u0085b"]) {
+      expect(() => parseConfigPatch({ modelName })).toThrow(ConfigError);
+    }
+    expect(parseConfigPatch({ stateDir: "x".repeat(4_096), modelName: "x".repeat(128) })).toBeDefined();
+  });
+
+  it.each([
+    { modelParameters: { temperature: -0.1 } }, { modelParameters: { temperature: 2.1 } },
+    { modelParameters: { top_p: -0.1 } }, { modelParameters: { top_p: 1.1 } },
+    { modelParameters: { max_output_tokens: 0 } }, { modelParameters: { max_output_tokens: 1.5 } },
+    { modelParameters: { max_output_tokens: 1_048_577 } }, { modelParameters: { temperature: Number.NaN } },
+    { modelParameters: { top_p: Infinity } }, { modelParameters: { temperature: "1" } },
+    { retryPolicy: { maxAttempts: 0 } }, { retryPolicy: { maxAttempts: 11 } },
+    { retryPolicy: { baseDelayMs: -1 } }, { retryPolicy: { baseDelayMs: 0.5 } },
+    { retryPolicy: { maxDelayMs: 60_001 } }, { retryPolicy: { jitterRatio: 1.1 } },
+    { contextBudget: { contextWindowTokens: 0 } }, { contextBudget: { contextWindowTokens: 1_048_577 } },
+    { contextBudget: { reserveOutputTokens: -1 } }, { contextBudget: { compactAtRatio: 0 } },
+    { contextBudget: { compactAtRatio: 1.1 } }, { permissionProfile: "root" }, { approvalMode: "auto" },
+  ])("rejects an illegal numeric or enum leaf %#", (patch) => {
+    expect(() => parseConfigPatch(patch)).toThrow(ConfigError);
+  });
+
+  it("accepts numeric boundaries and enforces cross-field limits when both leaves are present", () => {
+    expect(parseConfigPatch({ modelParameters: { temperature: 2, top_p: 0, max_output_tokens: 1_048_576 },
+      retryPolicy: { maxAttempts: 10, baseDelayMs: 60_000, maxDelayMs: 60_000, jitterRatio: 0 },
+      contextBudget: { contextWindowTokens: 1_048_576, reserveOutputTokens: 1_048_575, compactAtRatio: 1 } })).toBeDefined();
+    expect(() => parseConfigPatch({ retryPolicy: { baseDelayMs: 2, maxDelayMs: 1 } })).toThrow(ConfigError);
+    expect(() => parseConfigPatch({ contextBudget: { contextWindowTokens: 2, reserveOutputTokens: 2 } })).toThrow(ConfigError);
+    expect(parseConfigPatch({ retryPolicy: { baseDelayMs: 60_000 }, contextBudget: { reserveOutputTokens: 1_048_575 } })).toBeDefined();
+  });
+});

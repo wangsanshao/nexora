@@ -1,10 +1,11 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { runCli, type CliIo } from "../src/cli/run-cli.js";
+import type { CliIo } from "../src/cli/run-cli.js";
+import { runCli } from "./fixtures/isolated-cli.js";
 
 interface Capture {
   readonly io: CliIo;
@@ -40,7 +41,148 @@ function stateRoot(): string {
   return root;
 }
 
-describe("doctor/config/auth skeletons", () => {
+function configFile(root: string, value: unknown): string {
+  const directory = path.join(root, ".nexora");
+  mkdirSync(directory, { mode: 0o700 });
+  const file = path.join(directory, "config.jsonc");
+  writeFileSync(file, JSON.stringify({ schemaVersion: 1, ...(value as object) }), { mode: 0o600 });
+  return file;
+}
+
+describe("doctor/config/auth commands", () => {
+  it("exposes file layering and hash-bound explicit trust without applying untrusted project values", async () => {
+    const home = stateRoot();
+    const workspace = stateRoot();
+    configFile(home, { modelParameters: { temperature: 0.2 }, retryPolicy: { maxAttempts: 2 } });
+    const projectFile = configFile(workspace, { modelParameters: { temperature: 0.5 } });
+    const configuration = { homeDirectory: home, environment: {} };
+    const read = createIo();
+    expect(await runCli(["config", "--workspace", workspace], read.io, "0.0.0", { configuration })).toBe(0);
+    const before = parseSingleLine(read.stdout());
+    expect(before).toMatchObject({ trust: "untrusted", modelParameters: { temperature: 0.2 } });
+    const hash = (before.project as { hash: string }).hash;
+    const trusted = createIo();
+    expect(await runCli(["config", "trust", "--workspace", workspace, "--hash", hash], trusted.io, "0.0.0", { configuration })).toBe(0);
+    expect(parseSingleLine(trusted.stdout()).trust).toBe("trusted");
+    const applied = createIo();
+    expect(await runCli(["config", "read", "--workspace", workspace, "--temperature", "0.8"], applied.io, "0.0.0", { configuration })).toBe(0);
+    expect(parseSingleLine(applied.stdout())).toMatchObject({ trust: "trusted", modelParameters: { temperature: 0.8 }, origins: { "modelParameters.temperature": { layer: "cli" } } });
+    writeFileSync(projectFile, '{"schemaVersion":1,"modelParameters":{"temperature":0.6}}');
+    const changed = createIo();
+    expect(await runCli(["config", "--workspace", workspace], changed.io, "0.0.0", { configuration })).toBe(0);
+    expect(parseSingleLine(changed.stdout()).trust).toBe("untrusted");
+    const denied = createIo();
+    expect(await runCli(["exec", "--workspace", workspace, "--fake", "hello"], denied.io, "0.0.0", { configuration })).toBe(2);
+    expect(denied.stderr()).toContain("project_config_untrusted");
+    writeFileSync(projectFile, "{ malformed");
+    const revoke = createIo();
+    expect(await runCli(["config", "revoke", "--workspace", workspace], revoke.io, "0.0.0", { configuration })).toBe(0);
+    expect(parseSingleLine(revoke.stdout()).trust).toBe("revoked");
+  });
+
+  it("rejects invalid environment configuration even when a CLI override could mask it", async () => {
+    const home = stateRoot();
+    const workspace = stateRoot();
+    const output = createIo();
+    expect(await runCli(["config", "--workspace", workspace, "--state-dir", workspace], output.io, "0.0.0", {
+      configuration: { homeDirectory: home, environment: { NEXORA_STATE_DIR: "" } },
+    })).toBe(2);
+    expect(output.stdout()).toBe("");
+    expect(output.stderr()).toContain("CONFIG_INVALID");
+  });
+
+  it("outputs a strict schema and validates incompatible models and secret config without echoing values", async () => {
+    const schema = createIo();
+    expect(await runCli(["config", "schema"], schema.io, "0.0.0")).toBe(0);
+    expect(JSON.parse(schema.stdout())).toMatchObject({ additionalProperties: false, required: ["schemaVersion"] });
+    const home = stateRoot();
+    const workspace = stateRoot();
+    const configuration = { homeDirectory: home, environment: { NEXORA_MODEL: "not-a-scripted-model" } };
+    const model = createIo();
+    expect(await runCli(["exec", "--workspace", workspace, "hi"], model.io, "0.0.0", { configuration })).toBe(2);
+    expect(model.stderr()).toContain("configured_model_not_supported_by_scripted_surface");
+    configFile(home, { apiKey: "sk-dummy-secret-must-not-appear" });
+    const invalid = createIo();
+    expect(await runCli(["config", "--workspace", workspace], invalid.io, "0.0.0", { configuration: { ...configuration, environment: {} } })).toBe(2);
+    expect(invalid.stdout()).toBe("");
+    expect(invalid.stderr()).not.toContain("sk-dummy-secret");
+  });
+
+  it("uses effective CLI model parameters, retry and context values in the persisted sampling snapshot", async () => {
+    const home = stateRoot();
+    const workspace = stateRoot();
+    const state = path.join(workspace, "state");
+    configFile(home, { stateDir: state, modelParameters: { temperature: 0.1 } });
+    const configuration = { homeDirectory: home, environment: {} };
+    const output = createIo();
+    expect(await runCli(["exec", "--workspace", workspace, "--fake", "hi", "--temperature", "0.7", "--retry-attempts", "1", "--context-window-tokens", "64000"], output.io, "0.0.0", { configuration, projection: { enabled: false } })).toBe(0);
+    const id = parseSingleLine(output.stdout()).threadId as string;
+    const { SegmentedThreadJournal } = await import("../src/adapters/persistence/segmented-thread-journal.js");
+    const records = SegmentedThreadJournal.readRecords(id as never, state);
+    const step = records.find((record) => record.payload.type === "samplingStep.started")!;
+    expect(step.payload.type === "samplingStep.started" && step.payload.snapshot.model.parameters).toEqual({ temperature: 0.7 });
+    expect(step.payload.type === "samplingStep.started" && step.payload.snapshot.configRevision).toMatch(/^sha256:/);
+    expect(readFileSync(path.join(home, ".nexora", "config.jsonc"), "utf8")).toContain('"temperature":0.1');
+  }, 30_000);
+  it("uses the same effective configuration in app-server config/read and sampling", async () => {
+    const { PassThrough } = await import("node:stream");
+    const { SegmentedThreadJournal } = await import("../src/adapters/persistence/segmented-thread-journal.js");
+    const home = stateRoot();
+    const workspace = stateRoot();
+    const state = path.join(workspace, "state");
+    configFile(home, { stateDir: state, modelParameters: { temperature: 0.25 } });
+    const stdin = new PassThrough();
+    const output = createIo();
+    const running = runCli(["app-server", "--workspace", workspace, "--thread", "configured-app-server"],
+      { ...output.io, stdin: stdin as unknown as NodeJS.ReadStream }, "0.0.0", {
+        configuration: { homeDirectory: home, environment: {} }, projection: { enabled: false },
+      });
+    const wait = async (predicate: () => boolean) => {
+      const deadline = Date.now() + 5_000;
+      while (!predicate()) {
+        if (Date.now() > deadline) throw new Error("app-server configuration test did not settle");
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    };
+    try {
+      for (const request of [
+        { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolRevision: 1 } },
+        { jsonrpc: "2.0", id: 2, method: "config/read" },
+        { jsonrpc: "2.0", id: 3, method: "turn/start", params: { prompt: "hi" } },
+      ]) stdin.write(`${JSON.stringify(request)}\n`);
+      await wait(() => output.stdout().includes('"turn/completed"'));
+      stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 4, method: "shutdown" })}\n`);
+      stdin.end();
+      expect(await running).toBe(0);
+      const lines = output.stdout().trim().split("\n").map((line) => JSON.parse(line));
+      const report = lines.find((line) => line.id === 2).result;
+      expect(Object.keys(report).sort()).toEqual(["configRevision", "modelName", "protocol"]);
+      const records = SegmentedThreadJournal.readRecords("configured-app-server" as never, state);
+      const step = records.find((record) => record.payload.type === "samplingStep.started")!;
+      expect(step.payload.type === "samplingStep.started" && step.payload.snapshot.model.parameters).toEqual({ temperature: 0.25 });
+      expect(step.payload.type === "samplingStep.started" && step.payload.snapshot.configRevision).toBe(report.configRevision);
+      expect(output.stderr()).toBe("");
+    } finally { stdin.end(); await running; }
+  }, 30_000);
+
+  it("keeps doctor read-only and reports credential metadata without leaking values", async () => {
+    const home = stateRoot();
+    const workspace = stateRoot();
+    const root = stateRoot();
+    const output = createIo();
+    const { readdirSync } = await import("node:fs");
+    const before = readdirSync(root);
+    const secret = "sk-dummy-doctor-value";
+    expect(await runCli(["doctor", "--state-dir", root], output.io, "0.0.0", {
+      configuration: { homeDirectory: home, environment: { OPENAI_API_KEY: secret } },
+    })).toBe(0);
+    expect(readdirSync(root)).toEqual(before);
+    const report = parseSingleLine(output.stdout());
+    expect(report.checks).toContainEqual({ id: "credential", status: "ok", detail: "available" });
+    expect(output.stdout()).not.toContain(secret);
+    expect(output.stderr()).not.toContain(secret);
+  });
+
   it("reports a missing state directory as a warning without failing", async () => {
     const output = createIo();
     const missing = path.join(stateRoot(), "missing");
@@ -73,9 +215,11 @@ describe("doctor/config/auth skeletons", () => {
     expect(await runCli(["config", "--state-dir", root], output.io, "0.0.0")).toBe(0);
     expect(parseSingleLine(output.stdout())).toMatchObject({
       type: "config",
-      source: "defaults",
+      source: "layered",
       stateDir: root,
-      configRevision: "config-1",
+      configRevision: expect.stringMatching(/^sha256:/),
+      origins: { stateDir: { layer: "cli" } },
+      configFileLayering: "available",
       modelName: "scripted-chat",
     });
   });
@@ -106,7 +250,7 @@ describe("doctor/config/auth skeletons", () => {
     for (const argv of [["doctor", "--nope"], ["config", "--nope"], ["auth", "nope"], ["auth", "status", "--nope"]]) {
       const output = createIo();
       expect(await runCli(argv, output.io, "0.0.0")).toBe(2);
-      expect(output.stderr()).toContain("Unknown");
+      expect(output.stderr()).not.toBe("");
       expect(output.stdout()).toBe("");
     }
   });

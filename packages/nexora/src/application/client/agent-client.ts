@@ -39,18 +39,28 @@ import type { PolicyEngine } from "../tools/policy-engine.js";
 import type { SideEffectSafetyGate } from "../tools/side-effect-safety-gate.js";
 import { ToolRegistry } from "../tools/tool-registry.js";
 import type { ToolExecutionContext } from "../tools/tool-registry.js";
-import type { JsonObject } from "../../domain/json-value.js";
-import type { ModelProvider, ModelRequestLimits, ResolvedModel } from "../../ports/model-provider.js";
+import { cloneJsonValue, deepFreeze, type JsonObject } from "../../domain/json-value.js";
+import { createDefaultConfig, resolveConfig } from "../config/resolver.js";
+import type { ConfigPatch } from "../config/schema.js";
+import { hashCanonicalJson } from "../../domain/canonical-hash.js";
+import { ModelProviderError, parseResolvedModel, type ModelProvider, type ModelRequestLimits, type ResolvedModel } from "../../ports/model-provider.js";
+import { copyImageInputs } from "../agent/image-input.js";
+import { imageInputsFitBudget, type UserImage } from "../../domain/image-input.js";
+import { HeuristicTokenEstimator } from "../../adapters/model/heuristic-token-estimator.js";
+import { compactionSummaryFragmentKey } from "../../domain/compaction.js";
 import type { IdSource } from "../../ports/id-source.js";
 import type { CommittedCommandResult } from "../actor/thread-actor.js";
 import type { AgentStreamDelta } from "../agent/stream-delta.js";
 
 export interface AgentClientOptions {
   readonly stateRoot: string;
+  /** Startup cancellation only; active Turns retain their own cancellation tree. */
+  readonly signal?: AbortSignal;
   readonly threadId: ThreadId;
   readonly workspaceRoot: string;
   readonly cwd?: string;
   readonly configRevision?: string;
+  readonly policyRevision?: string;
   readonly modelName?: string;
   readonly provider: ModelProvider;
   readonly tools: ToolRegistry;
@@ -92,8 +102,12 @@ export interface AgentClientTurnResult {
 
 export interface AgentClientTurnOptions {
   readonly correlationId?: CorrelationId;
+  /** Internal sampling-only overrides; never change storage, model identity or permissions. */
+  readonly configOverrides?: Pick<ConfigPatch, "modelParameters" | "retryPolicy">;
   /** Caller-chosen Turn ID; defaults to a per-client unique ID. */
   readonly turnId?: TurnId;
+  /** Owned before asynchronous preparation; canonical history stores only artifact references. */
+  readonly images?: readonly { readonly content: Uint8Array }[];
 }
 
 const defaultRequestLimits: ModelRequestLimits = Object.freeze({
@@ -111,6 +125,10 @@ const defaultRequestLimits: ModelRequestLimits = Object.freeze({
   maxOpaqueStateItems: 32,
   maxOpaqueStateBytes: 262_144,
   maxTotalOpaqueStateBytes: 4_194_304,
+  maxImages: 4,
+  maxImageBytes: 524_288,
+  maxTotalImageBytes: 1_048_576,
+  maxEncodedImageBytes: 1_398_112,
 });
 
 class CounterIdSource implements IdSource {
@@ -156,6 +174,12 @@ export class AgentClient {
   #turnCounter = 0;
   #activeTurn: { readonly turnId: TurnId; readonly correlationId: CorrelationId } | null = null;
   #closed = false;
+  #turnSamplingConfig: { readonly modelParameters: JsonObject; readonly retryPolicy: Partial<ModelRetryPolicy>; readonly revision: string } | null = null;
+  #preparation: {
+    readonly controller: AbortController;
+    readonly settled: Promise<void>;
+    reason: TurnInterruptionReason;
+  } | null = null;
 
   private constructor(
     options: AgentClientOptions,
@@ -190,6 +214,13 @@ export class AgentClient {
   }
 
   static async open(options: AgentClientOptions): Promise<AgentClient> {
+    options.signal?.throwIfAborted();
+    // Own configuration before provider resolution or storage acquisition can await or fail.
+    options = {
+      ...options,
+      ...(options.modelParameters ? { modelParameters: deepFreeze(cloneJsonValue(options.modelParameters, defaultRequestLimits.inputJson)) as JsonObject } : {}),
+      ...(options.retryPolicy ? { retryPolicy: Object.freeze({ ...options.retryPolicy }) } : {}),
+    };
     if (options.stateRoot.trim().length === 0) {
       throw new TypeError("stateRoot must not be empty");
     }
@@ -199,10 +230,11 @@ export class AgentClient {
     // Resolve once, before any storage side effect: capabilities and the opaque
     // compatibility key are provider facts, and a mismatch must fail at open
     // rather than as a per-step collector error.
-    const model = await options.provider.resolveModel(options.modelName ?? "");
+    const model = parseResolvedModel(await options.provider.resolveModel(options.modelName ?? ""));
     if (model.provider !== options.provider.id) {
       throw new TypeError("Resolved model provider must match the ModelProvider id");
     }
+    options.signal?.throwIfAborted();
     const stateRoot = path.resolve(options.stateRoot);
     ensureStateDirectory(stateRoot, options.stateDirectoryHooks ?? {});
     let projection: SqliteProjectionStore | null = null;
@@ -217,6 +249,10 @@ export class AgentClient {
         options.onProjectionUnavailable?.();
         projection = null;
       }
+    }
+    if (options.signal?.aborted) {
+      await projection?.close().catch(() => undefined);
+      options.signal.throwIfAborted();
     }
     const storage = createProductionThreadStorage({
       threadId: options.threadId,
@@ -297,16 +333,76 @@ export class AgentClient {
     if (this.#activeTurn) {
       throw new Error("AgentClient already has an active Turn");
     }
-    if (typeof prompt !== "string" || prompt.length === 0) {
-      throw new TypeError("prompt must not be empty");
+    if (typeof prompt !== "string" || (prompt.length === 0 && !options.images?.length)) {
+      throw new TypeError("prompt must not be empty without images");
+    }
+    if (Buffer.byteLength(prompt, "utf8") > 262_144) {
+      throw new RangeError("Prompt exceeds the per-item byte limit");
+    }
+    const uploads = copyImageInputs(options.images ?? []);
+    if (!imageInputsFitBudget(uploads.map((upload) => upload.content.byteLength), {
+      ...this.#requestLimits, maxImageStringBytes: this.#requestLimits.inputJson.maxStringBytes,
+    })) {
+      throw new ModelProviderError("Image input exceeds request limits", {
+        kind: "protocol", code: "image_request_limits_exceeded", requestId: null,
+      });
+    }
+    if (uploads.length > 0 && !this.#model.capabilities.imageInput) {
+      throw new ModelProviderError("Model does not support image input", {
+        kind: "protocol", code: "image_input_not_supported", requestId: null,
+      });
+    }
+    if (uploads.length > 0 && !this.#storage.supportsImageInput) {
+      throw new ModelProviderError("Images require segmented thread storage", {
+        kind: "protocol", code: "image_storage_not_supported", requestId: null,
+      });
+    }
+    if (options.configOverrides !== undefined) {
+      const resolved = resolveConfig({
+        defaults: createDefaultConfig({ stateDir: this.#options.stateRoot, modelName: this.#model.model }),
+        user: {
+          ...(this.#options.retryPolicy ? { retryPolicy: this.#options.retryPolicy } : {}),
+        },
+        turn: options.configOverrides,
+      });
+      // File config has a strict subset; existing provider-specific runtime parameters stay intact.
+      const modelParameters = { ...this.#options.modelParameters, ...resolved.config.modelParameters };
+      this.#turnSamplingConfig = {
+        modelParameters, retryPolicy: resolved.config.retryPolicy,
+        revision: hashCanonicalJson({ baseRevision: this.configRevision, modelParameters, retryPolicy: { ...resolved.config.retryPolicy } }),
+      };
     }
     this.#turnCounter += 1;
     const currentTurn = options.turnId ?? turnId(`${this.#threadId}-turn-${this.#instanceId.slice(0, 8)}-${this.#turnCounter}`);
     const correlation = options.correlationId ?? correlationId(`${currentTurn}-correlation`);
     this.#activeTurn = { turnId: currentTurn, correlationId: correlation };
+    let resolvePreparation!: () => void;
+    const preparation = {
+      controller: new AbortController(),
+      settled: new Promise<void>((resolve) => { resolvePreparation = resolve; }),
+      reason: "user" as TurnInterruptionReason,
+    };
+    this.#preparation = preparation;
+    const signal = preparation.controller.signal;
+    let queued = false;
+    let runnerStarted = false;
+    const finishPreparation = (): void => {
+      if (this.#preparation === preparation) this.#preparation = null;
+      resolvePreparation();
+    };
     try {
       await this.#ensureThread();
+      signal.throwIfAborted();
+      const images: UserImage[] = [];
+      for (const upload of uploads) {
+        signal.throwIfAborted();
+        const artifact = await this.#storage.artifactStore.put({ threadId: this.#threadId, content: upload.content }, signal);
+        images.push({ artifact, ...upload.metadata });
+      }
+      signal.throwIfAborted();
       await this.#submit(correlation, { type: "turn.queue", turnId: currentTurn });
+      queued = true;
+      signal.throwIfAborted();
       await this.#submit(correlation, {
         type: "turn.steer",
         turnId: currentTurn,
@@ -316,18 +412,23 @@ export class AgentClient {
           threadId: this.#threadId,
           turnId: currentTurn,
           text: prompt,
+          ...(images.length > 0 ? { images } : {}),
         },
       });
+      signal.throwIfAborted();
       await this.#submit(correlation, { type: "turn.changePhase", turnId: currentTurn, from: "queued", to: "preparing" });
+      signal.throwIfAborted();
       await this.#submit(correlation, { type: "turn.changePhase", turnId: currentTurn, from: "preparing", to: "sampling" });
+      signal.throwIfAborted();
       const router = this.#router;
       await this.#actor.startTurnTask(currentTurn, correlation, new AgentTurnRunner({
         threadId: this.#threadId,
         actor: this.#actor,
         provider: this.#options.provider,
-        contextManager: new ContextManager({ limits: this.#requestLimits }),
+        contextManager: new ContextManager({ limits: this.#requestLimits, artifactStore: this.#storage.artifactStore, threadId: this.#threadId }),
         toolRouter: router,
-        ...(this.#options.retryPolicy ? { retryPolicy: this.#options.retryPolicy } : {}),
+        ...(this.#turnSamplingConfig ? { retryPolicy: this.#turnSamplingConfig.retryPolicy }
+          : this.#options.retryPolicy ? { retryPolicy: this.#options.retryPolicy } : {}),
         ...(this.#options.toolPolicy ? { toolPolicy: this.#options.toolPolicy } : {}),
         ...(this.#options.approvalResolver ? { approvalResolver: this.#options.approvalResolver } : {}),
         ...(typeof this.#options.sideEffectSafetyGate === "function"
@@ -357,6 +458,15 @@ export class AgentClient {
         maxSamplingSteps: this.#options.maxSamplingSteps ?? 8,
         onDelta: (delta) => this.#emitDelta(delta),
       }));
+      runnerStarted = true;
+      // An interrupt may have arrived while startTurnTask awaited the actor.
+      if (signal.aborted) {
+        await this.#actor.interruptTurn({
+          commandId: commandId(this.#ids.commandIds.next()), turnId: currentTurn,
+          reason: preparation.reason, correlationId: correlation,
+        });
+      }
+      finishPreparation();
       await this.#actor.waitForTurnTask();
       const state = this.#actor.state();
       const turn = state?.turns.find((candidate) => candidate.id === currentTurn) ?? null;
@@ -366,8 +476,35 @@ export class AgentClient {
         status: turn?.status ?? "unknown",
         failure: turn?.terminalFailure ?? null,
       };
+    } catch (error) {
+      if (!queued || runnerStarted) {
+        if (signal.aborted && !queued) {
+          throw new ModelProviderError("Image preparation aborted", { kind: "aborted" });
+        }
+        throw error;
+      }
+      // Input was queued, but setup failed before a task owned the Turn. A
+      // healthy actor must settle that queued Turn instead of leaving it busy.
+      const turn = this.#actor.state()?.turns.find((candidate) => candidate.id === currentTurn);
+      if (turn && !["completed", "failed", "interrupted", "recoverable"].includes(turn.status)) {
+        if (signal.aborted) {
+          await this.#actor.interruptTurn({
+            commandId: commandId(this.#ids.commandIds.next()), turnId: currentTurn,
+            reason: preparation.reason, correlationId: correlation,
+          });
+        } else {
+          await this.#submit(correlation, {
+            type: "turn.fail", turnId: currentTurn,
+            failure: { code: "turn_preparation_failed", message: "Turn input preparation failed" },
+          });
+        }
+      }
+      if (!signal.aborted) throw error;
+      return { threadId: this.#threadId, turnId: currentTurn, status: "interrupted", failure: null };
     } finally {
+      finishPreparation();
       this.#activeTurn = null;
+      this.#turnSamplingConfig = null;
     }
   }
 
@@ -378,9 +515,12 @@ export class AgentClient {
     abort(cause?: unknown): void;
   } {
     return {
-      interruptTurn: (request) => this.#actor.interruptTurn(request),
-      stop: () => this.#actor.stop(),
-      abort: (cause) => this.#actor.abort(cause),
+      interruptTurn: (request) => this.#interrupt(request),
+      stop: () => this.close(),
+      abort: (cause) => {
+        this.#preparation?.controller.abort();
+        this.#actor.abort(cause);
+      },
     };
   }
 
@@ -389,12 +529,23 @@ export class AgentClient {
     if (!active) {
       return;
     }
-    await this.#actor.interruptTurn({
+    await this.#interrupt({
       commandId: commandId(this.#ids.commandIds.next()),
       turnId: active.turnId,
       reason,
       correlationId: active.correlationId,
     });
+  }
+
+  async #interrupt(request: Parameters<ThreadActor["interruptTurn"]>[0]): Promise<void> {
+    const preparation = this.#preparation;
+    if (preparation && this.#activeTurn?.turnId === request.turnId) {
+      preparation.reason = request.reason;
+      preparation.controller.abort();
+      await preparation.settled;
+      return;
+    }
+    await this.#actor.interruptTurn(request);
   }
 
   async close(): Promise<void> {
@@ -405,6 +556,12 @@ export class AgentClient {
     this.#listeners.clear();
     this.#deltaListeners.clear();
     try {
+      const preparation = this.#preparation;
+      if (preparation) {
+        preparation.reason = "shutdown";
+        preparation.controller.abort();
+        await preparation.settled;
+      }
       await this.#actor.stop();
     } finally {
       try { await this.#storage.journal.close(); } catch { /* already terminal */ }
@@ -425,6 +582,10 @@ export class AgentClient {
       stepSnapshotMaterialSource: (request) => this.#material(request),
       stepSnapshotLimits: stepSnapshotLimits,
       ...(this.#budget ? { contextBudget: this.#budget } : {}),
+      imageInputBudget: {
+        limits: { ...this.#requestLimits, maxImageStringBytes: this.#requestLimits.inputJson.maxStringBytes },
+        estimator: this.#budget?.estimator ?? new HeuristicTokenEstimator(),
+      },
       ...(this.#options.contextSummarizer ? { contextSummarizer: this.#options.contextSummarizer } : {}),
       onRecordCommitted: (record) => this.#emit(record),
       maxPendingSteerItems: 8,
@@ -436,13 +597,17 @@ export class AgentClient {
   }
 
   #material(request: Parameters<ThreadActorOptions["stepSnapshotMaterialSource"]>[0]) {
+    const checkpoint = request.state.checkpoints.at(-1);
+    const retained = new Set(checkpoint?.retainedItemIds);
+    const items = request.state.modelItems.filter((item) => !checkpoint || retained.has(item.id)
+      || item.appendedRecordSequence > checkpoint.sourceRecordSequence);
     return {
       model: {
         provider: this.#model.provider,
         model: this.#model.model,
         capabilities: this.#model.capabilities,
         opaqueStateCompatibilityKey: this.#model.opaqueStateCompatibilityKey,
-        parameters: this.#options.modelParameters ?? {},
+        parameters: this.#turnSamplingConfig?.modelParameters ?? this.#options.modelParameters ?? {},
         outputSchema: this.#options.outputSchema ?? null,
       },
       tools: {
@@ -460,12 +625,16 @@ export class AgentClient {
       },
       context: {
         windowId: `window-${request.stepId}`,
-        itemIds: request.state.modelItems.map(({ id }) => id),
-        fragments: [],
+        itemIds: items.map(({ id }) => id),
+        fragments: checkpoint?.summary ? [{
+          key: compactionSummaryFragmentKey(checkpoint.checkpointId), role: "system" as const, priority: 0,
+          content: checkpoint.summary.text, contentHash: checkpoint.summary.sha256,
+        }] : [],
         estimatedTokens: 0,
-        compactionCheckpointId: null,
+        compactionCheckpointId: checkpoint?.checkpointId ?? null,
       },
-      policyRevision: "policy-1",
+      configRevision: this.#turnSamplingConfig?.revision ?? this.#options.configRevision ?? "config-1",
+      policyRevision: this.#options.policyRevision ?? "policy-1",
     };
   }
 

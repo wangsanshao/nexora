@@ -121,7 +121,6 @@ describe("captureStepSnapshot", () => {
     const untrustedMaterial = material as unknown as Record<string, unknown>;
     untrustedMaterial["id"] = samplingStepId("source-step");
     untrustedMaterial["capturedAt"] = "2020-01-01T00:00:00.000Z";
-    untrustedMaterial["configRevision"] = "config-from-source";
     (untrustedMaterial["context"] as Record<string, unknown>)["consumedSteerItemIds"] = [
       modelItemId("source-steer"),
     ];

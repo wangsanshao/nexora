@@ -110,11 +110,20 @@ export function assertRegularFileIfExists(
   if (link.isSymbolicLink()) {
     throw new Error(`${label} must not be a symlink`);
   }
-  if (!link.isFile() || link.nlink !== 1) {
+  assertSafeStatePath(filePath);
+  assertRegularFileMetadata(filePath, link, label, hooks);
+}
+
+export function assertRegularFileMetadata(
+  filePath: string,
+  stat: { isFile(): boolean; readonly nlink: number | bigint; readonly mode: number | bigint; readonly uid: number | bigint },
+  label: string,
+  hooks: StateDirectoryPlatformHooks = {},
+): void {
+  if (!stat.isFile() || Number(stat.nlink) !== 1) {
     throw new Error(`${label} must be a regular file with one link`);
   }
-  assertSafeStatePath(filePath);
-  assertPrivateOwnership(filePath, link, hooks, label);
+  assertPrivateOwnership(filePath, stat, hooks, label);
 }
 
 export function threadDirectoryPath(statePath: string, threadId: string): string {

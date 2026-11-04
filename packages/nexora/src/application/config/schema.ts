@@ -1,0 +1,184 @@
+import type { JsonValue } from "../../domain/json-value.js";
+import type { ApprovalMode, PermissionProfile } from "../../domain/policy.js";
+import type { ModelRetryPolicy } from "../agent/model-request-retry.js";
+
+export type ConfigErrorCode = "CONFIG_INVALID" | "CONFIG_POLICY_VIOLATION" | "CONFIG_JSONC_INVALID";
+
+const errorMessages: Record<ConfigErrorCode, string> = {
+  CONFIG_INVALID: "Configuration is invalid.",
+  CONFIG_POLICY_VIOLATION: "Configuration violates layer policy.",
+  CONFIG_JSONC_INVALID: "Configuration JSONC is invalid.",
+};
+
+export class ConfigError extends Error {
+  readonly code: ConfigErrorCode;
+
+  constructor(code: ConfigErrorCode = "CONFIG_INVALID") {
+    super(errorMessages[code]);
+    this.name = "ConfigError";
+    this.code = code;
+  }
+}
+
+export interface ConfigModelParameters {
+  readonly temperature?: number;
+  readonly top_p?: number;
+  readonly max_output_tokens?: number;
+}
+
+export interface ConfigContextBudget {
+  readonly contextWindowTokens: number;
+  readonly reserveOutputTokens: number;
+  readonly compactAtRatio: number;
+}
+
+export type ConfigProvider = "scripted" | "openai";
+
+export interface ConfigPatch {
+  readonly provider?: ConfigProvider;
+  readonly stateDir?: string;
+  readonly modelName?: string;
+  readonly modelParameters?: ConfigModelParameters;
+  readonly retryPolicy?: Partial<ModelRetryPolicy>;
+  readonly contextBudget?: Partial<ConfigContextBudget>;
+  readonly permissionProfile?: PermissionProfile;
+  readonly approvalMode?: ApprovalMode;
+}
+
+export interface EffectiveConfig {
+  readonly provider: ConfigProvider;
+  readonly stateDir: string;
+  readonly modelName: string;
+  readonly modelParameters: ConfigModelParameters;
+  readonly retryPolicy: ModelRetryPolicy;
+  readonly contextBudget: ConfigContextBudget;
+  readonly permissionProfile: PermissionProfile;
+  readonly approvalMode: ApprovalMode;
+}
+
+type Definition =
+  | { readonly type: "object"; readonly properties: Readonly<Record<string, Definition>> }
+  | { readonly type: "string"; readonly minLength: number; readonly maxLength: number; readonly pattern: string }
+  | { readonly type: "string"; readonly enum: readonly string[] }
+  | { readonly type: "number" | "integer"; readonly minimum?: number; readonly exclusiveMinimum?: number; readonly maximum: number }
+  | { readonly type: "integer"; readonly const: number };
+
+const fields: Readonly<Record<string, Definition>> = {
+  provider: { type: "string", enum: ["scripted", "openai"] },
+  stateDir: { type: "string", minLength: 1, maxLength: 4_096, pattern: "^[^\\u0000]*$" },
+  modelName: { type: "string", minLength: 1, maxLength: 128, pattern: "^[^\\u0000-\\u001f\\u007f-\\u009f]*(?![\\s\\S])" },
+  modelParameters: {
+    type: "object",
+    properties: {
+      temperature: { type: "number", minimum: 0, maximum: 2 },
+      top_p: { type: "number", minimum: 0, maximum: 1 },
+      max_output_tokens: { type: "integer", minimum: 1, maximum: 1_048_576 },
+    },
+  },
+  retryPolicy: {
+    type: "object",
+    properties: {
+      maxAttempts: { type: "integer", minimum: 1, maximum: 10 },
+      baseDelayMs: { type: "integer", minimum: 0, maximum: 60_000 },
+      maxDelayMs: { type: "integer", minimum: 0, maximum: 60_000 },
+      jitterRatio: { type: "number", minimum: 0, maximum: 1 },
+    },
+  },
+  contextBudget: {
+    type: "object",
+    properties: {
+      contextWindowTokens: { type: "integer", minimum: 1, maximum: 1_048_576 },
+      reserveOutputTokens: { type: "integer", minimum: 0, maximum: 1_048_575 },
+      compactAtRatio: { type: "number", exclusiveMinimum: 0, maximum: 1 },
+    },
+  },
+  permissionProfile: { type: "string", enum: ["untrusted", "workspace-write", "dangerous-host-access"] },
+  approvalMode: { type: "string", enum: ["always", "on-risk", "never"] },
+};
+
+function toJsonSchema(definition: Definition): JsonValue {
+  if (definition.type !== "object") return { ...definition } as JsonValue;
+  return {
+    type: "object",
+    additionalProperties: false,
+    properties: Object.fromEntries(Object.entries(definition.properties).map(([key, child]) => [key, toJsonSchema(child)])),
+  };
+}
+
+export const configSchema = freeze({
+  ...toJsonSchema({ type: "object", properties: { schemaVersion: { type: "integer", const: 1 }, ...fields } }) as Record<string, JsonValue>,
+  required: ["schemaVersion"],
+});
+
+export function parseConfigPatch(value: unknown): ConfigPatch {
+  const patch = parseValue(value, { type: "object", properties: fields }) as ConfigPatch;
+  checkCrossLimits(patch);
+  return freeze(patch);
+}
+
+export function parseConfigDocument(value: unknown): ConfigPatch {
+  const document = parseValue(value, {
+    type: "object",
+    properties: { schemaVersion: { type: "integer", const: 1 }, ...fields },
+  }) as Record<string, unknown>;
+  if (document.schemaVersion !== 1) throw new ConfigError();
+  delete document.schemaVersion;
+  return parseConfigPatch(document);
+}
+
+function parseValue(value: unknown, definition: Definition): unknown {
+  if (definition.type === "object") {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) throw new ConfigError();
+    const prototype: unknown = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) throw new ConfigError();
+    const output: Record<string, unknown> = {};
+    for (const key of Reflect.ownKeys(value)) {
+      if (typeof key !== "string" || key === "__proto__" || key === "constructor" || key === "prototype") {
+        throw new ConfigError();
+      }
+      const property = Object.getOwnPropertyDescriptor(value, key);
+      const field = Object.hasOwn(definition.properties, key) ? definition.properties[key] : undefined;
+      if (!property || !property.enumerable || !("value" in property) || !field) throw new ConfigError();
+      output[key] = parseValue(property.value, field);
+    }
+    return output;
+  }
+  if (definition.type === "string") {
+    if (typeof value !== "string") throw new ConfigError();
+    if ("enum" in definition) {
+      if (!definition.enum.includes(value)) throw new ConfigError();
+    } else if (value.length < definition.minLength || value.length > definition.maxLength || !new RegExp(definition.pattern, "u").test(value)) {
+      throw new ConfigError();
+    }
+    return value;
+  }
+  if (typeof value !== "number" || !Number.isFinite(value)) throw new ConfigError();
+  if (definition.type === "integer" && !Number.isSafeInteger(value)) throw new ConfigError();
+  if ("const" in definition) {
+    if (value !== definition.const) throw new ConfigError();
+  } else if (value > definition.maximum || (definition.minimum !== undefined && value < definition.minimum)
+    || (definition.exclusiveMinimum !== undefined && value <= definition.exclusiveMinimum)) {
+    throw new ConfigError();
+  }
+  return value;
+}
+
+function checkCrossLimits(patch: ConfigPatch): void {
+  const retry = patch.retryPolicy;
+  if (retry?.baseDelayMs !== undefined && retry.maxDelayMs !== undefined && retry.baseDelayMs > retry.maxDelayMs) {
+    throw new ConfigError();
+  }
+  const budget = patch.contextBudget;
+  if (budget?.contextWindowTokens !== undefined && budget.reserveOutputTokens !== undefined
+    && budget.reserveOutputTokens >= budget.contextWindowTokens) {
+    throw new ConfigError();
+  }
+}
+
+function freeze<T>(value: T): T {
+  if (value !== null && typeof value === "object") {
+    for (const child of Object.values(value)) freeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}

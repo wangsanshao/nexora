@@ -1,0 +1,119 @@
+import path from "node:path";
+import { tmpdir } from "node:os";
+
+import { loadConfigFiles } from "../adapters/config/config-files.js";
+import { createDefaultConfig, resolveConfig } from "../application/config/resolver.js";
+import { ConfigError, parseConfigPatch, type ConfigProvider } from "../application/config/schema.js";
+
+export interface CliConfigurationOptions {
+  readonly homeDirectory?: string;
+  readonly environment?: Readonly<Record<string, string | undefined>>;
+}
+
+export function readCliConfiguration(
+  args: readonly string[],
+  mode: "config" | "tui" | "app-server" | "exec",
+  options: CliConfigurationOptions = {},
+) {
+  const environment = options.environment ?? process.env;
+  const parsed = parseConfigurationArgs(args);
+  const workspaceRoot = parsed.workspaceRoot ?? process.cwd();
+  const files = loadConfigFiles({ workspaceRoot, ...(options.homeDirectory ? { homeDirectory: options.homeDirectory } : {}) });
+  const fake = mode === "exec" && parsed.args.includes("--fake");
+  const modelName = mode === "exec" ? "fake-exec-model" : "scripted-chat";
+  const directory = mode === "tui" || mode === "app-server" ? `nexora-${mode}-state`
+    : mode === "exec" && !fake ? "nexora-readonly-state" : "nexora-stage2-state";
+  const defaults = createDefaultConfig({ stateDir: path.join(tmpdir(), directory), modelName });
+  // Even an untrusted project's forbidden settings must not be hidden by a higher layer.
+  resolveConfig({ defaults, ...(files.user ? { user: files.user } : {}), ...(files.project ? { project: files.project } : {}) });
+  const envPatch = parseConfigPatch({
+    ...(environment.NEXORA_STATE_DIR === undefined ? {} : { stateDir: environment.NEXORA_STATE_DIR }),
+    ...(environment.NEXORA_MODEL === undefined ? {} : { modelName: environment.NEXORA_MODEL }),
+    ...(environment.NEXORA_PROVIDER === undefined ? {} : { provider: environment.NEXORA_PROVIDER }),
+  });
+  if (fake && parsed.patch.provider === "openai") throw new Error("fake_provider_conflict");
+  if (fake && parsed.patch.modelName !== undefined && parsed.patch.modelName !== "fake-exec-model") {
+    throw new Error("fake_model_conflict");
+  }
+  const resolved = resolveConfig({
+    defaults,
+    ...(files.user ? { user: files.user } : {}),
+    ...(files.trust === "trusted" && files.project ? { project: files.project } : {}),
+    environment: envPatch,
+    cli: {
+      ...parsed.patch,
+      ...(fake ? { provider: "scripted" as const, modelName: "fake-exec-model" } : {}),
+      ...(mode === "exec" && parsed.args.includes("--allow-apply-patch") ? { permissionProfile: "workspace-write" as const } : {}),
+    },
+  });
+  return { ...resolved, files, workspaceRoot, args: parsed.args, allowModelNetwork: parsed.allowModelNetwork };
+}
+
+export function requireRunnableConfiguration(configuration: ReturnType<typeof readCliConfiguration>, mode: "tui" | "app-server" | "exec"): void {
+  if (configuration.files.trust === "untrusted") throw new Error("project_config_untrusted");
+  if (configuration.config.provider === "openai") {
+    if (configuration.args.includes("--allow-apply-patch") || configuration.args.includes("--scripted-tool-call")) {
+      throw new Error("openai_scripted_options_conflict");
+    }
+    const model = configuration.config.modelName;
+    if (configuration.origins.modelName?.layer === "defaults" || model.trim().length === 0
+      || model === "fake-exec-model" || model === "scripted-chat") throw new Error("openai_model_required");
+    if (!configuration.allowModelNetwork) throw new Error("model_network_not_allowed");
+    return;
+  }
+  const model = mode === "exec" ? "fake-exec-model" : "scripted-chat";
+  if (configuration.config.modelName !== model) throw new Error("configured_model_not_supported_by_scripted_surface");
+}
+
+export function parseConfigurationArgs(args: readonly string[]) {
+  const remaining: string[] = [];
+  const patch: { provider?: ConfigProvider; stateDir?: string; modelName?: string; modelParameters?: { temperature?: number; max_output_tokens?: number }; retryPolicy?: { maxAttempts?: number }; contextBudget?: { contextWindowTokens?: number } } = {};
+  let workspaceRoot: string | undefined;
+  let allowModelNetwork = false;
+  const consumed = new Set<string>();
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === "--allow-model-network") {
+      if (consumed.has(arg)) throw new ConfigError();
+      consumed.add(arg);
+      allowModelNetwork = true;
+    } else if (arg === "--workspace" || arg === "--state-dir" || arg === "--provider" || arg === "--model" || arg === "--temperature" || arg === "--max-output-tokens" || arg === "--retry-attempts" || arg === "--context-window-tokens") {
+      const value = args[++index];
+      if (!value || value.includes("\0") || consumed.has(arg)) throw new ConfigError();
+      consumed.add(arg);
+      if (arg === "--workspace") {
+        workspaceRoot = path.resolve(value);
+        remaining.push(arg, value);
+      } else if (arg === "--state-dir") {
+        patch.stateDir = path.resolve(value);
+        remaining.push(arg, value);
+      } else if (arg === "--provider") {
+        if (value !== "scripted" && value !== "openai") throw new ConfigError();
+        patch.provider = value;
+      } else if (arg === "--model") patch.modelName = value;
+      else {
+        if (!/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)) throw new ConfigError();
+        const number = Number(value);
+        if (arg === "--temperature") patch.modelParameters = { ...patch.modelParameters, temperature: number };
+        if (arg === "--max-output-tokens") patch.modelParameters = { ...patch.modelParameters, max_output_tokens: number };
+        if (arg === "--retry-attempts") patch.retryPolicy = { maxAttempts: number };
+        if (arg === "--context-window-tokens") patch.contextBudget = { contextWindowTokens: number };
+      }
+    } else remaining.push(arg);
+  }
+  return { args: remaining, workspaceRoot, patch: parseConfigPatch(patch), allowModelNetwork };
+}
+
+export function configFailureMessage(error: unknown): string {
+  if (error instanceof ConfigError) {
+    return ["CONFIG_INVALID", "CONFIG_POLICY_VIOLATION", "CONFIG_JSONC_INVALID"].includes(error.code)
+      ? error.code : "configuration_unavailable";
+  }
+  if (error instanceof Error && [
+    "project_config_untrusted", "configured_model_not_supported_by_scripted_surface",
+    "model_network_not_allowed", "openai_model_required", "fake_provider_conflict",
+    "fake_model_conflict", "openai_scripted_options_conflict",
+  ].includes(error.message)) return error.message;
+  return "configuration_unavailable";
+}
+

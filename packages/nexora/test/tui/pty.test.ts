@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +19,7 @@ interface PtyExit {
 
 interface PtyHarness {
   readonly term: IPty;
+  readonly stateRoot: string;
   raw(): string;
   clean(): string;
   waitFor(predicate: (clean: string) => boolean, label: string, timeoutMs?: number): Promise<void>;
@@ -33,13 +34,23 @@ interface PtyHarness {
  * non-interactive and then never paints frames or subscribes to resize, even
  * when the streams are TTYs.
  */
-function spawnTui(columns: number): PtyHarness {
+function spawnTui(columns: number, configured = false): PtyHarness {
   const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-pty-"));
+  if (configured) {
+    mkdirSync(path.join(stateRoot, ".nexora"), { mode: 0o700 });
+    writeFileSync(path.join(stateRoot, ".nexora", "config.jsonc"), JSON.stringify({
+      schemaVersion: 1, modelParameters: { temperature: 0.37 }, retryPolicy: { maxAttempts: 1 },
+      contextBudget: { contextWindowTokens: 64_000 },
+    }), { mode: 0o600 });
+  }
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined) env[key] = value;
   }
   delete env["CI"];
+  delete env["NEXORA_MODEL"];
+  env["HOME"] = stateRoot;
+  env["USERPROFILE"] = stateRoot;
   env["FORCE_COLOR"] = "0";
   env["NO_COLOR"] = "1";
 
@@ -66,6 +77,7 @@ function spawnTui(columns: number): PtyHarness {
 
   return {
     term,
+    stateRoot,
     exited,
     raw: () => output,
     clean: () => stripAnsi(output),
@@ -116,18 +128,25 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
     }
   }, 60_000);
 
-  it("accepts typed input and renders the scripted reply", async () => {
-    const harness = spawnTui(80);
+  it("applies user configuration while accepting typed input and rendering the scripted reply", async () => {
+    const harness = spawnTui(80, true);
     try {
       await harness.waitFor((clean) => clean.includes("ready · Enter sends"), "the idle frame");
 
       harness.term.write("hi\r");
       await harness.waitFor((clean) => clean.includes("Echo: hi"), "the agent reply");
       await harness.waitFor((clean) => clean.includes("status: completed"), "the completed status");
+      expect(harness.clean()).toContain("55.8k");
 
       harness.term.write("\u0003");
       const exit = await harness.exited;
       expect(exit.exitCode).toBe(130);
+      const { SegmentedThreadJournal } = await import("../../src/adapters/persistence/segmented-thread-journal.js");
+      const directories = readdirSync(path.join(harness.stateRoot, "threads"));
+      expect(directories).toHaveLength(1);
+      const records = SegmentedThreadJournal.readRecords(decodeURIComponent(directories[0]!) as never, harness.stateRoot);
+      const step = records.find((record) => record.payload.type === "samplingStep.started")!;
+      expect(step.payload.type === "samplingStep.started" && step.payload.snapshot.model.parameters).toEqual({ temperature: 0.37 });
     } finally {
       harness.dispose();
     }

@@ -1,20 +1,26 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AgentClient, type AgentClientOptions } from "../../../src/application/client/agent-client.js";
 import { ToolRegistry } from "../../../src/application/tools/tool-registry.js";
+import { HeuristicTokenEstimator } from "../../../src/adapters/model/heuristic-token-estimator.js";
 import { threadId } from "../../../src/domain/model.js";
 import type { PublicDraftEvent } from "../../../src/application/projection/public-draft-events.js";
 import type { ModelProvider, ModelRequest, ModelStreamEvent, ResolvedModel } from "../../../src/ports/model-provider.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "../../adapters/persistence/test-state-directory-hooks.js";
+import { PNG_IMAGE, JPEG_IMAGE, WEBP_IMAGE } from "../../fixtures/image-input-fixture.js";
+import { FilesystemArtifactStore } from "../../../src/adapters/persistence/filesystem-artifact-store.js";
+import { JsonlThreadJournal } from "../../../src/adapters/persistence/jsonl-thread-journal.js";
+import { ensureThreadDirectory, threadJournalPath } from "../../../src/adapters/persistence/state-directory.js";
 
 const THREAD_ID = threadId("thread-client");
 const roots: string[] = [];
 
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const root of roots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
   }
@@ -35,6 +41,7 @@ const resolvedModel: ResolvedModel = {
     reasoningSummaries: false,
     providerOpaqueState: false,
     structuredOutput: false,
+    imageInput: false,
   },
   opaqueStateCompatibilityKey: null,
 };
@@ -54,6 +61,15 @@ function textProvider(text: string, seen: ModelRequest[] = []): ModelProvider {
         { type: "response.completed", responseId: "response-1" },
       ];
       return { async *[Symbol.asyncIterator]() { for (const event of events) yield event; } };
+    },
+  };
+}
+
+function imageProvider(seen: ModelRequest[] = []): ModelProvider {
+  return {
+    ...textProvider("image reply", seen),
+    async resolveModel() {
+      return { ...resolvedModel, capabilities: { ...resolvedModel.capabilities, imageInput: true } };
     },
   };
 }
@@ -91,7 +107,320 @@ function options(stateRoot: string, provider: ModelProvider): AgentClientOptions
   };
 }
 
+describe("AgentClient image input", () => {
+  it("owns bytes before awaiting and replays artifact-backed image-only input", async () => {
+    const stateRoot = tempRoot();
+    const seen: ModelRequest[] = [];
+    const client = await AgentClient.open(options(stateRoot, imageProvider(seen)));
+    const bytes = Buffer.from(PNG_IMAGE);
+    try {
+      const running = client.runTurn("", { images: [{ content: bytes }, { content: JPEG_IMAGE }, { content: WEBP_IMAGE }] });
+      bytes.fill(0);
+      expect((await running).status).toBe("completed");
+      const user = client.snapshot()!.modelItems.find((item) => item.type === "user_message")!;
+      expect(user.type === "user_message" && user.images?.map((image) => image.mediaType)).toEqual([
+        "image/png", "image/jpeg", "image/webp",
+      ]);
+      expect(client.snapshot()!.artifactReferences).toHaveLength(3);
+      expect(JSON.stringify(user)).not.toContain(PNG_IMAGE.toString("base64"));
+      expect(seen).toHaveLength(1);
+    } finally {
+      await client.close();
+    }
+    const reopened = await AgentClient.open(options(stateRoot, imageProvider()));
+    try {
+      const user = reopened.snapshot()!.modelItems[0]!;
+      expect(user.type === "user_message" && user.images?.length).toBe(3);
+      expect(reopened.snapshot()!.artifactReferences).toHaveLength(3);
+    } finally { await reopened.close(); }
+  }, 30_000);
+
+  it("compacts image history without a token policy and keeps the window across Turns and reopen", async () => {
+    const stateRoot = tempRoot();
+    const seen: ModelRequest[] = [];
+    const client = await AgentClient.open(options(stateRoot, imageProvider(seen)));
+    let droppedId: string;
+    try {
+      expect((await client.runTurn("old", { images: Array.from({ length: 4 }, () => ({ content: PNG_IMAGE })) })).status).toBe("completed");
+      droppedId = client.snapshot()!.modelItems[0]!.id;
+      expect((await client.runTurn("current", { images: [{ content: JPEG_IMAGE }] })).status).toBe("completed");
+      expect(client.snapshot()!.checkpoints).toHaveLength(1);
+      expect(seen[1]!.input.some((item) => item.itemId === droppedId)).toBe(false);
+      expect(seen[1]!.input.filter((item) => item.type === "user_message").at(-1)).toMatchObject({
+        text: "current", images: [{ mediaType: "image/jpeg" }],
+      });
+      expect((await client.runTurn("text after compaction")).status).toBe("completed");
+      expect(client.snapshot()!.checkpoints).toHaveLength(1);
+      expect(seen[2]!.input.some((item) => item.itemId === droppedId)).toBe(false);
+      // Compaction only removes context, not canonical artifacts or history.
+      expect(client.snapshot()!.artifactReferences).toHaveLength(2);
+    } finally { await client.close(); }
+    const reopenedSeen: ModelRequest[] = [];
+    const reopened = await AgentClient.open(options(stateRoot, imageProvider(reopenedSeen)));
+    try {
+      expect((await reopened.runTurn("after reopen")).status).toBe("completed");
+      expect(reopenedSeen[0]!.input.some((item) => item.itemId === droppedId!)).toBe(false);
+      expect((await reopened.runTurn("next window", { images: Array.from({ length: 4 }, () => ({ content: WEBP_IMAGE })) })).status).toBe("completed");
+      expect(reopened.snapshot()!.checkpoints).toHaveLength(2);
+      expect(reopened.snapshot()!.checkpoints[1]!.droppedItemIds).toContain(droppedId!);
+      expect((await reopened.runTurn("still usable")).status).toBe("completed");
+    } finally { await reopened.close(); }
+  }, 30_000);
+
+  it.each([false, true])("carries image summaries through repeated compaction and reopen (summary failure %s)", async (failSecondSummary) => {
+    const stateRoot = tempRoot();
+    const seen: ModelRequest[] = [];
+    const summarize = vi.fn(async ({ texts }: { texts: readonly string[] }) => ({ text: texts.join(" ") }));
+    const configured = {
+      ...options(stateRoot, imageProvider(seen)),
+      contextBudget: { contextWindowTokens: 100_000, estimator: new HeuristicTokenEstimator(), strategy: "summarized" as const },
+      contextSummarizer: { summarize },
+    };
+    const client = await AgentClient.open(configured);
+    try {
+      await client.runTurn("old input", { images: Array.from({ length: 4 }, () => ({ content: PNG_IMAGE })) });
+      expect((await client.runTurn("new input", { images: [{ content: JPEG_IMAGE }] })).status).toBe("completed");
+      expect(summarize).toHaveBeenCalledOnce();
+      expect(summarize.mock.calls[0]![0].texts.join(" ")).toContain("[4 images omitted]");
+      expect(client.snapshot()!.checkpoints[0]!.summary!.text).toContain("[4 images omitted]");
+      expect(seen[1]!.snapshot.context.fragments[0]!.content).toContain("[4 images omitted]");
+    } finally { await client.close(); }
+    const reopened = await AgentClient.open(configured);
+    try {
+      expect((await reopened.runTurn("follow up")).status).toBe("completed");
+      expect(seen[2]!.snapshot.context.fragments[0]!.content).toContain("[4 images omitted]");
+      expect(summarize).toHaveBeenCalledOnce();
+      if (failSecondSummary) summarize.mockRejectedValueOnce(new Error("summary unavailable"));
+      expect((await reopened.runTurn("third input", { images: Array.from({ length: 4 }, () => ({ content: WEBP_IMAGE })) })).status).toBe("completed");
+      expect(summarize).toHaveBeenCalledTimes(2);
+      const summary = reopened.snapshot()!.checkpoints.at(-1)!.summary!;
+      expect(summary.text).toContain("old input");
+      expect(summary.text).toContain("[4 images omitted]");
+      if (!failSecondSummary) expect(summary.text).toContain("[1 images omitted]");
+      expect(seen[3]!.snapshot.context.fragments).toHaveLength(1);
+      expect((await reopened.runTurn("after second compaction")).status).toBe("completed");
+      expect(seen[4]!.snapshot.context.fragments).toEqual(seen[3]!.snapshot.context.fragments);
+    } finally { await reopened.close(); }
+    const third = await AgentClient.open(configured);
+    try {
+      expect((await third.runTurn("after second reopen")).status).toBe("completed");
+      expect(seen[5]!.snapshot.context.fragments).toEqual(seen[3]!.snapshot.context.fragments);
+    } finally { await third.close(); }
+  }, 30_000);
+
+  it("rejects stricter per-request upload budgets before storing blobs or queuing", async () => {
+    const stateRoot = tempRoot();
+    const seen: ModelRequest[] = [];
+    const initial = await AgentClient.open(options(stateRoot, imageProvider(seen)));
+    await initial.runTurn("baseline");
+    await initial.close();
+    const limits = seen[0]!.limits;
+    const images = [{ content: PNG_IMAGE }, { content: JPEG_IMAGE }];
+    const encodedBytes = PNG_IMAGE.toString("base64").length + JPEG_IMAGE.toString("base64").length;
+    const variants = [
+      { ...limits, maxImages: 1 },
+      { ...limits, maxImageBytes: PNG_IMAGE.length - 1 },
+      { ...limits, maxTotalImageBytes: PNG_IMAGE.length + JPEG_IMAGE.length - 1 },
+      { ...limits, maxEncodedImageBytes: encodedBytes - 1 },
+      { ...limits, inputJson: { ...limits.inputJson, maxStringBytes: PNG_IMAGE.toString("base64").length - 1 } },
+    ];
+    const put = vi.spyOn(FilesystemArtifactStore.prototype, "put");
+    for (const requestLimits of variants) {
+      const client = await AgentClient.open({ ...options(stateRoot, imageProvider()), requestLimits });
+      try {
+        const before = client.snapshot();
+        await expect(client.runTurn("too large", { images })).rejects.toMatchObject({
+          failure: { code: "image_request_limits_exceeded" },
+        });
+        expect(client.snapshot()).toEqual(before);
+        expect(put).not.toHaveBeenCalled();
+      } finally { await client.close(); }
+    }
+  }, 30_000);
+
+  it.each(["raw", "encoded", "count"] as const)("compacts cross-Turn %s image budgets", async (kind) => {
+    const baselineRoot = tempRoot();
+    const seen: ModelRequest[] = [];
+    const baseline = await AgentClient.open(options(baselineRoot, imageProvider(seen)));
+    await baseline.runTurn("limits");
+    await baseline.close();
+    const limits = seen[0]!.limits;
+    const requestLimits = {
+      ...limits,
+      ...(kind === "count" ? { maxImages: 1 } : kind === "raw"
+        ? { maxTotalImageBytes: PNG_IMAGE.length + JPEG_IMAGE.length - 1 }
+        : { maxEncodedImageBytes: PNG_IMAGE.toString("base64").length + JPEG_IMAGE.toString("base64").length - 1 }),
+    };
+    const requests: ModelRequest[] = [];
+    const client = await AgentClient.open({ ...options(tempRoot(), imageProvider(requests)), requestLimits });
+    try {
+      expect((await client.runTurn("first", { images: [{ content: PNG_IMAGE }] })).status).toBe("completed");
+      expect((await client.runTurn("second", { images: [{ content: JPEG_IMAGE }] })).status).toBe("completed");
+      expect(client.snapshot()!.checkpoints).toHaveLength(1);
+      expect(requests[1]!.input.flatMap((item) => item.type === "user_message" ? item.images ?? [] : []).map((image) => image.mediaType))
+        .toEqual(["image/jpeg"]);
+      expect((await client.runTurn("text")).status).toBe("completed");
+    } finally { await client.close(); }
+  }, 30_000);
+
+  it("deduplicates stored references when the same image is reused", async () => {
+    const stateRoot = tempRoot();
+    const client = await AgentClient.open(options(stateRoot, imageProvider()));
+    try {
+      await client.runTurn("first", { images: [{ content: PNG_IMAGE }] });
+      await client.runTurn("second", { images: [{ content: PNG_IMAGE }] });
+      expect(client.snapshot()!.artifactReferences).toHaveLength(1);
+      expect(client.snapshot()!.turns).toHaveLength(2);
+    } finally { await client.close(); }
+  }, 30_000);
+
+  it("rejects unsupported models, formats and legacy layout before queuing", async () => {
+    const stateRoot = tempRoot();
+    const client = await AgentClient.open(options(stateRoot, textProvider("ok")));
+    try {
+      await expect(client.runTurn("hi", { images: [{ content: PNG_IMAGE }] })).rejects.toMatchObject({
+        failure: { code: "image_input_not_supported" },
+      });
+      expect(client.snapshot()).toBeNull();
+    } finally { await client.close(); }
+    const legacyRoot = tempRoot();
+    ensureThreadDirectory(legacyRoot, THREAD_ID, testStateDirectoryHooks);
+    writeFileSync(threadJournalPath(legacyRoot, THREAD_ID), "", { mode: 0o600 });
+    const legacy = new JsonlThreadJournal(THREAD_ID, threadJournalPath(legacyRoot, THREAD_ID), {
+      stateDirectoryHooks: testStateDirectoryHooks, durabilityHooks: testDurabilityHooks,
+    });
+    legacy.close();
+    const legacyClient = await AgentClient.open(options(legacyRoot, imageProvider()));
+    try {
+      await expect(legacyClient.runTurn("hi", { images: [{ content: PNG_IMAGE }] })).rejects.toMatchObject({
+        failure: { code: "image_storage_not_supported" },
+      });
+      await expect(legacyClient.runTurn("hi", { images: [{ content: Buffer.from("<svg />") }] })).rejects.toMatchObject({
+        failure: { code: "unsupported_image_format" },
+      });
+      expect(legacyClient.snapshot()).toBeNull();
+    } finally { await legacyClient.close(); }
+  }, 30_000);
+
+  it("cancels preparation and rejects concurrent submissions without queuing a Turn", async () => {
+    const stateRoot = tempRoot();
+    const client = await AgentClient.open(options(stateRoot, imageProvider()));
+    try {
+      const running = client.runTurn("hi", { images: [{ content: PNG_IMAGE }] }).catch((error: unknown) => error);
+      await expect(client.runTurn("second")).rejects.toThrow("active Turn");
+      await client.interrupt();
+      expect(await running).toMatchObject({ failure: { kind: "aborted" } });
+      expect(client.snapshot()?.turns).toHaveLength(0);
+    } finally { await client.close(); }
+  }, 30_000);
+
+  it("closes after draining cancelled preparation", async () => {
+    const stateRoot = tempRoot();
+    const client = await AgentClient.open(options(stateRoot, imageProvider()));
+    const running = client.runTurn("hi", { images: [{ content: PNG_IMAGE }] }).catch((error: unknown) => error);
+    await client.close();
+    expect(await running).toMatchObject({ failure: { kind: "aborted" } });
+    await expect(client.runTurn("after close")).rejects.toThrow("closed");
+  }, 30_000);
+
+  it("does not leave the first uploaded blob referenced when a second upload fails", async () => {
+    const stateRoot = tempRoot();
+    const client = await AgentClient.open(options(stateRoot, imageProvider()));
+    const put = FilesystemArtifactStore.prototype.put;
+    let count = 0;
+    vi.spyOn(FilesystemArtifactStore.prototype, "put").mockImplementation(function (this: FilesystemArtifactStore, input, signal) {
+      if (++count === 2) throw new Error("Image upload failed");
+      return put.call(this, input, signal);
+    });
+    try {
+      await expect(client.runTurn("hi", { images: [{ content: PNG_IMAGE }, { content: JPEG_IMAGE }] })).rejects.toThrow("Image upload failed");
+      expect(client.snapshot()!.turns).toHaveLength(0);
+      expect(client.snapshot()!.artifactReferences).toHaveLength(0);
+      const store = new FilesystemArtifactStore({ stateRoot, maxArtifactBytes: 4 * 1024 * 1024,
+        maxTotalArtifactBytes: 64 * 1024 * 1024, minFreeBytes: 0,
+        stateDirectoryHooks: testStateDirectoryHooks });
+      expect(store.scanOrphans({ threadId: THREAD_ID, referencedArtifacts: [] }).orphanArtifacts).toHaveLength(1);
+    } finally { await client.close(); }
+  }, 30_000);
+});
+
 describe("AgentClient", () => {
+  it("does not create storage when startup is cancelled during model resolution", async () => {
+    const root = path.join(tempRoot(), "not-created");
+    const controller = new AbortController();
+    const provider = textProvider("unused");
+    provider.resolveModel = async () => { controller.abort(new Error("startup_cancelled")); return resolvedModel; };
+    await expect(AgentClient.open({ ...options(root, provider), signal: controller.signal })).rejects.toThrow("startup_cancelled");
+    expect(existsSync(root)).toBe(false);
+  });
+  it("rejects non-JSON sampling configuration before acquiring storage or resolving a provider", async () => {
+    const stateRoot = path.join(tempRoot(), "not-created");
+    const provider = textProvider("unused");
+    const resolve = vi.spyOn(provider, "resolveModel");
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    await expect(AgentClient.open({ ...options(stateRoot, provider), modelParameters: cyclic as never })).rejects.toThrow();
+    expect(resolve).not.toHaveBeenCalled();
+    expect(existsSync(stateRoot)).toBe(false);
+  });
+
+  it("preserves the original Thread revision while recording current sampling configuration after reopen", async () => {
+    const stateRoot = tempRoot();
+    const first = await AgentClient.open({ ...options(stateRoot, textProvider("first")), configRevision: "initial-config", policyRevision: "initial-policy" });
+    await first.runTurn("first");
+    await first.close();
+    const seen: ModelRequest[] = [];
+    const parameters = { temperature: 0.4 };
+    const second = await AgentClient.open({ ...options(stateRoot, textProvider("second", seen)),
+      configRevision: "current-config", policyRevision: "current-policy", modelParameters: parameters });
+    parameters.temperature = 1.5;
+    try {
+      expect((await second.runTurn("second")).status).toBe("completed");
+      expect(second.snapshot()!.thread.configRevision).toBe("initial-config");
+      expect(second.snapshot()!.samplingSteps[0]!.snapshot.configRevision).toBe("initial-config");
+      expect(second.snapshot()!.samplingSteps[1]!.snapshot).toMatchObject({
+        configRevision: "current-config", policyRevision: "current-policy", model: { parameters: { temperature: 0.4 } },
+      });
+      expect(seen[0]!.snapshot.model.parameters).toEqual({ temperature: 0.4 });
+    } finally { await second.close(); }
+    const third = await AgentClient.open(options(stateRoot, textProvider("third")));
+    try {
+      expect(third.snapshot()!.thread.configRevision).toBe("initial-config");
+      expect(third.snapshot()!.samplingSteps[1]!.snapshot.configRevision).toBe("current-config");
+    } finally { await third.close(); }
+  }, 30_000);
+
+  it("owns sampling-only Turn overrides and restores the base configuration for the next Turn", async () => {
+    const stateRoot = tempRoot();
+    const seen: ModelRequest[] = [];
+    const client = await AgentClient.open({ ...options(stateRoot, textProvider("ok", seen)), configRevision: "base-config", modelParameters: { temperature: 0.3 } });
+    try {
+      const overrides = { modelParameters: { temperature: 0.8 }, retryPolicy: { maxAttempts: 1 } };
+      const running = client.runTurn("override", { configOverrides: overrides });
+      overrides.modelParameters.temperature = 1.2;
+      expect((await running).status).toBe("completed");
+      expect(seen[0]!.snapshot.model.parameters).toEqual({ temperature: 0.8 });
+      expect(seen[0]!.snapshot.configRevision).not.toBe("base-config");
+      expect((await client.runTurn("base")).status).toBe("completed");
+      expect(seen[1]!.snapshot.model.parameters).toEqual({ temperature: 0.3 });
+      expect(seen[1]!.snapshot.configRevision).toBe("base-config");
+      const before = client.snapshot();
+      await expect(client.runTurn("invalid", { configOverrides: { permissionProfile: "dangerous-host-access" } as never })).rejects.toThrow();
+      expect(client.snapshot()).toEqual(before);
+    } finally { await client.close(); }
+  }, 30_000);
+  it("preserves provider-specific base parameters when applying retry-only Turn overrides", async () => {
+    const seen: ModelRequest[] = [];
+    const client = await AgentClient.open({ ...options(tempRoot(), textProvider("ok", seen)),
+      modelParameters: { reasoning: { effort: "high" }, temperature: 0.4 } });
+    try {
+      expect((await client.runTurn("retry only", { configOverrides: { retryPolicy: { maxAttempts: 1 } } })).status).toBe("completed");
+      expect(seen[0]!.snapshot.model.parameters).toEqual({ reasoning: { effort: "high" }, temperature: 0.4 });
+      expect((await client.runTurn("sampling override", { configOverrides: { modelParameters: { temperature: 0.8 } } })).status).toBe("completed");
+      expect(seen[1]!.snapshot.model.parameters).toEqual({ reasoning: { effort: "high" }, temperature: 0.8 });
+    } finally { await client.close(); }
+  }, 30_000);
+
   it("runs a Turn and emits public draft events", async () => {
     const stateRoot = tempRoot();
     const client = await AgentClient.open(options(stateRoot, textProvider("hello from client")));
@@ -403,6 +732,7 @@ describe("AgentClient", () => {
             reasoningSummaries: true,
             providerOpaqueState: true,
             structuredOutput: true,
+            imageInput: false,
           },
           opaqueStateCompatibilityKey: "scripted:client-test:responses",
         };

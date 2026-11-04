@@ -1,4 +1,8 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { inspect } from "node:util";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { SafeCredentialProvider } from "../../../src/adapters/credentials/safe-credential-provider.js";
+import { CredentialProviderError } from "../../../src/ports/credential-provider.js";
 
 import { OpenAiResponsesHttpTransport } from "../../../src/adapters/model/openai-responses-http-transport.js";
 import { OpenAiResponsesModelProvider } from "../../../src/adapters/model/openai-responses-model-provider.js";
@@ -151,6 +155,62 @@ describe("OpenAI wire contract", () => {
         retryAfterMs: 1_000,
       },
     });
+  });
+
+  it.each(["missing", "unavailable", "interaction_required", "denied", "timeout", "invalid", "candidate_failure", "aborted", "raw_sync", "raw_async", "deadline"] as const)("does not retry or send HTTP when credential resolution fails with %s", async (kind) => {
+    server = await startFakeSseServer([]);
+    const dummySecret = "sk-dummy-secret-never-live";
+    const injected = vi.fn(() => {
+      if (kind === "raw_sync") throw Object.assign(new Error(dummySecret, { cause: dummySecret }), { code: "ETIMEDOUT" });
+      if (kind === "raw_async") return Promise.reject(new Error(dummySecret, { cause: dummySecret }));
+      if (kind === "deadline") return new Promise<string>(() => {});
+      throw new CredentialProviderError(kind);
+    });
+    const credentialProvider = new SafeCredentialProvider({ env: {}, injected, timeoutMs: 20 });
+    const resolve = vi.spyOn(credentialProvider, "resolve");
+    const provider = new OpenAiResponsesModelProvider({
+      model: "gpt-test",
+      client: new OpenAiResponsesHttpTransport({ baseUrl: server.baseUrl, credentialProvider }),
+    });
+    const error: unknown = await collectModelResponseWithRetry({
+      provider,
+      request: openAiRequest(),
+      signal: new AbortController().signal,
+      policy: { maxAttempts: 3, baseDelayMs: 0, jitterRatio: 0 },
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ModelProviderError);
+    const code = kind === "raw_sync" || kind === "raw_async" ? "candidate_failure" : kind === "deadline" ? "timeout" : kind;
+    expect((error as ModelProviderError).failure).toEqual(code === "aborted" ? { kind: "aborted" } : { kind: "protocol", code: `credential_${code}`, requestId: null });
+    expect(inspect(error)).not.toContain(dummySecret);
+    expect(JSON.stringify(error)).not.toContain(dummySecret);
+    expect(error).not.toHaveProperty("cause");
+    expect(resolve).toHaveBeenCalledOnce();
+    expect(injected).toHaveBeenCalledOnce();
+    expect(server.requests).toHaveLength(0);
+  });
+
+  it.each(["sync", "async"] as const)("does not retry a legacy API key callback after a %s raw credential exception", async (mode) => {
+    server = await startFakeSseServer([]);
+    const dummySecret = "sk-dummy-secret-never-live";
+    const raw = Object.assign(new Error(dummySecret, { cause: dummySecret }), { code: "ETIMEDOUT" });
+    const apiKey = vi.fn(() => { if (mode === "sync") throw raw; return Promise.reject(raw); });
+    const provider = new OpenAiResponsesModelProvider({
+      model: "gpt-test",
+      client: new OpenAiResponsesHttpTransport({ baseUrl: server.baseUrl, apiKey }),
+    });
+    const error: unknown = await collectModelResponseWithRetry({
+      provider,
+      request: openAiRequest(),
+      signal: new AbortController().signal,
+      policy: { maxAttempts: 3, baseDelayMs: 0, jitterRatio: 0 },
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ModelProviderError);
+    expect((error as ModelProviderError).failure).toEqual({ kind: "protocol", code: "credential_candidate_failure", requestId: null });
+    expect(inspect(error)).not.toContain(dummySecret);
+    expect(JSON.stringify(error)).not.toContain(dummySecret);
+    expect(error).not.toHaveProperty("cause");
+    expect(apiKey).toHaveBeenCalledOnce();
+    expect(server.requests).toHaveLength(0);
   });
 
   it("does not retry a partial SSE stream that already produced a tool call", async () => {
