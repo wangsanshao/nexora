@@ -4,7 +4,7 @@
 
 Accepted
 
-阶段 7 前两批（stdio 与 Streamable HTTP 工具接入）在本地 macOS 验收通过后接受。catalog revision、client-side Ajv 校验、MCP doctor、reconnect 仍未实现。
+阶段 7 前三批（stdio、Streamable HTTP 与 client-side 校验）在本地 macOS 验收通过后接受。catalog revision、MCP doctor、reconnect 仍未实现。
 
 ## 实施状态
 
@@ -13,6 +13,7 @@ Accepted
 - HTTP transport 走 `POST`/JSON-RPC；`fetch` 被包装为禁用重定向、不带 ambient credentials、按服务器 timeout 中止。`http:` 只允许 loopback（`localhost`/`127.0.0.1`/`::1`），远程必须 `https:`；URL 不能带凭据或 fragment。
 - 含 HTTP 服务器的配置额外要求 `--allow-mcp-network`（per-invocation）；缺失时 exit 2 + `mcp_network_not_allowed`，不会发出请求。
 - 工具名 `mcp__<server>__<tool>`（截断与冲突后缀），描述截断到 1024 字符，schema 超过 16 KiB 的工具被跳过；每服务器最多 64 个工具。
+- `adapters/mcp/mcp-input-validator.ts`：用 Ajv 的 **draft 2020-12** 实现（`ajv/dist/2020.js`，显式依赖 `ajv@8.20.0`）在调用前校验参数；不启用类型强制、默认值填充、额外属性删除与 format 检查。
 - 工具调用走 `client.callTool`，受 Turn signal 与每服务器 `timeoutMs` 约束；文本输出截断到 64 KiB，整体输出上限 256 KiB，图片/音频只保留 `mimeType` 与字节数，不把 base64 写入 journal。
 - `readOnly` 由操作者在配置里断言，不信任服务器 annotation：`readOnly: true` → `sideEffect: "read"`，否则 `"process"`（当前被 durability 门禁拒绝）。
 - CLI/TUI/app-server 共用 `--mcp-config`；`--fake` 与 scripted preview 明确拒绝。
@@ -38,6 +39,12 @@ ADR-0022 规定 MCP 只是 ToolRouter 的另一个 adapter，工具必须复用�
 ### 副作用由操作者断言，不信任 annotation
 
 MCP 的 `readOnlyHint` 是服务器自述。配置里的 `readOnly: true` 是操作者断言；否则工具按 `process` 处理，被 durability 门禁拒绝。这样恶意或错误的 annotation 不能把写工具伪装成只读。
+
+### 参数在客户端校验，schema 不能编译就跳过工具
+
+每个工具在注册时用 draft 2020-12 编译一次 `inputSchema`；编译失败（不可解析的 `$ref`、重复 `$id`、非法关键字）说明我们无法检查这个工具的参数，因此**不注册**它，而不是放行未经校验的调用。校验只做形状判断：不做 `"1" → 1` 的类型强制、不填默认值、不删除未声明的属性、不检查 `format`——这四项都会改写模型实际写出的参数。
+
+校验失败在调度层映射为既有的 `tool_input_invalid`，不会到达服务器，也不会产生网络请求。
 
 ### catalog 在 invocation 内固定
 
@@ -72,6 +79,7 @@ MCP 的 `readOnlyHint` 是服务器自述。配置里的 `readOnly: true` 是操
 - 默认安装不再零依赖：多出 93 个包与整棵 HTTP/认证依赖树；`verify-pack` 的离线门槛改为"先联网预取，再离线重装"，不再是空缓存离线安装。
 - SBOM 现在列出运行时依赖（purl），不再是零组件。
 - HTTP 使用 SDK 的 `fetch` 路径（包装后有界），与模型 transport 的自实现 HTTP 不是同一份代码；两条出站路径各自维护。
+- `format` 不校验：`email`/`uri` 等注解会被忽略。需要格式断言时应由服务器承担，或未来引入 `ajv-formats` 并单独评估依赖。
 - 客户端不做 JSON Schema 校验（服务端负责）；请求参数只做"必须是对象"的形状检查。
 - 没有 reconnect、catalog 变更检测、MCP doctor/status；服务器崩溃后本次 invocation 的工具调用全部失败。
 - 环境变量白名单可能需要随真实服务器补充，属于有意的收缩。
@@ -80,16 +88,17 @@ MCP 的 `readOnlyHint` 是服务器自述。配置里的 `readOnly: true` 是操
 
 1. `test/application/tools/mcp-config.test.ts`：字段封闭、版本、名称、重复、数量/超时上限、默认值。
 2. `test/adapters/mcp/stdio-mcp-tool-source.test.ts`：真实 SDK 对 fake stdio server 的握手与 catalog、命名空间、`readOnly` 映射、调用、输出截断、工具错误码、不可启动服务器的固定错误且不泄露命令。
-3. `test/cli/mcp.test.ts`：fake/scripted 拒绝、不可读配置 → exit 2、无法启动 → exit 1、固定码。
-4. `test/adapters/mcp/streamable-http-tool-source.test.ts`：loopback HTTP 的握手、catalog、调用与 `authorization` 透传；不可达端点固定错误；`readOnly` 映射。
-5. `test/cli/mcp.test.ts`：HTTP 配置缺少 `--allow-mcp-network` 时 exit 2 且不发请求。
-6. `pnpm verify:pack`：依赖 allowlist、安装后依赖一致、预取后离线重装、SBOM 列出依赖。
+3. `test/adapters/mcp/mcp-input-validation.test.ts`：合法参数通过；缺字段、错类型、额外属性、类型强制可转换的值被拒绝；schema 无法编译的工具不注册而其它工具仍可用。
+4. `test/cli/mcp.test.ts`：fake/scripted 拒绝、不可读配置 → exit 2、无法启动 → exit 1、固定码。
+5. `test/adapters/mcp/streamable-http-tool-source.test.ts`：loopback HTTP 的握手、catalog、调用与 `authorization` 透传；不可达端点固定错误；`readOnly` 映射。
+6. `test/cli/mcp.test.ts`：HTTP 配置缺少 `--allow-mcp-network` 时 exit 2 且不发请求。
+7. `pnpm verify:pack`：依赖 allowlist、安装后依赖一致、预取后离线重装、SBOM 列出依赖。
 
 ## 复审条件
 
 - 需要 OAuth、SSE 恢复（resumption token）或 mTLS。
 - 需要把 HTTP 允许的 loopback 规则扩展到远程或企业网关。
-- 需要 client-side JSON Schema 校验（Ajv 已在依赖树中，但尚未接入）。
+- 需要校验 `format` 或业务级约束（当前只做 2020-12 结构校验）。
 - 需要 reconnect、catalog 变更检测或 MCP doctor。
 - SDK 大版本升级或依赖树显著变化。
 - 需要把 MCP 配置迁移进 `~/.nexora/config.jsonc`（需要 schemaVersion 2 与 trust 规则）。

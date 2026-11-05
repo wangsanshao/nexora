@@ -76,7 +76,7 @@ nexora exec --provider openai --model <id> --allow-model-network --mcp-config ./
 - 工具名带命名空间 `mcp__<server>__<tool>`；每服务器最多 64 个工具，schema/描述/输出都有上限。
 - `readOnly` 是**你的断言**，不是服务器自报的 annotation：不标 `readOnly` 的工具按 `process` 处理，会被 durability 门禁拒绝。
 - 也支持 Streamable HTTP：把 `command`/`args`/`env` 换成 `url`（远程必须 `https:`，`http:` 仅限 loopback），并可带 `headers`；含 HTTP 服务器时必须同时给出 `--allow-mcp-network`。
-- client-side schema 校验、reconnect/SSE resumption 与 MCP doctor 尚未实现。
+- 参数在客户端按 JSON Schema 2020-12 校验（不做类型强制/默认值/format 检查）；schema 无法编译的工具不会注册。reconnect/SSE resumption 与 MCP doctor 尚未实现。
 - 子进程只继承 `PATH`/`HOME` 等白名单环境变量，不会拿到 `OPENAI_API_KEY`。
 
 ## 遥测（opt-in）

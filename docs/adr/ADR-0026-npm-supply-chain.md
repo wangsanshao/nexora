@@ -39,7 +39,7 @@ Nexora 通过 npm 发布可执行 CLI。发布链需要防止：
 
 ### 运行时依赖例外（阶段 7）
 
-零运行时依赖不再成立：MCP 需要 `@modelcontextprotocol/sdk@1.32.2`，它带入 17 个直接依赖与 93 个安装包。`scripts/verify-pack.mjs` 改为断言依赖集合**恰好**等于一份精确 allowlist，并保留 `optionalDependencies`/`peerDependencies` 为空；任何新增运行时依赖都必须同时修改 allowlist、本文与 ADR-0044。空缓存离线安装降级为"联网预取后离线重装"，SBOM 从零组件变为列出每个运行时依赖的 purl。
+零运行时依赖不再成立：MCP 需要 `@modelcontextprotocol/sdk@1.32.2`，客户端校验需要 `ajv@8.20.0`（显式引入，不依赖 SDK 的传递依赖），合计带入 17 个直接依赖与 90+ 个安装包。`scripts/verify-pack.mjs` 改为断言依赖集合**恰好**等于一份精确 allowlist，并保留 `optionalDependencies`/`peerDependencies` 为空；任何新增运行时依赖都必须同时修改 allowlist、本文与 ADR-0044。空缓存离线安装降级为"联网预取后离线重装"，SBOM 从零组件变为列出每个运行时依赖的 purl。
 
 ### 阶段 6 已实现的元数据与 provenance 前置门槛
 

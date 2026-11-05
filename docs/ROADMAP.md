@@ -549,7 +549,11 @@ queued → preparing → sampling
 >
 > 本批本地验收（macOS，2026-11-04）：类型检查、loopback fake MCP HTTP server 的握手/catalog/调用/header 透传、端点校验与同意门槛测试、`verify-pack` 通过；未连接真实远程 MCP server，未实现 OAuth 或 SSE resumption。
 >
-> 剩余：client-side Ajv 2020 校验、catalog revision 稳定性、MCP policy/approval 细化、cancel/reconnect 与 SSE resumption、MCP doctor/status、把 MCP 配置迁入用户配置（schemaVersion 2）；以及 OS-crash 证据与发布门槛。
+> 第十九批「MCP client-side 2020-12 校验」已落地（2026-11-04）：显式引入 `ajv@8.20.0`（不依赖 SDK 的传递依赖），用 `ajv/dist/2020.js` 在注册时为每个工具的 `inputSchema` 编译一次校验器；不启用类型强制、默认值、额外属性删除与 format 检查，避免改写模型实际写出的参数。schema 无法编译（不可解析 `$ref`、重复 `$id`、非法关键字）的工具**不注册**，而不是放行未经校验的调用；校验失败走既有 `tool_input_invalid`，不产生网络请求。`verify-pack` 依赖 allowlist 与 SBOM 同步增加 ajv。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、合法/缺字段/错类型/额外属性/无强制转换、坏 schema 跳过、HTTP 与 stdio 共用校验、`verify-pack` 与 SBOM 断言通过。
+>
+> 剩余：catalog revision 稳定性、MCP policy/approval 细化、cancel/reconnect 与 SSE resumption、MCP doctor/status、把 MCP 配置迁入用户配置（schemaVersion 2）；以及 OS-crash 证据与发布门槛。
 
 ### 目标
 
