@@ -57,6 +57,7 @@
 | [ADR-0041](./adr/ADR-0041-local-structured-logs.md) | 本地结构化日志与受众脱敏 | Accepted | 6 | 自带 NDJSON sink 保持零依赖；默认关闭、invocation 级文件与硬上限；内容默认不记录，local-log/otel/doctor-bundle 三套投影 |
 | [ADR-0042](./adr/ADR-0042-doctor-diagnostics-and-bundle.md) | Doctor 诊断与可分享 bundle | Accepted | 6 | 17 项只读检查；不打开 SQLite、不取锁、不 spawn；bundle 使用 doctor-bundle 投影、0600、有界 |
 | [ADR-0043](./adr/ADR-0043-opt-in-otlp-telemetry.md) | 可选 OTLP 遥测导出 | Accepted | 6 | 自带 OTLP/HTTP JSON，无 SDK；复用 otel 属性白名单；默认关闭、有界缓冲、失败隔离、退出最多等 1.5s |
+| [ADR-0044](./adr/ADR-0044-mcp-client-and-dependency-exception.md) | MCP 客户端与运行时依赖例外 | Accepted | 7 | 官方 SDK 1.32.2 作为唯一精确运行时依赖；stdio catalog 快照、namespace、readOnly 由操作者断言；HTTP/Ajv 校验/reconnect 未实现 |
 
 ## 阶段 2 当前实施状态
 

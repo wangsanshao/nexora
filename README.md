@@ -56,6 +56,28 @@ nexora tui --provider openai --model <模型ID> --allow-model-network --workspac
 - 图片预算超限会触发既有的 durable compaction，只保留当前 Turn 的图片与工具调用配对；没有 summarizer 时不生成视觉摘要。
 - 结构检查不解码像素，也不构成对恶意图片内容的保证；GC、export、公开 JSONL 与 app-server 快照都不会输出图片 bytes、路径或 hash。
 
+## MCP 工具（stdio）
+
+通过显式配置文件接入本地 MCP server（不会从项目配置读取，避免 checkout 即执行命令）：
+
+```json
+{
+  "schemaVersion": 1,
+  "servers": [
+    { "name": "fs", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path"], "readOnly": false, "timeoutMs": 30000 }
+  ]
+}
+```
+
+```bash
+nexora exec --provider openai --model <id> --allow-model-network --mcp-config ./mcp.json "用 MCP 工具查找文件"
+```
+
+- 工具名带命名空间 `mcp__<server>__<tool>`；每服务器最多 64 个工具，schema/描述/输出都有上限。
+- `readOnly` 是**你的断言**，不是服务器自报的 annotation：不标 `readOnly` 的工具按 `process` 处理，会被 durability 门禁拒绝。
+- 只支持 stdio；HTTP transport、client-side schema 校验、reconnect 与 MCP doctor 尚未实现。
+- 子进程只继承 `PATH`/`HOME` 等白名单环境变量，不会拿到 `OPENAI_API_KEY`。
+
 ## 遥测（opt-in）
 
 默认不导出任何 trace/metric。需要时显式提供 OTLP/HTTP 端点：

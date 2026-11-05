@@ -541,7 +541,11 @@ queued → preparing → sampling
 >
 > 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（134 个文件，1722 passed / 5 skipped）、`verify-pack` 零依赖断言通过；未在 Linux/Windows 验证挂载白名单，未做 OS-crash/断电故障注入。
 >
-> 剩余：OS-crash / 断电级证据（Tier O）与发布门槛。未取得该证据前不得把当前能力描述为断电安全，也不得开放 `process`/`network`。
+> 第十七批「MCP stdio 工具接入」已落地（2026-11-04）：引入 `@modelcontextprotocol/sdk@1.32.2` 作为唯一精确运行时依赖（ADR-0044）；`--mcp-config <path>` 提供严格 JSON 配置（8 服务器/32 参数/32 环境变量/64 KiB 上限），环境变量只透传白名单再加配置项（不把父进程秘密交给 server）。启动时握手、分页列全工具并快照进 `ToolRegistry`，名称 `mcp__<server>__<tool>`，每服务器最多 64 个工具、schema ≤16 KiB、描述 ≤1024 字符；`readOnly` 是操作者断言，不信任服务器 annotation，否则工具按 `process` 被 durability 门禁拒绝。调用受 Turn signal 与每服务器 timeout 约束，文本 ≤64 KiB、整体 ≤256 KiB、二进制只留大小；失败固定为 `mcp_tool_error` / `mcp_server_unavailable`，不重连不重试。CLI/TUI/app-server 共用该开关，`--fake` 与 scripted preview 明确拒绝。`verify-pack` 改为依赖 allowlist 断言 + 预取后离线重装，SBOM 列出运行时依赖。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、MCP 配置/适配器/CLI 测试（真实 SDK 对 fake stdio server）、`verify-pack` 与 SBOM 断言通过；未连接真实第三方 MCP server，未实现 HTTP transport。
+>
+> 剩余：Streamable HTTP transport、client-side Ajv 2020 校验、catalog revision 稳定性、MCP policy/approval 细化、output cap 之外的 cancel/reconnect、MCP doctor/status、把 MCP 配置迁入用户配置（schemaVersion 2）；以及 OS-crash 证据与发布门槛。
 
 ### 目标
 
