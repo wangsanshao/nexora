@@ -264,6 +264,17 @@ async function openInvocationMcp(
       count: source.servers.length,
       toolCount: source.tools.length,
     });
+    // One record per server: comparing two invocations' records shows a changed
+    // catalog, and the revision is what approvals were bound to. `server` is not
+    // a telemetry attribute key, so it stays in the local log.
+    for (const server of source.servers) {
+      runOptions.logger?.info("mcp.server.catalog", {
+        server: server.name,
+        toolCount: server.toolCount,
+        skippedCount: server.skippedCount,
+        catalogRevision: server.catalogRevision,
+      });
+    }
     return { source };
   } catch (error) {
     if (error instanceof McpConfigError) {

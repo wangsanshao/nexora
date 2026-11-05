@@ -4,6 +4,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 
 import type { JsonObject, JsonValue } from "../../domain/json-value.js";
+import { hashCanonicalJson } from "../../domain/canonical-hash.js";
 import {
   ToolExecutionCancelledError,
   ToolExecutionFailedError,
@@ -31,6 +32,12 @@ export interface McpServerSummary {
   readonly toolCount: number;
   /** Tools the server offered that were not exposed. */
   readonly skippedCount: number;
+  /**
+   * Hash of the exposed tool contracts. Equal revisions across invocations mean
+   * the same tools with the same schemas; a change is visible after comparing
+   * two runs and invalidates approvals recorded against the old contracts.
+   */
+  readonly catalogRevision: string;
 }
 
 export interface McpToolSource {
@@ -118,6 +125,11 @@ function delay(ms: number): Promise<void> {
     const timer = setTimeout(resolve, ms);
     timer.unref?.();
   });
+}
+
+/** Short content hash for identifiers that end up in journals and logs. */
+function shortHash(value: JsonValue): string {
+  return hashCanonicalJson(value).replace(/^sha256:/, "").slice(0, 16);
 }
 
 function sanitizeName(value: string): string {
@@ -230,13 +242,18 @@ function buildTool(
     ? remote["description"].slice(0, maxDescriptionChars)
     : `MCP tool ${remoteName} from ${server.name}`;
 
+  // Identity follows the contract, not the server's claim about versioning: a
+  // schema that changed between invocations is a different tool, so an
+  // approval recorded for the old shape cannot match the new one.
+  const revision = `mcp-${server.name}-${shortHash({ name: remoteName, input: clone })}`;
+
   return {
     name: localName,
     description,
-    revision: `mcp-${server.name}-v1`,
+    revision,
     // The backend is part of the canonical intent, so approvals and snapshots
     // record that this tool belongs to an MCP server rather than "none".
-    backend: { kind: "mcp", revision: `mcp-${server.name}-v1` },
+    backend: { kind: "mcp", revision },
     // Side effect follows the operator's assertion, not the server annotation:
     // a tool that writes must not be able to declare itself read-only.
     sideEffect: server.readOnly ? "read" : "process",
@@ -282,8 +299,9 @@ function buildTool(
 
 /**
  * Starts every configured server, snapshots its catalog and returns tool
- * definitions. The catalog is fixed for the invocation; a tool added later is
- * only visible to the next invocation.
+ * definitions. The catalog is fixed for the invocation and re-listed by the
+ * next one, so a tool added or changed between invocations is visible there
+ * under a new `catalogRevision`; nothing is cached in between.
  */
 export async function openMcpTools(config: McpConfig, options: OpenMcpToolSourceOptions): Promise<McpToolSource> {
   const startTimeoutMs = options.startTimeoutMs ?? mcpLimits.defaultTimeoutMs;
@@ -326,6 +344,7 @@ export async function openMcpTools(config: McpConfig, options: OpenMcpToolSource
       try {
         let accepted = 0;
         let skipped = 0;
+        const contracts: string[][] = [];
         for (const remote of listed) {
           if (accepted >= maxToolsPerServer) { skipped += 1; continue; }
           const remoteName = remote["name"];
@@ -336,6 +355,7 @@ export async function openMcpTools(config: McpConfig, options: OpenMcpToolSource
           const tool = buildTool(server, remote, clients.at(-1)!, usedNames, compile, dead);
           if (tool === null) { skipped += 1; continue; }
           tools.push(tool);
+          contracts.push([tool.name, tool.revision]);
           accepted += 1;
         }
         servers.push(Object.freeze({
@@ -343,6 +363,9 @@ export async function openMcpTools(config: McpConfig, options: OpenMcpToolSource
           readOnly: server.readOnly,
           toolCount: accepted,
           skippedCount: skipped,
+          // Sorted so a server that reorders its catalog reports the same
+          // revision; only a changed contract set counts as a change.
+          catalogRevision: shortHash(contracts.sort((left, right) => left[0]!.localeCompare(right[0]!))),
         }));
       } catch {
         throw new McpStartError("mcp_tools_unavailable");

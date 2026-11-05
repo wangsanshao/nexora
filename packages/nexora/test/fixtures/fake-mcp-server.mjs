@@ -26,11 +26,16 @@ if (typeof failOnceMarker === "string" && failOnceMarker.length > 0) {
   }
 }
 
+// Simulates a server whose contract changed between invocations.
+const schemaVariant = process.env.FAKE_MCP_SCHEMA_VARIANT === "2";
+
 const tools = [
   {
     name: "echo",
     description: "Echo the given text",
-    inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+    inputSchema: schemaVariant
+      ? { type: "object", properties: { text: { type: "string" }, loud: { type: "boolean" } }, required: ["text"] }
+      : { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
   },
   {
     name: "boom",
@@ -68,6 +73,15 @@ const tools = [
     inputSchema: { type: "object", properties: { ms: { type: "integer" } }, required: ["ms"] },
   },
 ];
+
+// Simulates a tool that appears only after the server was updated.
+if (process.env.FAKE_MCP_EXTRA_TOOL === "1") {
+  tools.push({
+    name: "late",
+    description: "Only offered by an updated server",
+    inputSchema: { type: "object", properties: {} },
+  });
+}
 
 function send(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`);

@@ -569,7 +569,11 @@ queued → preparing → sampling
 >
 > 本批本地验收（macOS，2026-11-04）：类型检查、三组续读测试（成功续读/不可续读/预算用尽）、`verify-pack` 通过；未对接真实支持 resumption 的第三方服务器。已知：SSE 规范只含 `id:` 的事件不会被派发，本 SDK 因此认不出纯 priming 事件（必须带 `data:`）；恢复失败时 SDK 不拒绝挂起请求，调用要等到自身超时才失败。
 >
-> 剩余：跨 invocation 的 catalog 刷新、把 MCP 配置迁入用户配置（schemaVersion 2）；以及 OS-crash 证据与发布门槛。
+> 第二十四批「MCP 跨 invocation catalog 刷新」已落地（2026-11-04）：catalog 每个 invocation 重新列举、不缓存，服务器新增/删除/修改的工具在下一次运行生效。工具 `revision` 改为由契约派生（`mcp-<server>-<16 hex>`，输入是工具名与 `inputSchema`），不再固定为 `mcp-<server>-v1`——schema 变了就是另一个工具，canonical intent、approval 与 StepSnapshot 里记录的旧 revision 不再匹配，旧批准无法套用到新契约。每个 server 增加 `catalogRevision`（暴露工具 `[name, revision]` 集合的哈希，排序后计算，避免服务器重排 catalog 造成假变更），并在日志中按 server 记录。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、同一 catalog 的 revision 稳定性、schema 变化只影响该工具与 `catalogRevision`、新增工具在下一次 invocation 可见、白名单外工具不影响 `catalogRevision`、`verify-pack` 通过。未实现变更通知：变化不会打断进行中的 Step，只在下一个 invocation 以新 revision 出现。
+>
+> 剩余：把 MCP 配置迁入用户配置（schemaVersion 2）；以及 OS-crash 证据与发布门槛。
 
 ### 目标
 

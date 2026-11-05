@@ -18,6 +18,7 @@ Accepted
 - `readOnly` 由操作者在配置里断言，不信任服务器 annotation：`readOnly: true` → `sideEffect: "read"`，否则 `"process"`（当前被 durability 门禁拒绝）。
 - CLI/TUI/app-server 共用 `--mcp-config`；`--fake` 与 scripted preview 明确拒绝。
 - 每个服务器可声明 `tools` 白名单（≤64 个名称）；未声明的工具不注册，`skippedCount` 记录被白名单、schema、尺寸或上限过滤掉的数量。
+- 工具 `revision` 由工具名与 `inputSchema` 的哈希派生，每个 server 另带 `catalogRevision`（暴露工具契约集合的哈希）；每次 invocation 重新列举，不缓存。
 - `nexora mcp status --config <path>` 只读展示配置：名称、`kind`、`readOnly`、timeout、白名单与 header/env **名称**；不 spawn、不联网，也不输出命令行、URL、环境值或 header 值。
 - 启动握手失败会再试一次（间隔 200 ms，共两次）；工具调用失败不会重试，并让该 server 在本次 invocation 内保持不可用。
 - Turn 的 signal 直接传给 `callTool`：取消时 SDK 发送 `notifications/cancelled`，客户端侧映射为 `mcp_request_cancelled`，server 不被标记为故障。
@@ -64,9 +65,13 @@ MCP 工具进入同一个 `ToolRegistry`、`PolicyEngine`、approval 与 durabil
 
 除 catalog 本身外，操作者可以用 `tools` 进一步限制暴露面；白名单外的工具连 schema 都不会编译。catalog 在每个 invocation 打开时列一次，之后不再刷新——`tools/list` 的调用次数有测试断言，工具在同一个 Thread 的后续 Turn 中保持稳定。
 
-### catalog 在 invocation 内固定
+### catalog 每个 invocation 重新列举，工具身份由契约决定
 
-启动时一次性列全工具并注册到 `ToolRegistry`，`catalogRevision`/`visibleSpecsHash` 由现有 registry 计算。服务器中途新增的工具只在下一次 invocation 可见，保证一个 Step 内的工具集合稳定。
+启动时一次性列全工具并注册到 `ToolRegistry`，`visibleSpecsHash` 由 registry 计算，保证一个 Step 内的工具集合稳定。下一次 invocation 重新列举，不做任何缓存：服务器新增、删除或修改的工具都在那里生效。
+
+工具 `revision` 由契约内容计算（`mcp-<server>-<16 hex>`，输入是工具名与 `inputSchema`），不是服务器自报的版本号。schema 改了就是另一个工具：先前写在 canonical intent、approval 与 StepSnapshot 里的 revision 不再匹配，旧批准无法套用到新契约。每个 server 另带一个 `catalogRevision`（暴露工具 `[name, revision]` 集合的哈希），两次 invocation 的日志可以直接比较。
+
+这一步只覆盖"变化可被看见且不可被误用"，不覆盖"变化时主动通知"：变更在下一个 invocation 生效，进行中的 Step 不受影响。
 
 ### 有界、只重试握手、失败固定码
 
@@ -111,7 +116,8 @@ Streamable HTTP 允许服务器用 `text/event-stream` 承载响应。流在结�
 - HTTP 使用 SDK 的 `fetch` 路径（包装后有界），与模型 transport 的自实现 HTTP 不是同一份代码；两条出站路径各自维护。
 - `format` 不校验：`email`/`uri` 等注解会被忽略。需要格式断言时应由服务器承担，或未来引入 `ajv-formats` 并单独评估依赖。
 - 客户端不做 JSON Schema 校验（服务端负责）；请求参数只做"必须是对象"的形状检查。
-- 没有 catalog 变更检测或跨 invocation 刷新；服务器在调用中崩溃后，本次 invocation 的后续调用全部失败，这是刻意的取舍（不重连以免重复副作用）。只有启动握手会在失败后重试一次。
+- 没有 catalog 变更通知：变更在下一个 invocation 生效，只以新的 revision 出现在日志里，不主动打断或提示。
+- 服务器在调用中崩溃后，本次 invocation 的后续调用全部失败，这是刻意的取舍（不重连以免重复副作用）。只有启动握手会在失败后重试一次。
 - SSE 恢复依赖服务器保留事件并支持带 `Last-Event-ID` 的 GET；不支持、或只发不带 `data` 的 priming 事件时，断流就是失败（等调用超时），不会降级为重发请求。
 - 恢复失败没有即时的错误信号：SDK 吞掉了「重试次数用尽」，调用只能等到 `timeoutMs` 才失败，因此一次恢复失败的调用会占满它的时间预算。
 - MCP 非只读工具在当前 durability 档下不可用：即使操作者愿意批准，`process` 仍被门禁拒绝。要开放必须先有 OS-crash 证据或为该类工具定义可检测的重复执行保护。
@@ -128,7 +134,8 @@ Streamable HTTP 允许服务器用 `text/event-stream` 承载响应。流在结�
 6. `test/cli/mcp.test.ts`：HTTP 配置缺少 `--allow-mcp-network` 时 exit 2 且不发请求。
 7. `test/adapters/mcp/stdio-mcp-tool-source.test.ts`：首次握手失败后重试成功（进程启动两次、`tools/list` 一次）；调用中崩溃的 server 不再被连接（`call` 只出现一次）；中止 signal 会把 `notifications/cancelled` 送达服务器，映射为 `mcp_request_cancelled`，且同一 server 的后续调用仍成功。
 8. `test/adapters/mcp/streamable-http-resumption.test.ts`：断流后用 `Last-Event-ID` 恢复并拿到重放结果，`tools/call` 只发一次；没有 id 的流不恢复也不重发；重试预算用尽后以 `mcp_server_unavailable` 失败，且恢复次数恰为 2。
-9. `pnpm verify:pack`：依赖 allowlist、安装后依赖一致、预取后离线重装、SBOM 列出依赖。
+9. `test/adapters/mcp/catalog-revision.test.ts`：同一 catalog 两次打开 revision 相同；schema 变化只改该工具的 revision 与 `catalogRevision`；服务器新增的工具在下一次 invocation 可见；被白名单隐藏的工具不影响 `catalogRevision`。
+10. `pnpm verify:pack`：依赖 allowlist、安装后依赖一致、预取后离线重装、SBOM 列出依赖。
 
 ## 复审条件
 

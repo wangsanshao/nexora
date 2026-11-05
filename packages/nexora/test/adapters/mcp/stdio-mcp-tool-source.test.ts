@@ -62,14 +62,15 @@ describe("stdio MCP tool source", () => {
         "mcp__fake__boom", "mcp__fake__count", "mcp__fake__die", "mcp__fake__echo",
         "mcp__fake__huge", "mcp__fake__sleep",
       ]);
-      expect(source.servers).toEqual([{ name: "fake", readOnly: true, toolCount: 6, skippedCount: 1 }]);
+      expect(source.servers).toEqual([{
+        name: "fake", readOnly: true, toolCount: 6, skippedCount: 1,
+        catalogRevision: expect.stringMatching(/^[0-9a-f]{16}$/) as unknown as string,
+      }]);
       const echo = source.tools.find((tool) => tool.name === "mcp__fake__echo")!;
-      expect(echo).toMatchObject({
-        sideEffect: "read",
-        concurrency: "parallel-safe",
-        revision: "mcp-fake-v1",
-        backend: { kind: "mcp", revision: "mcp-fake-v1" },
-      });
+      expect(echo).toMatchObject({ sideEffect: "read", concurrency: "parallel-safe" });
+      // The revision carries the schema, not a version the server claims.
+      expect(echo.revision).toMatch(/^mcp-fake-[0-9a-f]{16}$/);
+      expect(echo.backend).toEqual({ kind: "mcp", revision: echo.revision });
     } finally {
       await source.close();
     }
@@ -90,7 +91,10 @@ describe("stdio MCP tool source", () => {
     const source = await openMcpTools(config, { version: "test", startTimeoutMs: 5_000 });
     try {
       expect(source.tools.map((tool) => tool.name).sort()).toEqual(["mcp__fake__count", "mcp__fake__echo"]);
-      expect(source.servers).toEqual([{ name: "fake", readOnly: true, toolCount: 2, skippedCount: 5 }]);
+      expect(source.servers).toEqual([{
+        name: "fake", readOnly: true, toolCount: 2, skippedCount: 5,
+        catalogRevision: expect.stringMatching(/^[0-9a-f]{16}$/) as unknown as string,
+      }]);
     } finally {
       await source.close();
     }

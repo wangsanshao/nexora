@@ -81,6 +81,7 @@ nexora exec --provider openai --model <id> --allow-model-network --mcp-config ./
 - 参数在客户端按 JSON Schema 2020-12 校验（不做类型强制/默认值/format 检查）；schema 无法编译的工具不会注册。
 - Ctrl-C 取消会转发给服务器（`notifications/cancelled`），会话保持可用；工具调用失败后该 server 本次运行内不再连接（不重试，避免重复副作用），只有启动握手会重试一次。
 - HTTP 流被中断时用 `Last-Event-ID` 续读（最多 2 次、1 s 内），续读只重放已产生的事件，不会重发工具调用；服务器不支持续读时按调用超时失败。MCP doctor 尚未实现。
+- 每次运行都重新列举 catalog，不缓存；工具身份由工具名 + `inputSchema` 的哈希决定，schema 一变就是新身份，因此旧批准不会套用到新契约。每个 server 的 `catalogRevision` 会写进日志，便于比较两次运行。
 - 子进程只继承 `PATH`/`HOME` 等白名单环境变量，不会拿到 `OPENAI_API_KEY`。
 
 ## 遥测（opt-in）
