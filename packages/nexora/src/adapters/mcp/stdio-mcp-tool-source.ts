@@ -54,12 +54,25 @@ function boundedFetch(timeoutMs: number): FetchLike {
   };
 }
 
+/**
+ * Reconnection budget for an interrupted SSE stream. Small on purpose: the
+ * whole wait happens inside a tool call that already has a timeout, so a
+ * longer backoff would only eat that budget before failing.
+ */
+const streamReconnection = Object.freeze({
+  maxRetries: 2,
+  initialReconnectionDelay: 250,
+  reconnectionDelayGrowFactor: 2,
+  maxReconnectionDelay: 1_000,
+});
+
 function transportFor(server: McpServerConfig, timeoutMs: number): StdioClientTransport | StreamableHTTPClientTransport {
   if (server.kind === "http") {
     return new StreamableHTTPClientTransport(new URL(server.url), {
       requestInit: { headers: { ...server.headers }, redirect: "error" },
       redirectPolicy: "same-origin",
       fetch: boundedFetch(timeoutMs),
+      reconnectionOptions: streamReconnection,
     });
   }
   return new StdioClientTransport({
