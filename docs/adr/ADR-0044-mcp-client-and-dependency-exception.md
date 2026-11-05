@@ -4,7 +4,7 @@
 
 Accepted
 
-阶段 7 前四批（stdio、Streamable HTTP、client-side 校验、取消与握手重试）在本地 macOS 验收通过后接受。catalog revision（跨 invocation 刷新）与 SSE 恢复仍未实现。
+阶段 7 前五批（stdio、Streamable HTTP、client-side 校验、取消与握手重试、SSE 断流恢复）在本地 macOS 验收通过后接受。catalog revision（跨 invocation 刷新）与 OAuth 仍未实现。
 
 ## 实施状态
 
@@ -21,6 +21,7 @@ Accepted
 - `nexora mcp status --config <path>` 只读展示配置：名称、`kind`、`readOnly`、timeout、白名单与 header/env **名称**；不 spawn、不联网，也不输出命令行、URL、环境值或 header 值。
 - 启动握手失败会再试一次（间隔 200 ms，共两次）；工具调用失败不会重试，并让该 server 在本次 invocation 内保持不可用。
 - Turn 的 signal 直接传给 `callTool`：取消时 SDK 发送 `notifications/cancelled`，客户端侧映射为 `mcp_request_cancelled`，server 不被标记为故障。
+- SSE 断流用 `Last-Event-ID` 恢复：重连走同源 GET，重放的响应交给原来那次调用，绝不重发请求。重连预算固定为 2 次、250 ms 起、倍增、单次上限 1 s。
 
 ## 背景
 
@@ -75,6 +76,16 @@ MCP 工具进入同一个 `ToolRegistry`、`PolicyEngine`、approval 与 durabil
 - 取消走 Turn 的 `AbortSignal`：SDK 向服务器发送 `notifications/cancelled` 并结束本地等待，客户端侧映射为 `mcp_request_cancelled`。取消不是故障，server 保持可用；这就是 Phase 7 要求的第一种"恢复"语义。
 - 输出按内容块裁剪，二进制只保留大小；错误消息不包含命令、参数或服务器输出。
 
+### 断流只重放，不重发
+
+Streamable HTTP 允许服务器用 `text/event-stream` 承载响应。流在结果到达前中断时，SDK 会带 `Last-Event-ID` 发起同源 GET，服务器把中断之后的事件重放一遍；重放的响应按原 request id 交给仍在等待的调用。这是**重放**而非重发：请求体不会再发一次，因此不会重复执行工具。
+
+- 重连预算写死为 `maxRetries: 2`、`initialReconnectionDelay: 250`、`reconnectionDelayGrowFactor: 2`、`maxReconnectionDelay: 1_000`。SDK 默认值是 1 s 起、最长 30 s，从单次调用的预算看太长。
+- 只有「服务器已经把带 id 的事件送出来」才允许恢复。没有 id 就没有可恢复的位置，此时既不恢复也不重发，调用按超时失败。这条是上一节"不重试调用"的延续。
+- 「带 id」在实践中还必须带 `data:`。SSE 规范会记录只含 `id:` 的事件的 id 但不派发它，本 SDK 只从派发的事件里读 id，所以纯 priming 事件（id 无 data）在本版本不会被识别为可恢复。这是 SDK 的行为，不是我们的选择，测试里用带 data 的通知作为 priming 事件。
+- 服务器可以用 `retry:` 指定重连间隔，SDK 会照用而不受 `maxReconnectionDelay` 约束。我们不额外钳制它：这段等待发生在调用内部，调用自身的 `timeoutMs` 仍是硬上限，超时后失败并标记 server 不可用。
+- 恢复失败（GET 返回错误或次数用尽）时 SDK 不会拒绝挂起的请求，只会调用它自己的 `onerror`（我们未订阅）。调用因此一直等到 `timeoutMs`，再以 `mcp_server_unavailable` 失败。这是已知的语义空洞：恢复失败无法立刻通知调用方。
+
 ## 替代方案
 
 ### 零依赖自实现 MCP 客户端
@@ -101,6 +112,8 @@ MCP 工具进入同一个 `ToolRegistry`、`PolicyEngine`、approval 与 durabil
 - `format` 不校验：`email`/`uri` 等注解会被忽略。需要格式断言时应由服务器承担，或未来引入 `ajv-formats` 并单独评估依赖。
 - 客户端不做 JSON Schema 校验（服务端负责）；请求参数只做"必须是对象"的形状检查。
 - 没有 catalog 变更检测或跨 invocation 刷新；服务器在调用中崩溃后，本次 invocation 的后续调用全部失败，这是刻意的取舍（不重连以免重复副作用）。只有启动握手会在失败后重试一次。
+- SSE 恢复依赖服务器保留事件并支持带 `Last-Event-ID` 的 GET；不支持、或只发不带 `data` 的 priming 事件时，断流就是失败（等调用超时），不会降级为重发请求。
+- 恢复失败没有即时的错误信号：SDK 吞掉了「重试次数用尽」，调用只能等到 `timeoutMs` 才失败，因此一次恢复失败的调用会占满它的时间预算。
 - MCP 非只读工具在当前 durability 档下不可用：即使操作者愿意批准，`process` 仍被门禁拒绝。要开放必须先有 OS-crash 证据或为该类工具定义可检测的重复执行保护。
 - `mcp status` 不会告诉你服务器实际提供了什么（那需要启动服务器），它只反映配置。
 - 环境变量白名单可能需要随真实服务器补充，属于有意的收缩。
@@ -114,11 +127,12 @@ MCP 工具进入同一个 `ToolRegistry`、`PolicyEngine`、approval 与 durabil
 5. `test/adapters/mcp/streamable-http-tool-source.test.ts`：loopback HTTP 的握手、catalog、调用与 `authorization` 透传；不可达端点固定错误；`readOnly` 映射。
 6. `test/cli/mcp.test.ts`：HTTP 配置缺少 `--allow-mcp-network` 时 exit 2 且不发请求。
 7. `test/adapters/mcp/stdio-mcp-tool-source.test.ts`：首次握手失败后重试成功（进程启动两次、`tools/list` 一次）；调用中崩溃的 server 不再被连接（`call` 只出现一次）；中止 signal 会把 `notifications/cancelled` 送达服务器，映射为 `mcp_request_cancelled`，且同一 server 的后续调用仍成功。
-8. `pnpm verify:pack`：依赖 allowlist、安装后依赖一致、预取后离线重装、SBOM 列出依赖。
+8. `test/adapters/mcp/streamable-http-resumption.test.ts`：断流后用 `Last-Event-ID` 恢复并拿到重放结果，`tools/call` 只发一次；没有 id 的流不恢复也不重发；重试预算用尽后以 `mcp_server_unavailable` 失败，且恢复次数恰为 2。
+9. `pnpm verify:pack`：依赖 allowlist、安装后依赖一致、预取后离线重装、SBOM 列出依赖。
 
 ## 复审条件
 
-- 需要 OAuth、SSE 恢复（resumption token）或 mTLS。
+- 需要 OAuth、跨 invocation 的会话复用或 mTLS；或需要把 SSE 恢复失败即时暴露给调用方。
 - 需要把 HTTP 允许的 loopback 规则扩展到远程或企业网关。
 - 需要校验 `format` 或业务级约束（当前只做 2020-12 结构校验）。
 - 需要 reconnect、catalog 变更检测或 MCP doctor；或需要在调用阶段也重试（必须先证明重复执行可检测）。

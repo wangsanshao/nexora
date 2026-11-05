@@ -565,7 +565,11 @@ queued → preparing → sampling
 >
 > 本批本地验收（macOS，2026-11-04）：类型检查、重试/崩溃/取消三组 adapter 测试（真实 SDK 对 fake stdio server）、`verify-pack` 通过；未做 SSE resumption，未验证网络分区下的行为。
 >
-> 剩余：SSE resumption、跨 invocation 的 catalog 刷新、把 MCP 配置迁入用户配置（schemaVersion 2）；以及 OS-crash 证据与发布门槛。
+> 第二十三批「MCP SSE 断流恢复」已落地（2026-11-04）：Streamable HTTP 的响应流在结果到达前中断时，用 `Last-Event-ID` 发起同源 GET 续读，服务器重放的事件按原 request id 交给仍在等待的调用——是重放不是重发，请求体不会再发一次。重连预算写死为 2 次、250 ms 起、倍增、单次上限 1 s（SDK 默认 1 s 起、30 s 上限，对单次调用来说太长）。只有服务器已送出带 id 的事件才允许续读；没有 id 就既不续读也不重发，按超时失败。测试用本地 SSE 端点验证：续读后拿到重放结果且 `tools/call` 只出现一次；无 id 的流不会产生任何 GET；重试预算用尽时恢复次数恰为 2、调用以 `mcp_server_unavailable` 失败。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、三组续读测试（成功续读/不可续读/预算用尽）、`verify-pack` 通过；未对接真实支持 resumption 的第三方服务器。已知：SSE 规范只含 `id:` 的事件不会被派发，本 SDK 因此认不出纯 priming 事件（必须带 `data:`）；恢复失败时 SDK 不拒绝挂起请求，调用要等到自身超时才失败。
+>
+> 剩余：跨 invocation 的 catalog 刷新、把 MCP 配置迁入用户配置（schemaVersion 2）；以及 OS-crash 证据与发布门槛。
 
 ### 目标
 

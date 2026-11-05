@@ -1159,6 +1159,7 @@ built-in defaults
 - MCP annotation 只是提示，不是信任依据。
 - 取消沿 Turn 的 `AbortSignal` 传到 `callTool`，由 SDK 转发 `notifications/cancelled`；取消不影响会话可用性。
 - 只有启动握手可重试（一次）；工具调用失败后该 server 在本次 invocation 内不再连接，避免重复副作用。
+- HTTP 响应流中断时用 `Last-Event-ID` 续读（有界重试），续读只重放事件、不重发请求体。
 
 ### 15.2 Skills
 
