@@ -669,6 +669,9 @@ queued → preparing → sampling
 > 未做 `auth login/logout`：向 `security` 传密钥的唯一非交互方式是 argv（`ps` 可见），交互式提示又无法从 CLI 驱动；写入仍由用户用提示式 `security add-generic-password -U -s nexora -a <provider> -w` 完成。
 >
 > 本批本地验收（macOS，2026-11-05）：类型检查、per-ref 环境变量与配置名覆盖、keychain 按 provider 查条目、畸形 ref 拒绝、`auth status` 多 provider 输出、完整 `pnpm check`（148 文件，1805 passed）与 `verify:pack` 通过。未在真实 keychain 条目与真实厂商上验证。
+> 第三十四批「可组合状态行」已落地（2026-11-05）：配置新增 `tui.statusLine`，按顺序列出底栏字段（`run-state`/`model`/`provider`/`context-used`/`context-window-size`/`used-tokens`/`input-tokens`/`output-tokens`/`status`/`durability`/`projection`/`thread-id`），默认仍是 `["run-state","model"]`；未知、重复或空列表一律 `CONFIG_INVALID`（与 Codex 忽略错名不同，这里选择拒绝，避免拼写错误静默消失）。取值未知的字段会**跳过**而不是显示 `n/a`，避免底栏被占位符填满；按键提示始终排在最后，模态状态（审批/选择器）仍独占底栏。
+>
+> 本批本地验收（macOS，2026-11-05）：类型检查、schema 接受/拒绝用例与幂等重解析、12 个字段的格式化结果、未知取值跳过、运行态 spinner、自定义顺序的渲染帧、完整 `pnpm check`（149 文件，1819 passed）与 `verify:pack` 通过。
 
 ### 测试
 

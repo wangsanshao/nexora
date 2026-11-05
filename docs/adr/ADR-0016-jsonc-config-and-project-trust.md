@@ -23,7 +23,8 @@ Accepted
 ### 严格子集 + 逐层校验
 
 - 磁盘文档必须有正整数 `schemaVersion`，当前为 `3`；版本 1/2 的文件在内存中迁移后读入。
-- 字段是封闭集合：`provider`、`stateDir`、`modelName`、`modelParameters`、`retryPolicy`、`contextBudget`、`permissionProfile`、`approvalMode`、`mcp`、`model`、`providers`。
+- 字段是封闭集合：`provider`、`stateDir`、`modelName`、`modelParameters`、`retryPolicy`、`contextBudget`、`permissionProfile`、`approvalMode`、`mcp`、`model`、`providers`、`tui`。
+- `tui.statusLine` 只是呈现偏好（底栏字段顺序），允许出现在用户与项目层，不影响任何执行行为；字段名是封闭枚举，拼错即 `CONFIG_INVALID`。
 - `model`（`{provider, id}`）是模型选择的正式表达，`provider`/`modelName` 保留为兼容别名，由 resolver 归一化为其投影。
 - `providers` 只允许用户层：声明 provider 等于声明请求发往哪里，项目不得通过被打开而改变它。
 - JSONC 允许注释和尾逗号；重复键、危险键（`__proto__` 等）、非法 UTF-8、未知字段、秘密字段一律拒绝。

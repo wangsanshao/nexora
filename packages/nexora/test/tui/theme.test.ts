@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 
 import { createTheme, diffTone, isColorEnabled, runningFrame } from "../../src/tui/theme.js";
-import { formatUsageBar, usageBarTone, type TuiUsageView } from "../../src/tui/status.js";
+import {
+  defaultStatusLine,
+  formatStatusItems,
+  formatUsageBar,
+  usageBarTone,
+  type TuiStatusInput,
+  type TuiUsageView,
+} from "../../src/tui/status.js";
 
 function usage(overrides: Partial<TuiUsageView> = {}): TuiUsageView {
   return {
@@ -80,5 +87,47 @@ describe("context pressure bar", () => {
     expect(usageBarTone(usage({ estimatedTokens: 65_000 }))).toBe("warning");
     expect(usageBarTone(usage({ estimatedTokens: 80_000 }))).toBe("danger");
     expect(usageBarTone(usage({ compactAtRatio: null, estimatedTokens: 90_000 }))).toBe("danger");
+  });
+
+});
+
+describe("composable status line", () => {
+  function input(overrides: Partial<TuiStatusInput> = {}): TuiStatusInput {
+    return {
+      running: false,
+      frame: 0,
+      model: { provider: "deepseek", id: "deepseek-flash" },
+      status: "completed",
+      durabilityTier: "process-crash",
+      projection: true,
+      threadId: "thread-1",
+      usage: usage({ exact: { inputTokens: 1_200, outputTokens: 300, totalTokens: 1_500, cachedInputTokens: null, reasoningOutputTokens: null, serviceTier: null } }),
+      ...overrides,
+    };
+  }
+
+  it("keeps the historical two-item default", () => {
+    expect(defaultStatusLine).toEqual(["run-state", "model"]);
+    expect(formatStatusItems(defaultStatusLine, input())).toEqual(["ready", "deepseek-flash"]);
+  });
+
+  it("renders every item it is asked for", () => {
+    expect(formatStatusItems([
+      "run-state", "model", "provider", "context-used", "context-window-size",
+      "used-tokens", "input-tokens", "output-tokens", "status", "durability", "projection", "thread-id",
+    ], input())).toEqual([
+      "ready", "deepseek-flash", "deepseek", "20%", "100.0k",
+      "1.5k", "in 1.2k", "out 300", "completed", "durability:process-crash", "projection:on", "thread-1",
+    ]);
+  });
+
+  it("drops an item whose value is not known yet", () => {
+    const cold = input({ usage: usage({ estimatedTokens: null, availableTokens: null, exact: null }) });
+    expect(formatStatusItems(["model", "context-used", "used-tokens", "context-window-size"], cold))
+      .toEqual(["deepseek-flash"]);
+  });
+
+  it("marks the running state with a spinner frame", () => {
+    expect(formatStatusItems(["run-state"], input({ running: true, frame: 3 }))).toEqual(["⢿ running"]);
   });
 });

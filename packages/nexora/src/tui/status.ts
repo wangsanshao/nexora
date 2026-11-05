@@ -1,4 +1,6 @@
 import type { CompactionCheckpoint, ThreadState } from "../domain/model.js";
+import { runningFrame, type TuiTone } from "./theme.js";
+import type { TuiStatusItem } from "../application/config/schema.js";
 import type { ContextWindowBudget } from "../application/agent/context-budget.js";
 
 export interface TuiCompactionView {
@@ -113,6 +115,79 @@ export function formatContextLine(usage: TuiUsageView, columns: number): string 
  * reported nothing. Kept separate from the context estimate so a surface never
  * presents estimated and measured numbers as the same thing.
  */
+/** What the footer shows when the configuration names nothing. */
+export const defaultStatusLine: readonly TuiStatusItem[] = Object.freeze(["run-state", "model"]);
+
+export interface TuiStatusInput {
+  readonly running: boolean;
+  readonly frame: number;
+  readonly model: { readonly provider: string; readonly id: string };
+  readonly status: string;
+  readonly durabilityTier: string;
+  readonly projection: boolean;
+  readonly threadId: string;
+  readonly usage: TuiUsageView;
+}
+
+/**
+ * Renders the configured footer items. An item whose value is not known yet is
+ * dropped instead of shown as a placeholder: a footer full of "n/a" trains the
+ * operator to ignore it.
+ */
+export function formatStatusItems(items: readonly TuiStatusItem[], input: TuiStatusInput): string[] {
+  const rendered: string[] = [];
+  for (const item of items) {
+    const text = formatStatusItem(item, input);
+    if (text !== null) rendered.push(text);
+  }
+  return rendered;
+}
+
+function formatStatusItem(item: TuiStatusItem, input: TuiStatusInput): string | null {
+  const usage = input.usage;
+  const exact = usage.exact;
+  switch (item) {
+    case "run-state":
+      return input.running ? `${runningFrame(input.frame)} running` : "ready";
+    case "model":
+      return input.model.id;
+    case "provider":
+      return input.model.provider;
+    case "context-used": {
+      if (usage.estimatedTokens === null || usage.availableTokens === null || usage.availableTokens <= 0) return null;
+      return `${Math.round(Math.min(usage.estimatedTokens / usage.availableTokens, 1) * 100)}%`;
+    }
+    case "context-window-size":
+      return usage.availableTokens === null ? null : formatTokenCount(usage.availableTokens);
+    case "used-tokens":
+      return exact === null ? null : formatTokenCount(exact.totalTokens);
+    case "input-tokens":
+      return exact === null ? null : `in ${formatTokenCount(exact.inputTokens)}`;
+    case "output-tokens":
+      return exact === null ? null : `out ${formatTokenCount(exact.outputTokens)}`;
+    case "status":
+      return input.status;
+    case "durability":
+      return `durability:${input.durabilityTier}`;
+    case "projection":
+      return `projection:${input.projection ? "on" : "off"}`;
+    case "thread-id":
+      return input.threadId;
+  }
+}
+
+/** Tone for the run-state item, so "running" reads differently from "failed". */
+export function statusItemTone(item: TuiStatusItem, input: TuiStatusInput): TuiTone {
+  if (item !== "run-state") return "plain";
+  return input.running ? "accent" : "plain";
+}
+
+function formatTokenCount(value: number): string {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
+  return String(value);
+}
+
 /**
  * A compact context-pressure bar. Text is the fallback: the percentage is always
  * printed, so the bar is decoration rather than the only signal.

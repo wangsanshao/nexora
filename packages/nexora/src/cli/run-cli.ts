@@ -686,6 +686,9 @@ async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRun
       catalog: createCliThreadCatalog(parsed.stateRoot, io, options),
       openThread,
       ...(models === null ? {} : { models }),
+      ...(options.resolvedConfig?.config.tui?.statusLine === undefined
+        ? {}
+        : { statusLine: options.resolvedConfig.config.tui.statusLine }),
       stdin,
     });
   } catch (error) {

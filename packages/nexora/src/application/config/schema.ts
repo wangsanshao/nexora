@@ -52,6 +52,33 @@ export interface ConfigModelSelection {
   readonly id: string;
 }
 
+/**
+ * Items the TUI footer may show. The list is part of the configuration
+ * vocabulary (a typo is a configuration error, not a silently missing field),
+ * and the renderer switches on the same union.
+ */
+export const tuiStatusItems = Object.freeze([
+  "run-state",
+  "model",
+  "provider",
+  "context-used",
+  "context-window-size",
+  "used-tokens",
+  "input-tokens",
+  "output-tokens",
+  "status",
+  "durability",
+  "projection",
+  "thread-id",
+] as const);
+
+export type TuiStatusItem = (typeof tuiStatusItems)[number];
+
+export interface ConfigTui {
+  /** Ordered footer items; absent means the default list. */
+  readonly statusLine?: readonly TuiStatusItem[];
+}
+
 export interface ConfigPatch {
   /** Retained as a compatibility alias; validation folds it into `model`. */
   readonly provider?: ConfigProvider;
@@ -68,6 +95,8 @@ export interface ConfigPatch {
   readonly model?: ConfigModelSelection;
   /** Provider definitions; user layer only, see ADR-0045. */
   readonly providers?: ProviderRegistry;
+  /** Presentation preferences; no effect on what runs. */
+  readonly tui?: ConfigTui;
 }
 
 export interface EffectiveConfig {
@@ -82,6 +111,7 @@ export interface EffectiveConfig {
   readonly mcp?: McpConfig;
   readonly model?: ConfigModelSelection;
   readonly providers?: ProviderRegistry;
+  readonly tui?: ConfigTui;
 }
 
 type Definition =
@@ -338,6 +368,31 @@ function requireExactKeys(value: Record<string, unknown>, allowed: readonly stri
   }
 }
 
+const tuiJsonSchema: JsonValue = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    statusLine: { type: "array", minItems: 1, maxItems: 12, items: { type: "string", enum: [...tuiStatusItems] } },
+  },
+};
+
+const maxTuiStatusItems = 12;
+
+function parseTuiField(value: unknown): ConfigTui {
+  const record = requireRecord(value);
+  requireExactKeys(record, ["statusLine"], true);
+  const raw = record["statusLine"];
+  if (raw === undefined) return freeze({});
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > maxTuiStatusItems) throw new ConfigError();
+  const items: TuiStatusItem[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string" || !(tuiStatusItems as readonly string[]).includes(entry)) throw new ConfigError();
+    if (items.includes(entry as TuiStatusItem)) throw new ConfigError();
+    items.push(entry as TuiStatusItem);
+  }
+  return freeze({ statusLine: items });
+}
+
 function parseMcpField(value: unknown): McpConfig {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new ConfigError();
   const record = value as Record<string, unknown>;
@@ -387,6 +442,7 @@ const fields: Readonly<Record<string, Definition>> = {
   mcp: { type: "custom", jsonSchema: mcpJsonSchema, parse: parseMcpField },
   model: { type: "custom", jsonSchema: modelSelectionJsonSchema, parse: parseModelField },
   providers: { type: "custom", jsonSchema: providersJsonSchema, parse: parseProvidersField },
+  tui: { type: "custom", jsonSchema: tuiJsonSchema, parse: parseTuiField },
 };
 
 function toJsonSchema(definition: Definition): JsonValue {

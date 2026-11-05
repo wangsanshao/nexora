@@ -49,20 +49,23 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
   };
 }
 
-function renderTerminal(view: TuiSessionView, columns: number) {
+function renderTerminal(view: TuiSessionView, columns: number, statusLine?: readonly string[]) {
   const session = new FakeSession(view);
   const stdout = new FakeStdout(columns);
   const stdin = new FakeStdin();
   const stderr = new FakeStdout(columns);
-  const instance = renderInk(<TuiApp session={session} onExit={() => undefined} />, {
+  const instance = renderInk(
+    <TuiApp session={session} onExit={() => undefined} statusLine={statusLine as never} />,
+    {
     debug: true,
     exitOnCtrlC: false,
     patchConsole: false,
     interactive: true,
     stdin: stdin as unknown as NodeJS.ReadStream,
     stdout: stdout as unknown as NodeJS.WriteStream,
-    stderr: stderr as unknown as NodeJS.WriteStream,
-  });
+      stderr: stderr as unknown as NodeJS.WriteStream,
+    },
+  );
   return { instance, session, stdout, stdin };
 }
 
@@ -284,7 +287,10 @@ describe("TuiApp", () => {
     app.stdin.write("\r");
     await flush();
     expect(session.submissions).toEqual(["hello"]);
-    expect(app.lastFrame()).toContain("running · Ctrl+C interrupts");
+    // The footer lists the configured items, then the hint: the default order
+    // is run-state, model, hint.
+    expect(app.lastFrame()).toContain("running");
+    expect(app.lastFrame()).toContain("scripted-chat · Ctrl+C interrupts");
     expect(app.lastFrame()).toContain("> hello");
     expect(app.lastFrame()).toContain("status: sampling");
 
@@ -543,5 +549,14 @@ describe("TuiApp", () => {
     expect(frame).toContain("> gateway / chat-model · openai-chat · no images");
     expect(frame).toContain("locked / paid · openai-chat · no credential");
     expect(frame).toContain("model picker · Enter switches the next Turn");
+  });
+
+  it("renders the footer items the configuration asks for", () => {
+    const view = baseView({ usage: baseUsage({ estimatedTokens: 20_000, availableTokens: 100_000 }) });
+    const { stdout } = renderTerminal(view, 120, ["model", "provider", "context-used"]);
+    const frame = stripAnsi(stdout.frames.at(-1) ?? "");
+    expect(frame).toContain("scripted-chat · scripted · 20%");
+    // The key hints stay last so discoverability does not depend on the order.
+    expect(frame).toContain("Enter sends · Ctrl+R resume");
   });
 });

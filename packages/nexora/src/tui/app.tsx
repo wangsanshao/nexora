@@ -3,14 +3,17 @@ import { Box, Text, render, useApp, useInput, useStdout } from "ink";
 
 import { formatUpdatedAt } from "./catalog.js";
 import {
+  defaultStatusLine,
   formatCompactionLine,
   formatContextLine,
+  formatStatusItems,
   formatUsageBar,
   formatUsageLine,
   separatorWidth,
   truncateToColumns,
   usageBarTone,
 } from "./status.js";
+import type { TuiStatusItem } from "../application/config/schema.js";
 import type { TuiEntry } from "./transcript.js";
 import type { TuiSessionView } from "./session.js";
 import { createTheme, diffTone, runningFrame, type TuiTheme, type TuiTone } from "./theme.js";
@@ -60,6 +63,8 @@ export interface TuiAppProps {
   readonly onReady?: () => void;
   /** Fixed width for deterministic renders; defaults to the live terminal. */
   readonly columns?: number;
+  /** Ordered footer items; the default keeps the historical two-item line. */
+  readonly statusLine?: readonly TuiStatusItem[];
 }
 
 const entryPrefixes: Readonly<Record<TuiEntry["kind"], string>> = {
@@ -70,7 +75,7 @@ const entryPrefixes: Readonly<Record<TuiEntry["kind"], string>> = {
   tool_output: "= ",
 };
 
-export function TuiApp({ session, onExit, onReady, columns: fixedColumns }: TuiAppProps) {
+export function TuiApp({ session, onExit, onReady, columns: fixedColumns, statusLine }: TuiAppProps) {
   const { exit } = useApp();
   const { stdout } = useStdout();
   const [view, setView] = useState<TuiSessionView>(() => session.view());
@@ -178,6 +183,27 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns }: TuiA
   useEffect(() => { onReady?.(); }, [onReady]);
 
   const usageBar = formatUsageBar(view.usage);
+  // Modal states own the footer; otherwise the configured items come first and
+  // the key hints follow, so discoverability does not depend on the order.
+  const modalStatus = view.modelPicker !== null
+    ? "model picker · Enter switches the next Turn"
+    : picker !== null
+      ? "resume picker · Enter selects"
+      : view.approval !== null
+        ? "! approval pending · y/n"
+        : null;
+  const statusItems = formatStatusItems(statusLine ?? defaultStatusLine, {
+    running: view.running,
+    frame: frame.current,
+    model: view.model,
+    status: view.status,
+    durabilityTier: view.durabilityTier,
+    projection: view.projection,
+    threadId: view.threadId,
+    usage: view.usage,
+  });
+  const statusHint = view.running ? "Ctrl+C interrupts" : "Enter sends · Ctrl+R resume · /model · /attach <path>";
+  const statusLineText = modalStatus ?? [...statusItems, statusHint].join(" · ");
 
   return (
     <Box flexDirection="column">
@@ -240,18 +266,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns }: TuiA
         </Box>
       )}
       <Text {...paint(theme, view.running ? "accent" : view.approval !== null ? "warning" : theme.tone.chrome)}>
-        {truncateToColumns(
-          view.modelPicker !== null
-            ? "model picker · Enter switches the next Turn"
-            : picker !== null
-              ? "resume picker · Enter selects"
-            : view.approval !== null
-              ? "! approval pending · y/n"
-              : view.running
-                ? `${runningFrame(frame.current)} running · Ctrl+C interrupts`
-                : `ready · ${view.model.id} · Enter sends · Ctrl+R resume · /model · /attach <path>`,
-          columns,
-        )}
+        {truncateToColumns(statusLineText, columns)}
       </Text>
       {view.attachments.length === 0 ? null : (
         <Text {...paint(theme, "warning")}>
@@ -290,6 +305,8 @@ export interface RenderTuiOptions {
   readonly patchConsole?: boolean;
   readonly startupSignal?: AbortSignal;
   readonly onReady?: () => void;
+  /** Ordered footer items from configuration; absent keeps the default. */
+  readonly statusLine?: readonly TuiStatusItem[];
 }
 
 function resolveColumns(columns: number | undefined): number {
@@ -312,7 +329,14 @@ export async function renderTui(options: RenderTuiOptions): Promise<number> {
   };
   options.startupSignal?.addEventListener("abort", onAbort, { once: true });
   try {
-    instance = render(<TuiApp session={options.session} onExit={(code) => (result.code = code)} onReady={onReady} />, {
+    instance = render(
+      <TuiApp
+        session={options.session}
+        onExit={(code) => (result.code = code)}
+        onReady={onReady}
+        {...(options.statusLine === undefined ? {} : { statusLine: options.statusLine })}
+      />,
+      {
       exitOnCtrlC: false,
       ...(options.patchConsole === undefined ? {} : { patchConsole: options.patchConsole }),
       ...(options.interactive === undefined ? {} : { interactive: options.interactive }),

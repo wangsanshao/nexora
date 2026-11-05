@@ -3,6 +3,7 @@ import type { ThreadId } from "../domain/model.js";
 import type { TuiApprovalController } from "./approval-controller.js";
 import type { ThreadCatalog } from "./catalog.js";
 import { TuiSession, type TuiModelOption } from "./session.js";
+import type { TuiStatusItem } from "../application/config/schema.js";
 
 export interface RunTuiOptions {
   readonly client: AgentClient;
@@ -12,6 +13,8 @@ export interface RunTuiOptions {
   readonly catalog?: ThreadCatalog;
   /** Opens another Thread when the picker confirms a different one. */
   readonly openThread?: (threadId: ThreadId) => Promise<AgentClient>;
+  /** Ordered footer items from configuration. */
+  readonly statusLine?: readonly TuiStatusItem[];
   /** Models reachable through `/model`, with the one the client opened with. */
   readonly models?: {
     readonly current: { readonly provider: string; readonly id: string };
@@ -63,6 +66,7 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     return await app.renderTui({ session, stdin, stdout, stderr,
       ...(options.startupSignal ? { startupSignal: options.startupSignal } : {}),
       ...(options.onReady ? { onReady: options.onReady } : {}),
+      ...(options.statusLine ? { statusLine: options.statusLine } : {}),
     });
   } finally {
     await session.close();

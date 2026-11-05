@@ -178,4 +178,20 @@ describe("configuration schema", () => {
       expect(() => parseConfigPatch({ model })).toThrow(ConfigError);
     }
   });
+
+  it("accepts a footer status line and rejects unknown or repeated items", () => {
+    const parsed = parseConfigPatch({ tui: { statusLine: ["model", "context-used", "used-tokens"] } });
+    expect(parsed.tui?.statusLine).toEqual(["model", "context-used", "used-tokens"]);
+    expect(parseConfigPatch(parsed)).toEqual(parsed);
+
+    for (const tui of [
+      { statusLine: [] },
+      { statusLine: ["model", "model"] },
+      { statusLine: ["totally-bogus-item"] },
+      { statusLine: ["model"], extra: true },
+      { statusLine: "model" },
+    ]) {
+      expect(() => parseConfigPatch({ tui })).toThrow(ConfigError);
+    }
+  });
 });
