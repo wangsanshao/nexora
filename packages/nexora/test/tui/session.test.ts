@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ImageFileError } from "../../src/adapters/images/node-image-file-reader.js";
 import { AgentClient } from "../../src/application/client/agent-client.js";
@@ -74,6 +74,7 @@ async function openClient(stateRoot: string, id = "thread-tui-session"): Promise
     durabilityHooks: testDurabilityHooks,
     enableProjection: false,
     idPrefix: "tui-session",
+    resolveModelProvider: async () => createScriptedChatProvider(),
   });
 }
 
@@ -637,6 +638,81 @@ describe("TuiSession image attachments", () => {
       expect(env.session.view().notice).toBe("Image could not be read");
     } finally {
       await env.session.close();
+    }
+  }, 30_000);
+
+});
+
+describe("TuiSession model switching", () => {
+  const models = {
+    current: { provider: "scripted", id: "scripted-chat" },
+    options: [
+      { provider: "scripted", id: "scripted-chat", kind: "openai-responses", available: true, note: null },
+      { provider: "gateway", id: "chat-model", kind: "openai-chat", available: true, note: "no images" },
+      { provider: "locked", id: "paid-model", kind: "openai-chat", available: false, note: null },
+    ],
+  } as const;
+
+  it("opens the picker on the current model and switches on confirm", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false, models });
+    try {
+      expect(session.openModelPicker()).toBe(true);
+      expect(session.view().modelPicker).toMatchObject({ index: 0 });
+      session.moveModelPicker(1);
+      expect(session.confirmModelPicker()).toBe(true);
+      expect(session.view().model).toEqual({ provider: "gateway", id: "chat-model" });
+      expect(session.view().modelPicker).toBeNull();
+      expect(session.view().notice).toContain("Model: gateway / chat-model");
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("passes the selected model to the next Turn only", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false, models });
+    const runTurn = vi.spyOn(client, "runTurn");
+    try {
+      await session.submit("before");
+      expect(runTurn).toHaveBeenLastCalledWith("before", {});
+
+      expect(session.applyModelCommand("/model @gateway chat-model")).toBe(true);
+      await session.submit("after");
+      expect(runTurn).toHaveBeenLastCalledWith("after", {
+        configOverrides: { model: { provider: "gateway", id: "chat-model" } },
+      });
+    } finally {
+      runTurn.mockRestore();
+      await session.close();
+    }
+  }, 30_000);
+
+  it("refuses unknown models and rows without a credential", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false, models });
+    try {
+      expect(session.applyModelCommand("/model nope")).toBe(true);
+      expect(session.view().notice).toContain("Unknown model");
+      expect(session.view().model).toEqual(models.current);
+
+      session.openModelPicker();
+      session.moveModelPicker(2);
+      expect(session.confirmModelPicker()).toBe(false);
+      expect(session.view().notice).toContain("no credential");
+      expect(session.view().model).toEqual(models.current);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("treats non-command text as a prompt", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false, models });
+    try {
+      expect(session.applyModelCommand("hello /model")).toBe(false);
+    } finally {
+      await session.close();
     }
   }, 30_000);
 });

@@ -109,7 +109,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
     try {
       await harness.waitFor((clean) => clean.includes("-".repeat(79)), "the 80-column frame");
       expect(harness.clean()).toContain("nexora · thread-tui-");
-      expect(harness.clean()).toContain("ready · Enter sends");
+      expect(harness.clean()).toContain("ready · scripted-chat · Enter sends");
       expect(harness.raw()).toContain("\u001b[?25l");
 
       const beforeResize = harness.raw().length;
@@ -131,7 +131,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
   it("applies user configuration while accepting typed input and rendering the scripted reply", async () => {
     const harness = spawnTui(80, true);
     try {
-      await harness.waitFor((clean) => clean.includes("ready · Enter sends"), "the idle frame");
+      await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
 
       harness.term.write("hi\r");
       await harness.waitFor((clean) => clean.includes("Echo: hi"), "the agent reply");

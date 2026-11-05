@@ -18,6 +18,8 @@ function view(): TuiSessionView {
     notice: null,
     approval: null,
     picker: null,
+    modelPicker: null,
+    model: { provider: "scripted", id: "scripted-chat" },
     projection: true,
     durabilityVerified: false,
     durabilityTier: "none",

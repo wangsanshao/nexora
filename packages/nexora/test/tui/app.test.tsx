@@ -38,6 +38,8 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     notice: null,
     approval: null,
     picker: null,
+    modelPicker: null,
+    model: { provider: "scripted", id: "scripted-chat" },
     projection: true,
     durabilityVerified: false,
     durabilityTier: "none",
@@ -230,7 +232,7 @@ describe("TuiApp", () => {
     expect(frame).toContain("    + nexora");
     expect(frame).toContain("= ok call-1");
     expect(frame).toContain("  streaming…");
-    expect(frame).toContain("ready · Enter sends");
+    expect(frame).toContain("ready · scripted-chat · Enter sends");
     expect(frame).toContain("status: completed · projection: on · durability: none");
     expect(frame).toContain("OS isolation: unavailable");
     expect(frame).not.toContain("\u001b[");
@@ -333,7 +335,7 @@ describe("TuiApp", () => {
     app.stdin.write("\u001b");
     await flush();
     expect(app.lastFrame()).not.toContain("resume · 2 thread(s)");
-    expect(app.lastFrame()).toContain("ready · Enter sends · Ctrl+R resume · /attach <path>");
+    expect(app.lastFrame()).toContain("ready · scripted-chat · Enter sends · Ctrl+R resume · /model · /attach <path>");
     app.unmount();
   });
 
@@ -521,5 +523,25 @@ describe("TuiApp", () => {
     instance.unmount();
     await instance.waitUntilExit();
     instance.cleanup();
+  });
+
+  it("renders the model picker and the current model in the status line", () => {
+    const view = baseView({
+      model: { provider: "gateway", id: "chat-model" },
+      modelPicker: {
+        index: 1,
+        items: [
+          { provider: "openai", id: "gpt-5.1", kind: "openai-responses", available: true, note: null },
+          { provider: "gateway", id: "chat-model", kind: "openai-chat", available: true, note: "no images" },
+          { provider: "locked", id: "paid", kind: "openai-chat", available: false, note: null },
+        ],
+      },
+    });
+    const { stdout } = renderTerminal(view, 100);
+    const frame = stripAnsi(stdout.frames.at(-1) ?? "");
+    expect(frame).toContain("model · 3 option(s)");
+    expect(frame).toContain("> gateway / chat-model · openai-chat · no images");
+    expect(frame).toContain("locked / paid · openai-chat · no credential");
+    expect(frame).toContain("model picker · Enter switches the next Turn");
   });
 });

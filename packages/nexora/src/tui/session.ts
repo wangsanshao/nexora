@@ -21,6 +21,10 @@ export interface TuiSessionView {
   readonly notice: string | null;
   readonly approval: TuiApprovalRequest | null;
   readonly picker: TuiPickerState | null;
+  /** Model picker rows; null when closed. */
+  readonly modelPicker: TuiModelPickerState | null;
+  /** The model the next Turn will use. */
+  readonly model: { readonly provider: string; readonly id: string };
   readonly projection: boolean;
   readonly durabilityVerified: boolean;
   readonly durabilityTier: "none" | "process-crash" | "os-crash";
@@ -31,6 +35,22 @@ export interface TuiSessionView {
 
 export interface TuiPickerState {
   readonly items: readonly TuiThreadSummary[];
+  readonly index: number;
+}
+
+/** One selectable model, flattened across providers. */
+export interface TuiModelOption {
+  readonly provider: string;
+  readonly id: string;
+  readonly kind: string;
+  /** False when the provider has no credential; the row cannot be confirmed. */
+  readonly available: boolean;
+  /** Short capability hint, or null when nothing is worth saying. */
+  readonly note: string | null;
+}
+
+export interface TuiModelPickerState {
+  readonly items: readonly TuiModelOption[];
   readonly index: number;
 }
 
@@ -58,6 +78,14 @@ export interface TuiSessionOptions {
   readonly deltaScheduler?: TuiDeltaScheduler;
   readonly maxEntries?: number;
   readonly maxTextChars?: number;
+  /**
+   * Models the operator can switch to, with the one the client was opened
+   * with. Absent means `/model` reports that switching is unavailable.
+   */
+  readonly models?: {
+    readonly current: { readonly provider: string; readonly id: string };
+    readonly options: readonly TuiModelOption[];
+  };
   /** Test seam: replaces bounded file reads for `/attach`. */
   readonly readImages?: (paths: readonly string[]) => readonly { readonly content: Uint8Array }[];
 }
@@ -162,6 +190,8 @@ export class TuiSession {
   #deltaUnsubscribe: (() => void) | null = null;
   #approvalUnsubscribe: (() => void) | null = null;
   #picker: TuiPickerState | null = null;
+  #modelPicker: TuiModelPickerState | null = null;
+  #modelSelection: { readonly provider: string; readonly id: string } | null = null;
   readonly #deltaScheduler: TuiDeltaScheduler;
   #flushPending = false;
   readonly #readImages: (paths: readonly string[]) => readonly { readonly content: Uint8Array }[];
@@ -201,10 +231,12 @@ export class TuiSession {
       notice: this.#notice,
       approval: this.#options.approval?.current() ?? null,
       picker: this.#picker,
+      modelPicker: this.#modelPicker,
+      model: this.model,
       projection: this.#options.projection,
       durabilityVerified: durability.tier === "os-crash",
       durabilityTier: durability.tier,
-      usage: buildUsageView(state, this.#client.contextWindow, this.#client.modelName),
+      usage: buildUsageView(state, this.#client.contextWindow, this.model.id),
       attachments: this.#attachments.map((attachment) => attachment.name),
     };
   }
@@ -228,7 +260,13 @@ export class TuiSession {
     this.#notice = null;
     this.#notify();
     try {
-      const result = await this.#transport.runTurn(text, images.length > 0 ? { images } : {});
+      // The selection only takes effect for Turns submitted after it changed.
+      const selection = this.#modelSelection;
+      const overrides = selection === null ? {} : { configOverrides: { model: selection } };
+      const result = await this.#transport.runTurn(text, {
+        ...overrides,
+        ...(images.length > 0 ? { images } : {}),
+      });
       if (result.status === "failed") {
         this.#notice = `Turn failed: ${result.failure?.code ?? "unknown"}`;
       } else if (result.status === "recoverable") {
@@ -291,6 +329,113 @@ export class TuiSession {
 
   deny(): boolean {
     return this.#options.approval?.respond("denied") ?? false;
+  }
+
+  /** The model the next Turn will use; falls back to the opened model. */
+  get model(): { readonly provider: string; readonly id: string } {
+    return this.#modelSelection ?? this.#options.models?.current ?? {
+      provider: this.#client.modelProvider,
+      id: this.#client.modelName,
+    };
+  }
+
+  /** Opens the model picker; unavailable when no provider catalog was supplied. */
+  openModelPicker(): boolean {
+    const models = this.#options.models;
+    if (!models || models.options.length === 0) {
+      this.#notice = "No other models are configured";
+      this.#notify();
+      return false;
+    }
+    const current = this.model;
+    const index = Math.max(0, models.options.findIndex(
+      (option) => option.provider === current.provider && option.id === current.id,
+    ));
+    this.#modelPicker = { items: models.options, index };
+    this.#notice = null;
+    this.#notify();
+    return true;
+  }
+
+  moveModelPicker(delta: number): boolean {
+    const picker = this.#modelPicker;
+    if (!picker || picker.items.length === 0) return false;
+    const index = Math.min(Math.max(picker.index + delta, 0), picker.items.length - 1);
+    this.#modelPicker = { items: picker.items, index };
+    this.#notify();
+    return true;
+  }
+
+  closeModelPicker(): void {
+    if (!this.#modelPicker) return;
+    this.#modelPicker = null;
+    this.#notify();
+  }
+
+  /**
+   * Confirms the highlighted row. The switch applies to the next Turn; the
+   * running Turn is never changed mid-flight.
+   */
+  confirmModelPicker(): boolean {
+    const picker = this.#modelPicker;
+    const item = picker?.items[picker.index];
+    if (!item) return false;
+    if (!item.available) {
+      this.#notice = `${item.provider} has no credential configured`;
+      this.#notify();
+      return false;
+    }
+    this.#modelSelection = { provider: item.provider, id: item.id };
+    this.#modelPicker = null;
+    this.#notice = `Model: ${item.provider} / ${item.id}`;
+    this.#notify();
+    return true;
+  }
+
+  /**
+   * `/model <id>` and `/model @provider <id>`. Returns false when the text is
+   * not a model command, so the caller can submit it as a prompt.
+   */
+  applyModelCommand(text: string): boolean {
+    const trimmed = text.trim();
+    if (!trimmed.startsWith("/model") && !trimmed.startsWith("/provider")) return false;
+    if (trimmed === "/model" || trimmed === "/model ") {
+      this.openModelPicker();
+      return true;
+    }
+    if (trimmed === "/provider") {
+      this.#notice = (this.#options.models?.options ?? [])
+        .map((option) => `${option.provider} (${option.kind})`)
+        .join(", ") || "No providers configured";
+      this.#notify();
+      return true;
+    }
+    const argument = trimmed.slice("/model ".length).trim();
+    if (argument.length === 0) return false;
+    const [providerPart, idPart] = argument.startsWith("@")
+      ? [argument.slice(1).split(/\s+/u)[0] ?? "", argument.slice(1).split(/\s+/u)[1] ?? ""]
+      : [this.model.provider, argument];
+    if (providerPart.length === 0 || idPart.length === 0) {
+      this.#notice = "Usage: /model <id> or /model @provider <id>";
+      this.#notify();
+      return true;
+    }
+    const options = this.#options.models?.options ?? [];
+    const known = options.find((option) => option.provider === providerPart && option.id === idPart);
+    if (options.length > 0 && known === undefined) {
+      this.#notice = `Unknown model: ${providerPart} / ${idPart}`;
+      this.#notify();
+      return true;
+    }
+    if (known !== undefined && !known.available) {
+      this.#notice = `${providerPart} has no credential configured`;
+      this.#notify();
+      return true;
+    }
+    this.#modelSelection = { provider: providerPart, id: idPart };
+    this.#notice = `Model: ${providerPart} / ${idPart}`;
+    this.#notify();
+    return true;
   }
 
   /** Loads the resume picker rows; refuses while a Turn is running. */

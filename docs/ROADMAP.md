@@ -661,6 +661,9 @@ queued → preparing → sampling
 > 第三十一批「anthropic-messages 适配器」已落地（2026-11-05）：新增 `AnthropicMessagesModelProvider`，把 Messages 流式事件映射到同一套 neutral event；带 signature 的 thinking block 变成可重放的 `provider_opaque_state`（`anthropic:messages` / payloadVersion 1），无 signature 的丢弃；`structuredOutput` 默认 false 且拒绝开启；`baseUrl` 为站点根（SDK 自拼 `/v1/messages`）。同批把 Responses 的跨 provider opaque 处理从抛错改为丢弃——切模型后重放对方未签发的 payload 会被 API 拒绝，让 Turn 失败比丢续接提示更糟，ADR 原本写的就是丢弃。`createAnthropicMessagesStreamClient` 作为测试 seam 与 `resolveModelProvider` 共用。
 >
 > 本批本地验收（macOS，2026-11-05）：类型检查、7 个映射测试（文本/工具/thinking+signature/无 signature 丢弃/max_tokens/错误分类/请求构造）、1 个 loopback wire 测试（真实 SSE、`/v1/messages`、密钥随行）、runtime 装配与 per-Turn 复用、跨 provider opaque 丢弃、完整 `pnpm check`（148 文件，1798 passed）与 `verify:pack` 通过。未对接真实 Anthropic API。
+> 第三十二批「TUI /model 选择器」已落地（2026-11-05）：`/model` 打开选择器（j/k、Enter、Esc），行内给出 `provider / model · kind · 能力提示 · 无凭据`；`/model <id>`、`/model @provider <id>`、`/provider` 为快捷形式。切换仅作用于之后提交的 Turn——`TuiSession` 保存选择并在 `submit` 时作为 `configOverrides.model` 交给 `AgentClient`，状态栏显示当前模型。选择器数据由 `buildTuiModels` 从配置展开，没有模型清单的 provider 也会贡献当前模型。
+>
+> 本批本地验收（macOS，2026-11-05）：类型检查、4 个 session 测试（打开/移动/确认、选择只作用于下一个 Turn、未知模型与无凭据行被拒、非命令文本按 prompt 处理）、1 个渲染测试（行内容与状态栏）、既有 67 个 TUI 测试与完整 `pnpm check`（148 文件，1803 passed）+ `verify:pack` 通过。无凭据行暂不可达（per-provider 凭据在 P8），TUI 交互未在真实终端手工验证。
 
 ### 测试
 

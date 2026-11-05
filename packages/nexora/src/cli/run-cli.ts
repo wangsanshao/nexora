@@ -26,6 +26,8 @@ import { createWriteToolGate } from "../application/tools/side-effect-safety-gat
 import { McpConfigError, hasNetworkTransport, readMcpConfigFile } from "../application/tools/mcp-config.js";
 import { createCliApprovalResolver } from "./approval-policy.js";
 import { McpStartError, openMcpTools, type McpToolSource } from "../adapters/mcp/stdio-mcp-tool-source.js";
+import { builtinProviders, providerKindCapabilities } from "../application/model/provider-registry.js";
+import type { TuiModelOption } from "../tui/session.js";
 import type { ToolDefinition } from "../application/tools/tool-registry.js";
 import { ToolRegistry } from "../application/tools/tool-registry.js";
 import type { StepSnapshotMaterialSource } from "../application/actor/step-snapshot-capture.js";
@@ -546,6 +548,53 @@ async function surfaceOptions(
   };
 }
 
+/**
+ * Flattens the configured providers into the rows `/model` shows. A provider
+ * without a declared model list still contributes its selected model, so the
+ * picker can always show what is running.
+ */
+function buildTuiModels(config: ResolvedConfig | undefined): {
+  readonly current: { readonly provider: string; readonly id: string };
+  readonly options: readonly TuiModelOption[];
+} | null {
+  if (config === undefined) return null;
+  const effective = config.config;
+  const registry = effective.providers ?? builtinProviders;
+  const current = effective.model ?? { provider: effective.provider, id: effective.modelName };
+  const options: TuiModelOption[] = [];
+  for (const [provider, entry] of Object.entries(registry)) {
+    const capabilities = providerKindCapabilities[entry.kind];
+    const notes = [
+      ...(capabilities.imageInput ? [] : ["no images"]),
+      ...(capabilities.structuredOutput ? [] : ["no schema"]),
+    ];
+    const ids = entry.models.length > 0
+      ? entry.models.map((model) => model.id)
+      : provider === current.provider ? [current.id] : [];
+    for (const id of ids) {
+      options.push({
+        provider,
+        id,
+        kind: entry.kind,
+        // Credential gating per provider lands with its own credential source;
+        // claiming a row is unusable without checking would be a guess.
+        available: true,
+        note: notes.length === 0 ? null : notes.join(", "),
+      });
+    }
+  }
+  if (!options.some((option) => option.provider === current.provider && option.id === current.id)) {
+    options.unshift({
+      provider: current.provider,
+      id: current.id,
+      kind: registry[current.provider]?.kind ?? "openai-responses",
+      available: true,
+      note: null,
+    });
+  }
+  return { current, options };
+}
+
 async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRunOptions): Promise<number> {
   const parsed = parseSurfaceArgs(args, "tui", options.resolvedConfig?.config.stateDir);
   if ("ok" in parsed) {
@@ -575,6 +624,7 @@ async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRun
     const openThread = (threadId: ThreadId): Promise<AgentClient> => AgentClient.open({ ...sharedOptions, threadId });
     client = await AgentClient.open({ ...sharedOptions, threadId: thread, signal: startup.signal });
     startup.throwIfInterrupted();
+    const models = buildTuiModels(options.resolvedConfig);
     return await runTui({
       startupSignal: startup.signal,
       onReady: () => startup.dispose(),
@@ -583,6 +633,7 @@ async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRun
       approval: approvals,
       catalog: createCliThreadCatalog(parsed.stateRoot, io, options),
       openThread,
+      ...(models === null ? {} : { models }),
       stdin,
     });
   } catch (error) {

@@ -312,6 +312,11 @@ export class AgentClient {
     return this.#model.model;
   }
 
+  /** Provider name the client was opened with, for display and switching. */
+  get modelProvider(): string {
+    return this.#model.provider;
+  }
+
   /** Surfaces reject unsupported input before a Turn exists. */
   get modelCapabilities(): ModelCapabilities {
     return { ...this.#model.capabilities };

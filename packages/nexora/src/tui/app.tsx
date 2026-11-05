@@ -17,6 +17,12 @@ export interface TuiSessionPort {
   movePicker(delta: number): boolean | void;
   closePicker(): void;
   confirmPicker(): Promise<boolean> | Promise<void> | void;
+  /** Model switching is optional so read-only render fakes stay small. */
+  openModelPicker?(): boolean | void;
+  moveModelPicker?(delta: number): boolean | void;
+  closeModelPicker?(): void;
+  confirmModelPicker?(): boolean | void;
+  applyModelCommand?(text: string): boolean;
   /** Optional so read-only render fakes do not need attachments. */
   attachImages?(paths: readonly string[]): boolean | void;
   detachImages?(): void;
@@ -75,6 +81,13 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns }: TuiA
       }
       return;
     }
+    if (view.modelPicker) {
+      if (input === "j" || key.downArrow) session.moveModelPicker?.(1);
+      else if (input === "k" || key.upArrow) session.moveModelPicker?.(-1);
+      else if (key.return || input.includes("\r")) session.confirmModelPicker?.();
+      else if (key.escape) session.closeModelPicker?.();
+      return;
+    }
     if (picker) {
       if (input === "j" || key.downArrow) session.movePicker(1);
       else if (input === "k" || key.upArrow) session.movePicker(-1);
@@ -95,6 +108,12 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns }: TuiA
       // A paste can arrive as one chunk that ends with a newline.
       const head = input.split(/[\r\n]/, 1)[0] ?? "";
       const text = `${composer}${head}`.trim();
+      // Slash commands are handled before submission so a mistyped model name
+      // never reaches the model as a prompt.
+      if (session.applyModelCommand?.(text) === true) {
+        setComposer("");
+        return;
+      }
       if (text === "/detach") {
         setComposer("");
         session.detachImages?.();
@@ -154,6 +173,21 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns }: TuiA
           <Text>{"  y approve · n deny · Esc deny"}</Text>
         </Box>
       )}
+      {view.modelPicker === null ? null : (
+        <Box flexDirection="column">
+          <Text>{`model · ${view.modelPicker.items.length} option(s)`}</Text>
+          {view.modelPicker.items.map((item, index) => (
+            <Text key={`${item.provider}/${item.id}`}>
+              {truncateToColumns(
+                `${index === view.modelPicker!.index ? ">" : " "} ${item.provider} / ${item.id} · ${item.kind}`
+                  + `${item.note === null ? "" : ` · ${item.note}`}${item.available ? "" : " · no credential"}`,
+                columns,
+              )}
+            </Text>
+          ))}
+          <Text>{"Enter switch · Esc cancel · j/k move"}</Text>
+        </Box>
+      )}
       {picker === null ? null : (
         <Box flexDirection="column">
           <Text>{`resume · ${picker.items.length} thread(s)`}</Text>
@@ -170,13 +204,15 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns }: TuiA
       )}
       <Text>
         {truncateToColumns(
-          picker !== null
-            ? "resume picker · Enter selects"
+          view.modelPicker !== null
+            ? "model picker · Enter switches the next Turn"
+            : picker !== null
+              ? "resume picker · Enter selects"
             : view.approval !== null
               ? "approval pending · y/n"
               : view.running
                 ? "running · Ctrl+C interrupts"
-                : "ready · Enter sends · Ctrl+R resume · /attach <path>",
+                : `ready · ${view.model.id} · Enter sends · Ctrl+R resume · /model · /attach <path>`,
           columns,
         )}
       </Text>

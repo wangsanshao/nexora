@@ -49,7 +49,15 @@ P6 落地 `anthropic-messages` 适配器：
 - `baseUrl` 语义与 OpenAI 相反：Messages SDK 自己拼 `/v1/messages`，所以配置里是站点根（`https://api.anthropic.com`），不带 `/v1`。这是 kind 级别的约定，已写进 registry 文档。
 - 顺带统一了跨 provider 的 opaque 处理：Responses 适配器遇到别的 provider 或别的 payloadVersion 的 opaque 项，从**抛错改为丢弃**。切模型后重放对方从未签发过的 payload 会被 API 拒绝，而让整个 Turn 失败比丢掉续接提示更糟；ADR 原本写的就是"丢弃"。
 
-已知未完成：按模型重算 token 预算；per-provider 凭据（P8，当前所有 kind 共用同一凭据源）；TUI 选择器（P7）；三个 kind 都只到 loopback wire 层，未对接真实 DeepSeek / Anthropic。
+P7 落地 TUI 选择器：
+
+- `/model` 打开选择器（j/k 或方向键移动，Enter 切换，Esc 取消），行内显示 `provider / model · kind · 能力提示 · 无凭据`；`/model <id>` 切当前 provider，`/model @provider <id>` 跨 provider，`/provider` 列出已配置的 provider。
+- 切换只影响**之后提交**的 Turn：`TuiSession` 把选择保存下来，提交时作为 `configOverrides.model` 传给 `AgentClient`；运行中的 Turn 不受影响。
+- 状态栏显示当前模型（`ready · <model> · Enter sends · Ctrl+R resume · /model · /attach <path>`）。
+- 选择器数据由 `run-cli` 的 `buildTuiModels` 从配置展开：没有 `models` 清单的 provider 也会贡献当前模型，因此永远能看到"现在跑的是什么"。
+- 斜杠命令在提交前拦截，拼错的模型名不会作为 prompt 发给模型。
+
+已知未完成：**per-provider 凭据**（P8）。因此当前所有行都标记为可用，`available: false`（无凭据不可确认）这条分支要等 P8 才能被真实数据触发——这是刻意的：在能查证之前不猜测某行不可用。按模型重算 token 预算、以及三个 kind 的真实厂商联调仍未做。
 
 ## 背景
 
