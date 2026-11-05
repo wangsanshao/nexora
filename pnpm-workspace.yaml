@@ -8,4 +8,5 @@ allowBuilds:
 autoInstallPeers: false
 
 minimumReleaseAgeExclude:
-  - openai@7.7.0
+  - openai@7.7.0 || 7.51.0
+  - '@anthropic-ai/sdk@1.5.0'

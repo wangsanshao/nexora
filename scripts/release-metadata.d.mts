@@ -1,6 +1,19 @@
 export declare function packagePurl(pkg: { readonly name: string; readonly version: string }): string;
 export declare function dependencyPurl(name: string, version: string): string;
 
+export declare const runtimeDependencies: Readonly<Record<string, string>>;
+
+export declare const allowedDependencyLicenses: readonly string[];
+
+export declare function assertDependencyLicenses(
+  packages: readonly {
+    readonly name: string;
+    readonly version: string;
+    readonly license?: string | { readonly type?: string };
+  }[],
+  allowed?: readonly string[],
+): number;
+
 export declare function assertPackageMetadata(
   pkg: Record<string, unknown>,
   options?: { readonly release?: boolean; readonly readmePresent?: boolean; readonly allowedDependencies?: Readonly<Record<string, string>> },

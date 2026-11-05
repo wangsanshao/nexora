@@ -23,6 +23,50 @@ function fail(message) {
   throw new Error(`Release metadata: ${message}`);
 }
 
+/**
+ * The exact runtime dependency set (ADR-0026, ADR-0045). `package.json`, the
+ * pack gate and this constant must agree; keeping the list here means the test
+ * suite cannot drift from the gate.
+ */
+export const runtimeDependencies = Object.freeze({
+  "@anthropic-ai/sdk": "1.5.0",
+  "@modelcontextprotocol/sdk": "1.32.2",
+  ajv: "8.20.0",
+  openai: "7.51.0",
+});
+
+/**
+ * Licenses a runtime dependency may carry. The set comes from the production
+ * tree after the provider SDKs were added (ADR-0045): `Unlicense` is a
+ * transitive dependency of `standardwebhooks`, which `@anthropic-ai/sdk` needs.
+ * Extending this list is an ADR change, not a routine edit.
+ */
+export const allowedDependencyLicenses = Object.freeze([
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "MIT",
+  "Unlicense",
+]);
+
+/**
+ * Every installed package, direct or transitive, must carry an allowlisted
+ * license. The scan sees the tree npm actually installed, so a dependency that
+ * changes its license in a patch release is caught at release time.
+ */
+export function assertDependencyLicenses(packages, allowed = allowedDependencyLicenses) {
+  const permitted = new Set(allowed);
+  for (const entry of packages) {
+    const declared = entry.license;
+    const license = typeof declared === "string" ? declared : declared?.type;
+    if (typeof license !== "string" || !permitted.has(license)) {
+      fail(`dependency ${entry.name}@${entry.version} has a non-allowlisted license: ${String(license)}`);
+    }
+  }
+  return packages.length;
+}
+
 /** npm purl for a scoped package: `pkg:npm/%40scope/name@version`. */
 export function packagePurl(pkg) {
   const [scope, name] = String(pkg.name).split("/");

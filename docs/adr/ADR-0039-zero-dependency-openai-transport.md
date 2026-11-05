@@ -2,9 +2,9 @@
 
 ## 状态
 
-Accepted
+**Superseded** by [ADR-0045](./ADR-0045-sdk-provider-transports.md)（2026-11-05）
 
-阶段 6 在 GitHub Actions 六格矩阵（macOS/Linux/Windows × Node 22.13.1/24.20.0，run `41574070418`）通过后接受。
+原为 Accepted（阶段 6 在 GitHub Actions 六格矩阵 macOS/Linux/Windows × Node 22.13.1/24.20.0，run `41574070418` 通过后接受）。接入多厂商后，同一个厂商维护两套 HTTP 栈不再划算：传输层改由官方 SDK 承担，本文保留为那次取舍的记录与复审依据。
 
 ## 实施状态
 

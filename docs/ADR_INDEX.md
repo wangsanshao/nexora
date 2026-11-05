@@ -52,12 +52,13 @@
 | ADR-0036 | Process Cancellation Outcome | 已确定 | 3 | 仅确认进程树停止时标 cancelled；无法确认时标 uncertain 且不重试 |
 | [ADR-0037](./adr/ADR-0037-token-estimation.md) | Token Estimate 与 Exact Usage 分离 | Accepted | 0/4 | 请求前 estimate 与 Provider exact usage 分离；未知 encoding 的 byte heuristic 不宣称绝对上界 |
 | [ADR-0038](./adr/ADR-0038-session-retention-and-deletion.md) | Session Retention、删除与导出 | Accepted | 4 | 六格 contract 通过；marker-first 可重入删除、显式 gc 与导出过滤已实现 |
-| [ADR-0039](./adr/ADR-0039-zero-dependency-openai-transport.md) | 零依赖 OpenAI Transport | Accepted | 6 | 六格 CI 通过；自实现 `node:https` + 有界 SSE，拒绝 SDK 与全局 `fetch`，重试留给 Turn 层 |
+| [ADR-0039](./adr/ADR-0039-zero-dependency-openai-transport.md) | 零依赖 OpenAI Transport | Superseded by 0045 | 6 | 六格 CI 通过；自实现 `node:https` + 有界 SSE，重试留给 Turn 层。多 Provider 后传输改由官方 SDK 承担 |
 | [ADR-0040](./adr/ADR-0040-image-input.md) | 图片输入 | Accepted | 6 | 只保存 artifact 引用不保存 base64；固定预算与结构检查（不解码像素）；CLI/app-server/TUI 三入口共用同一校验，超限复用 durable compaction |
 | [ADR-0041](./adr/ADR-0041-local-structured-logs.md) | 本地结构化日志与受众脱敏 | Accepted | 6 | 自带 NDJSON sink 保持零依赖；默认关闭、invocation 级文件与硬上限；内容默认不记录，local-log/otel/doctor-bundle 三套投影 |
 | [ADR-0042](./adr/ADR-0042-doctor-diagnostics-and-bundle.md) | Doctor 诊断与可分享 bundle | Accepted | 6 | 17 项只读检查；不打开 SQLite、不取锁、不 spawn；bundle 使用 doctor-bundle 投影、0600、有界 |
 | [ADR-0043](./adr/ADR-0043-opt-in-otlp-telemetry.md) | 可选 OTLP 遥测导出 | Accepted | 6 | 自带 OTLP/HTTP JSON，无 SDK；复用 otel 属性白名单；默认关闭、有界缓冲、失败隔离、退出最多等 1.5s |
 | [ADR-0044](./adr/ADR-0044-mcp-client-and-dependency-exception.md) | MCP 客户端与运行时依赖例外 | Accepted | 7 | SDK 1.32.2 + ajv 8.20.0；stdio/HTTP、单次 catalog、白名单、readOnly 断言、2020-12 校验、`mcp status`、mcp backend 进入 policy/approval；非只读工具受 durability 限制 |
+| [ADR-0045](./adr/ADR-0045-sdk-provider-transports.md) | SDK 化的多 Provider 传输与配置驱动模型选择 | Accepted | 7/9 | `openai` 与 `@anthropic-ai/sdk` 承担传输，事件映射留在 adapter；三种 kind、per-Turn 解析、`/model` 选择器；依赖政策改为受控依赖集（+65 MB 安装体积）|
 
 ## 阶段 2 当前实施状态
 

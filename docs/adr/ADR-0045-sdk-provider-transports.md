@@ -1,0 +1,126 @@
+# ADR-0045：SDK 化的多 Provider 传输与配置驱动模型选择
+
+## 状态
+
+Accepted（2026-11-05，本地 macOS 验收）
+
+P1 只落地"依赖与政策"：两个 SDK 已按精确版本加入，`verify-pack` 的依赖 allowlist、许可证断言与 SBOM 已更新，ADR-0026 从"零依赖"改写为"受控依赖集"。传输迁移、配置 v3、TUI 选择器在后续批次实现，本文记录它们共同遵循的架构决定。
+
+## 背景
+
+阶段 6 的 OpenAI 接入刻意选择了自实现 `node:https` + 有界 SSE（ADR-0039），理由是零依赖与完全可控。这个决定在只有一个厂商时成立，但产品需要接入多个厂商与多个模型：
+
+- 多数厂商提供 OpenAI 兼容的 **Chat Completions**（DeepSeek、Moonshot、通义、OpenRouter、本地 vLLM/Ollama/LM Studio）；
+- 少数厂商需要**原生协议**（Anthropic Messages）；
+- 用户要求配置驱动的模型选择，并在 TUI 里用斜杠命令切换。
+
+为每个协议手写传输、流式解析、错误分类和重试语义，是一条无法持续的维护路径。与此同时，`ModelProvider` 端口早已是 provider-agnostic 的（`ResolvedModel.provider: string` 加六项 `ModelCapabilities`），所以更换传输层不需要触碰领域模型。
+
+## 决策
+
+### 用官方 SDK 承担传输，产品语义留在 adapter
+
+依赖（精确版本，见 ADR-0026）：
+
+- `openai@7.51.0`：Responses 与 Chat Completions；
+- `@anthropic-ai/sdk@1.5.0`：Messages。
+
+分工：
+
+- **SDK**：HTTP、SSE 分帧、鉴权、超时、取消、基础错误分类；
+- **我们的 mapper**：事件 → `ModelItem`、reasoning summary、opaque state、工具调用拼装、字节/事件上限、`ModelProviderError` 分类。
+
+`ModelProvider` 端口不出现任何 SDK 类型；依赖只在 adapter 内。
+
+### 三种 kind，一个客户端工厂
+
+```
+配置 v3 ─► ProviderRegistry ─► ProviderFactory(kind)
+                                  ├─ openai-responses    openai SDK responses.create({stream})
+                                  ├─ openai-chat         openai SDK chat.completions.create({stream})
+                                  └─ anthropic-messages  @anthropic-ai/sdk messages.stream
+```
+
+`createSdkClient(provider, credential)` 统一构造客户端，四条约束固定：
+
+1. `maxRetries: 0`——重试只由 `application/agent/model-request-retry.ts` 决定，避免双重重试；
+2. 注入自定义 `fetch`（复用 `boundedFetch`）：`redirect: "error"`、`credentials: "omit"`；
+3. `timeout` 与 `AbortSignal` 由 Turn 的取消链提供；
+4. 事件数与累计字节上限在 mapper 内计数，超限抛 `protocol` 类错误。
+
+### Responses 也迁到 SDK
+
+同一个厂商不再保留两套 HTTP 栈。迁移只替换 `OpenAiResponsesStreamClient` 的实现，事件映射保持原样，因此既有 wire 级映射测试继续有效。迁移在**一个批次内完成并删除旧传输**，不留双重实现。
+
+### 配置驱动：providers + models + 选择
+
+`schemaVersion: 3` 增加 `providers`（每个厂商一项：`kind`、`baseUrl`、`credential`、`models[]`、可选 `discovery`）与 `model: { provider, id }`。约束：
+
+- `providers` 只在**用户层**生效，项目层出现即 `CONFIG_POLICY_VIOLATION`；`turn` 层只允许切 `provider`/`model`；
+- `baseUrl` 必须 `https:`，`http:` 仅 loopback；禁止 query/fragment/内嵌凭据；
+- 仍要求 per-invocation `--allow-model-network`，确认时列出目标 host；
+- 模型条目声明 `contextWindowTokens`、`maxOutputTokens` 与 `capabilities`，缺省按 kind 给默认值。
+
+### 能力矩阵在提交前判定
+
+| 能力 | openai-responses | openai-chat | anthropic-messages |
+|---|---|---|---|
+| `toolCalls` / `parallelToolCalls` | ✓ | ✓（按模型声明）| ✓ |
+| `imageInput` | ✓ | ✓（按模型声明）| ✓ |
+| `structuredOutput` | ✓ `json_schema` | ✓ `response_format.json_schema` | **默认 false** |
+| `reasoningSummaries` | ✓ | 默认 false | 默认 false（thinking 视为 opaque）|
+| `providerOpaqueState` | ✓ | 默认 false | ✓（thinking blocks）|
+
+带图但模型声明 `imageInput: false`、要求结构化输出但能力为 false，都在**发送前**失败（`model_capability_unsupported`），不发请求再报错。
+
+### 跨 provider 的历史与 opaque state
+
+`opaqueStateCompatibilityKey` 取 `<provider>:<kind>`。切换 provider 后，历史里不匹配的 opaque items 被丢弃，只回放文本与工具调用——这是正确语义而不是缺陷，必须写进用户可见的限制说明。
+
+### per-Turn 解析
+
+provider 在**每个 Turn** 解析，而不是在 `AgentClient.open` 时固化：`createProviderRuntime` 拆成 invocation 作用域（tools、policy、retryPolicy、safety gate）与 turn 作用域（provider、model、capabilities、参数、预算）。`AgentClientTurnOptions.configOverrides` 扩展 `provider`/`modelName`。StepSnapshot 继续逐 Turn 记录 `ResolvedModel`，因此跨模型的历史可解释。
+
+### TUI
+
+`/model` 唤起选择器（复用 resume picker），显示 provider/模型/能力徽标/密钥状态；`/model <id>`、`/model @provider <id>`、`/provider`；切换在下一个 Turn 生效；缺密钥的条目不可选。
+
+## 替代方案
+
+### 继续自实现每个协议
+
+只对 Responses 成立。Chat Completions 与 Messages 的流式事件、工具调用增量、错误码、重试语义都要自己跟；三家以上就开始付双倍维护成本。
+
+### 构建期把 SDK 打进 dist（vendoring）
+
+能保住"安装体积接近零"，但 Apache-2.0 的 NOTICE/署名义务、sourcemap 与调试成本都要自己承担，且无法通过语义化版本平滑升级。保留为发布前可选优化，不作为当前默认。
+
+### 统一到第三方 LLM 抽象（如 Vercel AI SDK）
+
+会引入另一层语义与版本节奏，且它的能力模型和本项目的 `ModelCapabilities` / opaque state 不是一一对应。未采用。
+
+### 每 Turn 重开 AgentClient
+
+改动更小，但切换有重开成本，且与"每个 Turn 独立解析模型"的语义不符。未采用（保留为重开路径的降级方案）。
+
+## 后果
+
+- `node_modules` 从 242 MB 增到 307 MB（+65 MB，实测）。两个 SDK 自身 unpacked 分别约 24 MB 与 17 MB（同时发布 CJS/ESM/类型声明）；我们自己的 tarball 仍是 671 KB，`verify-pack` 的 5 MiB / 20 MiB 门槛不受影响。
+- 安装后共 104 个依赖包，许可证分布：MIT 87、ISC 7、Apache-2.0 3、BSD-3-Clause 2、BSD-2-Clause 1、Unlicense 1（`fast-sha256` 是 `standardwebhooks` 的传递依赖）。`Unlicense` 因此进入白名单，扩展该列表需 ADR 变更。
+- SDK 升级需要单独 review：它们的行为变化会直接改变流式语义。
+- 一个响应可能来自不同 provider，日志与 journal 必须带上 provider/model（StepSnapshot 已具备）。
+- 结构化输出在 Anthropic 上默认不可用；不得对外宣称支持。
+
+## 验证
+
+1. `pnpm verify:pack`：依赖集合等于 `runtimeDependencies`（4 项）、安装树逐包许可证断言通过（104 包）、SBOM 列出 4 条 purl、tarball 671 KB 且离线重装成功。
+2. `test/scripts/release-metadata.test.ts`：许可证断言接受宽松许可证、拒绝 GPL/AGPL/缺失；SBOM 组件与依赖集合一一对应。
+3. 后续批次（传输迁移、配置 v3、per-Turn、TUI）各自补齐：新旧传输行为一致的 wire fixture、v2→v3 迁移、跨 provider opaque 回退、`/model` 切换后快照变更。
+
+## 复审条件
+
+- 接入第三家需要原生协议的厂商（Gemini 等），或 Chat Completions 兼容层出现无法绕过的差异；
+- SDK 大版本升级或依赖树显著变化；
+- 安装体积成为发布阻力，需要启用 vendoring；
+- 需要模型级 fallback / 多模型竞速；
+- 需要结构化输出在 Anthropic 上可用（强制工具调用方案）。

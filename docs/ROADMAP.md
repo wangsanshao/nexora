@@ -578,6 +578,9 @@ queued → preparing → sampling
 > 本批本地验收（macOS，2026-11-04）：类型检查、v2 字段校验与幂等重解析、1→2 迁移、用户层生效/项目与 turn 层拒绝、`config read` 不泄露命令与值、用户配置启动 server、HTTP 仍需网络同意、显式文件覆盖、`--fake` 不启动、`verify-pack` 通过。
 >
 > 剩余：OS-crash 证据与发布门槛。
+> 第二十六批「受控依赖集与多 Provider 地基」已落地（2026-11-05）：依赖政策从"零运行时依赖"改为**受控依赖集**（ADR-0026）：`package.json`、`scripts/release-metadata.mjs` 的 `runtimeDependencies` 与 ADR 三处必须逐项一致，新增 `openai@7.51.0` 与 `@anthropic-ai/sdk@1.5.0`（均 Apache-2.0）；`verify-pack` 新增**安装树逐包许可证断言**（104 个包，白名单 Apache-2.0/BSD-2/BSD-3/ISC/MIT/Unlicense），SBOM 与依赖集合一一对应。ADR-0039（零依赖 OpenAI Transport）标记 Superseded，新增 ADR-0045 记录 SDK 化的三种 transport kind、per-Turn 模型解析、配置 v3 与 TUI `/model` 选择器。实测代价：`node_modules` 242 MB → 307 MB（+65 MB）；我们自己的 tarball 仍是 671 KB，5 MiB / 20 MiB 门槛不受影响。
+>
+> 本批本地验收（macOS，2026-11-05）：类型检查、`verify:pack`（依赖 allowlist、许可证断言、SBOM、离线重装）通过；两个 SDK 可从包内解析并实例化。传输迁移、配置 v3、per-Turn 解析与 TUI 选择器尚未实现，按 ADR-0045 的批次表推进。
 
 ### 目标
 

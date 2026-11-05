@@ -539,14 +539,21 @@ interface ModelProvider {
 
 ### 8.2 Transport
 
-OpenAI adapter 自带零依赖 transport，不使用官方 SDK（ADR-0039）：
+传输层由官方 SDK 承担（ADR-0045 取代 ADR-0039），产品语义留在 adapter：
 
-- `node:https` / `node:http`，不跟随 3xx，`accept-encoding: identity`，caller 不能覆盖 `authorization`/`host`/`content-length`。
-- connect、response-head、idle-body、total 四段独立超时；空闲超时按收到字节的间隔计算，模型静默推理不会被判成断连。
-- SSE 支持 LF/CRLF/裸 CR、多行 `data:`、注释与 `[DONE]`；未闭合尾部帧丢弃并交由 collector 报 `unexpected_eof`；非法 UTF-8 与 NUL fail closed。
-- raw 上限由 `ModelRequestLimits` 推导，超限立即销毁连接；`response.completed` 携带完整 output 数组，因此 raw frame 预算与 neutral event 预算不是同一个量。
-- 只从错误体提取 `error.code`/`error.type`，provider `message`/`param` 不进入 `DomainFailure`；`x-request-id` 与 `retry-after` 经白名单清洗后才成为 metadata。
-- transport 只分类失败、不重试；重试由 Turn 层按已输出 item、已提交工具调用与已执行副作用决定。
+- `openai@7.51.0` 负责 Responses 与 Chat Completions 的 HTTP/SSE，`@anthropic-ai/sdk@1.5.0` 负责 Messages；端口层不出现 SDK 类型。
+
+**由 SDK 承担（不再作为本项目的实现承诺）**
+
+- HTTP 连接、SSE 分帧（LF/CRLF、多行 `data:`、注释、`[DONE]`）、连接与空闲超时、基础错误分类。这些行为随 SDK 版本变化，升级 SDK 必须重新验证，不得引用旧传输的测试结论。
+
+**仍由本项目保证**
+
+- SDK 客户端固定 `maxRetries: 0`，重试只由 Turn 层按已输出 item、已提交工具调用与已执行副作用决定。
+- 注入 `boundedFetch`：不跟随 3xx、不带 ambient credentials；caller 不能覆盖 `authorization`/`host`/`content-length`。
+- raw 与 neutral 两层预算：raw frame 数量与累计字节由 adapter 计数并立即中止，neutral event 由 collector 按 `ModelRequestLimits` 校验；未闭合尾部帧由 collector 报 `unexpected_eof`。
+- 错误体只提取 `error.code`/`error.type`；`x-request-id` 与 `retry-after` 经白名单清洗后才成为 metadata；provider 的 `message`/`param` 不进入 `DomainFailure`。
+- 事件 → `ModelItem`、reasoning summary、opaque state、工具调用拼装全部由本项目 mapper 实现（ADR-0045）。
 
 ### 8.3 OpenAI 首发范围
 
@@ -1189,7 +1196,7 @@ Skills 是：
 ### 16.1 本地结构化日志
 
 - stdout 留给 UI 和机器协议；日志只写文件，从不进入 stdout/stderr。
-- 自带 NDJSON sink，不引入运行时依赖（ADR-0041）；`verify-pack` 的零依赖断言不变。
+- 自带 NDJSON sink，不引入日志依赖（ADR-0041）；`verify-pack` 断言依赖集合等于受控 allowlist（ADR-0026）。
 - 默认关闭，`NEXORA_LOG_LEVEL` 是唯一开关（`debug|info|warn|error|off`，非法值按 `off`）。项目配置不能开启、关闭或重定向日志。
 - 每次 invocation 一个文件：`<home>/.nexora/logs/<时间戳>-<invocationId>.log`，目录 0700、文件 0600。
 - child logger 绑定 invocationId、threadId、turnId、stepId、callId；id 只在允许的受众投影里出现。

@@ -3,13 +3,17 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import {
+  allowedDependencyLicenses,
+  assertDependencyLicenses,
+  dependencyPurl,
   assertPackageMetadata,
   assertTarballFiles,
   buildSbom,
   packagePurl,
+  runtimeDependencies,
 } from "../../../../scripts/release-metadata.mjs";
 
-const allowedDependencies = { "@modelcontextprotocol/sdk": "1.32.2", ajv: "8.20.0" };
+const allowedDependencies = runtimeDependencies;
 
 const realPackage = JSON.parse(
   readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
@@ -56,8 +60,13 @@ describe("release metadata gate", () => {
     expect(() => assertPackageMetadata(openExports, { allowedDependencies })).toThrow(/exports/);
 
     const withDependency = structuredClone(realPackage);
-    withDependency["dependencies"] = { "@modelcontextprotocol/sdk": "1.32.2", "left-pad": "1.0.0" };
+    withDependency["dependencies"] = { ...allowedDependencies, "left-pad": "1.0.0" };
+    delete (withDependency["dependencies"] as Record<string, string>)["ajv"];
     expect(() => assertPackageMetadata(withDependency, { allowedDependencies })).toThrow(/allowlisted/);
+
+    const wrongVersion = structuredClone(realPackage);
+    (wrongVersion["dependencies"] as Record<string, string>)["openai"] = "7.50.0";
+    expect(() => assertPackageMetadata(wrongVersion, { allowedDependencies })).toThrow(/allowlisted/);
 
     const wrongFiles = structuredClone(realPackage);
     wrongFiles["files"] = ["dist", "src"];
@@ -78,22 +87,13 @@ describe("release metadata gate", () => {
     const sbom = buildSbom(releaseReady(), { timestamp: "2026-11-04T00:00:00.000Z", tarballSha256: hash });
 
     expect(sbom).toMatchObject({ bomFormat: "CycloneDX", specVersion: "1.5", version: 1 });
-    expect(sbom.components).toEqual([
-      {
-        type: "library",
-        "bom-ref": "pkg:npm/%40modelcontextprotocol/sdk@1.32.2",
-        name: "@modelcontextprotocol/sdk",
-        version: "1.32.2",
-        purl: "pkg:npm/%40modelcontextprotocol/sdk@1.32.2",
-      },
-      {
-        type: "library",
-        "bom-ref": "pkg:npm/ajv@8.20.0",
-        name: "ajv",
-        version: "8.20.0",
-        purl: "pkg:npm/ajv@8.20.0",
-      },
-    ]);
+    // Every runtime dependency appears, and nothing else does.
+    expect(sbom.components.map((component) => component.purl).sort()).toEqual(
+      Object.entries(allowedDependencies)
+        .map(([name, version]) => dependencyPurl(name, version))
+        .sort(),
+    );
+    expect(sbom.components).toHaveLength(4);
     expect(sbom.metadata.timestamp).toBe("2026-11-04T00:00:00.000Z");
     expect(sbom.metadata.component).toMatchObject({
       type: "library",
@@ -112,5 +112,26 @@ describe("release metadata gate", () => {
     expect(sbom.metadata.component.licenses).toEqual([]);
     expect(sbom.metadata.component.hashes).toBeUndefined();
     expect(buildSbom(pkg, { tarballSha256: "not-a-hash" }).metadata.component.hashes).toBeUndefined();
+  });
+
+  it("requires every installed package to carry an allowlisted license", () => {
+    expect(assertDependencyLicenses([
+      { name: "openai", version: "7.51.0", license: "Apache-2.0" },
+      { name: "ajv", version: "8.20.0", license: "MIT" },
+      { name: "shim", version: "1.0.0", license: { type: "ISC" } },
+    ])).toBe(3);
+
+    // A copyleft or missing license fails the gate instead of being ignored.
+    for (const entry of [
+      { name: "copyleft", version: "1.0.0", license: "GPL-3.0" },
+      { name: "unknown", version: "1.0.0" },
+      { name: "stringly", version: "1.0.0", license: { type: "AGPL-3.0" } },
+    ]) {
+      expect(() => assertDependencyLicenses([entry])).toThrow(/license/);
+    }
+
+    // The published allowlist itself must stay permissive-only.
+    expect(allowedDependencyLicenses).not.toContain("GPL-3.0");
+    expect(allowedDependencyLicenses).toContain("Apache-2.0");
   });
 });

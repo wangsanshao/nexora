@@ -8,7 +8,7 @@ Nexora 是一个面向生产级可靠性建设的 Coding Agent CLI，目标是�
 
 阶段 5（产品 Surface）已完成：`nexora exec --jsonl` 输出稳定候选 `jsonl/v1`，`nexora tui` 提供交互界面（含审批、diff/命令卡片、resume picker、usage/context 面板与宽度自适应），`nexora app-server` 提供 experimental JSON-RPC/NDJSON 服务，`doctor`/`config`/`auth status` 提供只读运维入口。阶段 3/4 的持久化、恢复与上下文治理能力已落地，真实副作用仍受 durability、policy 与 approval 门槛约束；目前仍没有可发布版本。
 
-阶段 6（OpenAI 完整化与运维）进行中：OpenAI Responses 已接入 CLI/TUI/app-server 的统一装配，具备零依赖 HTTP/SSE、usage、重试、structured output 与图片输入（三个入口均可提交）。六层 JSONC 配置、内容绑定项目 trust、环境/显式注入 CredentialProvider 以及默认关闭的本地结构化日志已接入。默认仍为 scripted/fake；真实模型必须显式选择模型并在本次运行确认数据出站。OS keychain、protocol schema 与发布门槛仍待补齐。
+阶段 6（OpenAI 完整化与运维）已完成：OpenAI Responses 接入 CLI/TUI/app-server 的统一装配（usage、重试、structured output、图片输入）；六层 JSONC 配置、内容绑定项目 trust、环境/显式注入 CredentialProvider、OS keychain 与默认关闭的本地结构化日志均已落地。阶段 7（MCP）已完成：stdio 与 Streamable HTTP、Ajv 2020-12 校验、白名单、policy/approval、取消、断流恢复、跨 invocation catalog 刷新，并支持把 MCP server 写进用户配置。运行时依赖改为**受控依赖集**（ADR-0026）：`@modelcontextprotocol/sdk`、`ajv`、`openai`、`@anthropic-ai/sdk` 四项精确版本。默认仍为 scripted/fake；真实模型必须显式选择模型并在本次运行确认数据出站。多 Provider 配置与 TUI 模型选择已在 ADR-0045 定案，尚未实现。发布门槛（license、版本、CHANGELOG、trusted publisher 绑定、SBOM 归档）仍未完成。
 
 ## OpenAI 入口
 

@@ -37,9 +37,27 @@ Nexora 通过 npm 发布可执行 CLI。发布链需要防止：
 
 大小阈值是初始安全上限，不是永久产品预算；提高必须有独立 review 和发布理由。
 
-### 运行时依赖例外（阶段 7）
+### 受控依赖集（阶段 7 起，阶段 9 扩展）
 
-零运行时依赖不再成立：MCP 需要 `@modelcontextprotocol/sdk@1.32.2`，客户端校验需要 `ajv@8.20.0`（显式引入，不依赖 SDK 的传递依赖），合计带入 17 个直接依赖与 90+ 个安装包。`scripts/verify-pack.mjs` 改为断言依赖集合**恰好**等于一份精确 allowlist，并保留 `optionalDependencies`/`peerDependencies` 为空；任何新增运行时依赖都必须同时修改 allowlist、本文与 ADR-0044。空缓存离线安装降级为"联网预取后离线重装"，SBOM 从零组件变为列出每个运行时依赖的 purl。
+"零运行时依赖"不再是合同。当前运行时依赖是**精确 allowlist**，四项：
+
+| 包 | 版本 | 许可证 | 引入原因 |
+|---|---|---|---|
+| `@modelcontextprotocol/sdk` | 1.32.2 | MIT | MCP 客户端（ADR-0044）|
+| `ajv` | 8.20.0 | MIT | MCP 参数校验（ADR-0044）|
+| `openai` | 7.51.0 | Apache-2.0 | Responses 与 Chat Completions 传输（ADR-0045）|
+| `@anthropic-ai/sdk` | 1.5.0 | Apache-2.0 | Anthropic Messages 传输（ADR-0045）|
+
+规则：
+
+1. `package.json`、`scripts/release-metadata.mjs` 的 `runtimeDependencies` 与本文必须逐项一致，任何不一致都被 `verify-pack` 拒绝；顺序按 package.json（安装清单按 JSON 比较）。
+2. 每个依赖必须在 ADR 里写明：为什么不能自实现、许可证、安装体积与替代方案。
+3. 许可证白名单为 `Apache-2.0`、`BSD-2-Clause`、`BSD-3-Clause`、`ISC`、`MIT`、`Unlicense`；`verify-pack` 遍历安装树逐包断言，copyleft 或缺失许可证直接失败。扩展该列表是 ADR 变更，不是常规编辑。
+4. `optionalDependencies` 与 `peerDependencies` 必须为空；禁止 postinstall 下载二进制。
+5. 空缓存离线安装已降级为"联网预取后离线重装"，SBOM 列出每个运行时依赖的 purl（不是零组件）。
+6. 安装体积是已知代价：两个 Provider SDK 让 `node_modules` 从 242 MB 增到 307 MB（+65 MB，实测）。该增量已被接受（ADR-0045），发布说明必须写明。
+
+导入边界不变：依赖只在 adapter 内使用，端口层不出现 SDK 类型。
 
 ### 阶段 6 已实现的元数据与 provenance 前置门槛
 
@@ -47,10 +65,11 @@ Nexora 通过 npm 发布可执行 CLI。发布链需要防止：
 
 - 身份：name、semver、description、repository（`type: git`、精确 URL、`directory: packages/nexora`）、homepage、bugs、至少三个小写 keywords。
 - 发布意图：`publishConfig.access: "public"` 与 `publishConfig.provenance: true` 必须显式存在；缺失即失败，避免"忘记开 provenance 也能发布"。
-- 表面：`files` 只能是 `["dist"]`，`exports` 只能是 `./jsonl/v1` 与 `./app-server/experimental`，`dependencies`/`optionalDependencies`/`peerDependencies` 必须为空。
+- 表面：`files` 只能是 `["dist"]`，`exports` 只能是 `./jsonl/v1` 与 `./app-server/experimental`；`dependencies` 必须**恰好等于** `runtimeDependencies`，`optionalDependencies`/`peerDependencies` 必须为空。
 - tarball：只允许 `package.json`、`README.md`、`LICENSE*` 与 `dist/**`；包内 README 存在时必须在 tarball 中。
 - 发布档（`--release`）：版本不能是 `0.0.0`、`license` 必须是 SPDX 标识符、包内 `README.md` 必须存在。默认档允许占位版本，因此 CI 每次都能跑；发布档是发布前的人工门槛。
-- SBOM：每次验证生成 `.cache/release/<name>-<version>.sbom.cdx.json`（CycloneDX 1.5、`components: []`、purl、tarball SHA-256），并在脚本内断言 hash 与打包产物的 hash 一致。
+- SBOM：每次验证生成 `.cache/release/<name>-<version>.sbom.cdx.json`（CycloneDX 1.5、每个运行时依赖一条 purl、tarball SHA-256），并在脚本内断言 hash 与打包产物的 hash 一致。
+- 许可证：遍历安装后的 `node_modules`，逐包断言许可证在 allowlist 内，并打印被检查的包数量。
 
 这些门槛不改变"阶段 8 才真正发布"的结论：OIDC trusted publisher、发布 workflow、SBOM 归档/attestation 与发布后 smoke 仍未建立，见 [RELEASE.md](../RELEASE.md)。
 
@@ -122,7 +141,7 @@ Release 必须：
 4. action SHA 审计和依赖更新流程；
 5. 三平台双 Node pack/clean install；
 6. provenance subject 与 tag/commit/package 校验；
-7. SBOM、license 和 dependency audit；
+7. SBOM 与许可证断言（安装树逐包检查）；依赖升级审计；
 8. 发布后 registry tarball smoke；
 9. 回滚/撤回流程演练；
 10. 无长期 npm token。
@@ -132,5 +151,6 @@ Release 必须：
 - CI/provider 或 npm Trusted Publishing 机制变化；
 - 新增公开包、native runtime dependency 或 install script；
 - tarball 阈值、bundling 或 package exports 变化；
+- 受控依赖集新增成员、许可证白名单扩展或安装体积显著变化；
 - provenance/SBOM 标准变化；
 - 发生依赖投毒、action compromise、secret 泄漏或错误发布。

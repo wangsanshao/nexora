@@ -1,12 +1,18 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { assertPackageMetadata, assertTarballFiles, buildSbom } from "./release-metadata.mjs";
+import {
+  assertDependencyLicenses,
+  assertPackageMetadata,
+  assertTarballFiles,
+  buildSbom,
+  runtimeDependencies,
+} from "./release-metadata.mjs";
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = path.resolve(scriptDirectory, "..");
@@ -21,6 +27,48 @@ const MAX_TARBALL_BYTES = 5 * 1024 * 1024;
 const MAX_UNPACKED_BYTES = 20 * 1024 * 1024;
 const MAX_SINGLE_FILE_BYTES = 5 * 1024 * 1024;
 const releaseMode = process.argv.includes("--release");
+
+/**
+ * Every package npm installed, including transitive ones. The budget keeps a
+ * pathological tree from turning the release gate into a hang.
+ */
+async function collectInstalledPackages(root) {
+  const packages = [];
+  const budget = { seen: 0 };
+  const walk = async (directory, depth) => {
+    if (depth > 6 || budget.seen > 2_000) return;
+    let entries;
+    try {
+      entries = await readdir(directory, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      if (entry.name === ".bin") continue;
+      const full = path.join(directory, entry.name);
+      const manifest = path.join(full, "package.json");
+      if (existsSync(manifest)) {
+        budget.seen += 1;
+        try {
+          const pkg = JSON.parse(await readFile(manifest, "utf8"));
+          packages.push({
+            name: typeof pkg.name === "string" ? pkg.name : entry.name,
+            version: typeof pkg.version === "string" ? pkg.version : "0.0.0",
+            ...(pkg.license === undefined ? {} : { license: pkg.license }),
+          });
+        } catch {
+          throw new Error(`Unreadable package manifest: ${manifest}`);
+        }
+        await walk(path.join(full, "node_modules"), depth + 1);
+      } else {
+        await walk(full, depth + 1);
+      }
+    }
+  };
+  await walk(root, 0);
+  return packages;
+}
 
 function assert(condition, message) {
   if (!condition) {
@@ -110,9 +158,9 @@ try {
 
   const sourcePackage = JSON.parse(await readFile(path.join(packageRoot, "package.json"), "utf8"));
   const readmePresent = existsSync(path.join(packageRoot, "README.md"));
-  // MCP is the first runtime dependency; the allowlist keeps it explicit and
-  // exact instead of letting the dependency set grow silently.
-  const allowedDependencies = { "@modelcontextprotocol/sdk": "1.32.2", ajv: "8.20.0" };
+  // Order matches package.json because the installed manifest is compared as
+  // JSON; the set itself lives next to the license gate so the tests share it.
+  const allowedDependencies = runtimeDependencies;
   assertPackageMetadata(sourcePackage, { release: releaseMode, readmePresent, allowedDependencies });
 
   const packOutput = runNpm(["pack", "--json", "--pack-destination", packDirectory], {
@@ -133,6 +181,9 @@ try {
   assertTarballFiles(filePaths, { readmePresent });
   assert(filePaths.includes("dist/bin/nexora.js"), "Tarball is missing dist/bin/nexora.js");
   assert(filePaths.includes("dist/cli/run-cli.js"), "Tarball is missing dist/cli/run-cli.js");
+  // The TUI runtime is a build-time bundle, so a pack taken while it was being
+  // rewritten would install cleanly and only fail when the surface is imported.
+  assert(filePaths.includes("dist/tui/app.js"), `Tarball is missing dist/tui/app.js (tui entries: ${filePaths.filter((f) => f.includes("tui")).length}, total ${filePaths.length})`);
   assert(!filePaths.some((filePath) => filePath.includes("testkit")), "Tarball contains testkit files");
   assert(!filePaths.some((filePath) => filePath.startsWith("test/")), "Tarball contains tests");
   assert(!filePaths.some((filePath) => filePath.startsWith("src/")), "Tarball contains TypeScript source");
@@ -186,6 +237,12 @@ try {
     ],
     { cwd: installDirectory },
   );
+
+  // Our own manifest is checked by assertPackageMetadata above; its license is a
+  // release-mode decision, so the dependency scan covers only what we pull in.
+  const installedPackages = (await collectInstalledPackages(path.join(installDirectory, "node_modules")))
+    .filter((pkg) => pkg.name !== "@nexora-codeworks/nexora-code");
+  const licensedCount = assertDependencyLicenses(installedPackages);
 
   const installedPackage = JSON.parse(
     await readFile(
@@ -300,6 +357,7 @@ try {
   console.log(`Tarball bytes: ${packResult.size}`);
   console.log(`Unpacked bytes: ${packResult.unpackedSize}`);
   console.log(`Installed command version: ${version}`);
+  console.log(`Installed dependency packages: ${licensedCount} (licenses allowlisted)`);
   console.log(`Release gate: ${releaseMode ? "release" : "default (placeholder version allowed)"}`);
   console.log(`SBOM: ${sbomPath}`);
 } finally {
