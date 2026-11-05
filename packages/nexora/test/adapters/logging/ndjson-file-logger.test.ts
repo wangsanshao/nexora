@@ -145,6 +145,8 @@ describe("invocation file logger", () => {
     expect(parseLogLevel("off")).toBe("off");
     expect(parseLogLevel("debug")).toBe("debug");
     expect(parseLogLevel("verbose")).toBe("off");
-    expect(defaultLogDirectory("/home/user")).toBe("/home/user/.nexora/logs");
+    // The fixture home is written POSIX-style, but the join uses the host
+    // separator, so assert the segments instead of a literal path.
+    expect(defaultLogDirectory("/home/user").split(path.sep)).toEqual(["", "home", "user", ".nexora", "logs"]);
   });
 });
