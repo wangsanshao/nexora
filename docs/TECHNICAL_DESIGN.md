@@ -1045,7 +1045,17 @@ Canonical intent 是版本化协议，不使用隐式 `JSON.stringify()`：定�
 
 多文件 patch 不宣称真正事务，必须区分 `committed`、`partially_applied` 和 `failed_before_commit`。纯 Node 路径 API 无法对抗所有同机恶意并发进程和目录句柄级 TOCTOU；首版威胁模型默认信任同一用户下的其他本地进程不会恶意竞态，native backend 才能提高这一安全边界。
 
-### 13.6 Sandbox 诚实边界
+### 13.6 Durability 档与写工具
+
+阶段 6 引入显式的 durability 档（ADR-0031）：`none`、`process-crash`、`os-crash`。当前只实现 `process-crash`：
+
+- 探针在 state 目录完成文件 sync、目录 sync 与原子 rename 后，再要求挂载类型在白名单内（macOS APFS；Linux ext2/3/4、xfs、btrfs）；其余一律 `none` 并给 `durability_local_filesystem_unverified`。Windows 不在白名单内。
+- 写工具门禁要求四个条件同时成立：档位 ≥ `process-crash`、工具在本次 invocation 的白名单、工具声明 `duplicateExecutionGuard: "preimage"`、以及三层显式开关（`--allow-apply-patch`、`--accept-process-crash-durability`、`--accept-metadata-loss`）。缺少任一项返回固定码，不静默降级。
+- 只有 `apply_patch` 满足条件：每个 change 带 `expectedSha256`，重复执行在 preimage 校验处失败，因此 at-least-once 退化为可检测错误。`process`/`network` 保持拒绝，即使未来达到 `os-crash` 也需单独决策。
+- 三入口共享同一组 per-invocation 开关；项目配置、环境变量与 per-turn 覆写不能开启。
+- 可观测性：日志 `storage.durability`、TUI `durability: <tier>`、doctor 的 sandbox 提示。
+
+### 13.7 Sandbox 诚实边界
 
 纯 Node 首版能提供：
 

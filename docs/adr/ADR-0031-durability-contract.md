@@ -4,7 +4,7 @@
 
 Accepted
 
-GitHub Actions runs `33180866893` 和 `33183557946` 已在六格矩阵通过 process-crash、lock/fencing、file sync、目录 capability、rename、artifact ordering 和 fail-closed contract。当前没有任何组合获得 OS-crash 或断电级真实副作用资格；阶段 3 在新增对应证据并更新支持矩阵前必须拒绝所有 write/process/network 副作用。
+GitHub Actions runs `33180866893` 和 `33183557946` 已在六格矩阵通过 process-crash、lock/fencing、file sync、目录 capability、rename、artifact ordering 和 fail-closed contract。当前没有任何组合获得 OS-crash 或断电级真实副作用资格。阶段 6 按下面的「Tier P 范围」开放了单一 write 工具（`apply_patch`）的进程崩溃级使用；`process`、`network` 与 OS-crash 级承诺仍然关闭。
 
 ## Windows 目录同步补充（2026-11-02，已实现）
 
@@ -15,6 +15,38 @@ Windows 没有 Node 可用的目录句柄。实现位于 `adapters/persistence/w
 - 目录同步同时收敛到契约：barrier 是文件级 sync；只有新建目录项或 rename 才同步父目录（JSONL 在首次创建 journal 时同步一次，segmented journal 在 segment/rotation/manifest 发布时同步）。这修正了此前每个 barrier 都同步父目录的过度实现。
 
 后果：Windows 上 durability probe 可以报告 `directorySyncVerified: true`，但 `StateDurabilityCapability.verified` 仍为 `false`，`ProductionSideEffectSafetyGate` 继续拒绝 write/process 副作用，直到阶段 3 门槛开启。评估与实测数据见 [Windows 目录 Durability 评估](../spikes/windows-durability.md)。
+
+## 阶段 6 Tier P 范围（2026-11-04，已实现）
+
+### 声明
+
+可用存储与工况声明 **process-crash** 级：barrier 覆盖的连续 journal 前缀在进程被杀或崩溃后可恢复，`executionStarted` 与终态输出不会随进程消失。**不声明** OS 崩溃或断电级：这些窗口内 `executionStarted` 可能丢失，而副作用已经落盘，恢复无法区分"未执行"与"已执行但无记录"。
+
+### 为什么只开 `apply_patch`
+
+`apply_patch` 的每个 change 都带 `expectedSha256`。重复执行会在 preimage 校验处失败，因此 at-least-once 退化为**可检测的错误**，而不是静默二次写入。`process`（父进程被杀后子进程可能继续运行）与 `network`（重复请求无法用本地状态判定）没有等价保护，保持关闭，即使未来达到 os-crash 级也需要单独决策。
+
+### 门禁条件（全部满足才允许）
+
+1. 存储能力 `tier >= process-crash`：原语探针通过，且 state 目录位于白名单本地文件系统（macOS APFS；Linux ext2/3/4、xfs、btrfs）。Windows、网络挂载、FUSE/同步盘与无法识别的挂载一律 `tier: none`（`durability_local_filesystem_unverified`）。
+2. 工具在本次 invocation 的写工具白名单内（当前只有 `apply_patch`）。
+3. 工具声明 `duplicateExecutionGuard: "preimage"`。
+4. 操作者提供三层显式开关：`--allow-apply-patch`（权限/policy）、`--accept-process-crash-durability`（durability 档）、`--accept-metadata-loss`（ACL/xattr/timestamps 可能变化）。三者都是 per-invocation，项目配置、环境变量之外的配置文件与 per-turn 覆写都不能开启。
+5. policy/approval 仍独立生效；缺少 approval 时按拒绝处理。
+
+任一条件不满足时 gate 返回固定码：`production_durability_unverified`、`durability_local_filesystem_unverified`、`write_tool_not_allowed`、`duplicate_guard_missing`、`production_side_effect_not_allowed`。
+
+### 可观测性
+
+- 日志记录 `storage.durability`（`status` = tier，`code` = reason）。
+- TUI 状态行显示 `durability: <tier>`，不再用 "verified/unverified" 掩盖档位。
+- `doctor` 的 `sandbox` 检查注明写工具需要上述开关。
+
+### 已知风险
+
+- OS 崩溃或断电可能造成"已修改但无记录"或"有记录但未修改"；前者只能靠用户检查，恢复不会自动重试（uncertain 语义只在 journal 仍可读时生效）。
+- 没有 crash-injection 证据，因此不得把本档描述为数据安全或断电安全。
+- 网络盘/同步盘用户仍只能只读；这是有意的 fail closed。
 
 ## 背景
 

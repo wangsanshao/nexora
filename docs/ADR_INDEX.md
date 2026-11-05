@@ -44,7 +44,7 @@
 | [ADR-0028](./adr/ADR-0028-public-protocol-compatibility.md) | 公共协议兼容策略与机器可读 schema | Accepted | 6 | 稳定 JSONL v1 与 experimental app-server 分离；schema 由声明表生成、`additionalProperties: false`；v1 内只增不减 |
 | [ADR-0029](./adr/ADR-0029-thread-lock-and-fencing.md) | Thread Exclusive Lock 与 Fencing | Accepted | 0/4 | 六格 process-crash contract 通过；OS-crash durability 由 ADR-0031 的全局副作用 fail-closed 约束 |
 | ADR-0030 | Artifact Store | 已确定 | 3/4 | 大输出外置；先 durable 再写 journal 引用，并实现引用追踪/GC/配额 |
-| [ADR-0031](./adr/ADR-0031-durability-contract.md) | Durability Contract 与故障模型 | Accepted | 0/3/4 | 六格 process-crash contract 通过；OS-crash/断电无支持组合，阶段 3 证据前全部真实副作用 fail closed |
+| [ADR-0031](./adr/ADR-0031-durability-contract.md) | Durability Contract 与故障模型 | Accepted | 0/3/4 | 六格 process-crash contract 通过；阶段 6 开放 Tier P 下 preimage 校验的 `apply_patch`（三层显式开关），process/network 与 OS-crash 仍关闭 |
 | [ADR-0032](./adr/ADR-0032-session-data-privacy.md) | Session Data Privacy | Accepted | 0/4 | journal/artifact 保存恢复内容；日志/遥测/公开协议单独脱敏，状态目录受保护 |
 | [ADR-0033](./adr/ADR-0033-provider-reasoning-and-opaque-state.md) | Provider Reasoning 与 Opaque State | Accepted | 2/6 | response opaque payload 的 `outputJson` 校验、bounded collection、canonical opaque ModelItem/replay 已实现 |
 | [ADR-0034](./adr/ADR-0034-audience-specific-event-projection.md) | Audience-specific Event Projection | Accepted | 2/5 | reducer、CoreEvent projector 与 machine-readable public draft DTO projector 已分离实现 |

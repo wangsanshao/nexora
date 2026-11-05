@@ -537,7 +537,11 @@ queued → preparing → sampling
 >
 > 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（132 个文件，1707 passed / 5 skipped）、`pnpm verify:pack`（含元数据断言与 SBOM）及 `--release` 预期失败路径通过；未在 Linux/Windows 重跑打包，未执行真实发布。
 >
-> 剩余：真实副作用仍须独立 durability 门槛，不据本次模型入口接入宣告 Alpha。
+> 第十六批「Tier P 写工具」已落地（2026-11-04）：引入 `domain/durability.ts` 的三档模型（none/process-crash/os-crash）；probe 在文件/目录 sync 与原子 rename 通过后，再按挂载白名单（macOS APFS；Linux ext2/3/4、xfs、btrfs）声明 `process-crash`，其余保持 `none`。`ProductionSideEffectSafetyGate` 改为要求档位、写工具白名单、`duplicateExecutionGuard: "preimage"` 三者同时成立；只有 `apply_patch` 满足（`expectedSha256` 使重复执行变为可检测错误）。CLI/TUI/app-server 共享三个 per-invocation 开关：`--allow-apply-patch`、`--accept-process-crash-durability`、`--accept-metadata-loss`；项目配置与 per-turn 不能开启。`process`/`network` 仍拒绝；缺少开关时返回 `production_durability_unverified` / `durability_local_filesystem_unverified` / `write_tool_not_allowed` / `duplicate_guard_missing`。日志记录 `storage.durability`，TUI 显示档位，doctor 提示所需开关。决策与已知风险见 ADR-0031「Tier P 范围」。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（134 个文件，1722 passed / 5 skipped）、`verify-pack` 零依赖断言通过；未在 Linux/Windows 验证挂载白名单，未做 OS-crash/断电故障注入。
+>
+> 剩余：OS-crash / 断电级证据（Tier O）与发布门槛。未取得该证据前不得把当前能力描述为断电安全，也不得开放 `process`/`network`。
 
 ### 目标
 

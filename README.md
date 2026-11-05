@@ -82,6 +82,26 @@ nexora doctor --bundle ./doctor.json   # 0600 脱敏 bundle，可分享
 - 覆盖安装（node/platform/tui-runtime）、配置分层与 trust、凭据元数据、state 权限、journal manifest 与末段尾部、held lock、磁盘余量、日志目录、`rg`/`git` 与 sandbox 边界。
 - bundle 只保留 invocationId、事件名、级别、白名单字段与固定 errorCode；不含 Thread/Turn 标识、路径或日志正文。
 
+## 写工具（文件修改）
+
+默认只读。要允许模型修改文件，必须在**同一次 invocation** 上同时给出三个开关：
+
+```bash
+nexora exec --provider openai --model <id> --allow-model-network \
+  --allow-apply-patch \
+  --accept-process-crash-durability \
+  --accept-metadata-loss \
+  --workspace <仓库路径> "把 README 的命令示例补全"
+```
+
+- `--allow-apply-patch`：注册并允许 `apply_patch`（权限仍是 `workspace-write`，仍需审批）。
+- `--accept-process-crash-durability`：接受只覆盖**进程崩溃**的 durability 档。OS 崩溃或断电时 `executionStarted` 可能丢失，而修改已经落盘，恢复无法区分"没执行"和"执行过但没记录"。
+- `--accept-metadata-loss`：接受 patch 可能改变文件的 ACL/xattr/timestamps。
+
+限制：只有 `apply_patch` 可用（每个 change 带 `expectedSha256`，重复执行会失败而不是二次写入）；`process`/`network` 仍未开放；`stateDir` 必须在白名单本地文件系统上（macOS APFS、Linux ext2/3/4/xfs/btrfs），网络盘/FUSE/同步盘与 Windows 报告 `durability: none` 并拒绝写工具。项目配置与 per-turn 覆写不能开启任何一项。
+
+`nexora doctor` 与 TUI 状态行会显示实际 durability 档。
+
 ## 本地日志
 
 日志默认关闭，并且从不写入 stdout/stderr：
