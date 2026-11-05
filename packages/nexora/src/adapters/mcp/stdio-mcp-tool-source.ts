@@ -10,6 +10,7 @@ import {
 } from "../../application/tools/tool-execution-envelope.js";
 import { mcpLimits, type McpConfig, type McpServerConfig } from "../../application/tools/mcp-config.js";
 import type { ToolDefinition } from "../../application/tools/tool-registry.js";
+import { createMcpInputValidatorCompiler, type McpInputValidatorCompiler } from "./mcp-input-validator.js";
 
 export type McpStartErrorCode = "mcp_server_unavailable" | "mcp_tools_unavailable";
 
@@ -176,12 +177,23 @@ async function listAllTools(client: Client, deadlineSignal: AbortSignal, timeout
   return tools;
 }
 
-function buildTool(server: McpServerConfig, remote: Record<string, unknown>, client: Client, used: Set<string>): ToolDefinition | null {
+function buildTool(
+  server: McpServerConfig,
+  remote: Record<string, unknown>,
+  client: Client,
+  used: Set<string>,
+  compile: McpInputValidatorCompiler,
+): ToolDefinition | null {
   const remoteName = remote["name"];
   const schema = remote["inputSchema"];
   if (typeof remoteName !== "string" || remoteName.length === 0 || remoteName.length > 128) return null;
   if (typeof schema !== "object" || schema === null || (schema as Record<string, unknown>)["type"] !== "object") return null;
   if (Buffer.byteLength(JSON.stringify(schema), "utf8") > maxSchemaBytes) return null;
+  const clone = structuredClone(schema) as JsonObject;
+  // A schema we cannot compile must not produce a tool: the server would then
+  // receive arguments nothing checked.
+  const validator = compile(clone);
+  if (validator === null) return null;
 
   const base = `mcp__${server.name}__${sanitizeName(remoteName)}`.slice(0, maxToolNameChars);
   let localName = base;
@@ -203,11 +215,12 @@ function buildTool(server: McpServerConfig, remote: Record<string, unknown>, cli
     sideEffect: server.readOnly ? "read" : "process",
     concurrency: "parallel-safe",
     input: {
-      schema: structuredClone(schema) as JsonObject,
+      schema: clone,
       parse(input: unknown): unknown {
         if (typeof input !== "object" || input === null || Array.isArray(input)) {
           throw new TypeError("MCP tool arguments must be an object");
         }
+        if (!validator.validate(input)) throw new TypeError("MCP tool arguments do not match the schema");
         return input;
       },
     },
@@ -242,6 +255,7 @@ export async function openMcpTools(config: McpConfig, options: OpenMcpToolSource
   const startTimeoutMs = options.startTimeoutMs ?? mcpLimits.defaultTimeoutMs;
   const clients: Client[] = [];
   const tools: ToolDefinition[] = [];
+  const compile = createMcpInputValidatorCompiler();
   const servers: McpServerSummary[] = [];
   const usedNames = new Set<string>();
 
@@ -266,7 +280,7 @@ export async function openMcpTools(config: McpConfig, options: OpenMcpToolSource
         let accepted = 0;
         for (const remote of listed) {
           if (accepted >= maxToolsPerServer) break;
-          const tool = buildTool(server, remote, client, usedNames);
+          const tool = buildTool(server, remote, client, usedNames, compile);
           if (tool === null) continue;
           tools.push(tool);
           accepted += 1;

@@ -112,7 +112,7 @@ try {
   const readmePresent = existsSync(path.join(packageRoot, "README.md"));
   // MCP is the first runtime dependency; the allowlist keeps it explicit and
   // exact instead of letting the dependency set grow silently.
-  const allowedDependencies = { "@modelcontextprotocol/sdk": "1.32.2" };
+  const allowedDependencies = { "@modelcontextprotocol/sdk": "1.32.2", ajv: "8.20.0" };
   assertPackageMetadata(sourcePackage, { release: releaseMode, readmePresent, allowedDependencies });
 
   const packOutput = runNpm(["pack", "--json", "--pack-destination", packDirectory], {

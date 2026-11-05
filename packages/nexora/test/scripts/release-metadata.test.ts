@@ -9,7 +9,7 @@ import {
   packagePurl,
 } from "../../../../scripts/release-metadata.mjs";
 
-const allowedDependencies = { "@modelcontextprotocol/sdk": "1.32.2" };
+const allowedDependencies = { "@modelcontextprotocol/sdk": "1.32.2", ajv: "8.20.0" };
 
 const realPackage = JSON.parse(
   readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
@@ -25,7 +25,7 @@ function releaseReady(): Record<string, unknown> {
 
 describe("release metadata gate", () => {
   it("accepts the shipped package in default mode", () => {
-    expect(() => assertPackageMetadata(realPackage, { readmePresent: true, allowedDependencies: { "@modelcontextprotocol/sdk": "1.32.2" } })).not.toThrow();
+    expect(() => assertPackageMetadata(realPackage, { readmePresent: true, allowedDependencies })).not.toThrow();
     expect(realPackage).toMatchObject({
       publishConfig: { access: "public", provenance: true },
       repository: { type: "git", directory: "packages/nexora" },
@@ -56,7 +56,7 @@ describe("release metadata gate", () => {
     expect(() => assertPackageMetadata(openExports, { allowedDependencies })).toThrow(/exports/);
 
     const withDependency = structuredClone(realPackage);
-    withDependency["dependencies"] = { "left-pad": "1.0.0" };
+    withDependency["dependencies"] = { "@modelcontextprotocol/sdk": "1.32.2", "left-pad": "1.0.0" };
     expect(() => assertPackageMetadata(withDependency, { allowedDependencies })).toThrow(/allowlisted/);
 
     const wrongFiles = structuredClone(realPackage);
@@ -78,13 +78,22 @@ describe("release metadata gate", () => {
     const sbom = buildSbom(releaseReady(), { timestamp: "2026-11-04T00:00:00.000Z", tarballSha256: hash });
 
     expect(sbom).toMatchObject({ bomFormat: "CycloneDX", specVersion: "1.5", version: 1 });
-    expect(sbom.components).toEqual([{
-      type: "library",
-      "bom-ref": "pkg:npm/%40modelcontextprotocol/sdk@1.32.2",
-      name: "@modelcontextprotocol/sdk",
-      version: "1.32.2",
-      purl: "pkg:npm/%40modelcontextprotocol/sdk@1.32.2",
-    }]);
+    expect(sbom.components).toEqual([
+      {
+        type: "library",
+        "bom-ref": "pkg:npm/%40modelcontextprotocol/sdk@1.32.2",
+        name: "@modelcontextprotocol/sdk",
+        version: "1.32.2",
+        purl: "pkg:npm/%40modelcontextprotocol/sdk@1.32.2",
+      },
+      {
+        type: "library",
+        "bom-ref": "pkg:npm/ajv@8.20.0",
+        name: "ajv",
+        version: "8.20.0",
+        purl: "pkg:npm/ajv@8.20.0",
+      },
+    ]);
     expect(sbom.metadata.timestamp).toBe("2026-11-04T00:00:00.000Z");
     expect(sbom.metadata.component).toMatchObject({
       type: "library",

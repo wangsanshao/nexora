@@ -18,6 +18,21 @@ const tools = [
     description: "Returns more text than the adapter keeps",
     inputSchema: { type: "object", properties: {} },
   },
+  {
+    name: "count",
+    description: "Requires a strict integer and no extra properties",
+    inputSchema: {
+      type: "object",
+      properties: { n: { type: "integer" } },
+      required: ["n"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "broken",
+    description: "Schema cannot be compiled",
+    inputSchema: { type: "object", properties: { x: { $ref: "https://example.invalid/x.json" } } },
+  },
 ];
 
 function send(message) {

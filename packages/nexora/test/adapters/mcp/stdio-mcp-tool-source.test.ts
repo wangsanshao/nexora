@@ -25,9 +25,9 @@ describe("stdio MCP tool source", () => {
     const source = await openMcpTools(config(true), { version: "test", startTimeoutMs: 5_000 });
     try {
       expect(source.tools.map((tool) => tool.name).sort()).toEqual([
-        "mcp__fake__boom", "mcp__fake__echo", "mcp__fake__huge",
+        "mcp__fake__boom", "mcp__fake__count", "mcp__fake__echo", "mcp__fake__huge",
       ]);
-      expect(source.servers).toEqual([{ name: "fake", readOnly: true, toolCount: 3 }]);
+      expect(source.servers).toEqual([{ name: "fake", readOnly: true, toolCount: 4 }]);
       const echo = source.tools.find((tool) => tool.name === "mcp__fake__echo")!;
       expect(echo).toMatchObject({ sideEffect: "read", concurrency: "parallel-safe" });
       expect(echo.revision).toBe("mcp-fake-v1");
