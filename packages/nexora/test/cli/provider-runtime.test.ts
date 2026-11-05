@@ -441,7 +441,8 @@ describe("createProviderRuntime", () => {
       reasoningSummaries: false,
       providerOpaqueState: false,
       structuredOutput: true,
-      imageInput: false,
+      // Chat completions can carry images; the vendor decides per model.
+      imageInput: true,
     });
   });
 

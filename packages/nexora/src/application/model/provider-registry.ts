@@ -67,10 +67,13 @@ export const providerKindCapabilities: Readonly<Record<ProviderKind, ModelCapabi
   "openai-chat": Object.freeze({
     toolCalls: true,
     parallelToolCalls: true,
+    // Chat completions cannot carry reasoning summaries or continuation state.
     reasoningSummaries: false,
     providerOpaqueState: false,
+    // The protocol can express both; whether a given vendor honours them is a
+    // per-model fact the descriptor narrows.
     structuredOutput: true,
-    imageInput: false,
+    imageInput: true,
   }),
   "anthropic-messages": Object.freeze({
     toolCalls: true,

@@ -59,11 +59,18 @@ describe("provider registry", () => {
     expect(() => resolveProviderTarget(registry(), { provider: "missing", model: "x" }))
       .toThrow(expect.objectContaining({ code: "provider_unknown" }));
 
+    // Reasoning summaries cannot be carried by chat completions at all.
     const widening: ProviderRegistry = {
       chat: { kind: "openai-chat", baseUrl: "https://example.invalid/v1", models: [{ id: "m", capabilities: { reasoningSummaries: true } }] },
     };
     expect(() => resolveProviderTarget(widening, { provider: "chat", model: "m" }))
       .toThrow(ProviderRegistryError);
+
+    // A vendor that supports images narrows nothing; one that does not says so.
+    const imageCapable = resolveProviderTarget(registry(), { provider: "local", model: "m" });
+    expect(imageCapable.capabilities.imageInput).toBe(true);
+    const textOnly = resolveProviderTarget(registry(), { provider: "deepseek", model: "deepseek-chat" });
+    expect(textOnly.capabilities.imageInput).toBe(false);
   });
 
   it("falls back to the built-in OpenAI entry and never prints base URLs", () => {
