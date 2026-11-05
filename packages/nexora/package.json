@@ -2,6 +2,22 @@
   "name": "@nexora-codeworks/nexora-code",
   "version": "0.0.0",
   "description": "A production-grade coding agent CLI.",
+  "keywords": [
+    "coding-agent",
+    "cli",
+    "openai",
+    "agent",
+    "jsonl"
+  ],
+  "homepage": "https://github.com/wangsanshao/nexora#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wangsanshao/nexora.git",
+    "directory": "packages/nexora"
+  },
+  "bugs": {
+    "url": "https://github.com/wangsanshao/nexora/issues"
+  },
   "type": "module",
   "bin": {
     "nexora": "./dist/bin/nexora.js"
@@ -27,6 +43,7 @@
     "clean": "tsc -b --clean"
   },
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "provenance": true
   }
 }

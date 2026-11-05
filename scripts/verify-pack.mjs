@@ -1,9 +1,12 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+import { assertPackageMetadata, assertTarballFiles, buildSbom } from "./release-metadata.mjs";
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = path.resolve(scriptDirectory, "..");
@@ -17,6 +20,7 @@ const npmCacheDirectory = path.join(temporaryRoot, "npm-cache");
 const MAX_TARBALL_BYTES = 5 * 1024 * 1024;
 const MAX_UNPACKED_BYTES = 20 * 1024 * 1024;
 const MAX_SINGLE_FILE_BYTES = 5 * 1024 * 1024;
+const releaseMode = process.argv.includes("--release");
 
 function assert(condition, message) {
   if (!condition) {
@@ -105,12 +109,14 @@ try {
   );
 
   const sourcePackage = JSON.parse(await readFile(path.join(packageRoot, "package.json"), "utf8"));
+  const readmePresent = existsSync(path.join(packageRoot, "README.md"));
   for (const section of ["dependencies", "optionalDependencies"]) {
     assert(
       Object.keys(sourcePackage[section] ?? {}).length === 0,
       `Empty-cache offline verification requires ${section} to remain empty`,
     );
   }
+  assertPackageMetadata(sourcePackage, { release: releaseMode, readmePresent });
 
   const packOutput = runNpm(["pack", "--json", "--pack-destination", packDirectory], {
     cwd: packageRoot,
@@ -127,12 +133,7 @@ try {
   );
 
   const filePaths = packResult.files.map((file) => file.path).sort();
-  const allowedFiles = new Set(["package.json"]);
-  const unexpectedFiles = filePaths.filter(
-    (filePath) => !allowedFiles.has(filePath) && !filePath.startsWith("dist/"),
-  );
-
-  assert(unexpectedFiles.length === 0, `Unexpected files in tarball: ${unexpectedFiles.join(", ")}`);
+  assertTarballFiles(filePaths, { readmePresent });
   assert(filePaths.includes("dist/bin/nexora.js"), "Tarball is missing dist/bin/nexora.js");
   assert(filePaths.includes("dist/cli/run-cli.js"), "Tarball is missing dist/cli/run-cli.js");
   assert(!filePaths.some((filePath) => filePath.includes("testkit")), "Tarball contains testkit files");
@@ -140,6 +141,20 @@ try {
   assert(!filePaths.some((filePath) => filePath.startsWith("src/")), "Tarball contains TypeScript source");
 
   const tarballPath = path.join(packDirectory, packResult.filename);
+  const tarballSha256 = createHash("sha256").update(await readFile(tarballPath)).digest("hex");
+  const sbomDirectory = path.join(repositoryRoot, ".cache", "release");
+  await mkdir(sbomDirectory, { recursive: true });
+  const sbomPath = path.join(
+    sbomDirectory,
+    `${packResult.name.replace(/^@[^/]+\//, "")}-${packResult.version}.sbom.cdx.json`,
+  );
+  const sbom = buildSbom(sourcePackage, { tarballSha256 });
+  await writeFile(sbomPath, `${JSON.stringify(sbom, null, 2)}\n`);
+  assert(sbom.components.length === 0, "SBOM must record zero runtime components");
+  assert(
+    sbom.metadata.component.hashes[0].content === tarballSha256,
+    "SBOM tarball hash does not match the packed artifact",
+  );
   runNpm(
     [
       "install",
@@ -256,6 +271,8 @@ try {
   console.log(`Tarball bytes: ${packResult.size}`);
   console.log(`Unpacked bytes: ${packResult.unpackedSize}`);
   console.log(`Installed command version: ${version}`);
+  console.log(`Release gate: ${releaseMode ? "release" : "default (placeholder version allowed)"}`);
+  console.log(`SBOM: ${sbomPath}`);
 } finally {
   await rm(temporaryRoot, { recursive: true, force: true });
 }
