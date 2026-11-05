@@ -12,8 +12,10 @@
 | SBOM | 同上 | 生成 `.cache/release/<name>-<version>.sbom.cdx.json`（CycloneDX 1.5、零运行时组件、tarball SHA-256） |
 | 发布前附加检查 | `pnpm verify:pack -- --release` | 版本不是 `0.0.0`、`license` 是 SPDX 标识符、包内 `README.md` 存在 |
 | 跨平台 | GitHub Actions `check`（3 OS × 2 Node） | `pnpm check` 全绿，`spike:keychain --write-test` |
+| 发布 workflow 结构 | `pnpm verify:release-workflow`（在 `pnpm check` 内） | 仅 `workflow_dispatch`、顶层 `contents: read`、OIDC 仅限受保护 job、action 固定 SHA、无长期 token、npm ≥ 11.5.1、`--release` 门槛在 publish 之前 |
+| 发布请求 | `.github/workflows/release.yml` 内 `scripts/assert-release-request.mjs` | `confirm` 必须是 `publish`、版本与 `package.json` 一致、拒绝 `0.0.0` |
 
-`pnpm check` 已包含 `verify:pack`，所以默认 CI 每次都会跑元数据与打包门槛；`--release` 是发布前额外的一档，当前**预期失败**，因为版本仍是 `0.0.0` 且尚未选择 license。
+`pnpm check` 已包含 `verify:release-workflow` 与 `verify:pack`，所以默认 CI 每次都会跑元数据、打包与发布 workflow 结构门槛；`--release` 是发布前额外的一档，当前**预期失败**，因为版本仍是 `0.0.0` 且尚未选择 license。
 
 ## 仍需人工决定的事
 
@@ -27,12 +29,29 @@
 ## 仓库外需要配置的部分
 
 1. **npm trusted publisher（OIDC）**：在 npmjs.com 的包设置里绑定 GitHub 仓库、workflow 文件名与 environment。绑定后 CI 可用 `id-token: write` 发布，无需长期 token。
-2. **发布 workflow**：现有 `.github/workflows/ci.yml` 只做校验。新增发布 workflow 时必须：
-   - 固定 action 的 commit SHA（与现有 workflow 一致，禁止 tag 引用）；
-   - `permissions: id-token: write`（仅发布 job），其余 job 保持 `contents: read`；
-   - 先在矩阵全部通过后，再在单一 job 执行 `npm publish --provenance --access public`；
-   - 通过 `environment` 保护发布 job（需要人工批准）。
-3. **SBOM 归档**：发布 workflow 应上传 `.cache/release/*.sbom.cdx.json` 作为 artifact，并在 GitHub Release 中附带。上传 action 同样必须固定 SHA；在固定前不要启用。
+2. **发布 workflow**：`.github/workflows/release.yml` 已创建，结构由 `pnpm verify:release-workflow` 守护：
+   - 仅 `workflow_dispatch`，要求 `version` 与 `confirm=publish` 两个输入；
+   - 顶层 `permissions: contents: read`，只有 `publish` job 额外申请 `id-token: write`；
+   - 使用 `environment: npm-release`（需要人工批准，且作为 npm trusted publisher 的绑定目标）；
+   - action 固定到 commit SHA；发布前先跑 `pnpm check` 与 `pnpm verify:pack -- --release`；
+   - 在 `packages/nexora` 内执行 `npm publish --provenance --access public`，不读取任何长期 token。
+   仍需在 npmjs.com 完成 trusted publisher 绑定（仓库 + workflow 文件名 + environment），否则 OIDC 交换会被 registry 拒绝。
+3. **SBOM 归档**：workflow 目前只生成并打印 `.cache/release/*.sbom.cdx.json`；上传需要 `actions/upload-artifact` 的固定 SHA，未固定前刻意不启用（`verify:release-workflow` 会拒绝未固定 SHA 的 action）。
+
+## 本地能验证与不能验证的部分
+
+可以在本地验证：
+
+- `pnpm verify:release-workflow`：workflow 的触发方式、权限、action 固定、npm 版本下限、发布门槛顺序。
+- `node scripts/assert-release-request.mjs` 的三条拒绝路径（错误 confirm、占位版本、版本不一致）。
+- `pnpm verify:pack` 与 `pnpm verify:pack -- --release` 的差异。
+
+不能在本地验证，必须在 CI 与 npm 侧完成：
+
+- OIDC token 交换与 registry 接受 trusted publisher；
+- `npm publish --provenance` 生成的 attestation 是否可被 `npm audit signatures` 校验；
+- 从 registry 重新安装三个平台并运行 `--version`/`--help`；
+- SBOM 归档到 GitHub Release。
 
 ## 发布命令（在 CI 中执行）
 
