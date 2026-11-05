@@ -1350,11 +1350,11 @@ TUI 中第一次 Ctrl+C interrupt 当前 Turn；短时间内第二次 Ctrl+C 请
 
 ### 19.2 Public JSONL
 
-- 顶层 `protocolVersion: "1.0"`。
-- minor 只增加字段或非关键事件。
-- 消费者必须容忍未知字段和未知非关键事件。
+- 每行固定 `protocol: "nexora.jsonl"`、`v: 1`、`seq`；`seq` 从 1 连续递增，缺口表示流已 fault，必须重同步。
+- 字段集合封闭（allowlist）；prompt、文本、工具参数/输出与图片 bytes 不会出现。
+- 机器可读 schema 由声明表生成（ADR-0028）：`nexora protocol schema [jsonl|all]`，`$id` 为 `https://nexora.dev/protocol/jsonl-v1.json`。
+- v1 内允许新增事件类型与字段（schema 同步更新）；删除、重命名或语义变化进入 v2。消费者必须忽略未知 `type`，且不得因未知字段崩溃。
 - terminal Item 包含完整状态，不要求消费者重放全部 delta。
-- 字段删除、重命名和语义变化进入 v2。
 
 ### 19.3 App-server
 
@@ -1370,9 +1370,9 @@ TUI 中第一次 Ctrl+C interrupt 当前 Turn；短时间内第二次 Ctrl+C 请
 
 ### 19.5 Config
 
-- 顶层 schemaVersion。
-- migration 保留备份。
-- 未知字段报错。
+- 顶层 `schemaVersion`，当前只接受 1（ADR-0016）。
+- 未知字段报错；版本错误与文档错误使用不同固定码。
+- 迁移只前向、连续（`from → from+1`），加载时在内存应用；写盘迁移未启用，启用前必须提供 durable backup、原子替换与失败回滚。
 - deprecated key 至少保留一个 minor 周期。
 
 ## 20. 发布与供应链

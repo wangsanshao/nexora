@@ -84,6 +84,18 @@ export NEXORA_LOG_LEVEL=debug   # off（默认）| debug | info | warn | error
 - 项目配置不能开启、关闭或重定向日志；日志目录不安全或写入失败只会关闭本次日志，不影响 Turn 或退出码。
 - 受众策略区分本地日志、OTel 属性与之后的 doctor bundle；公开 JSONL 与 app-server 仍使用各自的脱敏 DTO，不消费日志字段。
 
+## 协议 schema
+
+```bash
+nexora protocol schema          # 全部已冻结的公共协议
+nexora protocol schema jsonl    # 稳定候选 jsonl/v1
+nexora config schema            # 配置文档 schema
+```
+
+- `jsonl/v1` schema 为 JSON Schema 2020-12，`$id` 固定、`additionalProperties: false`，7 种事件类型一一对应。
+- v1 内只增不减：新增事件或字段会同步更新 schema；删除、重命名或语义变化进入 v2。
+- app-server 仍是 experimental，不发布稳定 schema，不承诺跨 revision 兼容。
+
 ## 设计目标
 
 - 生产级可靠性，而不是一次性 Demo。

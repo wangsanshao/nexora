@@ -525,7 +525,11 @@ queued → preparing → sampling
 >
 > 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（129 个文件，1682 passed / 5 skipped）与 verify-pack 零依赖断言通过；未执行新的跨平台 CI。
 >
-> 剩余：正式 keychain adapter、protocol schema 生成、pack 元数据与 provenance 门槛交接。真实副作用仍须独立 durability 门槛，不据本次模型入口接入宣告 Alpha。
+> 第十三批「公共协议 schema 与 ADR-0028」已落地（2026-11-04）：新增 `protocol/schema/jsonl-v1.ts`，从一张声明式表生成 JSON Schema 2020-12（7 种事件、`oneOf`、每个分支 `additionalProperties: false`、固定 `$id`），`jsonlV1EventTypes` 由覆盖表派生且与联合类型编译期对齐；新增 `nexora protocol schema [jsonl|all]`，`protocol` 未知子命令 exit 2。测试用最小 JSON Schema 校验器验证全部投影事件（含 JSON 往返）通过，并断言额外字段、未知枚举、缺失字段、`seq: 0`/`1.5` 与错误 `protocol` 常量被拒绝；CLI 测试覆盖默认输出、`jsonl` 别名与未知面。ADR-0028 转正：稳定 JSONL v1 与 experimental app-server 分离，v1 内只增不减，删除/重命名/语义变化进入 v2，app-server 不发布稳定 schema。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（130 个文件，1687 passed / 5 skipped）与 verify-pack 零依赖断言通过；未执行新的跨平台 CI。
+>
+> 剩余：正式 keychain adapter、pack 元数据与 provenance 门槛交接。真实副作用仍须独立 durability 门槛，不据本次模型入口接入宣告 Alpha。
 
 ### 目标
 
