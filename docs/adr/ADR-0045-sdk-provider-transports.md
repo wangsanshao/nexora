@@ -41,7 +41,15 @@ P5 落地 `openai-chat` 适配器：
 - 工具调用按 `index` 聚合，跨 chunk 的 `arguments` 片段拼成完整 JSON；图片走 `image_url` 的 data URL；结构化输出走 `response_format.json_schema`。
 - `OpenAiChatSdkClient` 用 openai SDK，约束与 Responses 相同（`maxRetries: 0`、`redirect: "manual"`、`credentials: "omit"`），并有 loopback wire 测试覆盖成功与 400 失败路径。
 
-已知未完成：按模型重算 token 预算；per-provider 凭据（P8，当前所有 kind 共用同一凭据源）；`anthropic-messages`（P6）；TUI 选择器（P7）；未对接真实 DeepSeek / Ollama（本批只到 loopback wire 层）。
+P6 落地 `anthropic-messages` 适配器：
+
+- 新增 `adapters/model/anthropic-messages-model-provider.ts`：Messages 流式事件映射到同一套 neutral event（text / tool_use / thinking / usage / `stop_reason: max_tokens` → `incomplete`）。
+- **thinking 是唯一的续接状态**：带 signature 的 thinking block 转成 `provider_opaque_state`（`compatibilityKey: "anthropic:messages"`，payloadVersion 1）；无 signature 的 block 被丢弃，因为协议会拒绝重放它。
+- `structuredOutput` 默认 `false` 且不允许声明为 `true`：Messages 没有 `json_schema`，静默降级会让调用方误以为答案被约束过。
+- `baseUrl` 语义与 OpenAI 相反：Messages SDK 自己拼 `/v1/messages`，所以配置里是站点根（`https://api.anthropic.com`），不带 `/v1`。这是 kind 级别的约定，已写进 registry 文档。
+- 顺带统一了跨 provider 的 opaque 处理：Responses 适配器遇到别的 provider 或别的 payloadVersion 的 opaque 项，从**抛错改为丢弃**。切模型后重放对方从未签发过的 payload 会被 API 拒绝，而让整个 Turn 失败比丢掉续接提示更糟；ADR 原本写的就是"丢弃"。
+
+已知未完成：按模型重算 token 预算；per-provider 凭据（P8，当前所有 kind 共用同一凭据源）；TUI 选择器（P7）；三个 kind 都只到 loopback wire 层，未对接真实 DeepSeek / Anthropic。
 
 ## 背景
 

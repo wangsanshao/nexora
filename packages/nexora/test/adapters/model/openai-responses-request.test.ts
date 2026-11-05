@@ -193,7 +193,7 @@ describe("buildOpenAiResponsesBody", () => {
     });
   });
 
-  it("rejects opaque state bound to another provider or version", () => {
+  it("drops opaque state bound to another provider or version", () => {
     const items: readonly ModelInputItem[] = [
       {
         type: "provider_opaque_state",
@@ -219,11 +219,13 @@ describe("buildOpenAiResponsesBody", () => {
       },
     });
 
-    expect(captureError(() => buildOpenAiResponsesBody(request)).failure).toEqual({
-      kind: "protocol",
-      code: "unsupported_opaque_state_version",
-      requestId: null,
-    });
+    // Replaying a payload the provider never issued would be rejected by the
+    // API, and failing the Turn after a model switch is worse than losing the
+    // continuation hint.
+    const body = buildOpenAiResponsesBody(request);
+    expect((body.input as readonly unknown[]).some(
+      (item) => typeof item === "object" && item !== null && (item as Record<string, unknown>)["type"] === "reasoning",
+    )).toBe(false);
   });
 
   it("marks compatible tool schemas strict", () => {

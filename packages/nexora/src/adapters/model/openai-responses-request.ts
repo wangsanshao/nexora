@@ -217,13 +217,11 @@ function mapInputItem(
 function mapOpaqueState(
   item: Extract<ModelInputItem, { readonly type: "provider_opaque_state" }>,
   opaqueStateCompatibilityKey: string | null,
-): JsonObject {
-  if (item.provider !== providerId || item.compatibilityKey !== opaqueStateCompatibilityKey) {
-    throw protocolFailure("incompatible_opaque_state");
-  }
-  if (item.payloadVersion !== openAiResponsesOpaquePayloadVersion) {
-    throw protocolFailure("unsupported_opaque_state_version");
-  }
+): JsonObject | null {
+  // State from another provider or another payload version cannot be replayed;
+  // dropping it keeps a model switch working instead of failing the Turn.
+  if (item.provider !== providerId || item.compatibilityKey !== opaqueStateCompatibilityKey) return null;
+  if (item.payloadVersion !== openAiResponsesOpaquePayloadVersion) return null;
   if (!isPlainObject(item.payload)) throw protocolFailure("invalid_opaque_state_payload");
   const encrypted = item.payload.encrypted_content;
   if (typeof encrypted !== "string" || encrypted.length === 0) {

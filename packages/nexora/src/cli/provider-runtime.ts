@@ -8,6 +8,11 @@ import {
   OpenAiChatSdkClient,
   type OpenAiChatStreamClient,
 } from "../adapters/model/openai-chat-model-provider.js";
+import {
+  AnthropicMessagesModelProvider,
+  AnthropicMessagesSdkClient,
+  type AnthropicMessagesStreamClient,
+} from "../adapters/model/anthropic-messages-model-provider.js";
 import { OpenAiResponsesModelProvider, type OpenAiResponsesStreamClient } from "../adapters/model/openai-responses-model-provider.js";
 import { createNodeApplyPatchTool } from "../adapters/tools/node-apply-patch-tool.js";
 import { createNodeListFilesTool } from "../adapters/tools/node-list-files-tool.js";
@@ -39,6 +44,7 @@ export interface ProviderRuntimeOverrides {
   readonly credentialFallback?: CredentialFallback;
   readonly createOpenAiStreamClient?: (credentials: CredentialProvider) => OpenAiResponsesStreamClient;
   readonly createOpenAiChatStreamClient?: (credentials: CredentialProvider) => OpenAiChatStreamClient;
+  readonly createAnthropicMessagesStreamClient?: (credentials: CredentialProvider) => AnthropicMessagesStreamClient;
 }
 
 export interface ProviderRuntime {
@@ -132,6 +138,19 @@ export async function createProviderRuntime(input: {
             apiKey: () => credentials.resolve("openai", input.signal),
           });
         return new OpenAiChatModelProvider({
+          id: resolved.provider,
+          model: resolved.model,
+          client,
+          capabilities: resolved.capabilities,
+        });
+      }
+      if (resolved.kind === "anthropic-messages") {
+        const client = input.overrides?.createAnthropicMessagesStreamClient?.(credentials)
+          ?? new AnthropicMessagesSdkClient({
+            baseUrl: resolved.baseUrl,
+            apiKey: () => credentials.resolve("openai", input.signal),
+          });
+        return new AnthropicMessagesModelProvider({
           id: resolved.provider,
           model: resolved.model,
           client,

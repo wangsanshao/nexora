@@ -466,16 +466,29 @@ describe("createProviderRuntime", () => {
     expect(resolved.capabilities.toolCalls).toBe(true);
   });
 
-  it("reports a configured transport that has no adapter yet", async () => {
-    const error = await createProviderRuntime({
+  it("builds a messages provider for an anthropic-messages kind", async () => {
+    const runtime = await createProviderRuntime({
       ...runtimeInput({
-        model: { provider: "local", id: "llama" },
-        providers: { local: { kind: "anthropic-messages", baseUrl: "http://127.0.0.1:11434/v1", models: [] } },
+        model: { provider: "claude", id: "claude-sonnet" },
+        providers: { claude: { kind: "anthropic-messages", baseUrl: "https://api.anthropic.com", models: [{ id: "claude-sonnet" }] } },
       }),
-      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
-    }).catch((caught: unknown) => caught);
-
-    expect(error).toMatchObject({ failure: { kind: "protocol", code: "provider_kind_unavailable" } });
+      overrides: {
+        credentialProvider: credentialSource(),
+        createAnthropicMessagesStreamClient: () => ({
+          async stream() {
+            return { requestId: "req-1", events: (async function* () { return; })() };
+          },
+        }),
+      },
+    });
+    expect(runtime.provider.id).toBe("claude");
+    const resolved = await runtime.provider.resolveModel("claude-sonnet");
+    expect(resolved).toMatchObject({
+      provider: "claude",
+      model: "claude-sonnet",
+      opaqueStateCompatibilityKey: "anthropic:messages",
+    });
+    expect(resolved.capabilities).toMatchObject({ structuredOutput: false, providerOpaqueState: true, imageInput: true });
   });
 
   it("reports an unknown provider name instead of guessing a transport", async () => {

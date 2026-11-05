@@ -658,6 +658,9 @@ queued → preparing → sampling
 > 第三十批「openai-chat 适配器」已落地（2026-11-05）：新增 `OpenAiChatModelProvider`，把 `chat.completions` 的流式响应映射到同一套 neutral event（文本 delta/done、按 index 聚合的工具调用、usage、`finish_reason: length` → `incomplete`）；请求侧把 fragments 变 system/user 消息、工具调用变 `tool_calls`、工具结果变 `role: "tool"`、图片变 `image_url` 的 data URL、结构化输出变 `response_format.json_schema`。线协议无法表达的内容（reasoning summary、opaque state）被丢弃而非近似，适配器拒绝声明 `providerOpaqueState`。`OpenAiChatSdkClient` 与 Responses 一样固定 `maxRetries: 0`、`redirect: "manual"`、`credentials: "omit"`。
 >
 > 本批本地验收（macOS，2026-11-05）：类型检查、7 个映射测试（文本/工具分片/截断/错误分类/请求构造/能力开关）、2 个 loopback wire 测试（SSE 成功路径与 400 失败路径）、runtime 复用（ChatCompletions 进入 `resolveModelProvider` 与初始装配）、完整 `pnpm check`（146 文件，1790 passed）与 `verify:pack` 通过。未对接真实 DeepSeek 或 Ollama，未做 per-provider 凭据。
+> 第三十一批「anthropic-messages 适配器」已落地（2026-11-05）：新增 `AnthropicMessagesModelProvider`，把 Messages 流式事件映射到同一套 neutral event；带 signature 的 thinking block 变成可重放的 `provider_opaque_state`（`anthropic:messages` / payloadVersion 1），无 signature 的丢弃；`structuredOutput` 默认 false 且拒绝开启；`baseUrl` 为站点根（SDK 自拼 `/v1/messages`）。同批把 Responses 的跨 provider opaque 处理从抛错改为丢弃——切模型后重放对方未签发的 payload 会被 API 拒绝，让 Turn 失败比丢续接提示更糟，ADR 原本写的就是丢弃。`createAnthropicMessagesStreamClient` 作为测试 seam 与 `resolveModelProvider` 共用。
+>
+> 本批本地验收（macOS，2026-11-05）：类型检查、7 个映射测试（文本/工具/thinking+signature/无 signature 丢弃/max_tokens/错误分类/请求构造）、1 个 loopback wire 测试（真实 SSE、`/v1/messages`、密钥随行）、runtime 装配与 per-Turn 复用、跨 provider opaque 丢弃、完整 `pnpm check`（148 文件，1798 passed）与 `verify:pack` 通过。未对接真实 Anthropic API。
 
 ### 测试
 
