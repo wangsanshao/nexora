@@ -113,6 +113,31 @@ export function formatContextLine(usage: TuiUsageView, columns: number): string 
  * reported nothing. Kept separate from the context estimate so a surface never
  * presents estimated and measured numbers as the same thing.
  */
+/**
+ * A compact context-pressure bar. Text is the fallback: the percentage is always
+ * printed, so the bar is decoration rather than the only signal.
+ */
+export function formatUsageBar(usage: TuiUsageView, cells = 10): string | null {
+  const used = usage.estimatedTokens;
+  const total = usage.availableTokens;
+  if (used === null || total === null || total <= 0) return null;
+  const ratio = Math.min(Math.max(used / total, 0), 1);
+  const filled = Math.round(ratio * cells);
+  return `${"▰".repeat(filled)}${"▱".repeat(Math.max(cells - filled, 0))} ${Math.round(ratio * 100)}%`;
+}
+
+/** Tone for the bar: past the compaction threshold the surface is in danger. */
+export function usageBarTone(usage: TuiUsageView): "accent" | "warning" | "danger" {
+  const used = usage.estimatedTokens;
+  const total = usage.availableTokens;
+  if (used === null || total === null || total <= 0) return "accent";
+  const ratio = used / total;
+  const compactAt = usage.compactAtRatio ?? defaultCompactAtRatio;
+  if (ratio >= compactAt) return "danger";
+  if (ratio >= compactAt * 0.75) return "warning";
+  return "accent";
+}
+
 export function formatUsageLine(usage: TuiUsageView, columns: number): string | null {
   const exact = usage.exact;
   if (!exact) return null;

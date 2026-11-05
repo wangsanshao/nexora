@@ -1,10 +1,34 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Box, Text, render, useApp, useInput, useStdout } from "ink";
 
 import { formatUpdatedAt } from "./catalog.js";
-import { formatCompactionLine, formatContextLine, formatUsageLine, separatorWidth, truncateToColumns } from "./status.js";
+import {
+  formatCompactionLine,
+  formatContextLine,
+  formatUsageBar,
+  formatUsageLine,
+  separatorWidth,
+  truncateToColumns,
+  usageBarTone,
+} from "./status.js";
 import type { TuiEntry } from "./transcript.js";
 import type { TuiSessionView } from "./session.js";
+import { createTheme, diffTone, runningFrame, type TuiTheme, type TuiTone } from "./theme.js";
+
+/** Semantic tones map onto terminal colours Ink/chalk actually know. */
+const toneColors: Readonly<Record<TuiTone, string | undefined>> = Object.freeze({
+  accent: "cyan",
+  muted: "gray",
+  success: "green",
+  warning: "yellow",
+  danger: "red",
+  plain: undefined,
+});
+
+function paint(theme: TuiTheme, tone: TuiTone): { readonly color?: string } {
+  const color = toneColors[tone];
+  return theme.color && color !== undefined ? { color } : {};
+}
 
 /** Structural port so render tests do not need a real AgentClient. */
 export interface TuiSessionPort {
@@ -52,6 +76,11 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns }: TuiA
   const [view, setView] = useState<TuiSessionView>(() => session.view());
   const [composer, setComposer] = useState("");
   const [terminalColumns, setTerminalColumns] = useState(() => resolveColumns(stdout?.columns));
+  const theme = useMemo(() => createTheme(), []);
+  // Frames are counted rather than timed: the spinner advances when the surface
+  // repaints for real, so an idle TUI never wakes up just to animate.
+  const frame = useRef(0);
+  frame.current += 1;
   const picker = view.picker;
 
   useEffect(() => session.onChange(() => setView(session.view())), [session]);
@@ -148,34 +177,42 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns }: TuiA
   // This effect follows useInput's setup, so startup can safely hand off SIGINT ownership.
   useEffect(() => { onReady?.(); }, [onReady]);
 
+  const usageBar = formatUsageBar(view.usage);
+
   return (
     <Box flexDirection="column">
-      <Text>{truncateToColumns(`nexora · ${view.threadId}`, columns)}</Text>
-      <Text>{separator}</Text>
+      <Text bold {...paint(theme, theme.tone.header)}>
+        {truncateToColumns(`nexora · ${view.threadId}`, columns)}
+      </Text>
+      <Text {...paint(theme, theme.tone.chrome)}>{separator}</Text>
       {view.entries.map((entry) => (
         <Box key={entry.id} flexDirection="column">
-          <Text>
+          <Text {...paint(theme, theme.tone[entry.kind])} bold={theme.bold[entry.kind]}>
             {`${entryPrefixes[entry.kind]}${entry.kind === "tool_call" || entry.kind === "tool_output" ? `${entry.title} ${entry.text}` : entry.text}`}
           </Text>
           {(entry.details ?? []).map((line, index) => (
-            <Text key={`${entry.id}-detail-${index}`}>{`    ${line}`}</Text>
+            <Text key={`${entry.id}-detail-${index}`} {...paint(theme, diffTone(line))}>
+              {`    ${line}`}
+            </Text>
           ))}
         </Box>
       ))}
-      {view.notice === null ? null : <Text>{truncateToColumns(`! ${view.notice}`, columns)}</Text>}
+      {view.notice === null ? null : (
+        <Text {...paint(theme, theme.tone.notice)}>{truncateToColumns(`! ${view.notice}`, columns)}</Text>
+      )}
       <Text>{separator}</Text>
       {view.approval === null ? null : (
         <Box flexDirection="column">
-          <Text>{truncateToColumns(`! ${view.approval.title}`, columns)}</Text>
+          <Text bold {...paint(theme, theme.tone.approval)}>{truncateToColumns(`! ${view.approval.title}`, columns)}</Text>
           {view.approval.target === null ? null : (
-            <Text>{truncateToColumns(`  target: ${view.approval.target}`, columns)}</Text>
+            <Text {...paint(theme, theme.tone.chrome)}>{truncateToColumns(`  target: ${view.approval.target}`, columns)}</Text>
           )}
-          <Text>{"  y approve · n deny · Esc deny"}</Text>
+          <Text {...paint(theme, theme.tone.chrome)}>{"  y approve · n deny · Esc deny"}</Text>
         </Box>
       )}
       {view.modelPicker === null ? null : (
         <Box flexDirection="column">
-          <Text>{`model · ${view.modelPicker.items.length} option(s)`}</Text>
+          <Text bold {...paint(theme, theme.tone.header)}>{`model · ${view.modelPicker.items.length} option(s)`}</Text>
           {view.modelPicker.items.map((item, index) => (
             <Text key={`${item.provider}/${item.id}`}>
               {truncateToColumns(
@@ -185,7 +222,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns }: TuiA
               )}
             </Text>
           ))}
-          <Text>{"Enter switch · Esc cancel · j/k move"}</Text>
+          <Text {...paint(theme, theme.tone.chrome)}>{"Enter switch · Esc cancel · j/k move"}</Text>
         </Box>
       )}
       {picker === null ? null : (
@@ -202,22 +239,22 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns }: TuiA
           <Text>{"Enter resume · Esc cancel · j/k move"}</Text>
         </Box>
       )}
-      <Text>
+      <Text {...paint(theme, view.running ? "accent" : view.approval !== null ? "warning" : theme.tone.chrome)}>
         {truncateToColumns(
           view.modelPicker !== null
             ? "model picker · Enter switches the next Turn"
             : picker !== null
               ? "resume picker · Enter selects"
             : view.approval !== null
-              ? "approval pending · y/n"
+              ? "! approval pending · y/n"
               : view.running
-                ? "running · Ctrl+C interrupts"
+                ? `${runningFrame(frame.current)} running · Ctrl+C interrupts`
                 : `ready · ${view.model.id} · Enter sends · Ctrl+R resume · /model · /attach <path>`,
           columns,
         )}
       </Text>
       {view.attachments.length === 0 ? null : (
-        <Text>
+        <Text {...paint(theme, "warning")}>
           {truncateToColumns(
             `attachments: ${view.attachments.length} image(s) · ${view.attachments.join(", ")} · /detach clears`,
             columns,
@@ -225,8 +262,11 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns }: TuiA
         </Text>
       )}
       <Text>{`${"> "}${composer}`}</Text>
-      <Text>{truncateToColumns(`status: ${view.status} · projection: ${view.projection ? "on" : "off"} · durability: ${view.durabilityTier}`, columns)}</Text>
-      <Text>{contextLine}</Text>
+      <Text {...paint(theme, theme.tone.chrome)}>
+        {truncateToColumns(`status: ${view.status} · projection: ${view.projection ? "on" : "off"} · durability: ${view.durabilityTier}`, columns)}
+      </Text>
+      <Text {...paint(theme, theme.tone.chrome)}>{contextLine}</Text>
+      {usageBar === null ? null : <Text {...paint(theme, usageBarTone(view.usage))}>{usageBar}</Text>}
       {usageLine === null ? null : <Text>{usageLine}</Text>}
       {compactionLine === null ? null : <Text>{compactionLine}</Text>}
       <Text>{truncateToColumns("Execution backend: host (readonly)", columns)}</Text>
