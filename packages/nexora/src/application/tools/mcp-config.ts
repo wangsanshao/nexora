@@ -157,12 +157,19 @@ function parseServer(raw: unknown, names: Set<string>): McpServerConfig {
 
   const tools = parseToolAllowlist(server["tools"]);
 
+  // `kind` is accepted so a document already normalised by this function can be
+  // parsed again (layered config resolves and re-parses), but it may not
+  // contradict the transport the fields describe.
+  const kind = server["kind"];
+  if (kind !== undefined && kind !== "stdio" && kind !== "http") invalid();
+
   const hasCommand = server["command"] !== undefined;
   const hasUrl = server["url"] !== undefined;
   if (hasCommand === hasUrl) invalid();
+  if (kind !== undefined && kind !== (hasCommand ? "stdio" : "http")) invalid();
 
   if (hasCommand) {
-    exactKeys(server, ["name", "command", "args", "env", "readOnly", "timeoutMs", "tools"]);
+    exactKeys(server, ["kind", "name", "command", "args", "env", "readOnly", "timeoutMs", "tools"]);
     const command = boundedString(server["command"], mcpLimits.maxCommandChars);
     const rawArgs: unknown = server["args"] === undefined ? [] : server["args"];
     if (!Array.isArray(rawArgs)) invalid();
@@ -190,7 +197,7 @@ function parseServer(raw: unknown, names: Set<string>): McpServerConfig {
     });
   }
 
-  exactKeys(server, ["name", "url", "headers", "readOnly", "timeoutMs", "tools"]);
+  exactKeys(server, ["kind", "name", "url", "headers", "readOnly", "timeoutMs", "tools"]);
   const url = assertEndpoint(boundedString(server["url"], mcpLimits.maxUrlChars));
   return Object.freeze({
     kind: "http" as const,
@@ -220,6 +227,24 @@ export function parseMcpConfig(value: unknown): McpConfig {
 /** True when the configuration includes any network transport. */
 export function hasNetworkTransport(config: McpConfig): boolean {
   return config.servers.some((server) => server.kind === "http");
+}
+
+/**
+ * Servers as they may be shown: names, kind, the read-only assertion, timeout,
+ * allowlist and the *names* of environment variables and headers. Command lines,
+ * URLs and every value stay hidden because they routinely carry credentials.
+ */
+export function summarizeMcpServers(servers: readonly McpServerConfig[]): readonly Record<string, unknown>[] {
+  return servers.map((server) => ({
+    name: server.name,
+    kind: server.kind,
+    readOnly: server.readOnly,
+    timeoutMs: server.timeoutMs,
+    tools: server.tools ?? "all",
+    ...(server.kind === "http"
+      ? { headerNames: Object.keys(server.headers) }
+      : { argumentCount: server.args.length, environmentNames: Object.keys(server.env) }),
+  }));
 }
 
 /** Reads the explicit config file with a byte cap before parsing. */

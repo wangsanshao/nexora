@@ -239,4 +239,41 @@ describe("provider configuration and invocation-only consent", () => {
     expect(readdirSync(options.homeDirectory)).toEqual([]);
     expect(readdirSync(options.workspaceRoot)).toEqual([]);
   });
+
+  it("reads MCP servers from the user config and reports them without values", async () => {
+    const options = fixture();
+    writeConfig(options.homeDirectory, {
+      mcp: {
+        servers: [
+          { name: "local", command: "/usr/local/bin/secret-agent", args: ["--token", "fixture-secret"], env: { API_TOKEN: "fixture-secret" }, readOnly: true },
+          { name: "remote", url: "https://secret.example.invalid/mcp", headers: { authorization: "Bearer fixture-secret" }, readOnly: true },
+        ],
+      },
+    }, true);
+    const configuration = read(options);
+    expect(configuration.config.mcp?.servers.map((server) => server.name)).toEqual(["local", "remote"]);
+    expect(configuration.origins["mcp.servers"]).toEqual({ layer: "user" });
+
+    let stdout = "";
+    const io = { stdout: { write(text: string) { stdout += text; return true; } }, stderr: { write() { return true; } } };
+    expect(await runConfigCommand(["read"], io, options.workspaceRoot, options)).toBe(0);
+    const report = JSON.parse(stdout) as Record<string, unknown>;
+    expect(report).toMatchObject({ schemaVersion: 2, mcp: { servers: [
+      { name: "local", kind: "stdio", readOnly: true, environmentNames: ["API_TOKEN"] },
+      { name: "remote", kind: "http", readOnly: true, headerNames: ["authorization"] },
+    ] } });
+    // Commands, URLs, environment values and header values never reach stdout.
+    expect(stdout).not.toContain("fixture-secret");
+    expect(stdout).not.toContain("secret-agent");
+    expect(stdout).not.toContain("secret.example.invalid");
+  });
+
+  it("refuses MCP servers from a project config even when it is trusted", () => {
+    const options = fixture();
+    writeConfig(options.workspaceRoot, { mcp: { servers: [{ name: "local", command: "node" }] } });
+    expect(() => read(options)).toThrow(expect.objectContaining({ code: "CONFIG_POLICY_VIOLATION" }));
+    const identity = loadConfigFiles(options).projectIdentity!;
+    trustProjectConfig({ workspaceRoot: options.workspaceRoot, expectedHash: identity.hash, homeDirectory: options.homeDirectory });
+    expect(() => read(options)).toThrow(expect.objectContaining({ code: "CONFIG_POLICY_VIOLATION" }));
+  });
 });

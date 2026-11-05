@@ -244,13 +244,22 @@ function createInvocationTelemetry(environment: Readonly<Record<string, string |
   });
 }
 
+/** True when either the user config or an explicit file names MCP servers. */
+function hasConfiguredMcp(runOptions: CliRunOptions): boolean {
+  return runOptions.mcpConfigPath !== undefined || runOptions.resolvedConfig?.config.mcp !== undefined;
+}
+
 async function openInvocationMcp(
   runOptions: CliRunOptions,
   io: CliIo,
 ): Promise<{ readonly source: McpToolSource | null } | { readonly code: string; readonly exitCode: number }> {
-  if (runOptions.mcpConfigPath === undefined) return { source: null };
+  const explicitPath = runOptions.mcpConfigPath;
+  const layered = runOptions.resolvedConfig?.config.mcp;
+  if (explicitPath === undefined && layered === undefined) return { source: null };
   try {
-    const config = readMcpConfigFile(runOptions.mcpConfigPath, (filePath) => {
+    // The explicit document wins: a per-invocation file replaces the user
+    // layer instead of being merged into it, so what runs is what it says.
+    const config = explicitPath === undefined ? layered! : readMcpConfigFile(explicitPath, (filePath) => {
       const stat = statSync(filePath);
       if (!stat.isFile()) throw new Error("not a regular file");
       return { size: stat.size, text: readFileSync(filePath, "utf8") };
@@ -1287,7 +1296,7 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
     }
   }
   let mcpSource: McpToolSource | null = null;
-  if (runOptions.mcpConfigPath !== undefined && options !== null) {
+  if (hasConfiguredMcp(runOptions) && options !== null) {
     if (!openai) {
       io.stderr.write("MCP servers require --provider openai\n");
       return 2;

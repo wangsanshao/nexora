@@ -1,7 +1,8 @@
 import type { JsonValue } from "../../domain/json-value.js";
 import type { ApprovalMode, PermissionProfile } from "../../domain/policy.js";
 import type { ModelRetryPolicy } from "../agent/model-request-retry.js";
-import { applyConfigMigrations, planConfigMigration, readConfigSchemaVersion } from "./migrations.js";
+import { parseMcpConfig, type McpConfig } from "../tools/mcp-config.js";
+import { applyConfigMigrations, currentConfigSchemaVersion, planConfigMigration, readConfigSchemaVersion } from "./migrations.js";
 
 export type ConfigErrorCode = "CONFIG_INVALID" | "CONFIG_POLICY_VIOLATION" | "CONFIG_JSONC_INVALID" | "CONFIG_SCHEMA_UNSUPPORTED";
 
@@ -45,6 +46,8 @@ export interface ConfigPatch {
   readonly contextBudget?: Partial<ConfigContextBudget>;
   readonly permissionProfile?: PermissionProfile;
   readonly approvalMode?: ApprovalMode;
+  /** MCP servers from the user layer; validated by the MCP document parser. */
+  readonly mcp?: McpConfig;
 }
 
 export interface EffectiveConfig {
@@ -56,6 +59,7 @@ export interface EffectiveConfig {
   readonly contextBudget: ConfigContextBudget;
   readonly permissionProfile: PermissionProfile;
   readonly approvalMode: ApprovalMode;
+  readonly mcp?: McpConfig;
 }
 
 type Definition =
@@ -63,7 +67,55 @@ type Definition =
   | { readonly type: "string"; readonly minLength: number; readonly maxLength: number; readonly pattern: string }
   | { readonly type: "string"; readonly enum: readonly string[] }
   | { readonly type: "number" | "integer"; readonly minimum?: number; readonly exclusiveMinimum?: number; readonly maximum: number }
-  | { readonly type: "integer"; readonly const: number };
+  | { readonly type: "integer"; readonly const: number }
+  | { readonly type: "custom"; readonly jsonSchema: JsonValue; readonly parse: (value: unknown) => unknown };
+
+const mcpServerJsonSchema: JsonValue = {
+  type: "object",
+  oneOf: [{ required: ["command"] }, { required: ["url"] }],
+  required: ["name"],
+  properties: {
+    name: { type: "string", pattern: "^[a-z][a-z0-9_-]{0,31}$" },
+    kind: { type: "string", enum: ["stdio", "http"] },
+    command: { type: "string", maxLength: 1_024 },
+    args: { type: "array", maxItems: 32, items: { type: "string", maxLength: 512 } },
+    env: { type: "object", maxProperties: 32, additionalProperties: { type: "string", maxLength: 2_048 } },
+    url: { type: "string", maxLength: 2_048 },
+    headers: { type: "object", maxProperties: 16, additionalProperties: { type: "string", maxLength: 2_048 } },
+    readOnly: { type: "boolean" },
+    timeoutMs: { type: "integer", minimum: 1_000, maximum: 120_000 },
+    tools: { type: "array", maxItems: 64, items: { type: "string" } },
+  },
+};
+
+const mcpJsonSchema: JsonValue = {
+  type: "object",
+  additionalProperties: false,
+  required: ["servers"],
+  properties: {
+    servers: { type: "array", minItems: 1, maxItems: 8, items: mcpServerJsonSchema },
+  },
+};
+
+/**
+ * `mcp` is validated by the same parser as the explicit MCP document, so the
+ * two sources cannot drift. That parser is idempotent, which matters because
+ * layers are re-parsed on every resolve.
+ */
+function parseMcpField(value: unknown): McpConfig {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new ConfigError();
+  const record = value as Record<string, unknown>;
+  // A parsed value carries the document version too; accepting it is what makes
+  // re-parsing a resolved layer a no-op.
+  if (record["schemaVersion"] !== undefined && record["schemaVersion"] !== 1) throw new ConfigError();
+  const keys = Object.keys(record).filter((key) => key !== "schemaVersion");
+  if (keys.length !== 1 || keys[0] !== "servers") throw new ConfigError();
+  try {
+    return parseMcpConfig({ schemaVersion: 1, servers: record["servers"] });
+  } catch {
+    throw new ConfigError();
+  }
+}
 
 const fields: Readonly<Record<string, Definition>> = {
   provider: { type: "string", enum: ["scripted", "openai"] },
@@ -96,9 +148,11 @@ const fields: Readonly<Record<string, Definition>> = {
   },
   permissionProfile: { type: "string", enum: ["untrusted", "workspace-write", "dangerous-host-access"] },
   approvalMode: { type: "string", enum: ["always", "on-risk", "never"] },
+  mcp: { type: "custom", jsonSchema: mcpJsonSchema, parse: parseMcpField },
 };
 
 function toJsonSchema(definition: Definition): JsonValue {
+  if (definition.type === "custom") return definition.jsonSchema;
   if (definition.type !== "object") return { ...definition } as JsonValue;
   return {
     type: "object",
@@ -108,7 +162,7 @@ function toJsonSchema(definition: Definition): JsonValue {
 }
 
 export const configSchema = freeze({
-  ...toJsonSchema({ type: "object", properties: { schemaVersion: { type: "integer", const: 1 }, ...fields } }) as Record<string, JsonValue>,
+  ...toJsonSchema({ type: "object", properties: { schemaVersion: { type: "integer", const: currentConfigSchemaVersion }, ...fields } }) as Record<string, JsonValue>,
   required: ["schemaVersion"],
 });
 
@@ -128,14 +182,15 @@ export function parseConfigDocument(value: unknown): ConfigPatch {
   const migrated = plan.status === "required" ? applyConfigMigrations(value).document : value;
   const document = parseValue(migrated, {
     type: "object",
-    properties: { schemaVersion: { type: "integer", const: 1 }, ...fields },
+    properties: { schemaVersion: { type: "integer", const: currentConfigSchemaVersion }, ...fields },
   }) as Record<string, unknown>;
-  if (document.schemaVersion !== 1) throw new ConfigError();
+  if (document.schemaVersion !== currentConfigSchemaVersion) throw new ConfigError();
   delete document.schemaVersion;
   return parseConfigPatch(document);
 }
 
 function parseValue(value: unknown, definition: Definition): unknown {
+  if (definition.type === "custom") return definition.parse(value);
   if (definition.type === "object") {
     if (typeof value !== "object" || value === null || Array.isArray(value)) throw new ConfigError();
     const prototype: unknown = Object.getPrototypeOf(value);

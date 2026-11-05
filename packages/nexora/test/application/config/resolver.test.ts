@@ -6,7 +6,7 @@ import type { JsonValue } from "../../../src/domain/json-value.js";
 import { createToolCallIntentV1 } from "../../../src/domain/canonical-intent.js";
 import { samplingStepId, threadId, toolCallId, turnId } from "../../../src/domain/model.js";
 import { decidePolicy, type ApprovalMode, type PermissionProfile, type PolicySideEffect } from "../../../src/domain/policy.js";
-import { ConfigError, type ConfigPatch } from "../../../src/application/config/schema.js";
+import { ConfigError, parseConfigPatch, type ConfigPatch } from "../../../src/application/config/schema.js";
 import { createDefaultConfig, resolveConfig } from "../../../src/application/config/resolver.js";
 
 const defaults = createDefaultConfig({ stateDir: "/tmp/nexora-config-test" });
@@ -164,5 +164,19 @@ describe("six-layer configuration resolver", () => {
       expect(result.origins["modelParameters.temperature"]?.layer).toBe(owner);
       expect(result.origins["retryPolicy.maxAttempts"]?.layer).toBe("defaults");
     }), { numRuns: 100 });
+  });
+
+  it("accepts MCP servers from the user layer only", () => {
+    const mcp = parseConfigPatch({ mcp: { servers: [{ name: "local", command: "node", readOnly: true }] } }).mcp!;
+    const user = resolveConfig({ defaults, user: { mcp } });
+    expect(user.config.mcp?.servers.map((server) => server.name)).toEqual(["local"]);
+    expect(user.origins["mcp.servers"]).toEqual({ layer: "user" });
+    expect(user.revision).not.toBe(resolveConfig({ defaults }).revision);
+
+    // A repository must not be able to start a command by being opened.
+    for (const layers of [{ project: { mcp } }, { turn: { mcp } }]) {
+      expect(() => resolveConfig({ defaults, ...layers }))
+        .toThrow(expect.objectContaining({ code: "CONFIG_POLICY_VIOLATION" }));
+    }
   });
 });

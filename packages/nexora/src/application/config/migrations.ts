@@ -1,18 +1,16 @@
 /**
  * Forward-only configuration migration planning.
  *
- * No configuration file format has ever shipped before `schemaVersion: 1`, so
- * the product registry is intentionally empty. The planner exists so the rules
- * are executable rather than prose: migrations must be contiguous and forward
- * only, and a document that cannot be brought to the current version is
- * reported as unsupported instead of being silently reinterpreted.
+ * Migrations must be contiguous and forward only, and a document that cannot be
+ * brought to the current version is reported as unsupported instead of being
+ * silently reinterpreted.
  *
  * Migration is applied in memory during load. Rewriting a user file on disk is
  * a separate, explicit operation that must add a durable backup and an atomic
  * replace before it can be enabled (ADR-0016).
  */
 
-export const currentConfigSchemaVersion = 1;
+export const currentConfigSchemaVersion = 2;
 
 export interface ConfigMigration {
   readonly from: number;
@@ -22,8 +20,19 @@ export interface ConfigMigration {
   readonly migrate: (document: Readonly<Record<string, unknown>>) => Record<string, unknown>;
 }
 
-/** Intentionally empty: there is no released format older than version 1. */
-export const configMigrations: readonly ConfigMigration[] = Object.freeze([]);
+/**
+ * 1 → 2 adds the optional `mcp` block. Every existing field keeps its meaning,
+ * so the step only restates the version; a v1 file that never mentions MCP is
+ * already a valid v2 file.
+ */
+export const configMigrations: readonly ConfigMigration[] = Object.freeze([
+  Object.freeze({
+    from: 1,
+    to: 2,
+    describe: "add optional MCP server configuration",
+    migrate: (document: Readonly<Record<string, unknown>>): Record<string, unknown> => ({ ...document }),
+  }),
+]);
 
 export type ConfigMigrationPlan =
   | { readonly status: "current"; readonly version: number }

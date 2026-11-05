@@ -1,6 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 
-import { McpConfigError, readMcpConfigFile } from "../../application/tools/mcp-config.js";
+import { McpConfigError, readMcpConfigFile, summarizeMcpServers } from "../../application/tools/mcp-config.js";
 import type { CommandIo } from "./shared.js";
 
 /**
@@ -54,16 +54,7 @@ export async function runMcpCommand(args: readonly string[], io: CommandIo): Pro
     version: 0,
     type: "mcp_status",
     schemaVersion: config.schemaVersion,
-    servers: config.servers.map((server) => ({
-      name: server.name,
-      kind: server.kind,
-      readOnly: server.readOnly,
-      timeoutMs: server.timeoutMs,
-      tools: server.tools ?? "all",
-      ...(server.kind === "http"
-        ? { headerNames: Object.keys(server.headers) }
-        : { argumentCount: server.args.length, environmentNames: Object.keys(server.env) }),
-    })),
+    servers: summarizeMcpServers(config.servers),
   })}\n`);
   return 0;
 }

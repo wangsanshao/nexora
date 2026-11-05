@@ -573,7 +573,11 @@ queued → preparing → sampling
 >
 > 本批本地验收（macOS，2026-11-04）：类型检查、同一 catalog 的 revision 稳定性、schema 变化只影响该工具与 `catalogRevision`、新增工具在下一次 invocation 可见、白名单外工具不影响 `catalogRevision`、`verify-pack` 通过。未实现变更通知：变化不会打断进行中的 Step，只在下一个 invocation 以新 revision 出现。
 >
-> 剩余：把 MCP 配置迁入用户配置（schemaVersion 2）；以及 OS-crash 证据与发布门槛。
+> 第二十五批「MCP 配置迁入用户配置」已落地（2026-11-04）：配置契约升到 `schemaVersion: 2`，新增可选 `mcp.servers`，形状与 `--mcp-config` 文件相同、由同一个解析器校验；1 → 2 是只重述版本的迁移，版本 1 的文件在内存中迁移后照常读取，磁盘不被改写。`mcp` 只允许出现在用户层：项目层出现即 `CONFIG_POLICY_VIOLATION`（即使项目已信任），turn 层同样拒绝；`--mcp-config` 与用户配置同时存在时完全覆盖后者，不合并；`--allow-mcp-network` 仍只能来自命令行。`config read` 对 `mcp` 脱敏，只输出名称/kind/readOnly/timeout/白名单与环境变量、header 的**名称**；离线 `--fake` 路径根本不构建工具表，因此既不启动配置里的 server 也不因此报错。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、v2 字段校验与幂等重解析、1→2 迁移、用户层生效/项目与 turn 层拒绝、`config read` 不泄露命令与值、用户配置启动 server、HTTP 仍需网络同意、显式文件覆盖、`--fake` 不启动、`verify-pack` 通过。
+>
+> 剩余：OS-crash 证据与发布门槛。
 
 ### 目标
 

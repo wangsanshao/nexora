@@ -19,9 +19,17 @@ function step(from: number, to: number, patch: Record<string, unknown> = {}): Co
 }
 
 describe("configuration migrations", () => {
-  it("has no product migrations because no older format ever shipped", () => {
-    expect(currentConfigSchemaVersion).toBe(1);
-    expect(configMigrations).toEqual([]);
+  it("ships one contiguous step per version and ends at the current version", () => {
+    expect(currentConfigSchemaVersion).toBe(2);
+    expect(configMigrations.map((migration) => [migration.from, migration.to])).toEqual([[1, 2]]);
+    expect(configMigrations.at(-1)!.to).toBe(currentConfigSchemaVersion);
+  });
+
+  it("migrates a version 1 document without changing its fields", () => {
+    const source = { schemaVersion: 1, modelName: "kept" };
+    const applied = applyConfigMigrations(source);
+    expect(applied.document).toEqual({ schemaVersion: 2, modelName: "kept" });
+    expect(applied.steps).toHaveLength(1);
   });
 
   it("reads only a positive safe integer version", () => {
@@ -32,8 +40,9 @@ describe("configuration migrations", () => {
   });
 
   it("reports current, newer and malformed versions distinctly", () => {
-    expect(planConfigMigration({ schemaVersion: 1 })).toEqual({ status: "current", version: 1 });
-    expect(planConfigMigration({ schemaVersion: 2 })).toEqual({ status: "unsupported", version: 2, reason: "newer" });
+    expect(planConfigMigration({ schemaVersion: 2 })).toEqual({ status: "current", version: 2 });
+    expect(planConfigMigration({ schemaVersion: 1 })).toMatchObject({ status: "required", version: 1 });
+    expect(planConfigMigration({ schemaVersion: 3 })).toEqual({ status: "unsupported", version: 3, reason: "newer" });
     expect(planConfigMigration({ schemaVersion: 0 })).toEqual({ status: "unsupported", version: 0, reason: "unknown" });
     expect(planConfigMigration({})).toEqual({ status: "unsupported", version: 0, reason: "unknown" });
   });
@@ -58,14 +67,14 @@ describe("configuration migrations", () => {
   });
 
   it("returns a copy for an already current document instead of migrating it", () => {
-    const source = { schemaVersion: 1, modelName: "kept" };
-    const applied = applyConfigMigrations(source, [], 1);
+    const source = { schemaVersion: 2, modelName: "kept" };
+    const applied = applyConfigMigrations(source, [], 2);
     expect(applied.steps).toEqual([]);
     expect(applied.document).toEqual(source);
     expect(applied.document).not.toBe(source);
   });
 
   it("refuses to apply an unplannable migration", () => {
-    expect(() => applyConfigMigrations({ schemaVersion: 2 }, [], 1)).toThrow(TypeError);
+    expect(() => applyConfigMigrations({ schemaVersion: 3 }, [], 2)).toThrow(TypeError);
   });
 });

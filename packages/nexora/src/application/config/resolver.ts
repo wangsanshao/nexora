@@ -44,7 +44,9 @@ export function resolveConfig(options: ResolveConfigOptions): ResolvedConfig {
     const value = options[layer];
     if (value === undefined) continue;
     const patch = parseConfigPatch(value);
-    if (layer === "project" && (patch.stateDir !== undefined || patch.provider !== undefined)) {
+    // MCP servers spawn processes or receive repository data, so they belong to
+    // the user layer only: a repository must not start anything by being opened.
+    if (layer === "project" && (patch.stateDir !== undefined || patch.provider !== undefined || patch.mcp !== undefined)) {
       throw new ConfigError("CONFIG_POLICY_VIOLATION");
     }
     if (layer === "turn" && Object.keys(patch).some((key) => key !== "modelParameters" && key !== "retryPolicy")) {

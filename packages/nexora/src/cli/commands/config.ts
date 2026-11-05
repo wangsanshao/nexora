@@ -1,6 +1,7 @@
 import { trustProjectConfig, revokeProjectConfig } from "../../adapters/config/trust-store.js";
 import { configSchema } from "../../application/config/schema.js";
 import { currentConfigSchemaVersion } from "../../application/config/migrations.js";
+import { summarizeMcpServers } from "../../application/tools/mcp-config.js";
 import { readCliConfiguration, configFailureMessage, type CliConfigurationOptions } from "../configuration.js";
 import { writeReport, type CommandIo } from "./shared.js";
 
@@ -50,8 +51,12 @@ export async function runConfigCommand(args: readonly string[], io: CommandIo, c
       const identity = trustProjectConfig({ workspaceRoot, expectedHash, ...(options.homeDirectory ? { homeDirectory: options.homeDirectory } : {}) });
       writeReport(io, { type: "config_trust", trust: "trusted", project: identity });
     } else {
+      const { mcp, ...effective } = configuration.config;
       writeReport(io, {
-        type: "config", source: "layered", schemaVersion: currentConfigSchemaVersion, ...configuration.config,
+        type: "config", source: "layered", schemaVersion: currentConfigSchemaVersion, ...effective,
+        // Server env values, header values and command lines are credentials or
+        // paths often enough that only their shape is reported.
+        ...(mcp === undefined ? {} : { mcp: { servers: summarizeMcpServers(mcp.servers) } }),
         workspaceRoot: configuration.workspaceRoot, configRevision: configuration.revision,
         origins: configuration.origins, project: configuration.files.projectIdentity,
         trust: configuration.files.trust, configFileLayering: "available",

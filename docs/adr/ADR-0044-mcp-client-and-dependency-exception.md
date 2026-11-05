@@ -16,7 +16,7 @@ Accepted
 - `adapters/mcp/mcp-input-validator.ts`：用 Ajv 的 **draft 2020-12** 实现（`ajv/dist/2020.js`，显式依赖 `ajv@8.20.0`）在调用前校验参数；不启用类型强制、默认值填充、额外属性删除与 format 检查。
 - 工具调用走 `client.callTool`，受 Turn signal 与每服务器 `timeoutMs` 约束；文本输出截断到 64 KiB，整体输出上限 256 KiB，图片/音频只保留 `mimeType` 与字节数，不把 base64 写入 journal。
 - `readOnly` 由操作者在配置里断言，不信任服务器 annotation：`readOnly: true` → `sideEffect: "read"`，否则 `"process"`（当前被 durability 门禁拒绝）。
-- CLI/TUI/app-server 共用 `--mcp-config`；`--fake` 与 scripted preview 明确拒绝。
+- CLI/TUI/app-server 共用 `--mcp-config`，也共用用户配置里的 `mcp`；显式文件优先。`--fake` 与 scripted preview 明确拒绝 `--mcp-config`。
 - 每个服务器可声明 `tools` 白名单（≤64 个名称）；未声明的工具不注册，`skippedCount` 记录被白名单、schema、尺寸或上限过滤掉的数量。
 - 工具 `revision` 由工具名与 `inputSchema` 的哈希派生，每个 server 另带 `catalogRevision`（暴露工具契约集合的哈希）；每次 invocation 重新列举，不缓存。
 - `nexora mcp status --config <path>` 只读展示配置：名称、`kind`、`readOnly`、timeout、白名单与 header/env **名称**；不 spawn、不联网，也不输出命令行、URL、环境值或 header 值。
@@ -36,9 +36,14 @@ ADR-0022 规定 MCP 只是 ToolRouter 的另一个 adapter，工具必须复用�
 
 `@modelcontextprotocol/sdk@1.32.2` 作为唯一运行时依赖，**精确版本**写入 `packages/nexora/package.json`。`verify-pack` 不再断言"依赖为空"，而断言依赖集合恰好等于这份 allowlist；新增依赖必须同时修改 allowlist 与本文。
 
-### 配置只来自显式文件
+### 配置只来自显式文件或用户配置
 
-服务器会启动本地进程，因此配置不能来自项目配置：一个 checkout 不应该因为被打开就执行命令。`--mcp-config <path>` 是唯一入口，文件必须是严格 JSON、封闭字段、有界（8 个服务器、32 个参数、32 个环境变量、64 KiB 文档）。
+服务器会启动本地进程，因此配置不能来自项目配置：一个 checkout 不应该因为被打开就执行命令。入口有两个：
+
+- `--mcp-config <path>`：每次调用显式给出的严格 JSON 文件（8 个服务器、32 个参数、32 个环境变量、64 KiB 文档）。
+- 用户配置 `~/.nexora/config.jsonc` 的 `mcp` 块（`schemaVersion: 2`，见 ADR-0016）：服务器形状与文件相同，由同一个解析器校验；项目层的 `mcp` 一律 `CONFIG_POLICY_VIOLATION`，即使项目已被信任。
+
+两者同时存在时 `--mcp-config` **完全覆盖**用户层，不合并：一次调用的行为只应取决于那份看得见的文档。`--allow-mcp-network` 仍然只来自命令行，任何文件都不能代替它——网络同意是 per-invocation 的动作。
 
 环境变量不整体继承：只透传 `PATH`、`HOME`、`TMPDIR` 等必要项，再叠加配置声明的变量。这样 `OPENAI_API_KEY` 之类的秘密不会因为 spawn 子进程而泄漏给第三方服务器。
 
@@ -123,6 +128,8 @@ Streamable HTTP 允许服务器用 `text/event-stream` 承载响应。流在结�
 - MCP 非只读工具在当前 durability 档下不可用：即使操作者愿意批准，`process` 仍被门禁拒绝。要开放必须先有 OS-crash 证据或为该类工具定义可检测的重复执行保护。
 - `mcp status` 不会告诉你服务器实际提供了什么（那需要启动服务器），它只反映配置。
 - 环境变量白名单可能需要随真实服务器补充，属于有意的收缩。
+- 离线 `--fake` 模式既不启动用户配置里的 server，也不因此报错：那条路径根本不构建工具表。要验证 MCP 必须用真实 provider。
+- `config read` 会对 `mcp` 脱敏（只给形状），`nexora mcp status` 仍只读配置文件，不读分层结果。
 
 ## 验证
 

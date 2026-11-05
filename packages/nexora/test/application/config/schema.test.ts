@@ -10,7 +10,7 @@ describe("configuration schema", () => {
       try { parseConfigDocument(value); } catch (error) { expect((error as ConfigError).code).toBe("CONFIG_INVALID"); }
     }
     // A readable-but-unsupported version is distinguishable from a malformed document.
-    for (const value of [{ schemaVersion: 2 }, { schemaVersion: 99 }]) {
+    for (const value of [{ schemaVersion: 3 }, { schemaVersion: 99 }]) {
       try { parseConfigDocument(value); expect.fail("configuration should be rejected"); }
       catch (error) {
         expect(error).toBeInstanceOf(ConfigError);
@@ -20,7 +20,7 @@ describe("configuration schema", () => {
     }
     expect(() => parseConfigPatch({ schemaVersion: 1 })).toThrow(ConfigError);
     expect(configSchema).toMatchObject({ required: ["schemaVersion"], additionalProperties: false,
-      properties: { schemaVersion: { const: 1 }, modelParameters: { additionalProperties: false } } });
+      properties: { schemaVersion: { const: 2 }, modelParameters: { additionalProperties: false } } });
     expect(Object.isFrozen(configSchema)).toBe(true);
   });
 
@@ -101,5 +101,38 @@ describe("configuration schema", () => {
     expect(() => parseConfigPatch({ retryPolicy: { baseDelayMs: 2, maxDelayMs: 1 } })).toThrow(ConfigError);
     expect(() => parseConfigPatch({ contextBudget: { contextWindowTokens: 2, reserveOutputTokens: 2 } })).toThrow(ConfigError);
     expect(parseConfigPatch({ retryPolicy: { baseDelayMs: 60_000 }, contextBudget: { reserveOutputTokens: 1_048_575 } })).toBeDefined();
+  });
+
+  it("accepts an MCP block and is idempotent for an already parsed value", () => {
+    const parsed = parseConfigPatch({
+      mcp: { servers: [{ name: "local", command: "node", args: ["server.js"], env: { TOKEN: "fixture" }, readOnly: true }] },
+    });
+    expect(parsed.mcp?.servers[0]).toMatchObject({ name: "local", kind: "stdio", readOnly: true, timeoutMs: 30_000 });
+    // Layers are re-parsed on every resolve, so the value must survive it.
+    expect(parseConfigPatch(parsed)).toEqual(parsed);
+    expect(Object.isFrozen(parsed.mcp?.servers[0])).toBe(true);
+  });
+
+  it("rejects an MCP block the explicit document parser would refuse", () => {
+    for (const mcp of [
+      {},
+      { servers: [] },
+      { servers: "local" },
+      { servers: [{ name: "local" }] },
+      { servers: [{ name: "local", command: "node", url: "https://example.invalid/mcp" }] },
+      { servers: [{ name: "local", command: "node", kind: "http" }] },
+      { servers: [{ name: "Remote", command: "node" }] },
+      { servers: [{ name: "local", command: "node", env: { TOKEN: 1 } }] },
+      { servers: [{ name: "local", url: "http://example.invalid/mcp" }] },
+      { servers: [{ name: "local", command: "node" }], extra: true },
+    ]) {
+      expect(() => parseConfigPatch({ mcp })).toThrow(ConfigError);
+    }
+  });
+
+  it("publishes the MCP block in the schema it advertises", () => {
+    const properties = (configSchema as unknown as { properties: Record<string, Record<string, unknown>> }).properties;
+    expect(properties.mcp).toMatchObject({ type: "object", required: ["servers"], additionalProperties: false });
+    expect(properties.mcp?.properties).toMatchObject({ servers: { maxItems: 8 } });
   });
 });

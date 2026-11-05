@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -91,5 +91,79 @@ describe("MCP CLI wiring", () => {
     expect(await runCli(openaiArgs(root(), root(), config), capture.io, "test")).toBe(1);
     expect(capture.stderr()).toContain("mcp_tools_unavailable");
     expect(capture.stderr()).not.toContain("nexora-mcp-fixture-does-not-exist");
+  }, 20_000);
+});
+
+type Configuration = { readonly configuration: { readonly homeDirectory: string; readonly environment: Record<string, string | undefined> } };
+
+function home(): Configuration {
+  const directory = root();
+  const homeDirectory = path.join(directory, "home");
+  mkdirSync(homeDirectory, { mode: 0o700 });
+  mkdirSync(path.join(homeDirectory, ".nexora"), { mode: 0o700 });
+  return { configuration: { homeDirectory, environment: {} } };
+}
+
+function writeUserConfig(configuration: Configuration, patch: object): void {
+  writeFileSync(
+    path.join(configuration.configuration.homeDirectory, ".nexora", "config.jsonc"),
+    JSON.stringify({ schemaVersion: 2, ...patch }),
+    { mode: 0o600 },
+  );
+}
+
+describe("MCP servers from the user config", () => {
+  it("starts the configured server without any per-invocation file", async () => {
+    const capture = io();
+    const configuration = home();
+    writeUserConfig(configuration, {
+      mcp: { servers: [{ name: "missing", command: "nexora-mcp-fixture-does-not-exist", timeoutMs: 2_000 }] },
+    });
+    expect(await runCli([
+      "exec", "--workspace", root(), "--state-dir", root(), "--provider", "openai",
+      "--model", "fixture-model", "--allow-model-network", "hello",
+    ], capture.io, "test", configuration)).toBe(1);
+    expect(capture.stderr()).toContain("mcp_tools_unavailable");
+    expect(capture.stderr()).not.toContain("nexora-mcp-fixture-does-not-exist");
+  }, 20_000);
+
+  it("still requires per-invocation consent for a network server", async () => {
+    const capture = io();
+    const configuration = home();
+    writeUserConfig(configuration, {
+      mcp: { servers: [{ name: "remote", url: "http://127.0.0.1:9/mcp", readOnly: true }] },
+    });
+    expect(await runCli([
+      "exec", "--workspace", root(), "--state-dir", root(), "--provider", "openai",
+      "--model", "fixture-model", "--allow-model-network", "hello",
+    ], capture.io, "test", configuration)).toBe(2);
+    expect(capture.stderr()).toContain("mcp_network_not_allowed");
+  }, 20_000);
+
+  it("lets an explicit file replace the layered configuration", async () => {
+    const capture = io();
+    const configuration = home();
+    writeUserConfig(configuration, { mcp: { servers: [{ name: "local", command: "node" }] } });
+    // The file is unreadable, so reaching for it proves the override happened.
+    expect(await runCli(openaiArgs(root(), root(), path.join(root(), "missing.json")), capture.io, "test", configuration)).toBe(2);
+    expect(capture.stderr()).toContain("mcp_config_unreadable");
+  }, 20_000);
+
+  it("does not start configured servers in the offline fake mode", async () => {
+    const capture = io();
+    const configuration = home();
+    const marker = path.join(root(), "fake-mcp.log");
+    writeUserConfig(configuration, {
+      mcp: {
+        servers: [{
+          name: "local",
+          command: process.execPath,
+          args: [path.join(__dirname, "../fixtures/fake-mcp-server.mjs")],
+          env: { FAKE_MCP_LOG: marker },
+        }],
+      },
+    });
+    expect(await runCli(["exec", "--fake", "hello"], capture.io, "test", configuration)).toBe(0);
+    expect(existsSync(marker)).toBe(false);
   }, 20_000);
 });
