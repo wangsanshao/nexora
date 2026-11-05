@@ -553,7 +553,15 @@ queued → preparing → sampling
 >
 > 本批本地验收（macOS，2026-11-04）：类型检查、合法/缺字段/错类型/额外属性/无强制转换、坏 schema 跳过、HTTP 与 stdio 共用校验、`verify-pack` 与 SBOM 断言通过。
 >
-> 剩余：catalog revision 稳定性、MCP policy/approval 细化、cancel/reconnect 与 SSE resumption、MCP doctor/status、把 MCP 配置迁入用户配置（schemaVersion 2）；以及 OS-crash 证据与发布门槛。
+> 第二十批「MCP 工具白名单与只读 status」已落地（2026-11-04）：每个服务器可声明 `tools`（≤64 个名称、唯一、字符受限）；白名单外的工具不编译 schema、不注册，summary 增加 `skippedCount`。catalog 仍只在 invocation 打开时列一次，测试用请求日志断言 `tools/list` 恰好一次、多次调用不重新列举，因此同一 Thread 的后续 Turn 看到相同工具集合。新增 `nexora mcp status --config <path>`：不 spawn、不联网，只输出名称/kind/readOnly/timeout/白名单与 header/env 名称，绝不输出命令行、URL、环境值、header 值；`--config` 缺失 exit 2，未知子命令 exit 2，配置错误复用 `mcp_config_*` 固定码。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、白名单裁剪与跳过计数、单次 catalog 断言、status 输出不泄露命令/URL/机密、`verify-pack` 通过。
+>
+> 第二十一批「MCP policy 与 approval」已落地（2026-11-04）：MCP 工具声明 `backend: { kind: "mcp", revision: "mcp-<server>-v1" }`，canonical intent、approval 与 StepSnapshot 记录真实来源；CLI 非交互 resolver 从 `run-cli` 抽到 `cli/approval-policy.ts` 并可单测，只对内置只读工具与「backend 为 mcp 且 risk 为 read」自动批准，名字像 MCP 但 backend 不符的工具拿不到批准；非只读工具仍需 `dangerous-host-access` 且被 Tier P 门禁拒绝（approval 不能覆盖 durability）；`metadata-loss` 与 `apply_patch` 规则不变。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、approval resolver 全分支单测（内置读/MCP 读/伪 MCP/写与进程/apply_patch 后端/metadata-loss/取消）、MCP 工具 backend 断言、`verify-pack` 通过。
+>
+> 剩余：cancel/reconnect 与 SSE resumption、跨 invocation 的 catalog 刷新、把 MCP 配置迁入用户配置（schemaVersion 2）；以及 OS-crash 证据与发布门槛。
 
 ### 目标
 

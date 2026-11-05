@@ -17,6 +17,8 @@ Accepted
 - 工具调用走 `client.callTool`，受 Turn signal 与每服务器 `timeoutMs` 约束；文本输出截断到 64 KiB，整体输出上限 256 KiB，图片/音频只保留 `mimeType` 与字节数，不把 base64 写入 journal。
 - `readOnly` 由操作者在配置里断言，不信任服务器 annotation：`readOnly: true` → `sideEffect: "read"`，否则 `"process"`（当前被 durability 门禁拒绝）。
 - CLI/TUI/app-server 共用 `--mcp-config`；`--fake` 与 scripted preview 明确拒绝。
+- 每个服务器可声明 `tools` 白名单（≤64 个名称）；未声明的工具不注册，`skippedCount` 记录被白名单、schema、尺寸或上限过滤掉的数量。
+- `nexora mcp status --config <path>` 只读展示配置：名称、`kind`、`readOnly`、timeout、白名单与 header/env **名称**；不 spawn、不联网，也不输出命令行、URL、环境值或 header 值。
 
 ## 背景
 
@@ -45,6 +47,19 @@ MCP 的 `readOnlyHint` 是服务器自述。配置里的 `readOnly: true` 是操
 每个工具在注册时用 draft 2020-12 编译一次 `inputSchema`；编译失败（不可解析的 `$ref`、重复 `$id`、非法关键字）说明我们无法检查这个工具的参数，因此**不注册**它，而不是放行未经校验的调用。校验只做形状判断：不做 `"1" → 1` 的类型强制、不填默认值、不删除未声明的属性、不检查 `format`——这四项都会改写模型实际写出的参数。
 
 校验失败在调度层映射为既有的 `tool_input_invalid`，不会到达服务器，也不会产生网络请求。
+
+### 与既有 policy/approval 的关系
+
+MCP 工具进入同一个 `ToolRegistry`、`PolicyEngine`、approval 与 durability 门禁，没有旁路：
+
+- 工具声明 `backend: { kind: "mcp", revision: "mcp-<server>-v1" }`，canonical intent、approval 与 StepSnapshot 因此记录真实来源，而不是 `none`。
+- `readOnly: true` 让工具成为 `read`；policy 在 `on-risk` 下仍会要求 approval。CLI 的非交互 resolver 只对「内置只读工具」和「`backend.kind === "mcp"` 且 risk 为 `read`」自动批准——名字看起来像 MCP 但 backend 不是 mcp 的工具拿不到这个批准。
+- 非 `readOnly` 工具是 `process`：需要 `dangerous-host-access`，且在 Tier P 下被 durability 门禁拒绝。approval 不能覆盖 durability，这是刻意的顺序。
+- `metadata-loss`、`apply_patch` 等既有批准规则不变。
+
+### 工具集合由白名单裁剪并在 invocation 内固定
+
+除 catalog 本身外，操作者可以用 `tools` 进一步限制暴露面；白名单外的工具连 schema 都不会编译。catalog 在每个 invocation 打开时列一次，之后不再刷新——`tools/list` 的调用次数有测试断言，工具在同一个 Thread 的后续 Turn 中保持稳定。
 
 ### catalog 在 invocation 内固定
 
@@ -81,7 +96,9 @@ MCP 的 `readOnlyHint` 是服务器自述。配置里的 `readOnly: true` 是操
 - HTTP 使用 SDK 的 `fetch` 路径（包装后有界），与模型 transport 的自实现 HTTP 不是同一份代码；两条出站路径各自维护。
 - `format` 不校验：`email`/`uri` 等注解会被忽略。需要格式断言时应由服务器承担，或未来引入 `ajv-formats` 并单独评估依赖。
 - 客户端不做 JSON Schema 校验（服务端负责）；请求参数只做"必须是对象"的形状检查。
-- 没有 reconnect、catalog 变更检测、MCP doctor/status；服务器崩溃后本次 invocation 的工具调用全部失败。
+- 没有 reconnect、catalog 变更检测或跨 invocation 刷新；服务器崩溃后本次 invocation 的工具调用全部失败。
+- MCP 非只读工具在当前 durability 档下不可用：即使操作者愿意批准，`process` 仍被门禁拒绝。要开放必须先有 OS-crash 证据或为该类工具定义可检测的重复执行保护。
+- `mcp status` 不会告诉你服务器实际提供了什么（那需要启动服务器），它只反映配置。
 - 环境变量白名单可能需要随真实服务器补充，属于有意的收缩。
 
 ## 验证
