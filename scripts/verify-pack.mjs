@@ -284,7 +284,15 @@ try {
     path.join(installDirectory, "node_modules", "@nexora-codeworks", "nexora-code", "dist", "bin", "nexora.js"),
     "config", "schema",
   ], { cwd: installDirectory }));
-  assert(installedSchema.additionalProperties === false && installedSchema.properties.schemaVersion.const === 1,
+  // Compare against the source rather than a literal, so the gate survives a
+  // schema version bump but still catches a tarball built from stale output.
+  const expectedSchemaVersion = Number(
+    /currentConfigSchemaVersion\s*=\s*(\d+)/.exec(
+      await readFile(path.join(packageRoot, "src", "application", "config", "migrations.ts"), "utf8"),
+    )?.[1],
+  );
+  assert(Number.isSafeInteger(expectedSchemaVersion), "Could not read the current config schema version");
+  assert(installedSchema.additionalProperties === false && installedSchema.properties.schemaVersion.const === expectedSchemaVersion,
     "Installed config schema command is missing or invalid");
 
   console.log(`Verified ${packResult.filename}`);
