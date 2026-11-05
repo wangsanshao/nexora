@@ -545,7 +545,11 @@ queued → preparing → sampling
 >
 > 本批本地验收（macOS，2026-11-04）：类型检查、MCP 配置/适配器/CLI 测试（真实 SDK 对 fake stdio server）、`verify-pack` 与 SBOM 断言通过；未连接真实第三方 MCP server，未实现 HTTP transport。
 >
-> 剩余：Streamable HTTP transport、client-side Ajv 2020 校验、catalog revision 稳定性、MCP policy/approval 细化、output cap 之外的 cancel/reconnect、MCP doctor/status、把 MCP 配置迁入用户配置（schemaVersion 2）；以及 OS-crash 证据与发布门槛。
+> 第十八批「MCP Streamable HTTP transport」已落地（2026-11-04）：配置改为判别联合——`command`（stdio）或 `url`（HTTP）互斥；HTTP 端点必须是 `https:`，或仅对 loopback（`localhost`/`127.0.0.1`/`::1`）允许 `http:`，URL 不得带凭据或 fragment，`headers` 有名称/长度/CRLF 校验（≤16 条、值 ≤2048 字符）。适配器按 `kind` 选择 `StdioClientTransport` 或 `StreamableHTTPClientTransport`；HTTP 的 `fetch` 被包装为禁止重定向、不带 ambient credentials、按服务器 timeout 中止。含 HTTP 服务器的配置必须额外提供 `--allow-mcp-network`，缺失时 exit 2 + `mcp_network_not_allowed` 且不发出请求。stdio 与 HTTP 共用同一 catalog 快照、命名空间、`readOnly` 断言、输出上限与固定错误码。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、loopback fake MCP HTTP server 的握手/catalog/调用/header 透传、端点校验与同意门槛测试、`verify-pack` 通过；未连接真实远程 MCP server，未实现 OAuth 或 SSE resumption。
+>
+> 剩余：client-side Ajv 2020 校验、catalog revision 稳定性、MCP policy/approval 细化、cancel/reconnect 与 SSE resumption、MCP doctor/status、把 MCP 配置迁入用户配置（schemaVersion 2）；以及 OS-crash 证据与发布门槛。
 
 ### 目标
 
