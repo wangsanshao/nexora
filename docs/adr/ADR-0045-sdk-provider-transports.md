@@ -34,7 +34,14 @@ P4 落地"per-Turn 模型解析"：
 - sampling 配置 revision 纳入所选模型，切换模型会让该 Turn 的配置 revision 变化。
 - 没有 resolver 的客户端收到 `model` 覆盖时报 `model_switch_unavailable`，不静默沿用原 provider。
 
-已知未完成：按模型重算 token 预算（`contextWindowTokens` 目前只影响配置层的 `contextBudget`，尚未在切换时重算 compact 阈值）；chat/anthropic kind（P5/P6）与 TUI 选择器（P7）仍待实现。
+P5 落地 `openai-chat` 适配器：
+
+- `adapters/model/openai-chat-model-provider.ts`：`chat.completions` 流式映射到同一套 neutral event（文本、工具调用、usage、`finish_reason: length` → `incomplete`）。
+- 线协议表达不了的项被**丢弃而不是近似**：reasoning summary 与 opaque state；适配器因此拒绝声明 `providerOpaqueState`，`opaqueStateCompatibilityKey` 恒为 null。
+- 工具调用按 `index` 聚合，跨 chunk 的 `arguments` 片段拼成完整 JSON；图片走 `image_url` 的 data URL；结构化输出走 `response_format.json_schema`。
+- `OpenAiChatSdkClient` 用 openai SDK，约束与 Responses 相同（`maxRetries: 0`、`redirect: "manual"`、`credentials: "omit"`），并有 loopback wire 测试覆盖成功与 400 失败路径。
+
+已知未完成：按模型重算 token 预算；per-provider 凭据（P8，当前所有 kind 共用同一凭据源）；`anthropic-messages`（P6）；TUI 选择器（P7）；未对接真实 DeepSeek / Ollama（本批只到 loopback wire 层）。
 
 ## 背景
 

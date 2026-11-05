@@ -3,6 +3,11 @@ import { SafeCredentialProvider } from "../adapters/credentials/safe-credential-
 import { KeychainCredentialSource } from "../adapters/credentials/keychain-credential-source.js";
 import { HeuristicTokenEstimator } from "../adapters/model/heuristic-token-estimator.js";
 import { OpenAiResponsesSdkClient } from "../adapters/model/openai-responses-sdk-client.js";
+import {
+  OpenAiChatModelProvider,
+  OpenAiChatSdkClient,
+  type OpenAiChatStreamClient,
+} from "../adapters/model/openai-chat-model-provider.js";
 import { OpenAiResponsesModelProvider, type OpenAiResponsesStreamClient } from "../adapters/model/openai-responses-model-provider.js";
 import { createNodeApplyPatchTool } from "../adapters/tools/node-apply-patch-tool.js";
 import { createNodeListFilesTool } from "../adapters/tools/node-list-files-tool.js";
@@ -33,6 +38,7 @@ export interface ProviderRuntimeOverrides {
   /** Test seam for the OS credential store; production uses the macOS helper. */
   readonly credentialFallback?: CredentialFallback;
   readonly createOpenAiStreamClient?: (credentials: CredentialProvider) => OpenAiResponsesStreamClient;
+  readonly createOpenAiChatStreamClient?: (credentials: CredentialProvider) => OpenAiChatStreamClient;
 }
 
 export interface ProviderRuntime {
@@ -107,20 +113,32 @@ export async function createProviderRuntime(input: {
       throw protocolFailure(`credential_${code}`);
     }
     const target = resolveTarget(effective.model?.provider ?? "openai", effective.modelName, effective.providers);
-    // Only the Responses transport exists so far (P3); the other kinds are
-    // configured but not runnable until their adapters land.
-    if (target.kind !== "openai-responses") throw protocolFailure("provider_kind_unavailable");
     const buildProvider = (resolved: ResolvedProviderTarget): ModelProvider => {
-      // Only the Responses transport exists so far (P4); other kinds are
-      // configured but not runnable until their adapters land.
-      if (resolved.kind !== "openai-responses") throw protocolFailure("provider_kind_unavailable");
-      const client = input.overrides?.createOpenAiStreamClient?.(credentials)
-        ?? new OpenAiResponsesSdkClient({ baseUrl: resolved.baseUrl, credentialProvider: credentials });
-      return new OpenAiResponsesModelProvider({
-        model: resolved.model,
-        client,
-        capabilities: resolved.capabilities,
-      });
+      if (resolved.kind === "openai-responses") {
+        const client = input.overrides?.createOpenAiStreamClient?.(credentials)
+          ?? new OpenAiResponsesSdkClient({ baseUrl: resolved.baseUrl, credentialProvider: credentials });
+        return new OpenAiResponsesModelProvider({
+          model: resolved.model,
+          client,
+          capabilities: resolved.capabilities,
+        });
+      }
+      if (resolved.kind === "openai-chat") {
+        // Per-provider credentials land in P8; until then every kind resolves
+        // through the same credential source.
+        const client = input.overrides?.createOpenAiChatStreamClient?.(credentials)
+          ?? new OpenAiChatSdkClient({
+            baseUrl: resolved.baseUrl,
+            apiKey: () => credentials.resolve("openai", input.signal),
+          });
+        return new OpenAiChatModelProvider({
+          id: resolved.provider,
+          model: resolved.model,
+          client,
+          capabilities: resolved.capabilities,
+        });
+      }
+      throw protocolFailure("provider_kind_unavailable");
     };
     resolveModelProvider = async (selection) => {
       assertNotAborted(input.signal);
@@ -130,7 +148,10 @@ export async function createProviderRuntime(input: {
     try {
       assertNotAborted(input.signal);
       provider = buildProvider(target);
-    } catch {
+    } catch (error) {
+      // A registry rejection is a fixed code the operator can act on; only
+      // truly unexpected construction failures collapse into one generic code.
+      if (error instanceof ModelProviderError) throw error;
       assertNotAborted(input.signal);
       throw protocolFailure("provider_runtime_unavailable");
     }

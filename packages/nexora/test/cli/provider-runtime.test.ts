@@ -415,6 +415,36 @@ describe("createProviderRuntime", () => {
       .rejects.toMatchObject({ failure: { code: "provider_unknown" } });
   });
 
+  it("builds a chat-completions provider for an openai-chat kind", async () => {
+    const runtime = await createProviderRuntime({
+      ...runtimeInput({
+        model: { provider: "gateway", id: "chat-model" },
+        providers: { gateway: { kind: "openai-chat", baseUrl: "https://gateway.example/v1", models: [{ id: "chat-model" }] } },
+      }),
+      overrides: {
+        credentialProvider: credentialSource(),
+        createOpenAiChatStreamClient: () => ({
+          async stream() {
+            return { requestId: "req-1", chunks: (async function* () { return; })() };
+          },
+        }),
+      },
+    });
+    expect(runtime.provider.id).toBe("gateway");
+    expect(await runtime.provider.resolveModel("chat-model")).toMatchObject({
+      provider: "gateway",
+      model: "chat-model",
+      opaqueStateCompatibilityKey: null,
+    });
+    expect((await runtime.provider.resolveModel("chat-model")).capabilities).toMatchObject({
+      toolCalls: true,
+      reasoningSummaries: false,
+      providerOpaqueState: false,
+      structuredOutput: true,
+      imageInput: false,
+    });
+  });
+
   it("resolves the model through the configured provider registry", async () => {
     const runtime = await createProviderRuntime({
       ...runtimeInput({
@@ -440,7 +470,7 @@ describe("createProviderRuntime", () => {
     const error = await createProviderRuntime({
       ...runtimeInput({
         model: { provider: "local", id: "llama" },
-        providers: { local: { kind: "openai-chat", baseUrl: "http://127.0.0.1:11434/v1", models: [] } },
+        providers: { local: { kind: "anthropic-messages", baseUrl: "http://127.0.0.1:11434/v1", models: [] } },
       }),
       overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
     }).catch((caught: unknown) => caught);

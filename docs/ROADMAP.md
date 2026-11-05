@@ -655,6 +655,9 @@ queued → preparing → sampling
 > 第二十九批「per-Turn 模型解析」已落地（2026-11-05）：`AgentClient` 接受 `resolveModelProvider`，`configOverrides.model` 让单个 Turn 换模型；解析发生在任何能力判断之前，因此带图 Turn 用**将要运行**的模型检查 `imageInput`。快照与 `nexora.turn` span 改读该 Turn 的模型（此前会记录打开时的模型，这是个真实缺陷），既有的 `isModelSwitch` 与 `compactOnModelSwitch` 因此生效；sampling revision 也纳入所选模型。没有 resolver 时收到切换请求报 `model_switch_unavailable`。CLI 侧由 `ProviderRuntime.resolveModelProvider` 提供，复用同一份凭据与测试 seam。
 >
 > 本批本地验收（macOS，2026-11-05）：类型检查、切换后快照记录新模型、切换后按新模型拒绝图片、无 resolver 时的固定错误码、runtime resolver 的 `provider_unknown`、完整 `pnpm check`（144 文件）与 `verify:pack` 通过。未实现按模型重算 token 预算，未接 chat/anthropic 适配器与 TUI 选择器。
+> 第三十批「openai-chat 适配器」已落地（2026-11-05）：新增 `OpenAiChatModelProvider`，把 `chat.completions` 的流式响应映射到同一套 neutral event（文本 delta/done、按 index 聚合的工具调用、usage、`finish_reason: length` → `incomplete`）；请求侧把 fragments 变 system/user 消息、工具调用变 `tool_calls`、工具结果变 `role: "tool"`、图片变 `image_url` 的 data URL、结构化输出变 `response_format.json_schema`。线协议无法表达的内容（reasoning summary、opaque state）被丢弃而非近似，适配器拒绝声明 `providerOpaqueState`。`OpenAiChatSdkClient` 与 Responses 一样固定 `maxRetries: 0`、`redirect: "manual"`、`credentials: "omit"`。
+>
+> 本批本地验收（macOS，2026-11-05）：类型检查、7 个映射测试（文本/工具分片/截断/错误分类/请求构造/能力开关）、2 个 loopback wire 测试（SSE 成功路径与 400 失败路径）、runtime 复用（ChatCompletions 进入 `resolveModelProvider` 与初始装配）、完整 `pnpm check`（146 文件，1790 passed）与 `verify:pack` 通过。未对接真实 DeepSeek 或 Ollama，未做 per-provider 凭据。
 
 ### 测试
 
