@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { McpConfigError, parseMcpConfig } from "../../../src/application/tools/mcp-config.js";
+import { McpConfigError, hasNetworkTransport, parseMcpConfig } from "../../../src/application/tools/mcp-config.js";
 
 const valid = {
   schemaVersion: 1,
@@ -59,6 +59,47 @@ describe("MCP configuration", () => {
       schemaVersion: 1,
       servers: [{ name: "a", command: "node", args: Array.from({ length: 33 }, () => "x") }],
     }))).toBe("mcp_config_limit_exceeded");
+  });
+
+  it("accepts HTTP servers and rejects unsafe endpoints", () => {
+    const https = parseMcpConfig({
+      schemaVersion: 1,
+      servers: [{ name: "remote", url: "https://mcp.example.com/mcp", headers: { authorization: "Bearer fixture" }, readOnly: true }],
+    });
+    expect(https.servers[0]).toMatchObject({
+      kind: "http",
+      url: "https://mcp.example.com/mcp",
+      headers: { authorization: "Bearer fixture" },
+      readOnly: true,
+    });
+    expect(hasNetworkTransport(https)).toBe(true);
+    expect(hasNetworkTransport(parseMcpConfig(valid))).toBe(false);
+
+    const loopback = parseMcpConfig({ schemaVersion: 1, servers: [{ name: "local", url: "http://127.0.0.1:8123/mcp" }] });
+    expect(loopback.servers[0]).toMatchObject({ kind: "http" });
+
+    for (const url of [
+      "http://mcp.example.com/mcp", // plain http to a remote host
+      "https://user:pass@mcp.example.com/mcp", // credentials in the URL
+      "https://mcp.example.com/mcp#fragment",
+      "ftp://mcp.example.com/mcp",
+      "not a url",
+    ]) {
+      expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ name: "remote", url }] }))).toBe("mcp_config_invalid");
+    }
+
+    expect(code(() => parseMcpConfig({
+      schemaVersion: 1,
+      servers: [{ name: "remote", url: "https://mcp.example.com/mcp", command: "node" }],
+    }))).toBe("mcp_config_invalid");
+    expect(code(() => parseMcpConfig({
+      schemaVersion: 1,
+      servers: [{ name: "remote", url: "https://mcp.example.com/mcp", args: ["x"] }],
+    }))).toBe("mcp_config_invalid");
+    expect(code(() => parseMcpConfig({
+      schemaVersion: 1,
+      servers: [{ name: "remote", url: "https://mcp.example.com/mcp", headers: { authorization: "Bearer\r\nX: y" } }],
+    }))).toBe("mcp_config_invalid");
   });
 
   it("bounds the timeout", () => {

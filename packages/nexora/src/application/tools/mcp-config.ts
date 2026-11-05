@@ -1,20 +1,33 @@
 /**
  * MCP server configuration, supplied explicitly per invocation.
  *
- * Servers spawn local processes, so this never comes from project configuration:
- * a repository must not be able to start a command just by being checked out.
- * The file is strict JSON with a closed field set and hard bounds.
+ * Servers either spawn a local process or receive repository data over HTTP, so
+ * this never comes from project configuration: a repository must not be able to
+ * start a command or exfiltrate content just by being checked out. The document
+ * is strict JSON with a closed field set and hard bounds.
  */
 
-export interface McpServerConfig {
+export interface McpServerBaseConfig {
   readonly name: string;
-  readonly command: string;
-  readonly args: readonly string[];
-  readonly env: Readonly<Record<string, string>>;
   /** Operator assertion that this server only reads. Annotations are not trusted. */
   readonly readOnly: boolean;
   readonly timeoutMs: number;
 }
+
+export interface McpStdioServerConfig extends McpServerBaseConfig {
+  readonly kind: "stdio";
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly env: Readonly<Record<string, string>>;
+}
+
+export interface McpHttpServerConfig extends McpServerBaseConfig {
+  readonly kind: "http";
+  readonly url: string;
+  readonly headers: Readonly<Record<string, string>>;
+}
+
+export type McpServerConfig = McpStdioServerConfig | McpHttpServerConfig;
 
 export interface McpConfig {
   readonly schemaVersion: 1;
@@ -28,6 +41,9 @@ export const mcpLimits = Object.freeze({
   maxEnvEntries: 32,
   maxEnvValueChars: 2_048,
   maxCommandChars: 1_024,
+  maxUrlChars: 2_048,
+  maxHeaders: 16,
+  maxHeaderValueChars: 2_048,
   maxConfigBytes: 65_536,
   minTimeoutMs: 1_000,
   maxTimeoutMs: 120_000,
@@ -51,6 +67,8 @@ export class McpConfigError extends Error {
 
 const serverNamePattern = /^[a-z][a-z0-9_-]{0,31}$/;
 const envNamePattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const headerNamePattern = /^[A-Za-z0-9-]{1,64}$/;
+const loopbackHosts = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
 function invalid(): never {
   throw new McpConfigError("mcp_config_invalid");
@@ -78,31 +96,60 @@ function boundedString(value: unknown, maxChars: number): string {
   return value;
 }
 
-/** Parses and validates the explicit MCP configuration document. */
-export function parseMcpConfig(value: unknown): McpConfig {
-  const document = plainObject(value);
-  exactKeys(document, ["schemaVersion", "servers"]);
-  if (document["schemaVersion"] !== 1) invalid();
-  const rawServers = document["servers"];
-  if (!Array.isArray(rawServers) || rawServers.length === 0) invalid();
-  if (rawServers.length > mcpLimits.maxServers) limit();
+/** Plain http is only acceptable for a loopback endpoint, never a remote host. */
+function assertEndpoint(url: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return invalid();
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") invalid();
+  if (parsed.username !== "" || parsed.password !== "") invalid();
+  if (parsed.hash !== "") invalid();
+  if (parsed.protocol === "http:" && !loopbackHosts.has(parsed.hostname)) invalid();
+  return parsed.toString();
+}
 
-  const servers: McpServerConfig[] = [];
-  const names = new Set<string>();
-  for (const raw of rawServers) {
-    const server = plainObject(raw);
+function parseHeaders(value: unknown): Readonly<Record<string, string>> {
+  const headers = value === undefined ? {} : plainObject(value);
+  if (Object.keys(headers).length > mcpLimits.maxHeaders) limit();
+  const parsed: Record<string, string> = {};
+  for (const [key, headerValue] of Object.entries(headers)) {
+    if (!headerNamePattern.test(key)) invalid();
+    if (typeof headerValue !== "string" || headerValue.length === 0
+      || headerValue.length > mcpLimits.maxHeaderValueChars
+      || /[\r\n\0]/.test(headerValue)) invalid();
+    parsed[key] = headerValue;
+  }
+  return Object.freeze(parsed);
+}
+
+function parseServer(raw: unknown, names: Set<string>): McpServerConfig {
+  const server = plainObject(raw);
+  const name = boundedString(server["name"], 32);
+  if (!serverNamePattern.test(name) || names.has(name)) invalid();
+  names.add(name);
+
+  const readOnly = server["readOnly"] ?? false;
+  if (typeof readOnly !== "boolean") invalid();
+
+  const timeoutMs = server["timeoutMs"] ?? mcpLimits.defaultTimeoutMs;
+  if (typeof timeoutMs !== "number" || !Number.isSafeInteger(timeoutMs)
+    || timeoutMs < mcpLimits.minTimeoutMs || timeoutMs > mcpLimits.maxTimeoutMs) invalid();
+
+  const hasCommand = server["command"] !== undefined;
+  const hasUrl = server["url"] !== undefined;
+  if (hasCommand === hasUrl) invalid();
+
+  if (hasCommand) {
     exactKeys(server, ["name", "command", "args", "env", "readOnly", "timeoutMs"]);
-
-    const name = boundedString(server["name"], 32);
-    if (!serverNamePattern.test(name) || names.has(name)) invalid();
-    names.add(name);
-
     const command = boundedString(server["command"], mcpLimits.maxCommandChars);
     const rawArgs: unknown = server["args"] === undefined ? [] : server["args"];
     if (!Array.isArray(rawArgs)) invalid();
     if (rawArgs.length > mcpLimits.maxArgs) limit();
-    const parsedArgs: string[] = [];
-    for (const arg of rawArgs) parsedArgs.push(boundedString(arg, mcpLimits.maxArgChars));
+    const args: string[] = [];
+    for (const arg of rawArgs) args.push(boundedString(arg, mcpLimits.maxArgChars));
 
     const env = server["env"] === undefined ? {} : plainObject(server["env"]);
     if (Object.keys(env).length > mcpLimits.maxEnvEntries) limit();
@@ -112,23 +159,46 @@ export function parseMcpConfig(value: unknown): McpConfig {
       parsedEnv[key] = boundedString(envValue, mcpLimits.maxEnvValueChars);
     }
 
-    const readOnly = server["readOnly"] ?? false;
-    if (typeof readOnly !== "boolean") invalid();
-
-    const timeoutMs = server["timeoutMs"] ?? mcpLimits.defaultTimeoutMs;
-    if (typeof timeoutMs !== "number" || !Number.isSafeInteger(timeoutMs)
-      || timeoutMs < mcpLimits.minTimeoutMs || timeoutMs > mcpLimits.maxTimeoutMs) invalid();
-
-    servers.push(Object.freeze({
+    return Object.freeze({
+      kind: "stdio" as const,
       name,
       command,
-      args: Object.freeze(parsedArgs),
+      args: Object.freeze(args),
       env: Object.freeze(parsedEnv),
       readOnly,
       timeoutMs,
-    }));
+    });
   }
+
+  exactKeys(server, ["name", "url", "headers", "readOnly", "timeoutMs"]);
+  const url = assertEndpoint(boundedString(server["url"], mcpLimits.maxUrlChars));
+  return Object.freeze({
+    kind: "http" as const,
+    name,
+    url,
+    headers: parseHeaders(server["headers"]),
+    readOnly,
+    timeoutMs,
+  });
+}
+
+/** Parses and validates the explicit MCP configuration document. */
+export function parseMcpConfig(value: unknown): McpConfig {
+  const document = plainObject(value);
+  exactKeys(document, ["schemaVersion", "servers"]);
+  if (document["schemaVersion"] !== 1) invalid();
+  const rawServers = document["servers"];
+  if (!Array.isArray(rawServers) || rawServers.length === 0) invalid();
+  if (rawServers.length > mcpLimits.maxServers) limit();
+
+  const names = new Set<string>();
+  const servers = rawServers.map((raw) => parseServer(raw, names));
   return Object.freeze({ schemaVersion: 1, servers: Object.freeze(servers) });
+}
+
+/** True when the configuration includes any network transport. */
+export function hasNetworkTransport(config: McpConfig): boolean {
+  return config.servers.some((server) => server.kind === "http");
 }
 
 /** Reads the explicit config file with a byte cap before parsing. */

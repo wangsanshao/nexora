@@ -1,5 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 
 import type { JsonObject, JsonValue } from "../../domain/json-value.js";
 import {
@@ -33,6 +35,37 @@ export interface McpToolSource {
   close(): Promise<void>;
 }
 
+/** Bounded fetch for the HTTP transport: no redirects, no ambient credentials. */
+function boundedFetch(timeoutMs: number): FetchLike {
+  return async (url, init) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("MCP request timed out")), timeoutMs);
+    timer.unref?.();
+    const signal = init?.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
+    try {
+      return await globalThis.fetch(url, { ...init, signal, redirect: "error", credentials: "omit" });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+function transportFor(server: McpServerConfig, timeoutMs: number): StdioClientTransport | StreamableHTTPClientTransport {
+  if (server.kind === "http") {
+    return new StreamableHTTPClientTransport(new URL(server.url), {
+      requestInit: { headers: { ...server.headers }, redirect: "error" },
+      redirectPolicy: "same-origin",
+      fetch: boundedFetch(timeoutMs),
+    });
+  }
+  return new StdioClientTransport({
+    command: server.command,
+    args: [...server.args],
+    env: serverEnvironment(server, process.env),
+    stderr: "pipe",
+  });
+}
+
 export interface OpenMcpToolSourceOptions {
   readonly version: string;
   readonly signal?: AbortSignal;
@@ -54,7 +87,7 @@ const inheritedEnvironmentKeys = Object.freeze([
   "SYSTEMROOT", "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
 ]);
 
-function serverEnvironment(server: McpServerConfig, base: NodeJS.ProcessEnv): Record<string, string> {
+function serverEnvironment(server: Extract<McpServerConfig, { kind: "stdio" }>, base: NodeJS.ProcessEnv): Record<string, string> {
   const env: Record<string, string> = {};
   for (const key of inheritedEnvironmentKeys) {
     const value = base[key];
@@ -205,7 +238,7 @@ function buildTool(server: McpServerConfig, remote: Record<string, unknown>, cli
  * definitions. The catalog is fixed for the invocation; a tool added later is
  * only visible to the next invocation.
  */
-export async function openStdioMcpTools(config: McpConfig, options: OpenMcpToolSourceOptions): Promise<McpToolSource> {
+export async function openMcpTools(config: McpConfig, options: OpenMcpToolSourceOptions): Promise<McpToolSource> {
   const startTimeoutMs = options.startTimeoutMs ?? mcpLimits.defaultTimeoutMs;
   const clients: Client[] = [];
   const tools: ToolDefinition[] = [];
@@ -220,12 +253,7 @@ export async function openStdioMcpTools(config: McpConfig, options: OpenMcpToolS
     for (const server of config.servers) {
       if (options.signal?.aborted) throw new McpStartError("mcp_server_unavailable");
       const client = new Client({ name: "nexora", version: options.version }, { capabilities: {} });
-      const transport = new StdioClientTransport({
-        command: server.command,
-        args: [...server.args],
-        env: serverEnvironment(server, process.env),
-        stderr: "pipe",
-      });
+      const transport = transportFor(server, server.timeoutMs);
       clients.push(client);
       try {
         await withTimeout(client.connect(transport), startTimeoutMs, () => {

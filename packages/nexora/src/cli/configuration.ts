@@ -55,6 +55,7 @@ export function readCliConfiguration(
     durabilityAcceptance: parsed.durabilityAcceptance,
     metadataLossAcceptance: parsed.metadataLossAcceptance,
     ...(parsed.mcpConfigPath === undefined ? {} : { mcpConfigPath: parsed.mcpConfigPath }),
+    allowMcpNetwork: parsed.allowMcpNetwork,
   };
 }
 
@@ -87,6 +88,7 @@ export function parseConfigurationArgs(args: readonly string[]) {
   let durabilityAcceptance = false;
   let metadataLossAcceptance = false;
   let mcpConfigPath: string | undefined;
+  let allowMcpNetwork = false;
   const consumed = new Set<string>();
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
@@ -103,6 +105,10 @@ export function parseConfigurationArgs(args: readonly string[]) {
       if (consumed.has(arg)) throw new ConfigError();
       consumed.add(arg);
       metadataLossAcceptance = true;
+    } else if (arg === "--allow-mcp-network") {
+      if (consumed.has(arg)) throw new ConfigError();
+      consumed.add(arg);
+      allowMcpNetwork = true;
     } else if (arg === "--mcp-config") {
       const value = args[++index];
       if (!value || value.includes("\0") || consumed.has(arg)) throw new ConfigError();
@@ -140,6 +146,7 @@ export function parseConfigurationArgs(args: readonly string[]) {
     durabilityAcceptance,
     metadataLossAcceptance,
     mcpConfigPath,
+    allowMcpNetwork,
   };
 }
 

@@ -68,6 +68,19 @@ describe("MCP CLI wiring", () => {
     expect(capture.stdout()).toBe("");
   });
 
+  it("requires explicit network consent for HTTP MCP servers", async () => {
+    const capture = io();
+    const config = path.join(root(), "mcp.json");
+    writeFileSync(config, JSON.stringify({
+      schemaVersion: 1,
+      servers: [{ name: "remote", url: "http://127.0.0.1:9/mcp", readOnly: true }],
+    }));
+
+    expect(await runCli(openaiArgs(root(), root(), config), capture.io, "test")).toBe(2);
+    expect(capture.stderr()).toContain("mcp_network_not_allowed");
+    expect(capture.stdout()).toBe("");
+  });
+
   it("maps a server that cannot start to a fixed runtime error", async () => {
     const capture = io();
     const config = path.join(root(), "mcp.json");

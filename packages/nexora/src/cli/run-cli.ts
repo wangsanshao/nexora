@@ -23,8 +23,8 @@ import { createFakeReadFileTool } from "../application/tools/fake-tools.js";
 import { PolicyEngine } from "../application/tools/policy-engine.js";
 import { AgentClient } from "../application/client/agent-client.js";
 import { createWriteToolGate } from "../application/tools/side-effect-safety-gate.js";
-import { McpConfigError, readMcpConfigFile } from "../application/tools/mcp-config.js";
-import { McpStartError, openStdioMcpTools, type McpToolSource } from "../adapters/mcp/stdio-mcp-tool-source.js";
+import { McpConfigError, hasNetworkTransport, readMcpConfigFile } from "../application/tools/mcp-config.js";
+import { McpStartError, openMcpTools, type McpToolSource } from "../adapters/mcp/stdio-mcp-tool-source.js";
 import type { ToolDefinition } from "../application/tools/tool-registry.js";
 import { ToolRegistry } from "../application/tools/tool-registry.js";
 import type { StepSnapshotMaterialSource } from "../application/actor/step-snapshot-capture.js";
@@ -86,6 +86,8 @@ export interface CliRunOptions {
   readonly metadataLossAcceptance?: boolean;
   /** Explicit MCP server configuration; never read from project configuration. */
   readonly mcpConfigPath?: string;
+  /** Per-invocation consent for MCP servers reached over the network. */
+  readonly allowMcpNetwork?: boolean;
   /** Set by the invocation wrapper for MCP client identity. */
   readonly version?: string;
   /** SQLite projection is rebuildable; disabling it keeps the journal-only path. */
@@ -123,6 +125,7 @@ Options:
   --allow-apply-patch  Register the apply_patch tool (requires --accept-process-crash-durability)
   --accept-process-crash-durability  Acknowledge that only process crashes are covered, not OS crashes or power loss
   --accept-metadata-loss  Acknowledge that file ACL/xattr/timestamps may change when applying a patch
+  --allow-mcp-network  Permit MCP servers reached over HTTP(S) for this invocation only
 
 Commands:
   exec --jsonl    Stream stable-candidate jsonl/v1 lines before the final result line
@@ -249,7 +252,11 @@ async function openInvocationMcp(
       if (!stat.isFile()) throw new Error("not a regular file");
       return { size: stat.size, text: readFileSync(filePath, "utf8") };
     });
-    const source = await openStdioMcpTools(config, { version: runOptions.version ?? "0.0.0" });
+    if (hasNetworkTransport(config) && runOptions.allowMcpNetwork !== true) {
+      io.stderr.write("mcp_network_not_allowed\n");
+      return { code: "mcp_network_not_allowed", exitCode: 2 };
+    }
+    const source = await openMcpTools(config, { version: runOptions.version ?? "0.0.0" });
     runOptions.logger?.info("mcp.servers.started", {
       count: source.servers.length,
       toolCount: source.tools.length,
@@ -301,6 +308,7 @@ async function runCliInner(args: readonly string[], io: CliIo, version: string, 
         durabilityAcceptance: configuration.durabilityAcceptance,
         metadataLossAcceptance: configuration.metadataLossAcceptance,
         ...(configuration.mcpConfigPath ? { mcpConfigPath: configuration.mcpConfigPath } : {}),
+        allowMcpNetwork: configuration.allowMcpNetwork,
       };
     } catch (error) {
       io.stderr.write(`${configFailureMessage(error)}\n`);
