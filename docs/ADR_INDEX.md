@@ -39,7 +39,7 @@
 | ADR-0023 | Skills 作为受限 Context | 后续决策 | 9 | Skills 只注入有界内容，不自动执行代码 |
 | ADR-0024 | Out-of-process Plugins | 后续决策 | 9 | 禁止把任意插件 JS import 到主进程 |
 | ADR-0025 | Native Sandbox Helper | 后续决策 | 9 | 作为版本化 ExecutionBackend 接入；不可用时 fail closed |
-| [ADR-0026](./adr/ADR-0026-npm-supply-chain.md) | npm OIDC、Provenance 与供应链 | Accepted | 0/8 | 阶段 0 接受发布架构；OIDC/provenance/SBOM 是阶段 8 正式发布门槛 |
+| [ADR-0026](./adr/ADR-0026-npm-supply-chain.md) | npm OIDC、Provenance 与供应链 | Accepted | 0/8 | 阶段 0 接受发布架构；阶段 6 落地元数据/provenance 显式门槛、tarball allowlist 与 SBOM 生成；OIDC 发布 workflow 仍属阶段 8 |
 | [ADR-0027](./adr/ADR-0027-toolchain-baseline.md) | Node、TypeScript 与 pnpm 版本基线 | Accepted | 0 | Node >= 22.13.1；TypeScript 7.0.2；pnpm 11.24.0 |
 | [ADR-0028](./adr/ADR-0028-public-protocol-compatibility.md) | 公共协议兼容策略与机器可读 schema | Accepted | 6 | 稳定 JSONL v1 与 experimental app-server 分离；schema 由声明表生成、`additionalProperties: false`；v1 内只增不减 |
 | [ADR-0029](./adr/ADR-0029-thread-lock-and-fencing.md) | Thread Exclusive Lock 与 Fencing | Accepted | 0/4 | 六格 process-crash contract 通过；OS-crash durability 由 ADR-0031 的全局副作用 fail-closed 约束 |

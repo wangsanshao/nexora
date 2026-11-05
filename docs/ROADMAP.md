@@ -533,7 +533,11 @@ queued → preparing → sampling
 >
 > 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（131 个文件，1701 passed / 5 skipped）与 verify-pack 零依赖断言通过；未在 Linux/Windows 验证 helper，未连接真实 keychain 条目。
 >
-> 剩余：pack 元数据与 provenance 门槛交接。真实副作用仍须独立 durability 门槛，不据本次模型入口接入宣告 Alpha。
+> 第十五批「pack 元数据与 provenance 门槛」已落地（2026-11-04）：`packages/nexora/package.json` 补齐 repository（`directory: packages/nexora`）、homepage、bugs、keywords，并显式设置 `publishConfig.provenance: true`；新增包内 `README.md`，tarball 允许集扩大到 `package.json`/`README.md`/`LICENSE*`/`dist/**`。新增 `scripts/release-metadata.mjs`（含 `.d.mts`），`scripts/verify-pack.mjs` 在打包前后断言身份、发布意图、公开表面、空依赖与 tarball 内容；`--release` 档额外要求真实版本、SPDX license 与包内 README，当前**预期失败**（版本仍为 0.0.0、license 待法律决定）。每次验证生成 `.cache/release/<name>-<version>.sbom.cdx.json`（CycloneDX 1.5、零运行时组件、purl、tarball SHA-256，脚本内校验 hash）。ADR-0026 记录这些前置门槛，并新增 `docs/RELEASE.md` 说明人工决定、npm OIDC trusted publisher、发布 workflow（必须固定 action SHA）、SBOM 归档与发布后 smoke 的交接。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（132 个文件，1707 passed / 5 skipped）、`pnpm verify:pack`（含元数据断言与 SBOM）及 `--release` 预期失败路径通过；未在 Linux/Windows 重跑打包，未执行真实发布。
+>
+> 剩余：真实副作用仍须独立 durability 门槛，不据本次模型入口接入宣告 Alpha。
 
 ### 目标
 

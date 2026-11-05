@@ -37,6 +37,20 @@ Nexora 通过 npm 发布可执行 CLI。发布链需要防止：
 
 大小阈值是初始安全上限，不是永久产品预算；提高必须有独立 review 和发布理由。
 
+### 阶段 6 已实现的元数据与 provenance 前置门槛
+
+`scripts/release-metadata.mjs` 把下列约束变成可执行断言，`scripts/verify-pack.mjs` 在打包前后各调用一次：
+
+- 身份：name、semver、description、repository（`type: git`、精确 URL、`directory: packages/nexora`）、homepage、bugs、至少三个小写 keywords。
+- 发布意图：`publishConfig.access: "public"` 与 `publishConfig.provenance: true` 必须显式存在；缺失即失败，避免"忘记开 provenance 也能发布"。
+- 表面：`files` 只能是 `["dist"]`，`exports` 只能是 `./jsonl/v1` 与 `./app-server/experimental`，`dependencies`/`optionalDependencies`/`peerDependencies` 必须为空。
+- tarball：只允许 `package.json`、`README.md`、`LICENSE*` 与 `dist/**`；包内 README 存在时必须在 tarball 中。
+- 发布档（`--release`）：版本不能是 `0.0.0`、`license` 必须是 SPDX 标识符、包内 `README.md` 必须存在。默认档允许占位版本，因此 CI 每次都能跑；发布档是发布前的人工门槛。
+- SBOM：每次验证生成 `.cache/release/<name>-<version>.sbom.cdx.json`（CycloneDX 1.5、`components: []`、purl、tarball SHA-256），并在脚本内断言 hash 与打包产物的 hash 一致。
+
+这些门槛不改变"阶段 8 才真正发布"的结论：OIDC trusted publisher、发布 workflow、SBOM 归档/attestation 与发布后 smoke 仍未建立，见 [RELEASE.md](../RELEASE.md)。
+
+
 ### Dependency lifecycle scripts
 
 pnpm 默认不信任依赖 build script。阶段 0 仅精确允许 `better-sqlite3` 候选执行 build，用于 SQLite 对比；不允许通配。ADR-0018 接受并移除未选 candidate 后，应删除不再需要的 allowBuilds 条目。

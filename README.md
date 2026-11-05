@@ -124,6 +124,7 @@ nexora config schema            # 配置文档 schema
 - [架构决策索引](./docs/ADR_INDEX.md)
 - [阶段 0 状态矩阵](./docs/STAGE_0_STATUS.md)
 - [阶段 1 实现说明](./docs/STAGE_1_IMPLEMENTATION.md)
+- [发布与 provenance 门槛](./docs/RELEASE.md)
 
 ## 退出码（候选，1.0 前可能调整）
 
