@@ -45,6 +45,7 @@ import { ApprovalQueue } from "../application/approval/approval-queue.js";
 import { AppServer, type AppServerThreadSummary } from "../app-server/server.js";
 import { runAuthCommand } from "./commands/auth.js";
 import { runConfigCommand } from "./commands/config.js";
+import { runProtocolCommand } from "./commands/protocol.js";
 import { runDoctorCommand } from "./commands/doctor.js";
 import { readCliConfiguration, requireRunnableConfiguration, configFailureMessage, type CliConfigurationOptions } from "./configuration.js";
 import type { ResolvedConfig } from "../application/config/resolver.js";
@@ -118,6 +119,7 @@ Commands:
   doctor          Check node, state directory, projection and TUI runtime [--state-dir <path>]
   config [read]   Print layered configuration, origins and project trust [--workspace <path>] [--state-dir <path>]
   config schema   Print the strict JSONC configuration schema
+  protocol schema [jsonl|all]  Print the frozen public protocol schema
   config trust    Trust the inspected project config --workspace <path> --hash <sha256>
   config revoke   Revoke project config trust --workspace <path>
   auth status     Report local credential status, never the value or remote validity
@@ -285,6 +287,9 @@ async function runCliInner(args: readonly string[], io: CliIo, version: string, 
   }
   if (args[0] === "config") {
     return runConfigCommand(args.slice(1), io, process.cwd(), options.configuration);
+  }
+  if (args[0] === "protocol") {
+    return runProtocolCommand(args.slice(1), io);
   }
   if (args[0] === "auth") {
     return runAuthCommand(args.slice(1), io, options.configuration?.environment);

@@ -202,6 +202,23 @@ describe("doctor/config/auth commands", () => {
     expect(parseSingleLine(current.stdout())).toMatchObject({ schemaVersion: 1, modelName: "current-model" });
   });
 
+  it("prints the frozen protocol schema and rejects unknown surfaces", async () => {
+    const all = createIo();
+    expect(await runCli(["protocol", "schema"], all.io, "0.0.0")).toBe(0);
+    const schemas = parseSingleLine(all.stdout()) as Record<string, Record<string, unknown>>;
+    expect(schemas["jsonl/v1"]).toMatchObject({ $id: "https://nexora.dev/protocol/jsonl-v1.json" });
+    expect((schemas["jsonl/v1"]!["oneOf"] as unknown[])).toHaveLength(7);
+
+    const jsonl = createIo();
+    expect(await runCli(["protocol", "schema", "jsonl"], jsonl.io, "0.0.0")).toBe(0);
+    expect(parseSingleLine(jsonl.stdout())).toHaveProperty("jsonl/v1");
+
+    const unknown = createIo();
+    expect(await runCli(["protocol", "schema", "nope"], unknown.io, "0.0.0")).toBe(2);
+    expect(unknown.stderr()).toContain("protocol_schema_unknown");
+    expect(unknown.stdout()).toBe("");
+  });
+
   it("reports a missing state directory as a warning without failing", async () => {
     const output = createIo();
     const missing = path.join(stateRoot(), "missing");
