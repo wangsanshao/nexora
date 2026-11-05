@@ -11,6 +11,7 @@
     "build": "tsc -b && node scripts/build-tui.mjs",
     "clean": "tsc -b --clean && node -e \"require('node:fs').rmSync('packages/nexora/dist', { recursive: true, force: true }); require('node:fs').rmSync('packages/testkit/dist', { recursive: true, force: true })\"",
     "dev": "node scripts/dev.mjs",
+    "nexora": "node scripts/nexora.mjs",
     "typecheck": "tsc -b && node scripts/build-tui.mjs && tsc -p tsconfig.test.json --noEmit",
     "test": "pnpm clean && pnpm build && vitest run",
     "verify:pack": "node ./scripts/verify-pack.mjs",

@@ -182,7 +182,7 @@ if (cliArgs.length === 0) {
 } else {
   console.log(`[dev] tsc watching; runs "nexora ${cliArgs.join(" ")}" after each build; Ctrl-C stops`);
 }
-console.log("[dev] the TUI needs its own terminal: node packages/nexora/dist/bin/nexora.js tui");
+console.log("[dev] run the CLI with `pnpm nexora -- exec --fake \"hello\"`; the interactive TUI needs its own terminal");
 
 const shutdown = () => {
   for (const child of children) child.kill("SIGTERM");
