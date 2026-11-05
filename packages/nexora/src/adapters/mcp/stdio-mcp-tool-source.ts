@@ -1,0 +1,261 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+import type { JsonObject, JsonValue } from "../../domain/json-value.js";
+import {
+  ToolExecutionCancelledError,
+  ToolExecutionFailedError,
+} from "../../application/tools/tool-execution-envelope.js";
+import { mcpLimits, type McpConfig, type McpServerConfig } from "../../application/tools/mcp-config.js";
+import type { ToolDefinition } from "../../application/tools/tool-registry.js";
+
+export type McpStartErrorCode = "mcp_server_unavailable" | "mcp_tools_unavailable";
+
+export class McpStartError extends Error {
+  readonly code: McpStartErrorCode;
+
+  constructor(code: McpStartErrorCode) {
+    super(`MCP server rejected: ${code}`);
+    this.name = "McpStartError";
+    this.code = code;
+  }
+}
+
+export interface McpServerSummary {
+  readonly name: string;
+  readonly readOnly: boolean;
+  readonly toolCount: number;
+}
+
+export interface McpToolSource {
+  readonly tools: readonly ToolDefinition[];
+  readonly servers: readonly McpServerSummary[];
+  close(): Promise<void>;
+}
+
+export interface OpenMcpToolSourceOptions {
+  readonly version: string;
+  readonly signal?: AbortSignal;
+  /** Handshake and list budget for one server. */
+  readonly startTimeoutMs?: number;
+}
+
+const maxToolsPerServer = 64;
+const maxSchemaBytes = 16_384;
+const maxDescriptionChars = 1_024;
+const maxToolNameChars = 64;
+const maxOutputBytes = 262_144;
+const maxTextChars = 65_536;
+const maxPages = 8;
+
+/** Only variables a local tool server plausibly needs; never the whole env. */
+const inheritedEnvironmentKeys = Object.freeze([
+  "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL",
+  "SYSTEMROOT", "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+]);
+
+function serverEnvironment(server: McpServerConfig, base: NodeJS.ProcessEnv): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of inheritedEnvironmentKeys) {
+    const value = base[key];
+    if (typeof value === "string") env[key] = value;
+  }
+  return { ...env, ...server.env };
+}
+
+function sanitizeName(value: string): string {
+  return value.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48);
+}
+
+function boundedText(value: string): string {
+  return value.length > maxTextChars ? `${value.slice(0, maxTextChars)}…` : value;
+}
+
+/** Maps MCP content blocks to bounded JSON; binary payloads keep only their size. */
+export function boundedToolContent(content: unknown): JsonValue {
+  const items = Array.isArray(content) ? content : [];
+  const mapped: JsonValue[] = [];
+  let bytes = 0;
+  let truncated = false;
+  for (const item of items) {
+    let entry: JsonObject;
+    const block = typeof item === "object" && item !== null ? item as Record<string, unknown> : {};
+    if (block["type"] === "text" && typeof block["text"] === "string") {
+      entry = { type: "text", text: boundedText(block["text"]) };
+    } else if ((block["type"] === "image" || block["type"] === "audio") && typeof block["data"] === "string") {
+      entry = {
+        type: block["type"],
+        ...(typeof block["mimeType"] === "string" ? { mimeType: block["mimeType"] } : {}),
+        bytes: Math.floor((block["data"].length * 3) / 4),
+      };
+    } else if (block["type"] === "resource") {
+      const resource = typeof block["resource"] === "object" && block["resource"] !== null ? block["resource"] as Record<string, unknown> : {};
+      entry = {
+        type: "resource",
+        ...(typeof resource["uri"] === "string" ? { uri: resource["uri"].slice(0, 2_048) } : {}),
+      };
+    } else {
+      entry = { type: "unknown" };
+    }
+    const size = Buffer.byteLength(JSON.stringify(entry), "utf8");
+    if (bytes + size > maxOutputBytes) {
+      truncated = true;
+      break;
+    }
+    bytes += size;
+    mapped.push(entry);
+  }
+  return { content: mapped, ...(truncated ? { truncated: true } : {}) };
+}
+
+async function withTimeout<T>(work: Promise<T>, timeoutMs: number, onTimeout: () => void): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          onTimeout();
+          reject(new McpStartError("mcp_server_unavailable"));
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function listAllTools(client: Client, deadlineSignal: AbortSignal, timeoutMs: number) {
+  const tools: Array<Record<string, unknown>> = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < maxPages; page += 1) {
+    const result = await client.listTools(
+      cursor === undefined ? undefined : { cursor },
+      { signal: deadlineSignal, timeout: timeoutMs },
+    ) as { tools?: unknown[]; nextCursor?: string };
+    for (const tool of result.tools ?? []) {
+      if (typeof tool === "object" && tool !== null) tools.push(tool as Record<string, unknown>);
+    }
+    if (result.nextCursor === undefined || result.nextCursor.length === 0) return tools;
+    cursor = result.nextCursor;
+  }
+  return tools;
+}
+
+function buildTool(server: McpServerConfig, remote: Record<string, unknown>, client: Client, used: Set<string>): ToolDefinition | null {
+  const remoteName = remote["name"];
+  const schema = remote["inputSchema"];
+  if (typeof remoteName !== "string" || remoteName.length === 0 || remoteName.length > 128) return null;
+  if (typeof schema !== "object" || schema === null || (schema as Record<string, unknown>)["type"] !== "object") return null;
+  if (Buffer.byteLength(JSON.stringify(schema), "utf8") > maxSchemaBytes) return null;
+
+  const base = `mcp__${server.name}__${sanitizeName(remoteName)}`.slice(0, maxToolNameChars);
+  let localName = base;
+  for (let suffix = 2; used.has(localName); suffix += 1) {
+    localName = `${base.slice(0, maxToolNameChars - 3)}_${suffix}`;
+  }
+  used.add(localName);
+
+  const description = typeof remote["description"] === "string" && remote["description"].length > 0
+    ? remote["description"].slice(0, maxDescriptionChars)
+    : `MCP tool ${remoteName} from ${server.name}`;
+
+  return {
+    name: localName,
+    description,
+    revision: `mcp-${server.name}-v1`,
+    // Side effect follows the operator's assertion, not the server annotation:
+    // a tool that writes must not be able to declare itself read-only.
+    sideEffect: server.readOnly ? "read" : "process",
+    concurrency: "parallel-safe",
+    input: {
+      schema: structuredClone(schema) as JsonObject,
+      parse(input: unknown): unknown {
+        if (typeof input !== "object" || input === null || Array.isArray(input)) {
+          throw new TypeError("MCP tool arguments must be an object");
+        }
+        return input;
+      },
+    },
+    async execute(input: unknown, context): Promise<JsonValue> {
+      if (context.signal.aborted) throw new ToolExecutionCancelledError({ error: { code: "mcp_request_cancelled" } });
+      try {
+        const result = await client.callTool(
+          { name: remoteName, arguments: input as Record<string, unknown> },
+          undefined,
+          { signal: context.signal, timeout: server.timeoutMs },
+        ) as { content?: unknown; isError?: boolean };
+        if (result.isError === true) {
+          throw new ToolExecutionFailedError("mcp_tool_error", { error: { code: "mcp_tool_error" } });
+        }
+        return boundedToolContent(result.content);
+      } catch (error) {
+        if (error instanceof ToolExecutionFailedError) throw error;
+        if (context.signal.aborted) throw new ToolExecutionCancelledError({ error: { code: "mcp_request_cancelled" } });
+        // No reconnect: a failed server stays failed for this invocation.
+        throw new ToolExecutionFailedError("mcp_server_unavailable", { error: { code: "mcp_server_unavailable" } });
+      }
+    },
+  };
+}
+
+/**
+ * Starts every configured server, snapshots its catalog and returns tool
+ * definitions. The catalog is fixed for the invocation; a tool added later is
+ * only visible to the next invocation.
+ */
+export async function openStdioMcpTools(config: McpConfig, options: OpenMcpToolSourceOptions): Promise<McpToolSource> {
+  const startTimeoutMs = options.startTimeoutMs ?? mcpLimits.defaultTimeoutMs;
+  const clients: Client[] = [];
+  const tools: ToolDefinition[] = [];
+  const servers: McpServerSummary[] = [];
+  const usedNames = new Set<string>();
+
+  const closeAll = async (): Promise<void> => {
+    await Promise.allSettled(clients.map((client) => client.close()));
+  };
+
+  try {
+    for (const server of config.servers) {
+      if (options.signal?.aborted) throw new McpStartError("mcp_server_unavailable");
+      const client = new Client({ name: "nexora", version: options.version }, { capabilities: {} });
+      const transport = new StdioClientTransport({
+        command: server.command,
+        args: [...server.args],
+        env: serverEnvironment(server, process.env),
+        stderr: "pipe",
+      });
+      clients.push(client);
+      try {
+        await withTimeout(client.connect(transport), startTimeoutMs, () => {
+          void client.close().catch(() => undefined);
+        });
+        const deadline = AbortSignal.timeout(startTimeoutMs);
+        const listed = await withTimeout(listAllTools(client, deadline, server.timeoutMs), startTimeoutMs, () => {
+          void client.close().catch(() => undefined);
+        });
+        let accepted = 0;
+        for (const remote of listed) {
+          if (accepted >= maxToolsPerServer) break;
+          const tool = buildTool(server, remote, client, usedNames);
+          if (tool === null) continue;
+          tools.push(tool);
+          accepted += 1;
+        }
+        servers.push(Object.freeze({ name: server.name, readOnly: server.readOnly, toolCount: accepted }));
+      } catch {
+        throw new McpStartError("mcp_tools_unavailable");
+      }
+    }
+  } catch (error) {
+    await closeAll();
+    throw error instanceof McpStartError ? error : new McpStartError("mcp_server_unavailable");
+  }
+
+  return {
+    tools: Object.freeze(tools),
+    servers: Object.freeze(servers),
+    close: closeAll,
+  };
+}

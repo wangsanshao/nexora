@@ -19,6 +19,7 @@ import type { JsonObject } from "../domain/json-value.js";
 import { CredentialProviderError, type CredentialFallback, type CredentialProvider } from "../ports/credential-provider.js";
 import { ModelProviderError, type ModelProvider } from "../ports/model-provider.js";
 import type { TokenEstimator } from "../ports/token-estimator.js";
+import type { ToolDefinition } from "../application/tools/tool-registry.js";
 
 /** Internal composition seams; never populated from configuration or RPC input. */
 export interface ProviderRuntimeOverrides {
@@ -52,6 +53,8 @@ export async function createProviderRuntime(input: {
   readonly overrides?: ProviderRuntimeOverrides;
   /** Registers write tools; the caller must also have accepted the durability tier. */
   readonly allowWriteTools?: boolean;
+  /** Tools assembled outside the built-ins, such as MCP servers. */
+  readonly extraTools?: readonly ToolDefinition[];
 }): Promise<ProviderRuntime> {
   assertNotAborted(input.signal);
   const effective = input.config.config;
@@ -112,6 +115,7 @@ export async function createProviderRuntime(input: {
   if (writeToolsEnabled) {
     tools.register(createNodeApplyPatchTool({ workspaceRoot: input.workspaceRoot, cwd: input.cwd }));
   }
+  for (const tool of input.extraTools ?? []) tools.register(tool);
   assertNotAborted(input.signal);
   return {
     provider,

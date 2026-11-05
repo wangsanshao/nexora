@@ -110,13 +110,10 @@ try {
 
   const sourcePackage = JSON.parse(await readFile(path.join(packageRoot, "package.json"), "utf8"));
   const readmePresent = existsSync(path.join(packageRoot, "README.md"));
-  for (const section of ["dependencies", "optionalDependencies"]) {
-    assert(
-      Object.keys(sourcePackage[section] ?? {}).length === 0,
-      `Empty-cache offline verification requires ${section} to remain empty`,
-    );
-  }
-  assertPackageMetadata(sourcePackage, { release: releaseMode, readmePresent });
+  // MCP is the first runtime dependency; the allowlist keeps it explicit and
+  // exact instead of letting the dependency set grow silently.
+  const allowedDependencies = { "@modelcontextprotocol/sdk": "1.32.2" };
+  assertPackageMetadata(sourcePackage, { release: releaseMode, readmePresent, allowedDependencies });
 
   const packOutput = runNpm(["pack", "--json", "--pack-destination", packDirectory], {
     cwd: packageRoot,
@@ -150,11 +147,31 @@ try {
   );
   const sbom = buildSbom(sourcePackage, { tarballSha256 });
   await writeFile(sbomPath, `${JSON.stringify(sbom, null, 2)}\n`);
-  assert(sbom.components.length === 0, "SBOM must record zero runtime components");
+  assert(
+    sbom.components.length === Object.keys(allowedDependencies).length,
+    "SBOM must list every runtime dependency",
+  );
   assert(
     sbom.metadata.component.hashes[0].content === tarballSha256,
     "SBOM tarball hash does not match the packed artifact",
   );
+  // A runtime dependency cannot be installed from an empty cache. Install once
+  // with network to populate the cache, then prove the same tree reinstalls
+  // offline from that cache.
+  runNpm(
+    [
+      "install",
+      "--ignore-scripts",
+      "--no-audit",
+      "--no-fund",
+      "--package-lock=false",
+      "--cache",
+      npmCacheDirectory,
+      tarballPath,
+    ],
+    { cwd: installDirectory },
+  );
+  await rm(path.join(installDirectory, "node_modules"), { recursive: true, force: true });
   runNpm(
     [
       "install",
@@ -179,6 +196,10 @@ try {
   assert(installedPackage.name === "@nexora-codeworks/nexora-code", "Installed package name is invalid");
   assert(installedPackage.version === packResult.version, "Installed package version is invalid");
   assert(installedPackage.engines?.node === ">=22.13.1", "Installed package Node engine is invalid");
+  assert(
+    JSON.stringify(installedPackage.dependencies ?? {}) === JSON.stringify(allowedDependencies),
+    "Installed package dependencies do not match the allowlist",
+  );
   assert(installedPackage.bin?.nexora === "./dist/bin/nexora.js", "Installed package bin is invalid");
   assert(
     installedPackage.exports &&

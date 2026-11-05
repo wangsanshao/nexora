@@ -54,6 +54,7 @@ export function readCliConfiguration(
     allowModelNetwork: parsed.allowModelNetwork,
     durabilityAcceptance: parsed.durabilityAcceptance,
     metadataLossAcceptance: parsed.metadataLossAcceptance,
+    ...(parsed.mcpConfigPath === undefined ? {} : { mcpConfigPath: parsed.mcpConfigPath }),
   };
 }
 
@@ -85,6 +86,7 @@ export function parseConfigurationArgs(args: readonly string[]) {
   let allowModelNetwork = false;
   let durabilityAcceptance = false;
   let metadataLossAcceptance = false;
+  let mcpConfigPath: string | undefined;
   const consumed = new Set<string>();
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
@@ -101,6 +103,11 @@ export function parseConfigurationArgs(args: readonly string[]) {
       if (consumed.has(arg)) throw new ConfigError();
       consumed.add(arg);
       metadataLossAcceptance = true;
+    } else if (arg === "--mcp-config") {
+      const value = args[++index];
+      if (!value || value.includes("\0") || consumed.has(arg)) throw new ConfigError();
+      consumed.add(arg);
+      mcpConfigPath = path.resolve(value);
     } else if (arg === "--workspace" || arg === "--state-dir" || arg === "--provider" || arg === "--model" || arg === "--temperature" || arg === "--max-output-tokens" || arg === "--retry-attempts" || arg === "--context-window-tokens") {
       const value = args[++index];
       if (!value || value.includes("\0") || consumed.has(arg)) throw new ConfigError();
@@ -125,7 +132,15 @@ export function parseConfigurationArgs(args: readonly string[]) {
       }
     } else remaining.push(arg);
   }
-  return { args: remaining, workspaceRoot, patch: parseConfigPatch(patch), allowModelNetwork, durabilityAcceptance, metadataLossAcceptance };
+  return {
+    args: remaining,
+    workspaceRoot,
+    patch: parseConfigPatch(patch),
+    allowModelNetwork,
+    durabilityAcceptance,
+    metadataLossAcceptance,
+    mcpConfigPath,
+  };
 }
 
 export function configFailureMessage(error: unknown): string {

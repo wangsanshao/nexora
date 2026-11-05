@@ -30,6 +30,14 @@ export function packagePurl(pkg) {
   return `pkg:npm/${encodeURIComponent(scope)}/${name}@${pkg.version}`;
 }
 
+/** purl for a dependency, scoped or unscoped. */
+export function dependencyPurl(name, version) {
+  const [scope, bare] = String(name).split("/");
+  return bare === undefined
+    ? `pkg:npm/${scope}@${version}`
+    : `pkg:npm/${encodeURIComponent(scope)}/${bare}@${version}`;
+}
+
 export function assertPackageMetadata(pkg, options = {}) {
   const release = options.release === true;
   const readmePresent = options.readmePresent === true;
@@ -68,7 +76,15 @@ export function assertPackageMetadata(pkg, options = {}) {
   if (JSON.stringify(exports) !== JSON.stringify([...publicExports].sort())) {
     fail(`exports must be exactly ${publicExports.join(", ")}`);
   }
-  for (const section of ["dependencies", "optionalDependencies", "peerDependencies"]) {
+  const allowedDependencies = options.allowedDependencies ?? {};
+  const dependencies = Object.entries(pkg.dependencies ?? {});
+  if (dependencies.length !== Object.keys(allowedDependencies).length) {
+    fail(`dependencies must be exactly ${JSON.stringify(allowedDependencies)}`);
+  }
+  for (const [name, version] of dependencies) {
+    if (allowedDependencies[name] !== version) fail(`dependency ${name}@${version} is not allowlisted`);
+  }
+  for (const section of ["optionalDependencies", "peerDependencies"]) {
     if (Object.keys(pkg[section] ?? {}).length !== 0) fail(`${section} must remain empty`);
   }
 
@@ -121,6 +137,12 @@ export function buildSbom(pkg, options = {}) {
           : {}),
       },
     },
-    components: [],
+    components: Object.entries(pkg.dependencies ?? {}).map(([name, version]) => ({
+      type: "library",
+      "bom-ref": dependencyPurl(name, version),
+      name,
+      version,
+      purl: dependencyPurl(name, version),
+    })),
   };
 }

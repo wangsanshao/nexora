@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { homedir, tmpdir } from "node:os";
 
@@ -23,6 +23,9 @@ import { createFakeReadFileTool } from "../application/tools/fake-tools.js";
 import { PolicyEngine } from "../application/tools/policy-engine.js";
 import { AgentClient } from "../application/client/agent-client.js";
 import { createWriteToolGate } from "../application/tools/side-effect-safety-gate.js";
+import { McpConfigError, readMcpConfigFile } from "../application/tools/mcp-config.js";
+import { McpStartError, openStdioMcpTools, type McpToolSource } from "../adapters/mcp/stdio-mcp-tool-source.js";
+import type { ToolDefinition } from "../application/tools/tool-registry.js";
 import { ToolRegistry } from "../application/tools/tool-registry.js";
 import type { StepSnapshotMaterialSource } from "../application/actor/step-snapshot-capture.js";
 import type { StepSnapshotLimits } from "../domain/step-snapshot.js";
@@ -81,6 +84,10 @@ export interface CliRunOptions {
   readonly durabilityAcceptance?: boolean;
   /** Per-invocation acknowledgement that file metadata may change. */
   readonly metadataLossAcceptance?: boolean;
+  /** Explicit MCP server configuration; never read from project configuration. */
+  readonly mcpConfigPath?: string;
+  /** Set by the invocation wrapper for MCP client identity. */
+  readonly version?: string;
   /** SQLite projection is rebuildable; disabling it keeps the journal-only path. */
   readonly projection?: {
     readonly enabled?: boolean;
@@ -202,7 +209,7 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
   logger.debug("invocation.started", { mode });
   const telemetry = createInvocationTelemetry(environment, version);
   try {
-    const code = await runCliInner(args, io, version, { ...options, logger, ...(telemetry ? { telemetry } : {}) });
+    const code = await runCliInner(args, io, version, { ...options, logger, version, ...(telemetry ? { telemetry } : {}) });
     logger.debug("invocation.completed", { mode, code, durationMs: Date.now() - startedAt });
     const diagnostics = sink.diagnostics();
     if (diagnostics.droppedForCap > 0) {
@@ -229,6 +236,36 @@ function createInvocationTelemetry(environment: Readonly<Record<string, string |
   return createTelemetryRuntime({
     exporter: createOtlpExporter({ endpoint, version, ...(serviceName === undefined || serviceName.length === 0 ? {} : { serviceName }) }),
   });
+}
+
+async function openInvocationMcp(
+  runOptions: CliRunOptions,
+  io: CliIo,
+): Promise<{ readonly source: McpToolSource | null } | { readonly code: string; readonly exitCode: number }> {
+  if (runOptions.mcpConfigPath === undefined) return { source: null };
+  try {
+    const config = readMcpConfigFile(runOptions.mcpConfigPath, (filePath) => {
+      const stat = statSync(filePath);
+      if (!stat.isFile()) throw new Error("not a regular file");
+      return { size: stat.size, text: readFileSync(filePath, "utf8") };
+    });
+    const source = await openStdioMcpTools(config, { version: runOptions.version ?? "0.0.0" });
+    runOptions.logger?.info("mcp.servers.started", {
+      count: source.servers.length,
+      toolCount: source.tools.length,
+    });
+    return { source };
+  } catch (error) {
+    if (error instanceof McpConfigError) {
+      io.stderr.write(`${error.code}\n`);
+      return { code: error.code, exitCode: 2 };
+    }
+    if (error instanceof McpStartError) {
+      io.stderr.write(`${error.code}\n`);
+      return { code: error.code, exitCode: 1 };
+    }
+    throw error;
+  }
 }
 
 function delay(ms: number): Promise<void> {
@@ -263,6 +300,7 @@ async function runCliInner(args: readonly string[], io: CliIo, version: string, 
         allowModelNetwork: configuration.allowModelNetwork,
         durabilityAcceptance: configuration.durabilityAcceptance,
         metadataLossAcceptance: configuration.metadataLossAcceptance,
+        ...(configuration.mcpConfigPath ? { mcpConfigPath: configuration.mcpConfigPath } : {}),
       };
     } catch (error) {
       io.stderr.write(`${configFailureMessage(error)}\n`);
@@ -314,6 +352,7 @@ async function runCliInner(args: readonly string[], io: CliIo, version: string, 
   const jsonlRequested = args[0] === "exec" && args.includes("--jsonl");
   const commandArgs = jsonlRequested ? args.filter((arg) => arg !== "--jsonl") : args;
   if (commandArgs.includes("--fake")) {
+    if (options.mcpConfigPath) { io.stderr.write("Fake exec does not accept MCP servers\n"); return 2; }
     const promptParts: string[] = [];
     for (let index = 1; index < commandArgs.length; index += 1) {
       const arg = commandArgs[index]!;
@@ -443,6 +482,7 @@ async function surfaceOptions(
   idPrefix: string,
   onProjectionUnavailable: () => void,
   signal: AbortSignal,
+  mcpTools: readonly ToolDefinition[] = [],
 ) {
   const effective = options.resolvedConfig!;
   const runtime = await createProviderRuntime({
@@ -450,6 +490,7 @@ async function surfaceOptions(
     workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd,
     scriptedProvider: createScriptedChatProvider, signal,
     allowWriteTools: parsed.allowApplyPatch && options.durabilityAcceptance === true,
+    ...(mcpTools.length === 0 ? {} : { extraTools: mcpTools }),
     ...(options.configuration?.environment ? { environment: options.configuration.environment } : {}),
     ...(options.providerRuntime ? { overrides: options.providerRuntime } : {}),
   });
@@ -485,13 +526,17 @@ async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRun
   const thread = parsed.thread ?? threadId(`thread-tui-${process.pid}-${Date.now()}`);
   let projectionAvailable = options.projection?.enabled !== false;
   let client: AgentClient | null = null;
+  let mcp: McpToolSource | null = null;
   const approvals = new InProcessApprovalController();
   const startup = new CliInterruptCoordinator(options.signals, io.stderr, options.shutdownTimeoutMs);
   try {
     reportModelNetwork(options, io);
+    const opened = await openInvocationMcp(options, io);
+    if ("code" in opened) return opened.exitCode;
+    mcp = opened.source;
     const sharedOptions = await surfaceOptions(parsed, approvals, options, "cli-tui", () => {
       projectionAvailable = false;
-    }, startup.signal);
+    }, startup.signal, mcp?.tools ?? []);
     startup.throwIfInterrupted();
     const openThread = (threadId: ThreadId): Promise<AgentClient> => AgentClient.open({ ...sharedOptions, threadId });
     client = await AgentClient.open({ ...sharedOptions, threadId: thread, signal: startup.signal });
@@ -514,6 +559,7 @@ async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRun
     startup.dispose();
     approvals.close();
     await client?.close().catch(() => undefined);
+    await mcp?.close().catch(() => undefined);
   }
 }
 
@@ -563,13 +609,17 @@ async function runAppServerCommand(args: readonly string[], io: CliIo, options: 
   const thread = parsed.thread ?? threadId(`thread-app-server-${process.pid}-${Date.now()}`);
   let projectionAvailable = options.projection?.enabled !== false;
   let client: AgentClient | null = null;
+  let mcp: McpToolSource | null = null;
   const approvals = new ApprovalQueue();
   const startup = new CliInterruptCoordinator(options.signals, io.stderr, options.shutdownTimeoutMs);
   try {
     reportModelNetwork(options, io);
+    const opened = await openInvocationMcp(options, io);
+    if ("code" in opened) return opened.exitCode;
+    mcp = opened.source;
     const sharedOptions = await surfaceOptions(parsed, approvals, options, "cli-app-server", () => {
       projectionAvailable = false;
-    }, startup.signal);
+    }, startup.signal, mcp?.tools ?? []);
     startup.throwIfInterrupted();
     const openThread = (threadId: ThreadId): Promise<AgentClient> => AgentClient.open({ ...sharedOptions, threadId });
     client = await AgentClient.open({ ...sharedOptions, threadId: thread, signal: startup.signal });
@@ -1211,6 +1261,16 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
       throw error;
     }
   }
+  let mcpSource: McpToolSource | null = null;
+  if (runOptions.mcpConfigPath !== undefined && options !== null) {
+    if (!openai) {
+      io.stderr.write("MCP servers require --provider openai\n");
+      return 2;
+    }
+    const opened = await openInvocationMcp(runOptions, io);
+    if ("code" in opened) return opened.exitCode;
+    mcpSource = opened.source;
+  }
   const lifecycle = new CliInterruptCoordinator(runOptions.signals, io.stderr, runOptions.shutdownTimeoutMs);
   try {
     lifecycle.throwIfInterrupted();
@@ -1239,6 +1299,7 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
       workspaceRoot, cwd: options?.cwd ?? ".", signal: lifecycle.signal,
       scriptedProvider: () => createFakeExecProvider(),
       allowWriteTools: options?.allowApplyPatch === true && runOptions.durabilityAcceptance === true,
+      ...(mcpSource === null ? {} : { extraTools: mcpSource.tools }),
       ...(runOptions.configuration?.environment ? { environment: runOptions.configuration.environment } : {}),
       ...(runOptions.providerRuntime ? { overrides: runOptions.providerRuntime } : {}),
     }) : null;
@@ -1308,6 +1369,7 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
     if (error instanceof CliInterruptedError || lifecycle.interrupted) exitCode = 130;
     else io.stderr.write(`${formatCliError(error)}\n`);
   } finally {
+    await mcpSource?.close().catch(() => undefined);
     try { await lifecycle.stop(); }
     catch (error) { cleanupError = error; }
     try {

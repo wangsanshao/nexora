@@ -9,6 +9,8 @@ import {
   packagePurl,
 } from "../../../../scripts/release-metadata.mjs";
 
+const allowedDependencies = { "@modelcontextprotocol/sdk": "1.32.2" };
+
 const realPackage = JSON.parse(
   readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
 ) as Record<string, unknown>;
@@ -23,7 +25,7 @@ function releaseReady(): Record<string, unknown> {
 
 describe("release metadata gate", () => {
   it("accepts the shipped package in default mode", () => {
-    expect(() => assertPackageMetadata(realPackage, { readmePresent: true })).not.toThrow();
+    expect(() => assertPackageMetadata(realPackage, { readmePresent: true, allowedDependencies: { "@modelcontextprotocol/sdk": "1.32.2" } })).not.toThrow();
     expect(realPackage).toMatchObject({
       publishConfig: { access: "public", provenance: true },
       repository: { type: "git", directory: "packages/nexora" },
@@ -33,33 +35,33 @@ describe("release metadata gate", () => {
   it("still blocks release mode until a version, license and README are decided", () => {
     // Deliberate: this package is not published yet. Update this test together
     // with the first real version and license decision.
-    expect(() => assertPackageMetadata(realPackage, { release: true, readmePresent: true })).toThrow(
+    expect(() => assertPackageMetadata(realPackage, { release: true, readmePresent: true, allowedDependencies })).toThrow(
       /real version|SPDX license|README/,
     );
-    expect(() => assertPackageMetadata(releaseReady(), { release: true, readmePresent: false })).toThrow(/README/);
-    expect(() => assertPackageMetadata(releaseReady(), { release: true, readmePresent: true })).not.toThrow();
+    expect(() => assertPackageMetadata(releaseReady(), { release: true, readmePresent: false, allowedDependencies })).toThrow(/README/);
+    expect(() => assertPackageMetadata(releaseReady(), { release: true, readmePresent: true, allowedDependencies })).not.toThrow();
   });
 
   it("rejects a missing provenance flag, repository or closed surface", () => {
     const noProvenance = structuredClone(realPackage);
     (noProvenance["publishConfig"] as Record<string, unknown>)["provenance"] = false;
-    expect(() => assertPackageMetadata(noProvenance)).toThrow(/provenance/);
+    expect(() => assertPackageMetadata(noProvenance, { allowedDependencies })).toThrow(/provenance/);
 
     const wrongRepository = structuredClone(realPackage);
     (wrongRepository["repository"] as Record<string, unknown>)["url"] = "git+https://example.com/x.git";
-    expect(() => assertPackageMetadata(wrongRepository)).toThrow(/repository\.url/);
+    expect(() => assertPackageMetadata(wrongRepository, { allowedDependencies })).toThrow(/repository\.url/);
 
     const openExports = structuredClone(realPackage);
     (openExports["exports"] as Record<string, unknown>)["."] = "./dist/index.js";
-    expect(() => assertPackageMetadata(openExports)).toThrow(/exports/);
+    expect(() => assertPackageMetadata(openExports, { allowedDependencies })).toThrow(/exports/);
 
     const withDependency = structuredClone(realPackage);
     withDependency["dependencies"] = { "left-pad": "1.0.0" };
-    expect(() => assertPackageMetadata(withDependency)).toThrow(/dependencies/);
+    expect(() => assertPackageMetadata(withDependency, { allowedDependencies })).toThrow(/allowlisted/);
 
     const wrongFiles = structuredClone(realPackage);
     wrongFiles["files"] = ["dist", "src"];
-    expect(() => assertPackageMetadata(wrongFiles)).toThrow(/files/);
+    expect(() => assertPackageMetadata(wrongFiles, { allowedDependencies })).toThrow(/files/);
   });
 
   it("rejects a tarball that leaks source, tests or unexpected roots", () => {
@@ -71,11 +73,18 @@ describe("release metadata gate", () => {
     expect(() => assertTarballFiles(["package.json", "README.md"])).toThrow(/dist\/bin/);
   });
 
-  it("builds a zero-component CycloneDX document with a purl and artifact hash", () => {
+  it("builds a CycloneDX document with the package, its dependency and the artifact hash", () => {
     const hash = "a".repeat(64);
     const sbom = buildSbom(releaseReady(), { timestamp: "2026-11-04T00:00:00.000Z", tarballSha256: hash });
 
-    expect(sbom).toMatchObject({ bomFormat: "CycloneDX", specVersion: "1.5", version: 1, components: [] });
+    expect(sbom).toMatchObject({ bomFormat: "CycloneDX", specVersion: "1.5", version: 1 });
+    expect(sbom.components).toEqual([{
+      type: "library",
+      "bom-ref": "pkg:npm/%40modelcontextprotocol/sdk@1.32.2",
+      name: "@modelcontextprotocol/sdk",
+      version: "1.32.2",
+      purl: "pkg:npm/%40modelcontextprotocol/sdk@1.32.2",
+    }]);
     expect(sbom.metadata.timestamp).toBe("2026-11-04T00:00:00.000Z");
     expect(sbom.metadata.component).toMatchObject({
       type: "library",

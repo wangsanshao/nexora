@@ -1,8 +1,9 @@
 export declare function packagePurl(pkg: { readonly name: string; readonly version: string }): string;
+export declare function dependencyPurl(name: string, version: string): string;
 
 export declare function assertPackageMetadata(
   pkg: Record<string, unknown>,
-  options?: { readonly release?: boolean; readonly readmePresent?: boolean },
+  options?: { readonly release?: boolean; readonly readmePresent?: boolean; readonly allowedDependencies?: Readonly<Record<string, string>> },
 ): Record<string, unknown>;
 
 export declare function assertTarballFiles(
@@ -27,7 +28,13 @@ export interface ReleaseSbom {
       readonly hashes?: readonly { readonly alg: "SHA-256"; readonly content: string }[];
     };
   };
-  readonly components: readonly unknown[];
+  readonly components: readonly {
+    readonly type: "library";
+    readonly "bom-ref": string;
+    readonly name: string;
+    readonly version: string;
+    readonly purl: string;
+  }[];
 }
 
 export declare function buildSbom(

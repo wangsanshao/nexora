@@ -1,0 +1,82 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { runCli, type CliIo } from "../../src/cli/run-cli.js";
+
+const roots: string[] = [];
+
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function root(): string {
+  const directory = mkdtempSync(path.join(tmpdir(), "nexora-mcp-cli-"));
+  roots.push(directory);
+  return directory;
+}
+
+function io(): { io: CliIo; stderr(): string; stdout(): string } {
+  let out = "";
+  let err = "";
+  return {
+    io: {
+      stdout: { write(text: string) { out += text; return true; } },
+      stderr: { write(text: string) { err += text; return true; } },
+    },
+    stderr: () => err,
+    stdout: () => out,
+  };
+}
+
+function openaiArgs(workspace: string, state: string, config: string): string[] {
+  return [
+    "exec",
+    "--workspace", workspace,
+    "--state-dir", state,
+    "--provider", "openai",
+    "--model", "fixture-model",
+    "--allow-model-network",
+    "--mcp-config", config,
+    "hello",
+  ];
+}
+
+describe("MCP CLI wiring", () => {
+  it("rejects MCP servers in the offline fake mode", async () => {
+    const capture = io();
+    expect(await runCli(["exec", "--fake", "--mcp-config", path.join(root(), "mcp.json"), "hello"], capture.io, "test")).toBe(2);
+    expect(capture.stderr()).toContain("Fake exec does not accept MCP servers");
+  });
+
+  it("rejects MCP servers on the scripted provider before spawning anything", async () => {
+    const capture = io();
+    const config = path.join(root(), "mcp.json");
+    writeFileSync(config, JSON.stringify({ schemaVersion: 1, servers: [{ name: "s", command: "node" }] }));
+    expect(await runCli([
+      "exec", "--workspace", root(), "--state-dir", root(), "--mcp-config", config, "hello",
+    ], capture.io, "test")).toBe(2);
+    expect(capture.stderr()).toContain("MCP servers require --provider openai");
+  });
+
+  it("maps an unreadable configuration to a fixed usage error", async () => {
+    const capture = io();
+    expect(await runCli(openaiArgs(root(), root(), path.join(root(), "missing.json")), capture.io, "test")).toBe(2);
+    expect(capture.stderr()).toContain("mcp_config_unreadable");
+    expect(capture.stdout()).toBe("");
+  });
+
+  it("maps a server that cannot start to a fixed runtime error", async () => {
+    const capture = io();
+    const config = path.join(root(), "mcp.json");
+    writeFileSync(config, JSON.stringify({
+      schemaVersion: 1,
+      servers: [{ name: "missing", command: "nexora-mcp-fixture-does-not-exist", timeoutMs: 2_000 }],
+    }));
+    expect(await runCli(openaiArgs(root(), root(), config), capture.io, "test")).toBe(1);
+    expect(capture.stderr()).toContain("mcp_tools_unavailable");
+    expect(capture.stderr()).not.toContain("nexora-mcp-fixture-does-not-exist");
+  }, 20_000);
+});
