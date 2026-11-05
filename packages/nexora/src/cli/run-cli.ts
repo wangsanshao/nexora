@@ -51,6 +51,9 @@ import type { ResolvedConfig } from "../application/config/resolver.js";
 import { createProviderRuntime, type ProviderRuntimeOverrides } from "./provider-runtime.js";
 import { createFileLogger, defaultLogDirectory, parseLogLevel } from "../adapters/logging/ndjson-file-logger.js";
 import type { Logger } from "../ports/logger.js";
+import type { Telemetry } from "../ports/telemetry.js";
+import { createOtlpExporter } from "../adapters/telemetry/otlp-http-exporter.js";
+import { createTelemetryRuntime } from "../application/observability/telemetry-runtime.js";
 import { ModelProviderError } from "../ports/model-provider.js";
 
 export interface CliIo {
@@ -71,6 +74,8 @@ export interface CliRunOptions {
   readonly providerRuntime?: ProviderRuntimeOverrides;
   /** Set by the invocation wrapper; a caller may inject one for in-process tests. */
   readonly logger?: Logger;
+  /** Opt-in OTLP telemetry; absent unless the endpoint environment variable is set. */
+  readonly telemetry?: Telemetry;
   /** SQLite projection is rebuildable; disabling it keeps the journal-only path. */
   readonly projection?: {
     readonly enabled?: boolean;
@@ -186,8 +191,9 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
   const logger = sink.logger;
   const mode = args[0] ?? "help";
   logger.debug("invocation.started", { mode });
+  const telemetry = createInvocationTelemetry(environment, version);
   try {
-    const code = await runCliInner(args, io, version, { ...options, logger });
+    const code = await runCliInner(args, io, version, { ...options, logger, ...(telemetry ? { telemetry } : {}) });
     logger.debug("invocation.completed", { mode, code, durationMs: Date.now() - startedAt });
     const diagnostics = sink.diagnostics();
     if (diagnostics.droppedForCap > 0) {
@@ -198,8 +204,29 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
     logger.error("invocation.failed", { mode, durationMs: Date.now() - startedAt }, error);
     throw error;
   } finally {
+    if (telemetry !== null) {
+      // Bounded: a slow or dead collector must not hold the CLI open.
+      await Promise.race([telemetry.flush().catch(() => undefined), delay(1_500)]);
+    }
     sink.close();
   }
+}
+
+/** OTLP export is opt-in and never inferred from project configuration. */
+function createInvocationTelemetry(environment: Readonly<Record<string, string | undefined>>, version: string): ReturnType<typeof createTelemetryRuntime> | null {
+  const endpoint = environment.NEXORA_OTEL_EXPORTER_OTLP_ENDPOINT;
+  if (endpoint === undefined || endpoint.length === 0) return null;
+  const serviceName = environment.NEXORA_OTEL_SERVICE_NAME;
+  return createTelemetryRuntime({
+    exporter: createOtlpExporter({ endpoint, version, ...(serviceName === undefined || serviceName.length === 0 ? {} : { serviceName }) }),
+  });
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
 }
 
 async function runCliInner(args: readonly string[], io: CliIo, version: string, options: CliRunOptions = {}): Promise<number> {
@@ -407,6 +434,7 @@ async function surfaceOptions(
     workspaceRoot: parsed.workspaceRoot,
     cwd: parsed.cwd,
     ...(options.logger ? { logger: options.logger } : {}),
+    ...(options.telemetry ? { telemetry: options.telemetry } : {}),
     ...runtime,
     approvalResolver: approvals.resolver,
     configRevision: effective.revision,
@@ -1193,6 +1221,7 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
     client = await AgentClient.open({
       signal: lifecycle.signal,
       ...(runOptions.logger ? { logger: runOptions.logger } : {}),
+      ...(runOptions.telemetry ? { telemetry: runOptions.telemetry } : {}),
       stateRoot,
       threadId: thread,
       workspaceRoot,

@@ -51,6 +51,7 @@ import { HeuristicTokenEstimator } from "../../adapters/model/heuristic-token-es
 import { compactionSummaryFragmentKey } from "../../domain/compaction.js";
 import type { IdSource } from "../../ports/id-source.js";
 import { nullLogger, type Logger } from "../../ports/logger.js";
+import { nullTelemetry, type Telemetry, type TelemetrySpan } from "../../ports/telemetry.js";
 import type { CommittedCommandResult } from "../actor/thread-actor.js";
 import type { AgentStreamDelta } from "../agent/stream-delta.js";
 
@@ -95,6 +96,8 @@ export interface AgentClientOptions {
   readonly outputSchema?: JsonObject | null;
   /** Operational logging only; never content, and never allowed to fail a Turn. */
   readonly logger?: Logger;
+  /** Opt-in telemetry; the null implementation is used when absent. */
+  readonly telemetry?: Telemetry;
 }
 
 export interface AgentClientTurnResult {
@@ -173,6 +176,7 @@ export class AgentClient {
   };
   readonly #artifacts: ArtifactReferenceProtocol;
   readonly #logger: Logger;
+  readonly #telemetry: Telemetry;
   readonly #listeners = new Set<(event: PublicDraftEvent) => void>();
   readonly #deltaListeners = new Set<(delta: AgentStreamDelta) => void>();
   #activitySequence = 0;
@@ -195,6 +199,7 @@ export class AgentClient {
     this.#options = options;
     this.#model = model;
     this.#logger = (options.logger ?? nullLogger).child({ threadId: options.threadId });
+    this.#telemetry = options.telemetry ?? nullTelemetry;
     this.#threadId = options.threadId;
     this.#storage = storage;
     this.#projection = projection;
@@ -389,6 +394,7 @@ export class AgentClient {
     this.#activeTurn = { turnId: currentTurn, correlationId: correlation };
     const turnLogger = this.#logger.child({ turnId: currentTurn });
     const turnStartedMs = Date.now();
+    const turnSpan = this.#telemetry.startSpan("nexora.turn", { provider: this.#model.provider, model: this.#model.model });
     turnLogger.info("turn.started", { imageCount: uploads.length });
     let resolvePreparation!: () => void;
     const preparation = {
@@ -438,6 +444,8 @@ export class AgentClient {
       await this.#actor.startTurnTask(currentTurn, correlation, new AgentTurnRunner({
         threadId: this.#threadId,
         logger: turnLogger,
+        telemetry: this.#telemetry,
+        turnSpan,
         actor: this.#actor,
         provider: this.#options.provider,
         contextManager: new ContextManager({ limits: this.#requestLimits, artifactStore: this.#storage.artifactStore, threadId: this.#threadId }),
@@ -485,11 +493,15 @@ export class AgentClient {
       await this.#actor.waitForTurnTask();
       const state = this.#actor.state();
       const turn = state?.turns.find((candidate) => candidate.id === currentTurn) ?? null;
+      const status = turn?.status ?? "unknown";
+      const code = turn?.terminalFailure?.code ?? null;
       turnLogger.info("turn.completed", {
-        status: turn?.status ?? "unknown",
-        code: turn?.terminalFailure?.code ?? null,
+        status,
+        code,
         durationMs: Date.now() - turnStartedMs,
       });
+      turnSpan.end(status === "failed" ? "error" : "ok", { status, ...(code === null ? {} : { code }) });
+      this.#telemetry.histogram("nexora.turn.duration", Date.now() - turnStartedMs, { status });
       return {
         threadId: this.#threadId,
         turnId: currentTurn,
@@ -497,10 +509,13 @@ export class AgentClient {
         failure: turn?.terminalFailure ?? null,
       };
     } catch (error) {
+      const failureKind = error instanceof ModelProviderError ? error.failure.kind : "internal";
       turnLogger.error("turn.failed", {
-        code: error instanceof ModelProviderError ? error.failure.kind : "internal",
+        code: failureKind,
         durationMs: Date.now() - turnStartedMs,
       }, error);
+      turnSpan.end("error", { code: failureKind });
+      this.#telemetry.histogram("nexora.turn.duration", Date.now() - turnStartedMs, { status: "failed" });
       if (!queued || runnerStarted) {
         if (signal.aborted && !queued) {
           throw new ModelProviderError("Image preparation aborted", { kind: "aborted" });

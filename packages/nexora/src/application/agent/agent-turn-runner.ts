@@ -2,6 +2,7 @@ import type { CorrelationId, DomainFailure, SamplingStepId, SamplingStepUsage, T
 import { commandId, samplingStepId } from "../../domain/model.js";
 import type { IdSource } from "../../ports/id-source.js";
 import { nullLogger, type Logger } from "../../ports/logger.js";
+import { nullTelemetry, type Telemetry, type TelemetrySpan } from "../../ports/telemetry.js";
 import { ModelProviderError, classifyModelProviderFailure, type ModelProvider } from "../../ports/model-provider.js";
 import type { CommittedCommandResult } from "../actor/thread-actor.js";
 import type { ThreadCommand, ThreadCommandSubmission } from "../actor/thread-command.js";
@@ -43,16 +44,22 @@ export interface AgentTurnRunnerOptions {
   readonly onDelta?: (delta: AgentStreamDelta) => void;
   /** Operational logging only; never content, and never allowed to fail the Turn. */
   readonly logger?: Logger;
+  readonly telemetry?: Telemetry;
+  readonly turnSpan?: TelemetrySpan;
 }
 
 export class AgentTurnRunner implements TurnTaskRunner {
   readonly #options: AgentTurnRunnerOptions;
   readonly #logger: Logger;
+  readonly #telemetry: Telemetry;
+  readonly #turnSpan: TelemetrySpan | undefined;
 
   constructor(options: AgentTurnRunnerOptions) {
     if (!Number.isSafeInteger(options.maxSamplingSteps) || options.maxSamplingSteps <= 0) throw new RangeError("maxSamplingSteps must be a positive safe integer");
     this.#options = options;
     this.#logger = options.logger ?? nullLogger;
+    this.#telemetry = options.telemetry ?? nullTelemetry;
+    this.#turnSpan = options.turnSpan;
   }
 
   async run(context: TurnTaskContext): Promise<TurnTaskOutcome> {
@@ -62,6 +69,10 @@ export class AgentTurnRunner implements TurnTaskRunner {
       const stepLogger = this.#logger.child({ stepId });
       const requestStartedMs = Date.now();
       let retries = 0;
+      const modelSpan = this.#turnSpan?.child("nexora.model.request", {
+        stepOrdinal: ordinal,
+        provider: this.#options.provider.id,
+      });
       let snapshot;
       let stepActive = false;
       const acceptedCalls: NormalizedToolCall[] = [];
@@ -79,6 +90,7 @@ export class AgentTurnRunner implements TurnTaskRunner {
           ...(this.#options.retryPolicy ? { policy: this.#options.retryPolicy } : {}),
           onRetry: (observation) => {
             retries += 1;
+            this.#telemetry.counter("nexora.model.retries", 1, { provider: this.#options.provider.id, code: observation.code ?? "unknown" });
             stepLogger.warn("model.request.retried", {
               attempt: observation.attempt,
               delayMs: observation.delayMs,
@@ -101,12 +113,21 @@ export class AgentTurnRunner implements TurnTaskRunner {
               }
             : {}),
         });
+        const requestDurationMs = Date.now() - requestStartedMs;
         stepLogger.info("model.request.completed", {
           stepOrdinal: ordinal,
-          durationMs: Date.now() - requestStartedMs,
+          durationMs: requestDurationMs,
           retries,
           ...usageLogFields(response),
         });
+        modelSpan?.end("ok", { status: "completed" });
+        this.#telemetry.histogram("nexora.model.request.duration", requestDurationMs, {
+          provider: this.#options.provider.id,
+          status: "completed",
+        });
+        for (const [kind, tokens] of Object.entries(tokenCounters(response))) {
+          this.#telemetry.counter("nexora.model.tokens", tokens, { provider: this.#options.provider.id, kind });
+        }
         const normalized = normalizeCompletedModelResponse({ threadId: this.#options.threadId, turnId: context.turnId, stepId, response, ids: this.#options.ids });
         for (const command of normalized.modelItemCommands) {
           if (context.signal.aborted) break;
@@ -128,21 +149,30 @@ export class AgentTurnRunner implements TurnTaskRunner {
         stepActive = false;
         if (acceptedCalls.length === 0) return context.signal.aborted ? { type: "cancelled" } : { type: "completed" };
         const toolStartedMs = Date.now();
+        const toolSpan = this.#turnSpan?.child("nexora.tool.execute", { toolCount: acceptedCalls.length });
         const toolResult = await this.#scheduler(context).executeToolCalls({
           threadId: this.#options.threadId, turnId: context.turnId, calls: acceptedCalls, snapshot,
           correlationId: this.#options.correlationId, signal: context.signal,
         });
+        const toolDurationMs = Date.now() - toolStartedMs;
         stepLogger.info("tool.execution.completed", {
           stepOrdinal: ordinal,
           toolCount: acceptedCalls.length,
-          durationMs: Date.now() - toolStartedMs,
+          durationMs: toolDurationMs,
           status: toolResult.type,
         });
+        toolSpan?.end(toolResult.type === "completed" ? "ok" : "error", { status: toolResult.type });
+        this.#telemetry.histogram("nexora.tool.execution.duration", toolDurationMs, { status: toolResult.type });
         if (toolResult.type !== "completed") return toolResult;
         if (context.signal.aborted) return { type: "cancelled" };
         await this.#submit(context, { type: "turn.changePhase", turnId: context.turnId, from: "executingTools", to: "sampling" });
       } catch (error) {
         const failure = failureFromError(error);
+        modelSpan?.end("error", { code: failure.code });
+        this.#telemetry.histogram("nexora.model.request.duration", Date.now() - requestStartedMs, {
+          provider: this.#options.provider.id,
+          status: "failed",
+        });
         stepLogger.error("sampling.step.failed", { stepOrdinal: ordinal, code: failure.code }, error);
         if (stepActive) {
           try {
@@ -187,6 +217,18 @@ export class AgentTurnRunner implements TurnTaskRunner {
 }
 
 function nextSamplingStepId(source: IdSource): SamplingStepId { return samplingStepId(source.next()); }
+
+/** Non-zero exact token counts by kind; a provider that reported nothing yields none. */
+function tokenCounters(response: CompletedModelResponse): Readonly<Record<string, number>> {
+  const usage = response.usage;
+  if (!usage) return {};
+  const counters: Record<string, number> = {};
+  if (usage.inputTokens > 0) counters["input"] = usage.inputTokens;
+  if (usage.outputTokens > 0) counters["output"] = usage.outputTokens;
+  if (usage.cachedInputTokens !== null && usage.cachedInputTokens > 0) counters["cached"] = usage.cachedInputTokens;
+  if (usage.reasoningOutputTokens !== null && usage.reasoningOutputTokens > 0) counters["reasoning"] = usage.reasoningOutputTokens;
+  return counters;
+}
 
 /** Exact counts only; a provider that reported nothing logs no numbers. */
 function usageLogFields(response: CompletedModelResponse): Readonly<Record<string, number | null>> {

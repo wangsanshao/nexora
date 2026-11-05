@@ -79,3 +79,42 @@ export const defaultLogBounds: LogBounds = Object.freeze({
   maxStringBytes: 512,
   maxRecordBytes: 8_192,
 });
+
+/** Fields an external telemetry surface may carry; no identifiers, no content. */
+export const telemetryAttributeKeys: readonly string[] = Object.freeze([
+  "provider",
+  "model",
+  "mode",
+  "status",
+  "code",
+  "kind",
+  "reason",
+  "retryable",
+  "attempt",
+  "delayMs",
+  "retries",
+  "stepOrdinal",
+  "toolName",
+  "toolCount",
+  "count",
+  "droppedCount",
+  "records",
+  "bytes",
+  "truncated",
+  "durationMs",
+  "inputTokens",
+  "outputTokens",
+  "totalTokens",
+  "cachedInputTokens",
+  "reasoningOutputTokens",
+  "serviceTier",
+  "estimatedTokens",
+  "compacted",
+  "keptItems",
+  "projection",
+  "dispatch",
+]);
+
+export function isTelemetryAttributeKey(key: string): boolean {
+  return telemetryAttributeKeys.includes(key);
+}

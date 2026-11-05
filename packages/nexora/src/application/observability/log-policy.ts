@@ -1,5 +1,5 @@
 import { logLevelRank, type LogLevel } from "../../ports/logger.js";
-import type { LogAudience } from "../../domain/log-record.js";
+import { telemetryAttributeKeys, type LogAudience } from "../../domain/log-record.js";
 
 /**
  * Audience policy for log-derived channels.
@@ -23,39 +23,7 @@ export interface AudiencePolicy {
 const identifierKeys = Object.freeze(["invocationId", "threadId", "turnId", "stepId", "callId"] as const);
 
 /** Operation-shaped fields only; none of these can carry model or file content. */
-const operationalFields = Object.freeze([
-  "provider",
-  "model",
-  "mode",
-  "status",
-  "code",
-  "kind",
-  "reason",
-  "retryable",
-  "attempt",
-  "delayMs",
-  "retries",
-  "stepOrdinal",
-  "toolName",
-  "toolCount",
-  "count",
-  "droppedCount",
-  "records",
-  "bytes",
-  "truncated",
-  "durationMs",
-  "inputTokens",
-  "outputTokens",
-  "totalTokens",
-  "cachedInputTokens",
-  "reasoningOutputTokens",
-  "serviceTier",
-  "estimatedTokens",
-  "compacted",
-  "keptItems",
-  "projection",
-  "dispatch",
-] as const);
+const operationalFields = telemetryAttributeKeys;
 
 export const audiencePolicies: Readonly<Record<LogAudience, AudiencePolicy>> = Object.freeze({
   "local-log": Object.freeze({ minimumLevel: "debug", identifiers: "all", fields: "all" }),
