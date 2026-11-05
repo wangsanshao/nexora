@@ -1,11 +1,29 @@
 #!/usr/bin/env node
 // Minimal MCP stdio server used by adapter tests: NDJSON requests, no SDK.
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const logFile = process.env.FAKE_MCP_LOG;
 function log(line) {
   if (typeof logFile === "string" && logFile.length > 0) appendFileSync(logFile, `${line}\n`);
+}
+
+log("start");
+
+// When the marker path is absent on the first spawn, create it and exit before
+// answering "initialize", so a retry has a deterministic first failure.
+const failOnceMarker = process.env.FAKE_MCP_FAIL_ONCE;
+if (typeof failOnceMarker === "string" && failOnceMarker.length > 0) {
+  let seen = false;
+  try {
+    seen = readFileSync(failOnceMarker, "utf8").length > 0;
+  } catch {
+    seen = false;
+  }
+  if (!seen) {
+    writeFileSync(failOnceMarker, "failed once\n");
+    process.exit(1);
+  }
 }
 
 const tools = [
@@ -39,6 +57,16 @@ const tools = [
     description: "Schema cannot be compiled",
     inputSchema: { type: "object", properties: { x: { $ref: "https://example.invalid/x.json" } } },
   },
+  {
+    name: "die",
+    description: "Exits without answering, simulating a crashed server",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "sleep",
+    description: "Answers after a delay",
+    inputSchema: { type: "object", properties: { ms: { type: "integer" } }, required: ["ms"] },
+  },
 ];
 
 function send(message) {
@@ -54,7 +82,11 @@ lines.on("line", (line) => {
   } catch {
     return;
   }
-  if (request.id === undefined) return; // notification
+  if (request.id === undefined) {
+    // Records that the client actually propagated an abort to the server.
+    if (request.method === "notifications/cancelled") log("cancel");
+    return;
+  }
   const { id, method, params } = request;
   if (method === "initialize") {
     send({
@@ -83,6 +115,16 @@ lines.on("line", (line) => {
     const args = params?.arguments ?? {};
     if (name === "boom") {
       send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "tool failed" }], isError: true } });
+      return;
+    }
+    if (name === "die") {
+      process.exit(1);
+    }
+    if (name === "sleep") {
+      const ms = Number(args.ms ?? 0);
+      setTimeout(() => {
+        send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "slept" }] } });
+      }, Number.isFinite(ms) ? ms : 0);
       return;
     }
     if (name === "huge") {

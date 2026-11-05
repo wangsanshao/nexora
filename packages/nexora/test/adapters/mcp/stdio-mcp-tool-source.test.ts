@@ -23,14 +23,46 @@ function config(readOnly = true, timeoutMs = 5_000) {
   });
 }
 
+function loggedConfig(env: Record<string, string>) {
+  return parseMcpConfig({
+    schemaVersion: 1,
+    servers: [{
+      name: "fake",
+      command: process.execPath,
+      args: [fixture],
+      env,
+      readOnly: true,
+      timeoutMs: 5_000,
+    }],
+  });
+}
+
+function logLines(file: string): string[] {
+  try {
+    return readFileSync(file, "utf8").split("\n").filter((line) => line.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+async function waitForLine(file: string, line: string, timeoutMs = 3_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (logLines(file).includes(line)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return logLines(file).includes(line);
+}
+
 describe("stdio MCP tool source", () => {
   it("snapshots the catalog and namespaces every tool", async () => {
     const source = await openMcpTools(config(true), { version: "test", startTimeoutMs: 5_000 });
     try {
       expect(source.tools.map((tool) => tool.name).sort()).toEqual([
-        "mcp__fake__boom", "mcp__fake__count", "mcp__fake__echo", "mcp__fake__huge",
+        "mcp__fake__boom", "mcp__fake__count", "mcp__fake__die", "mcp__fake__echo",
+        "mcp__fake__huge", "mcp__fake__sleep",
       ]);
-      expect(source.servers).toEqual([{ name: "fake", readOnly: true, toolCount: 4, skippedCount: 1 }]);
+      expect(source.servers).toEqual([{ name: "fake", readOnly: true, toolCount: 6, skippedCount: 1 }]);
       const echo = source.tools.find((tool) => tool.name === "mcp__fake__echo")!;
       expect(echo).toMatchObject({
         sideEffect: "read",
@@ -58,7 +90,7 @@ describe("stdio MCP tool source", () => {
     const source = await openMcpTools(config, { version: "test", startTimeoutMs: 5_000 });
     try {
       expect(source.tools.map((tool) => tool.name).sort()).toEqual(["mcp__fake__count", "mcp__fake__echo"]);
-      expect(source.servers).toEqual([{ name: "fake", readOnly: true, toolCount: 2, skippedCount: 3 }]);
+      expect(source.servers).toEqual([{ name: "fake", readOnly: true, toolCount: 2, skippedCount: 5 }]);
     } finally {
       await source.close();
     }
@@ -143,4 +175,79 @@ describe("stdio MCP tool source", () => {
     expect((error as McpStartError).code).toBe("mcp_tools_unavailable");
     expect((error as McpStartError).message).not.toContain("nexora-mcp-fixture-does-not-exist");
   }, 20_000);
+
+  it("retries only the handshake, then serves the catalog from the second spawn", async () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "nexora-mcp-retry-"));
+    try {
+      const log = path.join(directory, "requests.log");
+      const config = loggedConfig({
+        FAKE_MCP_LOG: log,
+        FAKE_MCP_FAIL_ONCE: path.join(directory, "failed-once.marker"),
+      });
+      const source = await openMcpTools(config, { version: "test", startTimeoutMs: 5_000 });
+      try {
+        expect(source.tools.map((tool) => tool.name)).toContain("mcp__fake__echo");
+      } finally {
+        await source.close();
+      }
+      // Two spawns, one successful catalog listing: the retry redoes the
+      // handshake, not the snapshot.
+      expect(logLines(log).filter((line) => line === "start")).toHaveLength(2);
+      expect(logLines(log).filter((line) => line === "list")).toHaveLength(1);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("refuses later calls to a server that died instead of reconnecting", async () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "nexora-mcp-dead-"));
+    try {
+      const log = path.join(directory, "requests.log");
+      const source = await openMcpTools(loggedConfig({ FAKE_MCP_LOG: log }), { version: "test", startTimeoutMs: 5_000 });
+      try {
+        const die = source.tools.find((tool) => tool.name === "mcp__fake__die")!;
+        const echo = source.tools.find((tool) => tool.name === "mcp__fake__echo")!;
+        await expect(die.execute({}, { signal: new AbortController().signal }))
+          .rejects.toMatchObject({ name: "ToolExecutionFailedError", code: "mcp_server_unavailable" });
+        // A reconnect here would risk duplicating an effect the first attempt
+        // may already have performed, so the server stays dead for this run.
+        await expect(echo.execute({ text: "after" }, { signal: new AbortController().signal }))
+          .rejects.toMatchObject({ name: "ToolExecutionFailedError", code: "mcp_server_unavailable" });
+      } finally {
+        await source.close();
+      }
+      expect(logLines(log).filter((line) => line === "call")).toHaveLength(1);
+      expect(logLines(log).filter((line) => line === "start")).toHaveLength(1);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("forwards an abort to the server and keeps the server usable afterwards", async () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "nexora-mcp-cancel-"));
+    try {
+      const log = path.join(directory, "requests.log");
+      const source = await openMcpTools(loggedConfig({ FAKE_MCP_LOG: log }), { version: "test", startTimeoutMs: 5_000 });
+      try {
+        const sleep = source.tools.find((tool) => tool.name === "mcp__fake__sleep")!;
+        const echo = source.tools.find((tool) => tool.name === "mcp__fake__echo")!;
+        const controller = new AbortController();
+        const pending = sleep.execute({ ms: 8_000 }, { signal: controller.signal });
+        expect(await waitForLine(log, "call")).toBe(true);
+        controller.abort();
+        await expect(pending).rejects.toMatchObject({
+          name: "ToolExecutionCancelledError",
+          output: { error: { code: "mcp_request_cancelled" } },
+        });
+        expect(await waitForLine(log, "cancel")).toBe(true);
+        // Cancellation is not a crash: the session survives.
+        await expect(echo.execute({ text: "after" }, { signal: new AbortController().signal }))
+          .resolves.toEqual({ content: [{ type: "text", text: "echo:after" }] });
+      } finally {
+        await source.close();
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

@@ -100,6 +100,13 @@ function serverEnvironment(server: Extract<McpServerConfig, { kind: "stdio" }>, 
   return { ...env, ...server.env };
 }
 
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
+
 function sanitizeName(value: string): string {
   return value.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48);
 }
@@ -186,6 +193,7 @@ function buildTool(
   client: Client,
   used: Set<string>,
   compile: McpInputValidatorCompiler,
+  dead: Set<string>,
 ): ToolDefinition | null {
   const remoteName = remote["name"];
   const schema = remote["inputSchema"];
@@ -232,6 +240,11 @@ function buildTool(
     },
     async execute(input: unknown, context): Promise<JsonValue> {
       if (context.signal.aborted) throw new ToolExecutionCancelledError({ error: { code: "mcp_request_cancelled" } });
+      // A server that already failed is not reconnected mid-invocation: a retry
+      // could duplicate an effect the first attempt may have performed.
+      if (dead.has(server.name)) {
+        throw new ToolExecutionFailedError("mcp_server_unavailable", { error: { code: "mcp_server_unavailable" } });
+      }
       try {
         const result = await client.callTool(
           { name: remoteName, arguments: input as Record<string, unknown> },
@@ -245,7 +258,9 @@ function buildTool(
       } catch (error) {
         if (error instanceof ToolExecutionFailedError) throw error;
         if (context.signal.aborted) throw new ToolExecutionCancelledError({ error: { code: "mcp_request_cancelled" } });
-        // No reconnect: a failed server stays failed for this invocation.
+        // Transport, timeout or session failure: mark the server dead for the
+        // rest of this invocation instead of reconnecting and re-sending.
+        dead.add(server.name);
         throw new ToolExecutionFailedError("mcp_server_unavailable", { error: { code: "mcp_server_unavailable" } });
       }
     },
@@ -261,6 +276,7 @@ export async function openMcpTools(config: McpConfig, options: OpenMcpToolSource
   const startTimeoutMs = options.startTimeoutMs ?? mcpLimits.defaultTimeoutMs;
   const clients: Client[] = [];
   const tools: ToolDefinition[] = [];
+  const dead = new Set<string>();
   const compile = createMcpInputValidatorCompiler();
   const servers: McpServerSummary[] = [];
   const usedNames = new Set<string>();
@@ -272,17 +288,29 @@ export async function openMcpTools(config: McpConfig, options: OpenMcpToolSource
   try {
     for (const server of config.servers) {
       if (options.signal?.aborted) throw new McpStartError("mcp_server_unavailable");
-      const client = new Client({ name: "nexora", version: options.version }, { capabilities: {} });
-      const transport = transportFor(server, server.timeoutMs);
-      clients.push(client);
+      let listed: Array<Record<string, unknown>> | null = null;
+      // Only the handshake is retried: it performs no side effect, unlike a tool
+      // call. Two attempts cover a transient spawn or connection failure.
+      for (let attempt = 1; attempt <= 2 && listed === null; attempt += 1) {
+        const client = new Client({ name: "nexora", version: options.version }, { capabilities: {} });
+        const transport = transportFor(server, server.timeoutMs);
+        clients.push(client);
+        try {
+          await withTimeout(client.connect(transport), startTimeoutMs, () => {
+            void client.close().catch(() => undefined);
+          });
+          const deadline = AbortSignal.timeout(startTimeoutMs);
+          listed = await withTimeout(listAllTools(client, deadline, server.timeoutMs), startTimeoutMs, () => {
+            void client.close().catch(() => undefined);
+          });
+        } catch {
+          await client.close().catch(() => undefined);
+          if (attempt === 2) throw new McpStartError("mcp_tools_unavailable");
+          await delay(200);
+        }
+      }
+      if (listed === null) throw new McpStartError("mcp_tools_unavailable");
       try {
-        await withTimeout(client.connect(transport), startTimeoutMs, () => {
-          void client.close().catch(() => undefined);
-        });
-        const deadline = AbortSignal.timeout(startTimeoutMs);
-        const listed = await withTimeout(listAllTools(client, deadline, server.timeoutMs), startTimeoutMs, () => {
-          void client.close().catch(() => undefined);
-        });
         let accepted = 0;
         let skipped = 0;
         for (const remote of listed) {
@@ -292,7 +320,7 @@ export async function openMcpTools(config: McpConfig, options: OpenMcpToolSource
             skipped += 1;
             continue;
           }
-          const tool = buildTool(server, remote, client, usedNames, compile);
+          const tool = buildTool(server, remote, clients.at(-1)!, usedNames, compile, dead);
           if (tool === null) { skipped += 1; continue; }
           tools.push(tool);
           accepted += 1;
