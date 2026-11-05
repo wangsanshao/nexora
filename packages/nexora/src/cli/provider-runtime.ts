@@ -1,5 +1,6 @@
 import { validateHeaderValue } from "node:http";
 import { SafeCredentialProvider } from "../adapters/credentials/safe-credential-provider.js";
+import { KeychainCredentialSource } from "../adapters/credentials/keychain-credential-source.js";
 import { HeuristicTokenEstimator } from "../adapters/model/heuristic-token-estimator.js";
 import { OpenAiResponsesHttpTransport } from "../adapters/model/openai-responses-http-transport.js";
 import { OpenAiResponsesModelProvider, type OpenAiResponsesStreamClient } from "../adapters/model/openai-responses-model-provider.js";
@@ -12,13 +13,15 @@ import type { ConfigContextBudget } from "../application/config/schema.js";
 import { PolicyEngine } from "../application/tools/policy-engine.js";
 import { ToolRegistry } from "../application/tools/tool-registry.js";
 import type { JsonObject } from "../domain/json-value.js";
-import { CredentialProviderError, type CredentialProvider } from "../ports/credential-provider.js";
+import { CredentialProviderError, type CredentialFallback, type CredentialProvider } from "../ports/credential-provider.js";
 import { ModelProviderError, type ModelProvider } from "../ports/model-provider.js";
 import type { TokenEstimator } from "../ports/token-estimator.js";
 
 /** Internal composition seams; never populated from configuration or RPC input. */
 export interface ProviderRuntimeOverrides {
   readonly credentialProvider?: CredentialProvider;
+  /** Test seam for the OS credential store; production uses the macOS helper. */
+  readonly credentialFallback?: CredentialFallback;
   readonly createOpenAiStreamClient?: (credentials: CredentialProvider) => OpenAiResponsesStreamClient;
 }
 
@@ -55,7 +58,11 @@ export async function createProviderRuntime(input: {
       throw protocolFailure("openai_model_required");
     }
     assertNotAborted(input.signal);
-    const source = input.overrides?.credentialProvider ?? new SafeCredentialProvider({ env: input.environment ?? process.env });
+    const environment = input.environment ?? process.env;
+    const source = input.overrides?.credentialProvider ?? new SafeCredentialProvider({
+      env: environment,
+      fallback: input.overrides?.credentialFallback ?? new KeychainCredentialSource({ env: environment }),
+    });
     const credentials = new SafeCredentialProvider({ env: {}, injected: (signal) => source.resolve("openai", signal) });
     try {
       const status = source.status("openai");

@@ -7,6 +7,7 @@ import { defaultStateRoot, nodeVersionSatisfies, writeReport, type CommandIo } f
 import { buildDoctorBundle, collectBundleLogs, readBoundedJson, writeDoctorBundle } from "./doctor-bundle.js";
 import { assertRegularFileIfExists, assertStateDirectory, projectionDatabasePath, threadsRootPath } from "../../adapters/persistence/state-directory.js";
 import { SafeCredentialProvider } from "../../adapters/credentials/safe-credential-provider.js";
+import { KeychainCredentialSource } from "../../adapters/credentials/keychain-credential-source.js";
 import { defaultLogDirectory, parseLogLevel } from "../../adapters/logging/ndjson-file-logger.js";
 
 export type DoctorStatus = "ok" | "warn" | "fail";
@@ -72,7 +73,10 @@ export async function runDoctorCommand(args: readonly string[], io: CommandIo, o
   checks.push(checkDisk(stateRoot));
   checks.push(configuration.check);
 
-  const credential = new SafeCredentialProvider({ env: environment }).status("openai");
+  const credential = new SafeCredentialProvider({
+    env: environment,
+    fallback: new KeychainCredentialSource({ env: environment }),
+  }).status("openai");
   checks.push({ id: "credential", status: credential.status === "available" ? "ok" : "warn", detail: credential.status });
   checks.push({ id: "credential-source", status: "ok", detail: credential.source });
   checks.push({ id: "keychain", status: "warn", detail: credential.keychain });

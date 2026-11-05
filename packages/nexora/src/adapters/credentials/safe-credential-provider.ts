@@ -1,5 +1,6 @@
 import {
   CredentialProviderError,
+  type CredentialFallback,
   type CredentialProvider,
   type CredentialRef,
   type CredentialStatus,
@@ -8,6 +9,8 @@ import {
 export interface SafeCredentialProviderOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly injected?: string | ((signal: AbortSignal) => string | Promise<string>);
+  /** Used only when neither explicit injection nor the environment provides a key. */
+  readonly fallback?: CredentialFallback;
   readonly timeoutMs?: number;
 }
 
@@ -16,6 +19,7 @@ export const defaultCredentialTimeoutMs = 5_000;
 export class SafeCredentialProvider implements CredentialProvider {
   readonly #env: Readonly<Record<string, string | undefined>>;
   readonly #injected: SafeCredentialProviderOptions["injected"];
+  readonly #fallback: CredentialFallback | undefined;
   readonly #timeoutMs: number;
 
   constructor(options: SafeCredentialProviderOptions = {}) {
@@ -25,18 +29,29 @@ export class SafeCredentialProvider implements CredentialProvider {
     }
     this.#env = options.env ?? process.env;
     this.#injected = options.injected;
+    this.#fallback = options.fallback;
     this.#timeoutMs = timeoutMs;
   }
 
   status(ref: CredentialRef): CredentialStatus {
     assertRef(ref);
-    const source = this.#injected !== undefined ? "injected" : this.#env.OPENAI_API_KEY !== undefined ? "environment" : "none";
-    const candidate = this.#injected !== undefined ? this.#injected : this.#env.OPENAI_API_KEY;
-    return Object.freeze({
-      source,
-      status: typeof candidate === "function" ? "available" : credentialStatus(candidate),
-      keychain: "unavailable",
-    });
+    const keychain = this.#fallback?.backend ?? "unavailable";
+    if (this.#injected !== undefined) {
+      return Object.freeze({
+        source: "injected" as const,
+        status: typeof this.#injected === "function" ? "available" : credentialStatus(this.#injected),
+        keychain,
+      });
+    }
+    const environment = this.#env.OPENAI_API_KEY;
+    if (environment !== undefined) {
+      return Object.freeze({ source: "environment" as const, status: credentialStatus(environment), keychain });
+    }
+    // A keychain item is not probed here: status never reads the secret.
+    if (this.#fallback?.status(ref).status === "available") {
+      return Object.freeze({ source: "keychain" as const, status: "available", keychain });
+    }
+    return Object.freeze({ source: "none" as const, status: "missing", keychain });
   }
 
   async resolve(ref: CredentialRef, signal: AbortSignal): Promise<string> {
@@ -62,7 +77,13 @@ export class SafeCredentialProvider implements CredentialProvider {
       });
       const candidate = new Promise<unknown>((resolve) => {
         const configured = this.#injected !== undefined ? this.#injected : this.#env.OPENAI_API_KEY;
-        resolve(typeof configured === "function" ? configured(source.signal) : configured);
+        if (configured !== undefined) {
+          resolve(typeof configured === "function" ? configured(source.signal) : configured);
+          return;
+        }
+        // The environment never falls back to the keychain: a broken explicit
+        // configuration must not silently switch credential sources.
+        resolve(this.#fallback === undefined ? undefined : this.#fallback.resolve(ref, source.signal));
       });
       const value = await Promise.race([candidate, boundary]);
       if (signal.aborted) throw new CredentialProviderError("aborted");

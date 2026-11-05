@@ -3,7 +3,7 @@ import { inspect } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { SafeCredentialProvider, defaultCredentialTimeoutMs } from "../../../src/adapters/credentials/safe-credential-provider.js";
-import { CredentialProviderError, type CredentialProviderErrorCode, type CredentialRef } from "../../../src/ports/credential-provider.js";
+import { CredentialProviderError, type CredentialFallback, type CredentialProviderErrorCode, type CredentialRef } from "../../../src/ports/credential-provider.js";
 
 const dummySecret = "sk-dummy-secret-never-live";
 const signal = () => new AbortController().signal;
@@ -241,5 +241,80 @@ describe("SafeCredentialProvider", () => {
 
   it.each([0, -1, NaN, Infinity, 0.5, 2_147_483_648])("rejects invalid deadlines with fixed text", (timeoutMs) => {
     expect(() => new SafeCredentialProvider({ env: {}, timeoutMs })).toThrow("Credential resolution failed: invalid");
+  });
+});
+
+describe("SafeCredentialProvider keychain fallback", () => {
+  function fallback(options: {
+    readonly status?: "available" | "missing" | "unavailable";
+    readonly backend?: "macos-security" | "unavailable";
+    readonly resolve?: (signal: AbortSignal) => Promise<string>;
+  } = {}) {
+    let calls = 0;
+    const provider: CredentialFallback = {
+      backend: options.backend ?? "macos-security",
+      status: (_ref: CredentialRef) => ({ status: options.status ?? "available" }),
+      resolve: (_ref: CredentialRef, signal: AbortSignal) => {
+        calls += 1;
+        return options.resolve === undefined ? Promise.resolve(dummySecret) : options.resolve(signal);
+      },
+    };
+    return { provider, calls: () => calls };
+  }
+
+  it("prefers explicit injection and the environment over the keychain", async () => {
+    const injected = fallback({ resolve: () => Promise.resolve("sk-from-keychain") });
+    const withInjection = new SafeCredentialProvider({ env: { OPENAI_API_KEY: "sk-env" }, injected: dummySecret, fallback: injected.provider });
+    expect(withInjection.status("openai")).toMatchObject({ source: "injected", keychain: "macos-security" });
+    await expect(withInjection.resolve("openai", signal())).resolves.toBe(dummySecret);
+    expect(injected.calls()).toBe(0);
+
+    const fromEnv = fallback({ resolve: () => Promise.resolve("sk-from-keychain") });
+    const withEnv = new SafeCredentialProvider({ env: { OPENAI_API_KEY: "sk-env" }, fallback: fromEnv.provider });
+    expect(withEnv.status("openai")).toMatchObject({ source: "environment", keychain: "macos-security" });
+    await expect(withEnv.resolve("openai", signal())).resolves.toBe("sk-env");
+    expect(fromEnv.calls()).toBe(0);
+  });
+
+  it("never falls back when an explicit environment value is broken", async () => {
+    const keychain = fallback({ resolve: () => Promise.resolve("sk-from-keychain") });
+    const provider = new SafeCredentialProvider({ env: { OPENAI_API_KEY: "" }, fallback: keychain.provider });
+    expect(provider.status("openai")).toMatchObject({ source: "environment", status: "missing" });
+    await failure(provider.resolve("openai", signal()), "missing");
+    expect(keychain.calls()).toBe(0);
+  });
+
+  it("uses the keychain when nothing else is configured", async () => {
+    const keychain = fallback();
+    const provider = new SafeCredentialProvider({ env: {}, fallback: keychain.provider });
+    expect(provider.status("openai")).toEqual({ source: "keychain", status: "available", keychain: "macos-security" });
+    expect(JSON.stringify(provider.status("openai"))).not.toContain(dummySecret);
+    await expect(provider.resolve("openai", signal())).resolves.toBe(dummySecret);
+    expect(keychain.calls()).toBe(1);
+  });
+
+  it("reports a disabled or unrunnable keychain as unavailable", async () => {
+    const keychain = fallback({
+      status: "unavailable",
+      backend: "unavailable",
+      resolve: () => Promise.reject(new CredentialProviderError("unavailable")),
+    });
+    const provider = new SafeCredentialProvider({ env: {}, fallback: keychain.provider });
+    expect(provider.status("openai")).toEqual({ source: "none", status: "missing", keychain: "unavailable" });
+    await failure(provider.resolve("openai", signal()), "unavailable");
+  });
+
+  it("propagates fixed keychain failures and applies the deadline", async () => {
+    const missing = fallback({ resolve: () => Promise.reject(new CredentialProviderError("missing")) });
+    await failure(new SafeCredentialProvider({ env: {}, fallback: missing.provider }).resolve("openai", signal()), "missing");
+
+    const hanging = fallback({ resolve: () => new Promise<string>(() => undefined) });
+    await failure(new SafeCredentialProvider({ env: {}, fallback: hanging.provider, timeoutMs: 20 }).resolve("openai", signal()), "timeout");
+
+    const controller = new AbortController();
+    const aborting = fallback({ resolve: () => new Promise<string>(() => undefined) });
+    const running = new SafeCredentialProvider({ env: {}, fallback: aborting.provider }).resolve("openai", controller.signal);
+    controller.abort();
+    await failure(running, "aborted");
   });
 });

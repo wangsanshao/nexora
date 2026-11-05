@@ -1,10 +1,23 @@
 export type CredentialRef = "openai";
 
+export type KeychainBackend = "macos-security" | "unavailable";
+
 export interface CredentialStatus {
-  readonly source: "injected" | "environment" | "none";
+  readonly source: "injected" | "environment" | "keychain" | "none";
   /** `available` means locally configured, never remotely verified. */
   readonly status: "available" | "missing" | "invalid";
-  readonly keychain: "unavailable";
+  readonly keychain: KeychainBackend;
+}
+
+/**
+ * Optional OS credential store. `status` reports local availability only and
+ * must not read the secret or prompt; `resolve` is bounded by the caller's
+ * deadline and owns killing any helper process it started.
+ */
+export interface CredentialFallback {
+  readonly backend: KeychainBackend;
+  status(ref: CredentialRef): { readonly status: "available" | "missing" | "unavailable" };
+  resolve(ref: CredentialRef, signal: AbortSignal): Promise<string>;
 }
 
 export interface CredentialProvider {

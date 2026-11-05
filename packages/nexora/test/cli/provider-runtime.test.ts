@@ -89,6 +89,22 @@ function assertNoState(input: { config: { config: { stateDir: string } } }): voi
 }
 
 describe("createProviderRuntime", () => {
+  it("resolves the keychain fallback during preflight when no environment key exists", async () => {
+    const input = { ...liveInput(), environment: {} };
+    const fallback = {
+      backend: "macos-security" as const,
+      status: () => ({ status: "available" as const }),
+      resolve: vi.fn(async () => "sk-keychain-fixture"),
+    };
+    const createOpenAiStreamClient = clientFactory();
+
+    await createProviderRuntime({ ...input, overrides: { credentialFallback: fallback, createOpenAiStreamClient } });
+
+    expect(fallback.resolve).toHaveBeenCalledTimes(1);
+    expect(createOpenAiStreamClient).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(fallback.status())).not.toContain("sk-keychain-fixture");
+  });
+
   it("rejects missing network consent before touching credential or stream seams", async () => {
     const input = { ...liveInput(), allowModelNetwork: false };
     const credentials = credentialSource();

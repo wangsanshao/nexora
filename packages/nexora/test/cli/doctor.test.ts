@@ -164,6 +164,28 @@ describe("doctor diagnostics", () => {
     expect(check(legacyResult.parsed, "journal")).toMatchObject({ status: "warn", detail: "0 healthy, 1 legacy, 0 invalid" });
   }, 20_000);
 
+  it.runIf(process.platform === "darwin")("reports the macOS keychain only when explicitly enabled", async () => {
+    const base = fixture();
+    const disabled = await doctor(base);
+    expect(check(disabled.parsed, "keychain")).toMatchObject({ status: "warn", detail: "unavailable" });
+    expect(check(disabled.parsed, "credential-source")).toMatchObject({ detail: "none" });
+
+    const enabled = {
+      ...base,
+      stdout: new OutputSink(),
+      stderr: new OutputSink(),
+      options: {
+        ...base.options,
+        configuration: { homeDirectory: base.home, environment: { NEXORA_KEYCHAIN: "1" } },
+      },
+    };
+    const result = await doctor(enabled);
+    expect(result.code).toBe(0);
+    expect(check(result.parsed, "keychain")).toMatchObject({ detail: "macos-security" });
+    expect(check(result.parsed, "credential-source")).toMatchObject({ detail: "keychain" });
+    expect(check(result.parsed, "credential")).toMatchObject({ status: "ok", detail: "available" });
+  });
+
   it("warns about a held Thread lock without taking it", async () => {
     const env = fixture();
     const directory = thread(env.state, "thread-locked");
