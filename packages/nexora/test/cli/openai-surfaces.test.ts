@@ -259,7 +259,7 @@ describe("OpenAI product surfaces over loopback SSE", () => {
     { name: "consent", omit: "--allow-model-network", extra: [], environment: { OPENAI_API_KEY: secret }, code: 2, error: "model_network_not_allowed" },
     { name: "credentials", omit: "", extra: [], environment: {}, code: 1, error: "credential_missing" },
     { name: "explicit model", omit: "--model", extra: [], environment: { OPENAI_API_KEY: secret }, code: 2, error: "openai_model_required" },
-    { name: "scripted patch options", omit: "", extra: ["--allow-apply-patch"], environment: { OPENAI_API_KEY: secret }, code: 2, error: "openai_scripted_options_conflict" },
+    { name: "write tools without durability acceptance", omit: "", extra: ["--allow-apply-patch"], environment: { OPENAI_API_KEY: secret }, code: 2, error: "openai_write_tools_require_durability_acceptance" },
     { name: "model parameters", omit: "", extra: ["--temperature", "3"], environment: { OPENAI_API_KEY: secret }, code: 2, error: "CONFIG_INVALID" },
   ])("rejects missing/conflicting $name before storage or HTTP client creation", async (scenario) => {
     const env = fixture();

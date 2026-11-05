@@ -14,6 +14,8 @@ export interface ToolBackendRef {
 
 export interface ToolRuntimeMetadata {
   readonly sideEffect: ToolSideEffect;
+  /** Present when re-running this tool cannot silently duplicate its effect. */
+  readonly duplicateExecutionGuard?: "preimage";
   readonly backend: ToolBackendRef;
   readonly outputLimits?: JsonValueLimits;
   readonly timeoutMs?: number;
@@ -49,6 +51,7 @@ export interface ToolDefinition<TInput = unknown> {
   readonly input: ToolInputContract<TInput>;
   readonly concurrency: ToolConcurrency;
   readonly sideEffect: ToolSideEffect;
+  readonly duplicateExecutionGuard?: "preimage";
   readonly backend?: ToolBackendRef;
   readonly outputLimits?: JsonValueLimits;
   readonly timeoutMs?: number;
@@ -76,6 +79,9 @@ export class ToolRegistry {
     }
     if (!isToolSideEffect(definition.sideEffect)) {
       throw new TypeError("Tool sideEffect is invalid");
+    }
+    if (definition.duplicateExecutionGuard !== undefined && definition.duplicateExecutionGuard !== "preimage") {
+      throw new TypeError("Tool duplicateExecutionGuard is invalid");
     }
     if (this.#definitions.has(definition.name)) {
       throw new TypeError(`Duplicate tool definition: ${definition.name}`);

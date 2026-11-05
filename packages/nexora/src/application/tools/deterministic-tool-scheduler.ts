@@ -13,7 +13,7 @@ import type { NormalizedToolCall } from "../agent/model-response-normalizer.js";
 import type { ApprovalResolver, ApprovalResolverResult } from "./approval-resolver.js";
 import { DefaultSideEffectSafetyGate, type SideEffectSafetyGate } from "./side-effect-safety-gate.js";
 import { executeToolWithEnvelope, validateToolOutput, type ToolExecutionEnvelopeResult } from "./tool-execution-envelope.js";
-import type { RegisteredToolDefinition, ToolExecutionContext, ToolIntentBinding, ToolRouterSnapshot } from "./tool-registry.js";
+import type { RegisteredToolDefinition, ToolExecutionContext, ToolIntentBinding, ToolRouterSnapshot, ToolSideEffect } from "./tool-registry.js";
 
 export type { ApprovalResolver, ApprovalResolverInput, ApprovalResolverResult } from "./approval-resolver.js";
 
@@ -69,6 +69,14 @@ interface PreparedCall {
   readonly metadataLossApprovalId: ApprovalId | null;
 }
 type GatedCall = { readonly prepared: PreparedCall; readonly result?: TerminalResult };
+
+function gateTool(definition: RegisteredToolDefinition): { name: string; sideEffect: ToolSideEffect; duplicateExecutionGuard?: "preimage" } {
+  return {
+    name: definition.name,
+    sideEffect: definition.sideEffect,
+    ...(definition.duplicateExecutionGuard === undefined ? {} : { duplicateExecutionGuard: definition.duplicateExecutionGuard }),
+  };
+}
 
 export class DeterministicToolScheduler {
   readonly #options: DeterministicToolSchedulerOptions;
@@ -181,7 +189,7 @@ export class DeterministicToolScheduler {
     if (input.signal.aborted) return { prepared, result: cancelledOutput() };
     if (decision.outcome === "deny") return { prepared, result: policyDeniedOutput(decision.reasonCode) };
     try {
-      const gate = this.#sideEffectSafetyGate.decide({ tool: { name: prepared.definition!.name, sideEffect: prepared.definition!.sideEffect } });
+      const gate = this.#sideEffectSafetyGate.decide({ tool: gateTool(prepared.definition!) });
       if (gate.outcome === "deny") return { prepared, result: policyDeniedOutput(gate.reasonCode) };
     } catch (error) { return { prepared, result: errorOutput("side_effect_gate_failed", errorMessage(error)) }; }
     if (decision.outcome === "needs_approval") {
@@ -257,7 +265,7 @@ export class DeterministicToolScheduler {
       // Reuse precisely the bound resources and execution closure that were approved.
       const intent = createIntent(input, item.prepared, item.prepared.intentBinding);
       if (hashCanonicalIntent(intent) !== hashCanonicalIntent(item.prepared.intent!)) throw new Error("intent_preconditions_changed");
-      const gate = this.#sideEffectSafetyGate.decide({ tool: { name: item.prepared.definition!.name, sideEffect: item.prepared.definition!.sideEffect } });
+      const gate = this.#sideEffectSafetyGate.decide({ tool: gateTool(item.prepared.definition!) });
       if (gate.outcome === "deny") return { prepared: item.prepared, result: policyDeniedOutput(gate.reasonCode) };
       return item;
     } catch (error) {

@@ -199,6 +199,10 @@ export class AgentClient {
     this.#options = options;
     this.#model = model;
     this.#logger = (options.logger ?? nullLogger).child({ threadId: options.threadId });
+    this.#logger.info("storage.durability", {
+      status: storage.durability.tier,
+      code: storage.durability.reasonCode,
+    });
     this.#telemetry = options.telemetry ?? nullTelemetry;
     this.#threadId = options.threadId;
     this.#storage = storage;

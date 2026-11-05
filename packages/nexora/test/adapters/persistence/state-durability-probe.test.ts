@@ -23,16 +23,18 @@ function tempRoot(): string {
 }
 
 describe("probeStateDurabilityCapability", () => {
-  it("records successful primitive probes without enabling production durability", () => {
+  it("claims process-crash durability on a verified local filesystem", () => {
     const capability = probeStateDurabilityCapability({
       stateRoot: tempRoot(),
       hooks: testDurabilityHooks,
       stateDirectoryHooks: testStateDirectoryHooks,
+      platform: "darwin",
+      readFilesystemType: () => 0x1a,
     });
 
     expect(capability).toMatchObject({
-      verified: false,
-      reasonCode: "production_durability_unverified",
+      tier: "process-crash",
+      reasonCode: null,
       statePathProbe: {
         primitiveProbeVerified: true,
         fileSyncVerified: true,
@@ -40,6 +42,39 @@ describe("probeStateDurabilityCapability", () => {
         atomicRenameVerified: true,
       },
     });
+  });
+
+  it("refuses to claim a tier on a filesystem it cannot identify", () => {
+    const capability = probeStateDurabilityCapability({
+      stateRoot: tempRoot(),
+      hooks: testDurabilityHooks,
+      stateDirectoryHooks: testStateDirectoryHooks,
+      platform: "darwin",
+      readFilesystemType: () => 0x517b,
+    });
+
+    expect(capability).toMatchObject({
+      tier: "none",
+      reasonCode: "durability_local_filesystem_unverified",
+      statePathProbe: {
+        primitiveProbeVerified: true,
+        fileSyncVerified: true,
+        directorySyncVerified: true,
+        atomicRenameVerified: true,
+      },
+    });
+  });
+
+  it("does not claim a tier on Windows even when the primitives work", () => {
+    const capability = probeStateDurabilityCapability({
+      stateRoot: tempRoot(),
+      hooks: testDurabilityHooks,
+      stateDirectoryHooks: testStateDirectoryHooks,
+      platform: "win32",
+      readFilesystemType: () => 0x1a,
+    });
+
+    expect(capability).toMatchObject({ tier: "none", reasonCode: "durability_local_filesystem_unverified" });
   });
 
   it("fails closed when directory sync is unverified", () => {
@@ -55,7 +90,7 @@ describe("probeStateDurabilityCapability", () => {
     });
 
     expect(capability).toMatchObject({
-      verified: false,
+      tier: "none",
       reasonCode: "state_directory_sync_unverified",
       statePathProbe: {
         primitiveProbeVerified: false,

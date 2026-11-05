@@ -4,6 +4,7 @@ import { KeychainCredentialSource } from "../adapters/credentials/keychain-crede
 import { HeuristicTokenEstimator } from "../adapters/model/heuristic-token-estimator.js";
 import { OpenAiResponsesHttpTransport } from "../adapters/model/openai-responses-http-transport.js";
 import { OpenAiResponsesModelProvider, type OpenAiResponsesStreamClient } from "../adapters/model/openai-responses-model-provider.js";
+import { createNodeApplyPatchTool } from "../adapters/tools/node-apply-patch-tool.js";
 import { createNodeListFilesTool } from "../adapters/tools/node-list-files-tool.js";
 import { createNodeReadFileTool } from "../adapters/tools/node-read-file-tool.js";
 import { createNodeSearchTextTool } from "../adapters/tools/node-search-text-tool.js";
@@ -11,6 +12,8 @@ import type { ModelRetryPolicy } from "../application/agent/model-request-retry.
 import type { ResolvedConfig } from "../application/config/resolver.js";
 import type { ConfigContextBudget } from "../application/config/schema.js";
 import { PolicyEngine } from "../application/tools/policy-engine.js";
+import { ProductionSideEffectSafetyGate, type SideEffectSafetyGate } from "../application/tools/side-effect-safety-gate.js";
+import type { DurabilityCapability } from "../domain/durability.js";
 import { ToolRegistry } from "../application/tools/tool-registry.js";
 import type { JsonObject } from "../domain/json-value.js";
 import { CredentialProviderError, type CredentialFallback, type CredentialProvider } from "../ports/credential-provider.js";
@@ -34,6 +37,8 @@ export interface ProviderRuntime {
   readonly modelParameters: JsonObject;
   readonly retryPolicy: ModelRetryPolicy;
   readonly contextBudget: ConfigContextBudget & { readonly estimator: TokenEstimator };
+  /** Present only when this invocation registered write tools. */
+  readonly sideEffectSafetyGate?: (durability: DurabilityCapability) => SideEffectSafetyGate;
 }
 
 export async function createProviderRuntime(input: {
@@ -45,6 +50,8 @@ export async function createProviderRuntime(input: {
   readonly signal: AbortSignal;
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly overrides?: ProviderRuntimeOverrides;
+  /** Registers write tools; the caller must also have accepted the durability tier. */
+  readonly allowWriteTools?: boolean;
 }): Promise<ProviderRuntime> {
   assertNotAborted(input.signal);
   const effective = input.config.config;
@@ -101,6 +108,10 @@ export async function createProviderRuntime(input: {
   tools.register(createNodeReadFileTool({ workspaceRoot: input.workspaceRoot, cwd: input.cwd }));
   tools.register(createNodeListFilesTool({ workspaceRoot: input.workspaceRoot, cwd: input.cwd }));
   tools.register(createNodeSearchTextTool({ workspaceRoot: input.workspaceRoot, cwd: input.cwd }));
+  const writeToolsEnabled = input.allowWriteTools === true;
+  if (writeToolsEnabled) {
+    tools.register(createNodeApplyPatchTool({ workspaceRoot: input.workspaceRoot, cwd: input.cwd }));
+  }
   assertNotAborted(input.signal);
   return {
     provider,
@@ -115,6 +126,9 @@ export async function createProviderRuntime(input: {
     modelParameters: { ...effective.modelParameters },
     retryPolicy: effective.retryPolicy,
     contextBudget: { estimator: new HeuristicTokenEstimator(), ...effective.contextBudget },
+    ...(writeToolsEnabled
+      ? { sideEffectSafetyGate: (durability) => new ProductionSideEffectSafetyGate({ durability, allowedWriteTools: ["apply_patch"] }) }
+      : {}),
   };
 }
 

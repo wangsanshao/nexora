@@ -22,7 +22,7 @@ import type { ApprovalResolver } from "../application/tools/approval-resolver.js
 import { createFakeReadFileTool } from "../application/tools/fake-tools.js";
 import { PolicyEngine } from "../application/tools/policy-engine.js";
 import { AgentClient } from "../application/client/agent-client.js";
-import { ProductionSideEffectSafetyGate, type ProductionDurabilityCapability } from "../application/tools/side-effect-safety-gate.js";
+import { createWriteToolGate } from "../application/tools/side-effect-safety-gate.js";
 import { ToolRegistry } from "../application/tools/tool-registry.js";
 import type { StepSnapshotMaterialSource } from "../application/actor/step-snapshot-capture.js";
 import type { StepSnapshotLimits } from "../domain/step-snapshot.js";
@@ -77,6 +77,10 @@ export interface CliRunOptions {
   readonly logger?: Logger;
   /** Opt-in OTLP telemetry; absent unless the endpoint environment variable is set. */
   readonly telemetry?: Telemetry;
+  /** Per-invocation acknowledgement of the process-crash durability tier. */
+  readonly durabilityAcceptance?: boolean;
+  /** Per-invocation acknowledgement that file metadata may change. */
+  readonly metadataLossAcceptance?: boolean;
   /** SQLite projection is rebuildable; disabling it keeps the journal-only path. */
   readonly projection?: {
     readonly enabled?: boolean;
@@ -109,6 +113,9 @@ Options:
   --retry-attempts <n>  Override the bounded model request attempt budget
   --context-window-tokens <n>  Override the context window budget
   --image <path>  Attach a bounded PNG/JPEG/WebP file to this Turn (repeatable, OpenAI only)
+  --allow-apply-patch  Register the apply_patch tool (requires --accept-process-crash-durability)
+  --accept-process-crash-durability  Acknowledge that only process crashes are covered, not OS crashes or power loss
+  --accept-metadata-loss  Acknowledge that file ACL/xattr/timestamps may change when applying a patch
 
 Commands:
   exec --jsonl    Stream stable-candidate jsonl/v1 lines before the final result line
@@ -250,7 +257,13 @@ async function runCliInner(args: readonly string[], io: CliIo, version: string, 
       const configuration = readCliConfiguration(args.slice(1), mode, options.configuration);
       requireRunnableConfiguration(configuration, mode);
       args = [mode, ...configuration.args];
-      options = { ...options, resolvedConfig: configuration, allowModelNetwork: configuration.allowModelNetwork };
+      options = {
+        ...options,
+        resolvedConfig: configuration,
+        allowModelNetwork: configuration.allowModelNetwork,
+        durabilityAcceptance: configuration.durabilityAcceptance,
+        metadataLossAcceptance: configuration.metadataLossAcceptance,
+      };
     } catch (error) {
       io.stderr.write(`${configFailureMessage(error)}\n`);
       return 2;
@@ -306,6 +319,7 @@ async function runCliInner(args: readonly string[], io: CliIo, version: string, 
       const arg = commandArgs[index]!;
       if (arg === "--workspace" || arg === "--state-dir") { index += 1; continue; }
       if (arg === "--image") { io.stderr.write("Fake exec does not accept images\n"); return 2; }
+      if (arg === "--allow-apply-patch") { io.stderr.write("Fake exec does not accept apply_patch\n"); return 2; }
       if (arg !== "--fake") promptParts.push(arg);
     }
     const prompt = promptParts.join(" ");
@@ -385,6 +399,7 @@ interface SurfaceCommandArgs {
   readonly cwd: string;
   readonly stateRoot: string;
   readonly thread: ThreadId | null;
+  readonly allowApplyPatch: boolean;
 }
 
 function parseSurfaceArgs(
@@ -396,6 +411,7 @@ function parseSurfaceArgs(
   let cwd = ".";
   let stateRoot = configuredStateRoot ?? process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), `nexora-${command}-state`);
   let thread: ThreadId | null = null;
+  let allowApplyPatch = false;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
     if (arg === "--workspace" || arg === "--cwd" || arg === "--state-dir" || arg === "--thread") {
@@ -408,11 +424,13 @@ function parseSurfaceArgs(
         if (!/^[A-Za-z0-9._:-]{1,128}$/.test(value)) return { ok: false, error: "--thread requires a valid Thread ID" };
         thread = threadId(value);
       }
+    } else if (arg === "--allow-apply-patch") {
+      allowApplyPatch = true;
     } else {
       return { ok: false, error: `Unknown ${command} option` };
     }
   }
-  return { workspaceRoot: path.resolve(workspaceRoot), cwd, stateRoot: path.resolve(stateRoot), thread };
+  return { workspaceRoot: path.resolve(workspaceRoot), cwd, stateRoot: path.resolve(stateRoot), thread, allowApplyPatch };
 }
 
 /**
@@ -431,6 +449,7 @@ async function surfaceOptions(
     config: effective, allowModelNetwork: options.allowModelNetwork === true,
     workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd,
     scriptedProvider: createScriptedChatProvider, signal,
+    allowWriteTools: parsed.allowApplyPatch && options.durabilityAcceptance === true,
     ...(options.configuration?.environment ? { environment: options.configuration.environment } : {}),
     ...(options.providerRuntime ? { overrides: options.providerRuntime } : {}),
   });
@@ -1219,6 +1238,7 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
       config: effective!, allowModelNetwork: runOptions.allowModelNetwork === true,
       workspaceRoot, cwd: options?.cwd ?? ".", signal: lifecycle.signal,
       scriptedProvider: () => createFakeExecProvider(),
+      allowWriteTools: options?.allowApplyPatch === true && runOptions.durabilityAcceptance === true,
       ...(runOptions.configuration?.environment ? { environment: runOptions.configuration.environment } : {}),
       ...(runOptions.providerRuntime ? { overrides: runOptions.providerRuntime } : {}),
     }) : null;
@@ -1248,10 +1268,19 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
       toolPolicy: new PolicyEngine({ policyRevision: effective?.revision ?? "policy-1", permissionProfile: effective?.config.permissionProfile ?? (options?.allowApplyPatch ? "workspace-write" : "untrusted"), approvalMode: effective?.config.approvalMode ?? "on-risk" }),
       ...(openai && runtime ? {
         ...runtime,
-        approvalResolver: createCliApprovalResolver({ allowApplyPatch: false }),
+        approvalResolver: createCliApprovalResolver({
+          allowApplyPatch: options?.allowApplyPatch === true,
+          allowMetadataLoss: runOptions.metadataLossAcceptance === true,
+        }),
       } : options ? {
-        approvalResolver: createCliApprovalResolver({ allowApplyPatch: options.allowApplyPatch }),
-        sideEffectSafetyGate: (durability: ProductionDurabilityCapability) => new ProductionSideEffectSafetyGate({ durability, allowedWriteTools: ["apply_patch"] }),
+        approvalResolver: createCliApprovalResolver({
+          allowApplyPatch: options.allowApplyPatch,
+          allowMetadataLoss: runOptions.metadataLossAcceptance === true,
+        }),
+        sideEffectSafetyGate: createWriteToolGate({
+          accepted: runOptions.durabilityAcceptance === true,
+          allowedWriteTools: ["apply_patch"],
+        }),
       } : {}),
     });
     transport = new InProcessTransport(client);
@@ -1341,12 +1370,18 @@ function jsonlResultStatus(status: string): "completed" | "interrupted" | "faile
   return status === "completed" || status === "interrupted" || status === "failed" ? status : "unknown";
 }
 
-function createCliApprovalResolver(options: { readonly allowApplyPatch: boolean }): ApprovalResolver {
+function createCliApprovalResolver(options: { readonly allowApplyPatch: boolean; readonly allowMetadataLoss?: boolean }): ApprovalResolver {
   const readonlyTools = new Set(["read_file", "list_files", "search_text"]);
   return {
     async resolve({ intent, decision, signal, purpose }) {
       if (signal.aborted) return { status: "cancelled", reason: "approval_wait_cancelled" };
-      if (purpose === "metadata-loss") return { status: "denied", reason: "cli_metadata_loss_denied" };
+      // Metadata loss (ACL/xattr/timestamps) is a separate risk: it needs its own
+      // acknowledgement rather than riding on the durability acceptance.
+      if (purpose === "metadata-loss") {
+        return options.allowMetadataLoss === true
+          ? { status: "approved" }
+          : { status: "denied", reason: "cli_metadata_loss_denied" };
+      }
       if (decision.risk === "read" && readonlyTools.has(intent.tool.name)) return { status: "approved" };
       if (options.allowApplyPatch && intent.tool.name === "apply_patch" && decision.risk === "write" && intent.backend.kind === "file" && intent.backend.revision === "node-file-patch:v2") {
         return { status: "approved" };

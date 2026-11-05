@@ -85,16 +85,19 @@ describe("createProductionThreadStorage", () => {
       artifactLimits: { minFreeBytes: 0 },
     });
 
-    expect(storage.durability).toMatchObject({
-      verified: false,
-      reasonCode: "production_durability_unverified",
-      statePathProbe: {
-        primitiveProbeVerified: true,
-        fileSyncVerified: true,
-        directorySyncVerified: true,
-        atomicRenameVerified: true,
-      },
+    expect(storage.durability.statePathProbe).toMatchObject({
+      primitiveProbeVerified: true,
+      fileSyncVerified: true,
+      directorySyncVerified: true,
+      atomicRenameVerified: true,
     });
+    // A local whitelisted filesystem claims process-crash only; anything else
+    // must stay at `none` with a reason rather than guessing.
+    if (storage.durability.tier === "process-crash") {
+      expect(storage.durability.reasonCode).toBeNull();
+    } else {
+      expect(storage.durability).toMatchObject({ tier: "none", reasonCode: "durability_local_filesystem_unverified" });
+    }
   });
 
   it("fails closed before creating storage when a controlled-directory parent sync fails", () => {

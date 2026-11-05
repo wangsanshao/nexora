@@ -189,7 +189,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns }: TuiA
         </Text>
       )}
       <Text>{`${"> "}${composer}`}</Text>
-      <Text>{truncateToColumns(`status: ${view.status} · projection: ${view.projection ? "on" : "off"} · durability: ${view.durabilityVerified ? "verified" : "unverified"}`, columns)}</Text>
+      <Text>{truncateToColumns(`status: ${view.status} · projection: ${view.projection ? "on" : "off"} · durability: ${view.durabilityTier}`, columns)}</Text>
       <Text>{contextLine}</Text>
       {usageLine === null ? null : <Text>{usageLine}</Text>}
       {compactionLine === null ? null : <Text>{compactionLine}</Text>}

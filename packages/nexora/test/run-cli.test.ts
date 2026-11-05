@@ -435,6 +435,55 @@ describe("runCli", () => {
     expect(output.stderr()).toContain("production_durability_unverified");
   });
 
+  it.skipIf(process.platform === "win32")("applies a scripted apply_patch once durability is explicitly accepted", async () => {
+    const output = createIo();
+    const root = mkdtempSync(path.join(tmpdir(), "nexora-cli-patch-accepted-"));
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-cli-patch-accepted-state-"));
+    const target = path.join(root, "a.txt");
+    writeFileSync(target, "hello\nworld\n");
+
+    const code = await runCli([
+      "exec",
+      "--workspace",
+      root,
+      "--state-dir",
+      stateRoot,
+      "--allow-apply-patch",
+      "--accept-process-crash-durability",
+      "--accept-metadata-loss",
+      "--scripted-tool-call",
+      scriptedPatch("a.txt", digest(target)),
+    ], output.io, "0.0.0");
+    expect(code).toBe(0);
+
+    expect(readFileSync(target, "utf8")).toBe("hello\nnexora\n");
+    expect(JSON.parse(output.stdout())).toMatchObject({ status: "completed" });
+    expect(output.stderr()).not.toContain("production_durability_unverified");
+  });
+
+  it.skipIf(process.platform === "win32")("denies metadata loss without its own acknowledgement", async () => {
+    const output = createIo();
+    const root = mkdtempSync(path.join(tmpdir(), "nexora-cli-patch-metadata-"));
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-cli-patch-metadata-state-"));
+    const target = path.join(root, "a.txt");
+    writeFileSync(target, "hello\nworld\n");
+
+    expect(await runCli([
+      "exec",
+      "--workspace",
+      root,
+      "--state-dir",
+      stateRoot,
+      "--allow-apply-patch",
+      "--accept-process-crash-durability",
+      "--scripted-tool-call",
+      scriptedPatch("a.txt", digest(target)),
+    ], output.io, "0.0.0")).toBe(1);
+
+    expect(readFileSync(target, "utf8")).toBe("hello\nworld\n");
+    expect(output.stderr()).toContain("approval_denied");
+  });
+
   it.skipIf(process.platform === "win32")("does not write when scripted apply_patch preimage mismatches", async () => {
     const output = createIo();
     const root = mkdtempSync(path.join(tmpdir(), "nexora-cli-patch-mismatch-"));

@@ -92,6 +92,9 @@ export function createNodeApplyPatchTool(options: NodeApplyPatchToolOptions): To
   return {
     name: "apply_patch", description: "Apply replacement patches to existing workspace files", revision: "node-apply-patch:v2",
     input: { schema: patchSchema, parse: parsePatchInput }, concurrency: "exclusive", sideEffect: "write",
+    // Every change carries an expected preimage hash, so re-running a committed
+    // patch fails validation instead of applying twice.
+    duplicateExecutionGuard: "preimage",
     backend: { kind: "file", revision: "node-file-patch:v2" }, outputLimits: options.outputLimits ?? defaultOutputLimits,
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     prepareIntentBinding(input, { signal }) { return prepare(input, signal); },

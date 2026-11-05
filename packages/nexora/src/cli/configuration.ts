@@ -43,17 +43,30 @@ export function readCliConfiguration(
     cli: {
       ...parsed.patch,
       ...(fake ? { provider: "scripted" as const, modelName: "fake-exec-model" } : {}),
-      ...(mode === "exec" && parsed.args.includes("--allow-apply-patch") ? { permissionProfile: "workspace-write" as const } : {}),
+      ...(parsed.args.includes("--allow-apply-patch") ? { permissionProfile: "workspace-write" as const } : {}),
     },
   });
-  return { ...resolved, files, workspaceRoot, args: parsed.args, allowModelNetwork: parsed.allowModelNetwork };
+  return {
+    ...resolved,
+    files,
+    workspaceRoot,
+    args: parsed.args,
+    allowModelNetwork: parsed.allowModelNetwork,
+    durabilityAcceptance: parsed.durabilityAcceptance,
+    metadataLossAcceptance: parsed.metadataLossAcceptance,
+  };
 }
 
 export function requireRunnableConfiguration(configuration: ReturnType<typeof readCliConfiguration>, mode: "tui" | "app-server" | "exec"): void {
   if (configuration.files.trust === "untrusted") throw new Error("project_config_untrusted");
   if (configuration.config.provider === "openai") {
-    if (configuration.args.includes("--allow-apply-patch") || configuration.args.includes("--scripted-tool-call")) {
+    if (configuration.args.includes("--scripted-tool-call")) {
       throw new Error("openai_scripted_options_conflict");
+    }
+    // A write tool requires both the permission profile and an explicit
+    // per-invocation acknowledgement of what the durability tier does not cover.
+    if (configuration.args.includes("--allow-apply-patch") && !configuration.durabilityAcceptance) {
+      throw new Error("openai_write_tools_require_durability_acceptance");
     }
     const model = configuration.config.modelName;
     if (configuration.origins.modelName?.layer === "defaults" || model.trim().length === 0
@@ -70,6 +83,8 @@ export function parseConfigurationArgs(args: readonly string[]) {
   const patch: { provider?: ConfigProvider; stateDir?: string; modelName?: string; modelParameters?: { temperature?: number; max_output_tokens?: number }; retryPolicy?: { maxAttempts?: number }; contextBudget?: { contextWindowTokens?: number } } = {};
   let workspaceRoot: string | undefined;
   let allowModelNetwork = false;
+  let durabilityAcceptance = false;
+  let metadataLossAcceptance = false;
   const consumed = new Set<string>();
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
@@ -77,6 +92,15 @@ export function parseConfigurationArgs(args: readonly string[]) {
       if (consumed.has(arg)) throw new ConfigError();
       consumed.add(arg);
       allowModelNetwork = true;
+    } else if (arg === "--accept-process-crash-durability") {
+      // Not a config value: it is a per-invocation risk acknowledgement.
+      if (consumed.has(arg)) throw new ConfigError();
+      consumed.add(arg);
+      durabilityAcceptance = true;
+    } else if (arg === "--accept-metadata-loss") {
+      if (consumed.has(arg)) throw new ConfigError();
+      consumed.add(arg);
+      metadataLossAcceptance = true;
     } else if (arg === "--workspace" || arg === "--state-dir" || arg === "--provider" || arg === "--model" || arg === "--temperature" || arg === "--max-output-tokens" || arg === "--retry-attempts" || arg === "--context-window-tokens") {
       const value = args[++index];
       if (!value || value.includes("\0") || consumed.has(arg)) throw new ConfigError();
@@ -101,7 +125,7 @@ export function parseConfigurationArgs(args: readonly string[]) {
       }
     } else remaining.push(arg);
   }
-  return { args: remaining, workspaceRoot, patch: parseConfigPatch(patch), allowModelNetwork };
+  return { args: remaining, workspaceRoot, patch: parseConfigPatch(patch), allowModelNetwork, durabilityAcceptance, metadataLossAcceptance };
 }
 
 export function configFailureMessage(error: unknown): string {
@@ -112,7 +136,7 @@ export function configFailureMessage(error: unknown): string {
   if (error instanceof Error && [
     "project_config_untrusted", "configured_model_not_supported_by_scripted_surface",
     "model_network_not_allowed", "openai_model_required", "fake_provider_conflict",
-    "fake_model_conflict", "openai_scripted_options_conflict",
+    "fake_model_conflict", "openai_scripted_options_conflict", "openai_write_tools_require_durability_acceptance",
   ].includes(error.message)) return error.message;
   return "configuration_unavailable";
 }

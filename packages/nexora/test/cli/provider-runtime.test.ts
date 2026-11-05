@@ -105,6 +105,30 @@ describe("createProviderRuntime", () => {
     expect(JSON.stringify(fallback.status())).not.toContain("sk-keychain-fixture");
   });
 
+  it("registers write tools and a write gate only when the invocation allows them", async () => {
+    const readOnly = await createProviderRuntime({
+      ...liveInput(),
+      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
+    });
+    expect(readOnly.tools.snapshot().entries.map((entry) => entry.name)).not.toContain("apply_patch");
+    expect(readOnly.sideEffectSafetyGate).toBeUndefined();
+
+    const writable = await createProviderRuntime({
+      ...liveInput(),
+      allowWriteTools: true,
+      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
+    });
+    expect(writable.tools.snapshot().entries.map((entry) => entry.name)).toEqual([
+      "apply_patch", "list_files", "read_file", "search_text",
+    ]);
+    const gate = writable.sideEffectSafetyGate?.({ tier: "process-crash", reasonCode: null });
+    expect(gate).toBeDefined();
+    expect(gate!.decide({ tool: { name: "apply_patch", sideEffect: "write", duplicateExecutionGuard: "preimage" } }))
+      .toEqual({ outcome: "allow" });
+    expect(gate!.decide({ tool: { name: "apply_patch", sideEffect: "write" } }))
+      .toEqual({ outcome: "deny", reasonCode: "duplicate_guard_missing" });
+  });
+
   it("rejects missing network consent before touching credential or stream seams", async () => {
     const input = { ...liveInput(), allowModelNetwork: false };
     const credentials = credentialSource();

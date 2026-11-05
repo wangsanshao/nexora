@@ -178,10 +178,25 @@ describe("provider configuration and invocation-only consent", () => {
       .not.toThrow();
   });
 
-  it.each(["--allow-apply-patch", "--scripted-tool-call"])("rejects OpenAI scripted option %s before provider startup", (flag) => {
+  it("rejects OpenAI scripted tool calls before provider startup", () => {
     const options = fixture();
-    const configuration = read(options, ["--provider", "openai", "--model", "fixture-model", "--allow-model-network", flag]);
+    const configuration = read(options, ["--provider", "openai", "--model", "fixture-model", "--allow-model-network", "--scripted-tool-call"]);
     expect(() => requireRunnableConfiguration(configuration, "exec")).toThrow("openai_scripted_options_conflict");
+  });
+
+  it("requires an explicit durability acknowledgement before OpenAI write tools", () => {
+    const options = fixture();
+    const base = ["--provider", "openai", "--model", "fixture-model", "--allow-model-network", "--allow-apply-patch"];
+
+    const without = read(options, base);
+    expect(() => requireRunnableConfiguration(without, "exec")).toThrow("openai_write_tools_require_durability_acceptance");
+    expect(without.durabilityAcceptance).toBe(false);
+
+    const accepted = read(options, [...base, "--accept-process-crash-durability"]);
+    expect(accepted.durabilityAcceptance).toBe(true);
+    expect(accepted.config.permissionProfile).toBe("workspace-write");
+    expect(accepted.args).not.toContain("--accept-process-crash-durability");
+    expect(() => requireRunnableConfiguration(accepted, "exec")).not.toThrow();
   });
 
   it.each([

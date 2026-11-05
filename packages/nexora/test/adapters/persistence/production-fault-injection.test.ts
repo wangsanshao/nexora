@@ -123,7 +123,7 @@ describe("production persistence fault injection", () => {
     await expect(reloaded.journal.readAll()).rejects.toBeInstanceOf(ArtifactStoreTerminalFailureError);
   });
 
-  it("keeps write side effects denied while durability remains unverified", () => {
+  it("keeps write side effects denied for a tool without a preimage guard", () => {
     const storage = createProductionThreadStorage({
       threadId: THREAD_ID,
       stateRoot: tempRoot(),
@@ -136,7 +136,7 @@ describe("production persistence fault injection", () => {
 
     expect(gate.decide({ tool: { name: "apply_patch", sideEffect: "write" } })).toEqual({
       outcome: "deny",
-      reasonCode: "production_durability_unverified",
+      reasonCode: "duplicate_guard_missing",
     });
   });
 });

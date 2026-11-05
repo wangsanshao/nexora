@@ -595,7 +595,7 @@ describe("DeterministicToolScheduler", () => {
       policy,
       approvalResolver: { async resolve() { return { status: "approved" }; } },
       approvalIds: new DeterministicIdSource("approval", 1),
-      sideEffectSafetyGate: new ProductionSideEffectSafetyGate({ durability: { verified: false } }),
+      sideEffectSafetyGate: new ProductionSideEffectSafetyGate({ durability: { tier: "none", reasonCode: "production_durability_unverified" } }),
       ids: {
         commandIds: new DeterministicIdSource("command", 1),
         modelItemIds: new DeterministicIdSource("model", 1),
@@ -606,7 +606,7 @@ describe("DeterministicToolScheduler", () => {
     expect(sink.submissions.map(({ command }) => command.type)).toEqual(["modelItem.append"]);
     expect(sink.submissions[0]?.command).toMatchObject({
       type: "modelItem.append",
-      item: { itemType: "tool_output", status: "denied", output: { error: { reasonCode: "production_durability_unverified" } } },
+      item: { itemType: "tool_output", status: "denied", output: { error: { reasonCode: "production_side_effect_not_allowed" } } },
     });
   });
 
@@ -647,7 +647,7 @@ describe("DeterministicToolScheduler", () => {
       approvalResolver: { async resolve() { return { status: "approved" }; } },
       approvalIds: new DeterministicIdSource("approval", 1),
       sideEffectSafetyGate: new ProductionSideEffectSafetyGate({
-        durability: { verified: false, reasonCode: "production_durability_unverified" },
+        durability: { tier: "none", reasonCode: "production_durability_unverified" },
         allowedWriteTools: ["read_file"],
       }),
       ids: {

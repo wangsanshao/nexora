@@ -84,7 +84,11 @@ export async function runDoctorCommand(args: readonly string[], io: CommandIo, o
   checks.push(checkLogs(home, environment));
   checks.push(checkExecutable("search", "rg"));
   checks.push(checkExecutable("git", "git"));
-  checks.push({ id: "sandbox", status: "warn", detail: "unavailable; policy and approval are not an OS sandbox" });
+  checks.push({
+    id: "sandbox",
+    status: "warn",
+    detail: "unavailable; write tools require --allow-apply-patch and --accept-process-crash-durability",
+  });
 
   const tuiRuntime = new URL("../../tui/app.js", import.meta.url);
   checks.push({

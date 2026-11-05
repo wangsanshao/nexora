@@ -23,6 +23,7 @@ export interface TuiSessionView {
   readonly picker: TuiPickerState | null;
   readonly projection: boolean;
   readonly durabilityVerified: boolean;
+  readonly durabilityTier: "none" | "process-crash" | "os-crash";
   readonly usage: TuiUsageView;
   /** Display names of the images that the next Turn will send. */
   readonly attachments: readonly string[];
@@ -201,7 +202,8 @@ export class TuiSession {
       approval: this.#options.approval?.current() ?? null,
       picker: this.#picker,
       projection: this.#options.projection,
-      durabilityVerified: durability.verified,
+      durabilityVerified: durability.tier === "os-crash",
+      durabilityTier: durability.tier,
       usage: buildUsageView(state, this.#client.contextWindow, this.#client.modelName),
       attachments: this.#attachments.map((attachment) => attachment.name),
     };

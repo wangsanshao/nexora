@@ -40,6 +40,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     picker: null,
     projection: true,
     durabilityVerified: false,
+    durabilityTier: "none",
     usage: baseUsage(),
     attachments: [],
     ...overrides,
@@ -230,7 +231,7 @@ describe("TuiApp", () => {
     expect(frame).toContain("= ok call-1");
     expect(frame).toContain("  streaming…");
     expect(frame).toContain("ready · Enter sends");
-    expect(frame).toContain("status: completed · projection: on · durability: unverified");
+    expect(frame).toContain("status: completed · projection: on · durability: none");
     expect(frame).toContain("OS isolation: unavailable");
     expect(frame).not.toContain("\u001b[");
     app.unmount();
