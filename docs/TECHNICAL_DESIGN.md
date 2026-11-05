@@ -1103,7 +1103,9 @@ built-in defaults
 - trust 写入独占锁、备份、同目录同步及原子替换。回滚不能确认时保留锁和证据，所有读者 fail closed；不自动 stale takeover。
 - 环境层首批支持 `NEXORA_STATE_DIR`、`NEXORA_PROVIDER`、`NEXORA_MODEL`；CLI 提供 state-dir/provider/model/temperature/max-output-tokens/retry-attempts/context-window-tokens 覆盖。内部 per-turn 仅允许 modelParameters/retryPolicy，不改变模型身份、存储、权限或公开协议。
 - Thread 创建 revision 不变；新采样使用 invocation/per-turn 的有效 revision，旧 journal 不重写。既有 provider-specific runtime 参数在安全 turn 覆写时保留，不因文件 schema 子集而被拒绝。
-- schema 与运行校验同源，`config schema` 输出供保存为 `config.schema.json`。没有已定义的旧版本转换，未知 schemaVersion fail closed；真实 migration 仍待实现，不虚构 legacy 迁移。
+- schema 与运行校验同源，`config schema` 输出供保存为 `config.schema.json`。
+- 版本处理（ADR-0016）：缺失或非整数 `schemaVersion` 报 `CONFIG_INVALID`；可读但不受支持的整数版本报 `CONFIG_SCHEMA_UNSUPPORTED`，两者在错误码上分离。`application/config/migrations.ts` 只做前向、连续（`from → from+1`）的迁移规划与内存应用，缺口/跳版本/回退一律 unsupported。产品注册表刻意为空——从未发布过 v1 之前的文件格式，不虚构 legacy 迁移。
+- 迁移只在内存发生，不改写磁盘；写盘迁移必须先具备 durable backup、同目录原子替换与失败回滚，且由显式操作触发。项目配置文件永不自动迁移（内容变化会使 trust hash 失效）。
 - CLI/TUI/app-server 共用 `createProviderRuntime` 的 OpenAI/只读工具装配；默认 scripted。OpenAI 必须明确 provider、非默认模型 ID，并在每次 invocation 提供 `--allow-model-network`；配置、环境、trust 与凭据存在不能代替出站许可。生产使用固定官方 Responses endpoint，内部 loopback 测试 seam 不属于用户配置。
 - 模型许可与凭据预检在 storage 前执行；运行期每请求重新解析凭据。任务、历史及工具读取的仓库内容可能出站并计费，stderr 明示该边界。OpenAI 只提供 read/list/search，拒绝 patch/scripted-call 选项，不放宽工具 policy，不宣称 OS sandbox。
 - OpenAI exec 位置参数为任务，plain 输出本轮最终回答，JSONL 仍为纯协议；旧 scripted exec 保留路径预览。`--fake` 将有效 provider/model 覆写为离线模式并重算 revision，显式 fake/OpenAI 冲突报错；无参数继续 help。

@@ -521,7 +521,11 @@ queued → preparing → sampling
 >
 > 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（128 个文件，1674 passed / 5 skipped）、loopback collector 端到端与 verify-pack 零依赖断言通过；未连接真实 collector 或 live API，未执行新的跨平台 CI。
 >
-> 剩余：配置版本迁移及独立 ADR-0016、正式 keychain adapter、protocol schema 生成、pack 元数据与 provenance 门槛交接。真实副作用仍须独立 durability 门槛，不据本次模型入口接入宣告 Alpha。
+> 第十二批「配置版本契约与 ADR-0016」已落地（2026-11-04）：新增 `application/config/migrations.ts`（前向、连续的迁移规划与内存应用；产品注册表为空，因为从未发布过 v1 之前的格式）并把版本错误与文档错误分离——缺失或非整数 `schemaVersion` 报 `CONFIG_INVALID`，可读但不受支持的整数版本报 `CONFIG_SCHEMA_UNSUPPORTED`；`loadConfigFiles` 保留该版本码，其余文件级失败仍统一收敛为 `CONFIG_INVALID`。`config read` 输出增加 `schemaVersion: 1`。迁移只在加载时内存应用，不改写磁盘；未来写盘迁移必须先具备 durable backup、同目录原子替换与失败回滚，项目配置永不自动迁移。ADR-0016 转正并记录分层、trust、权限收紧与迁移规则。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（129 个文件，1682 passed / 5 skipped）与 verify-pack 零依赖断言通过；未执行新的跨平台 CI。
+>
+> 剩余：正式 keychain adapter、protocol schema 生成、pack 元数据与 provenance 门槛交接。真实副作用仍须独立 durability 门槛，不据本次模型入口接入宣告 Alpha。
 
 ### 目标
 
