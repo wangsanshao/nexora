@@ -772,3 +772,66 @@ describe("AgentClient", () => {
     }
   }, 30_000);
 });
+
+describe("AgentClient per-Turn model selection", () => {
+  function switchingProvider(seen: ModelRequest[], model: string, imageInput: boolean): ModelProvider {
+    return {
+      id: "scripted",
+      async resolveModel() {
+        return { ...resolvedModel, model, capabilities: { ...resolvedModel.capabilities, imageInput } };
+      },
+      sample(request: ModelRequest): AsyncIterable<ModelStreamEvent> {
+        seen.push(request);
+        return (async function* () {
+          yield { type: "response.started", responseId: "response-2", requestId: "request-2" };
+          yield { type: "output_text.delta", providerItemId: "provider-text-2", delta: "ok" };
+          yield { type: "output_text.done", providerItemId: "provider-text-2", text: "ok" };
+          yield { type: "response.completed", responseId: "response-2" };
+        })();
+      },
+    };
+  }
+
+  it("runs a Turn on the provider it selects instead of the one it opened with", async () => {
+    const stateRoot = tempRoot();
+    const primarySeen: ModelRequest[] = [];
+    const alternateSeen: ModelRequest[] = [];
+    const client = await AgentClient.open({
+      ...options(stateRoot, switchingProvider(primarySeen, "primary-model", false)),
+      resolveModelProvider: async () => switchingProvider(alternateSeen, "alternate-model", false),
+    });
+    try {
+      expect((await client.runTurn("hello", { configOverrides: { model: { provider: "scripted", id: "alternate-model" } } })).status)
+        .toBe("completed");
+      expect(alternateSeen).toHaveLength(1);
+      expect(primarySeen).toHaveLength(0);
+      expect(client.snapshot()!.samplingSteps[0]!.snapshot.model.model).toBe("alternate-model");
+    } finally {
+      await client.close();
+    }
+  }, 20_000);
+
+  it("judges images against the selected model and refuses switching without a resolver", async () => {
+    const stateRoot = tempRoot();
+    const client = await AgentClient.open({
+      ...options(stateRoot, switchingProvider([], "primary-model", true)),
+      resolveModelProvider: async () => switchingProvider([], "no-image-model", false),
+    });
+    try {
+      await expect(client.runTurn("", {
+        images: [{ content: Buffer.from(PNG_IMAGE) }],
+        configOverrides: { model: { provider: "scripted", id: "no-image-model" } },
+      })).rejects.toMatchObject({ failure: { code: "image_input_not_supported" } });
+    } finally {
+      await client.close();
+    }
+
+    const fixed = await AgentClient.open(options(tempRoot(), switchingProvider([], "primary-model", false)));
+    try {
+      await expect(fixed.runTurn("hello", { configOverrides: { model: { provider: "scripted", id: "other" } } }))
+        .rejects.toMatchObject({ failure: { code: "model_switch_unavailable" } });
+    } finally {
+      await fixed.close();
+    }
+  }, 20_000);
+});

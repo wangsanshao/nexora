@@ -26,7 +26,15 @@ P3 落地"配置 v3 与 ProviderRegistry"：
 - `config read` 打印 `providers` 时只给名称、kind、模型 id 与凭据引用，**不打印 baseUrl**（网关路径常含租户标识）。
 - 尚未实现的 kind（`openai-chat`、`anthropic-messages`）在运行期报 `provider_kind_unavailable`，未知 provider 名报 `provider_unknown`；两者都是协议类失败，不会静默退回 OpenAI。
 
-per-Turn 解析（P4）、chat/anthropic kind（P5/P6）与 TUI 选择器（P7）仍待实现。
+P4 落地"per-Turn 模型解析"：
+
+- `AgentClientOptions.resolveModelProvider: (selection) => Promise<ModelProvider>`；CLI 侧由 `ProviderRuntime.resolveModelProvider` 提供，复用同一份凭据与测试 seam。
+- `AgentClientTurnOptions.configOverrides` 接受 `model`；Turn 开始时先解析 provider，再做任何能力判断——带图的 Turn 用**将要运行的**模型判断 `imageInput`，而不是客户端打开时的模型。
+- 快照与 span 改用该 Turn 的模型：`#material` 与 `nexora.turn` span 都读 `#turnModel`，因此 journal 里逐 Turn 记录的 `ResolvedModel` 与实际执行一致；actor 已有的 `isModelSwitch` 检测（含 `compactOnModelSwitch`）因此对模型切换生效。
+- sampling 配置 revision 纳入所选模型，切换模型会让该 Turn 的配置 revision 变化。
+- 没有 resolver 的客户端收到 `model` 覆盖时报 `model_switch_unavailable`，不静默沿用原 provider。
+
+已知未完成：按模型重算 token 预算（`contextWindowTokens` 目前只影响配置层的 `contextBudget`，尚未在切换时重算 compact 阈值）；chat/anthropic kind（P5/P6）与 TUI 选择器（P7）仍待实现。
 
 ## 背景
 

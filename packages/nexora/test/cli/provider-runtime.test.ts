@@ -402,6 +402,19 @@ describe("createProviderRuntime", () => {
     assertNoState(input);
   });
 
+  it("builds a provider for a Turn that selects another model", async () => {
+    const runtime = await createProviderRuntime({
+      ...runtimeInput({ provider: "openai", modelName: "primary-model" }),
+      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
+    });
+    const alternate = await runtime.resolveModelProvider({ provider: "openai", id: "alternate-model" });
+    expect(alternate.id).toBe("openai");
+    expect(await alternate.resolveModel("alternate-model")).toMatchObject({ provider: "openai", model: "alternate-model" });
+
+    await expect(runtime.resolveModelProvider({ provider: "nobody", id: "x" }))
+      .rejects.toMatchObject({ failure: { code: "provider_unknown" } });
+  });
+
   it("resolves the model through the configured provider registry", async () => {
     const runtime = await createProviderRuntime({
       ...runtimeInput({

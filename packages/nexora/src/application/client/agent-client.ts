@@ -42,7 +42,7 @@ import { ToolRegistry } from "../tools/tool-registry.js";
 import type { ToolExecutionContext } from "../tools/tool-registry.js";
 import { cloneJsonValue, deepFreeze, type JsonObject } from "../../domain/json-value.js";
 import { createDefaultConfig, resolveConfig } from "../config/resolver.js";
-import type { ConfigPatch } from "../config/schema.js";
+import type { ConfigModelSelection, ConfigPatch } from "../config/schema.js";
 import { hashCanonicalJson } from "../../domain/canonical-hash.js";
 import { ModelProviderError, parseResolvedModel, type ModelProvider, type ModelRequestLimits, type ResolvedModel } from "../../ports/model-provider.js";
 import { copyImageInputs } from "../agent/image-input.js";
@@ -92,6 +92,11 @@ export interface AgentClientOptions {
   readonly retryPolicy?: Partial<ModelRetryPolicy>;
   /** Model parameters forwarded to the provider; the snapshot validates them. */
   readonly modelParameters?: JsonObject;
+  /**
+   * Builds the provider for a Turn that selects a different model. Absent means
+   * the client stays on the provider it was opened with.
+   */
+  readonly resolveModelProvider?: (selection: ConfigModelSelection) => Promise<ModelProvider>;
   /** Structured-output schema captured into every StepSnapshot. */
   readonly outputSchema?: JsonObject | null;
   /** Operational logging only; never content, and never allowed to fail a Turn. */
@@ -110,7 +115,7 @@ export interface AgentClientTurnResult {
 export interface AgentClientTurnOptions {
   readonly correlationId?: CorrelationId;
   /** Internal sampling-only overrides; never change storage, model identity or permissions. */
-  readonly configOverrides?: Pick<ConfigPatch, "modelParameters" | "retryPolicy">;
+  readonly configOverrides?: Pick<ConfigPatch, "model" | "modelParameters" | "retryPolicy">;
   /** Caller-chosen Turn ID; defaults to a per-client unique ID. */
   readonly turnId?: TurnId;
   /** Owned before asynchronous preparation; canonical history stores only artifact references. */
@@ -162,6 +167,8 @@ export class AgentClient {
   readonly #budget: ThreadContextBudgetPolicy | undefined;
   readonly #requestLimits: ModelRequestLimits;
   readonly #model: ResolvedModel;
+  /** The model the running Turn selected; falls back to the opened model. */
+  #turnModel: ResolvedModel | null = null;
   readonly #instanceId: string;
   readonly #ids: {
     readonly recordIds: CounterIdSource;
@@ -359,6 +366,23 @@ export class AgentClient {
     if (Buffer.byteLength(prompt, "utf8") > 262_144) {
       throw new RangeError("Prompt exceeds the per-item byte limit");
     }
+    // A Turn that selects another model re-resolves the provider before any
+    // capability check, so images are judged against the model that will run.
+    const selection = options.configOverrides?.model;
+    let turnModel = this.#model;
+    let turnProvider = this.#options.provider;
+    if (selection !== undefined && (selection.provider !== this.#model.provider || selection.id !== this.#model.model)) {
+      if (this.#options.resolveModelProvider === undefined) {
+        throw new ModelProviderError("Model switching is not available for this client", {
+          kind: "protocol", code: "model_switch_unavailable", requestId: null,
+        });
+      }
+      turnProvider = await this.#options.resolveModelProvider(selection);
+      turnModel = parseResolvedModel(await turnProvider.resolveModel(selection.id));
+      if (turnModel.provider !== turnProvider.id) {
+        throw new TypeError("Resolved model provider must match the ModelProvider id");
+      }
+    }
     const uploads = copyImageInputs(options.images ?? []);
     if (!imageInputsFitBudget(uploads.map((upload) => upload.content.byteLength), {
       ...this.#requestLimits, maxImageStringBytes: this.#requestLimits.inputJson.maxStringBytes,
@@ -367,7 +391,7 @@ export class AgentClient {
         kind: "protocol", code: "image_request_limits_exceeded", requestId: null,
       });
     }
-    if (uploads.length > 0 && !this.#model.capabilities.imageInput) {
+    if (uploads.length > 0 && !turnModel.capabilities.imageInput) {
       throw new ModelProviderError("Model does not support image input", {
         kind: "protocol", code: "image_input_not_supported", requestId: null,
       });
@@ -389,16 +413,26 @@ export class AgentClient {
       const modelParameters = { ...this.#options.modelParameters, ...resolved.config.modelParameters };
       this.#turnSamplingConfig = {
         modelParameters, retryPolicy: resolved.config.retryPolicy,
-        revision: hashCanonicalJson({ baseRevision: this.configRevision, modelParameters, retryPolicy: { ...resolved.config.retryPolicy } }),
+        revision: hashCanonicalJson({
+          baseRevision: this.configRevision,
+          modelParameters,
+          retryPolicy: { ...resolved.config.retryPolicy },
+          // The selected model is part of what makes this Turn's sampling
+          // configuration different, so it belongs in the revision.
+          model: { provider: turnModel.provider, id: turnModel.model },
+        }),
       };
     }
     this.#turnCounter += 1;
     const currentTurn = options.turnId ?? turnId(`${this.#threadId}-turn-${this.#instanceId.slice(0, 8)}-${this.#turnCounter}`);
     const correlation = options.correlationId ?? correlationId(`${currentTurn}-correlation`);
     this.#activeTurn = { turnId: currentTurn, correlationId: correlation };
+    // Everything captured during this Turn (snapshot material, spans) must
+    // describe the model that is actually running, not the opened one.
+    this.#turnModel = turnModel;
     const turnLogger = this.#logger.child({ turnId: currentTurn });
     const turnStartedMs = Date.now();
-    const turnSpan = this.#telemetry.startSpan("nexora.turn", { provider: this.#model.provider, model: this.#model.model });
+    const turnSpan = this.#telemetry.startSpan("nexora.turn", { provider: turnModel.provider, model: turnModel.model });
     turnLogger.info("turn.started", { imageCount: uploads.length });
     let resolvePreparation!: () => void;
     const preparation = {
@@ -451,7 +485,7 @@ export class AgentClient {
         telemetry: this.#telemetry,
         turnSpan,
         actor: this.#actor,
-        provider: this.#options.provider,
+        provider: turnProvider,
         contextManager: new ContextManager({ limits: this.#requestLimits, artifactStore: this.#storage.artifactStore, threadId: this.#threadId }),
         toolRouter: router,
         ...(this.#turnSamplingConfig ? { retryPolicy: this.#turnSamplingConfig.retryPolicy }
@@ -547,6 +581,7 @@ export class AgentClient {
     } finally {
       finishPreparation();
       this.#activeTurn = null;
+      this.#turnModel = null;
       this.#turnSamplingConfig = null;
     }
   }
@@ -640,16 +675,17 @@ export class AgentClient {
   }
 
   #material(request: Parameters<ThreadActorOptions["stepSnapshotMaterialSource"]>[0]) {
+    const active = this.#turnModel ?? this.#model;
     const checkpoint = request.state.checkpoints.at(-1);
     const retained = new Set(checkpoint?.retainedItemIds);
     const items = request.state.modelItems.filter((item) => !checkpoint || retained.has(item.id)
       || item.appendedRecordSequence > checkpoint.sourceRecordSequence);
     return {
       model: {
-        provider: this.#model.provider,
-        model: this.#model.model,
-        capabilities: this.#model.capabilities,
-        opaqueStateCompatibilityKey: this.#model.opaqueStateCompatibilityKey,
+        provider: active.provider,
+        model: active.model,
+        capabilities: active.capabilities,
+        opaqueStateCompatibilityKey: active.opaqueStateCompatibilityKey,
         parameters: this.#turnSamplingConfig?.modelParameters ?? this.#options.modelParameters ?? {},
         outputSchema: this.#options.outputSchema ?? null,
       },

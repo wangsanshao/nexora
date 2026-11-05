@@ -10,7 +10,7 @@ import { createNodeReadFileTool } from "../adapters/tools/node-read-file-tool.js
 import { createNodeSearchTextTool } from "../adapters/tools/node-search-text-tool.js";
 import type { ModelRetryPolicy } from "../application/agent/model-request-retry.js";
 import type { ResolvedConfig } from "../application/config/resolver.js";
-import type { ConfigContextBudget } from "../application/config/schema.js";
+import type { ConfigContextBudget, ConfigModelSelection } from "../application/config/schema.js";
 import {
   ProviderRegistryError,
   builtinProviders,
@@ -46,6 +46,11 @@ export interface ProviderRuntime {
   readonly contextBudget: ConfigContextBudget & { readonly estimator: TokenEstimator };
   /** Present only when this invocation registered write tools. */
   readonly sideEffectSafetyGate?: (durability: DurabilityCapability) => SideEffectSafetyGate;
+  /**
+   * Builds a provider for a Turn that selects a different model. Present for
+   * every runtime; a selection with no adapter rejects with a fixed code.
+   */
+  readonly resolveModelProvider: (selection: ConfigModelSelection) => Promise<ModelProvider>;
 }
 
 export async function createProviderRuntime(input: {
@@ -65,6 +70,10 @@ export async function createProviderRuntime(input: {
   assertNotAborted(input.signal);
   const effective = input.config.config;
   let provider: ModelProvider;
+  let resolveModelProvider: ProviderRuntime["resolveModelProvider"] = async (selection) => {
+    if (selection.provider === "scripted") return input.scriptedProvider();
+    throw protocolFailure("provider_kind_unavailable");
+  };
   if (effective.provider === "openai") {
     if (!input.allowModelNetwork) throw protocolFailure("model_network_not_allowed");
     if (input.config.origins.modelName?.layer === "defaults"
@@ -101,15 +110,26 @@ export async function createProviderRuntime(input: {
     // Only the Responses transport exists so far (P3); the other kinds are
     // configured but not runnable until their adapters land.
     if (target.kind !== "openai-responses") throw protocolFailure("provider_kind_unavailable");
-    try {
+    const buildProvider = (resolved: ResolvedProviderTarget): ModelProvider => {
+      // Only the Responses transport exists so far (P4); other kinds are
+      // configured but not runnable until their adapters land.
+      if (resolved.kind !== "openai-responses") throw protocolFailure("provider_kind_unavailable");
       const client = input.overrides?.createOpenAiStreamClient?.(credentials)
-        ?? new OpenAiResponsesSdkClient({ baseUrl: target.baseUrl, credentialProvider: credentials });
-      assertNotAborted(input.signal);
-      provider = new OpenAiResponsesModelProvider({
-        model: target.model,
+        ?? new OpenAiResponsesSdkClient({ baseUrl: resolved.baseUrl, credentialProvider: credentials });
+      return new OpenAiResponsesModelProvider({
+        model: resolved.model,
         client,
-        capabilities: target.capabilities,
+        capabilities: resolved.capabilities,
       });
+    };
+    resolveModelProvider = async (selection) => {
+      assertNotAborted(input.signal);
+      if (selection.provider === "scripted") return input.scriptedProvider();
+      return buildProvider(resolveTarget(selection.provider, selection.id, effective.providers));
+    };
+    try {
+      assertNotAborted(input.signal);
+      provider = buildProvider(target);
     } catch {
       assertNotAborted(input.signal);
       throw protocolFailure("provider_runtime_unavailable");
@@ -144,6 +164,7 @@ export async function createProviderRuntime(input: {
     modelParameters: { ...effective.modelParameters },
     retryPolicy: effective.retryPolicy,
     contextBudget: { estimator: new HeuristicTokenEstimator(), ...effective.contextBudget },
+    resolveModelProvider,
     ...(writeToolsEnabled
       ? { sideEffectSafetyGate: (durability) => new ProductionSideEffectSafetyGate({ durability, allowedWriteTools: ["apply_patch"] }) }
       : {}),

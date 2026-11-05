@@ -652,6 +652,9 @@ queued → preparing → sampling
 > 第二十八批「配置 v3 与 ProviderRegistry」已落地（2026-11-05）：配置契约升到 `schemaVersion: 3`，新增 `model: {provider, id}` 与 `providers`（kind/baseUrl/credential/models/discovery）；2 → 3 迁移把 `provider` + `modelName` 折叠成 `model`，残缺的一半保留不丢。`provider`/`modelName` 保留为 `model` 的投影，既有消费者零改动；origin 按选择的两半分别归属，`openai_model_required` 规则仍然有效。`providers` 只允许用户层，项目层即 `CONFIG_POLICY_VIOLATION`，`turn` 层只允许 `model`。新增 `application/model/provider-registry.ts`：按 kind 给能力预设，模型描述符只能收窄；未实现的 kind 报 `provider_kind_unavailable`，未知 provider 报 `provider_unknown`，不会静默退回 OpenAI。`config read` 不打印 baseUrl。
 >
 > 本批本地验收（macOS，2026-11-05）：类型检查、v3 校验与幂等重解析、2 → 3 迁移、origin 归属、项目/turn 层拒绝、registry 解析与能力收窄、运行期 kind/unknown 错误码、`config read` 脱敏、完整 `pnpm check`（144 文件，1777 passed）与 `verify:pack` 通过。per-Turn 解析、chat/anthropic 适配器与 TUI 选择器仍未实现。
+> 第二十九批「per-Turn 模型解析」已落地（2026-11-05）：`AgentClient` 接受 `resolveModelProvider`，`configOverrides.model` 让单个 Turn 换模型；解析发生在任何能力判断之前，因此带图 Turn 用**将要运行**的模型检查 `imageInput`。快照与 `nexora.turn` span 改读该 Turn 的模型（此前会记录打开时的模型，这是个真实缺陷），既有的 `isModelSwitch` 与 `compactOnModelSwitch` 因此生效；sampling revision 也纳入所选模型。没有 resolver 时收到切换请求报 `model_switch_unavailable`。CLI 侧由 `ProviderRuntime.resolveModelProvider` 提供，复用同一份凭据与测试 seam。
+>
+> 本批本地验收（macOS，2026-11-05）：类型检查、切换后快照记录新模型、切换后按新模型拒绝图片、无 resolver 时的固定错误码、runtime resolver 的 `provider_unknown`、完整 `pnpm check`（144 文件）与 `verify:pack` 通过。未实现按模型重算 token 预算，未接 chat/anthropic 适配器与 TUI 选择器。
 
 ### 测试
 
