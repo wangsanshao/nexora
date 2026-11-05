@@ -529,7 +529,11 @@ queued → preparing → sampling
 >
 > 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（130 个文件，1687 passed / 5 skipped）与 verify-pack 零依赖断言通过；未执行新的跨平台 CI。
 >
-> 剩余：正式 keychain adapter、pack 元数据与 provenance 门槛交接。真实副作用仍须独立 durability 门槛，不据本次模型入口接入宣告 Alpha。
+> 第十四批「正式 Keychain adapter」已落地（2026-11-04）：新增 `adapters/credentials/keychain-credential-source.ts`，在 macOS 上通过固定的 `/usr/bin/security find-generic-password -s nexora -a openai -w` 读取，`execFile` + 参数数组（无 shell）、4 秒超时与 `SIGKILL`、16 KiB 输出上限、丢弃 stderr，退出码 `44`→`missing`、`51`→`denied`、其他→`unavailable`。只由 `NEXORA_KEYCHAIN=1` 显式开启，项目配置不能开启或选择来源；`status` 只检查开关/平台/helper 存在，不读取条目也不弹窗。`SafeCredentialProvider` 优先级为显式注入 → `OPENAI_API_KEY` → keychain，显式来源损坏不回退；5 秒 deadline 与取消同样作用于 helper。产品只读，不写入/轮换/删除条目；Linux/Windows 报 `unavailable`，不宣称跨平台支持。`provider-runtime` 在 preflight 使用同一来源，`doctor` 的 `keychain`/`credential-source` 报告真实 backend。决策记录见 ADR-0017（Accepted，含未完成的矩阵验证）。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（131 个文件，1701 passed / 5 skipped）与 verify-pack 零依赖断言通过；未在 Linux/Windows 验证 helper，未连接真实 keychain 条目。
+>
+> 剩余：pack 元数据与 provenance 门槛交接。真实副作用仍须独立 durability 门槛，不据本次模型入口接入宣告 Alpha。
 
 ### 目标
 

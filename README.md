@@ -28,6 +28,17 @@ nexora app-server --provider openai --model <模型ID> --allow-model-network --w
 - 用户配置位于 `~/.nexora/config.jsonc`；可设置 `provider`、`modelName` 和采样参数，但授权 flag 不持久化。项目不能设置 provider/端点/凭据或提权，未信任的项目配置须先通过 `config read/trust` 检查。
 - 配置文档必须声明 `schemaVersion: 1`：版本号缺失或非法报 `CONFIG_INVALID`，可读但不支持的版本报 `CONFIG_SCHEMA_UNSUPPORTED`（需要升级或迁移）。迁移只前向、只在内存发生，不会自动改写你的文件。
 
+macOS 也可以把 key 放进 Keychain，用显式开关启用（默认关闭）：
+
+```bash
+security add-generic-password -s nexora -a openai -w '<key>'
+export NEXORA_KEYCHAIN=1
+```
+
+- 仅在未设置 `OPENAI_API_KEY` 且没有显式注入时读取 Keychain；显式来源损坏不会回退。
+- 产品只读：不写入、不轮换、不删除条目；读取有 4 秒超时，可能触发系统授权对话框。
+- Linux/Windows 尚未支持，运行时报告 `unavailable`；`nexora doctor` 会显示实际 backend。
+
 ## 图片输入
 
 图片只在一次请求中携带 base64；会话事实源保存 artifact 引用与 metadata，不保存 base64。三个入口共用同一套上限与结构校验：每轮最多 4 张、单张 512 KiB、合计 1 MiB，只接受静态 PNG/JPEG/WebP，且要求模型具备图片能力。

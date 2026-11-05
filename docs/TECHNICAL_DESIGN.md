@@ -1119,7 +1119,15 @@ built-in defaults
 2. 经过正式 adapter 与发行矩阵验证的 OS keychain CredentialProvider。
 3. 不可用时要求环境注入、重新授权或停止；不提供默认明文持久化。
 
-阶段 6 当前实现 `CredentialProvider.status/resolve` 与 env/显式注入 adapter；`available` 只表示本地配置/格式可用，不验证远端凭据。OS backend 固定报告 unavailable，不引入 native 运行依赖。解析默认 5 秒硬 deadline，向来源转发独立子 AbortSignal，超时和取消都终止来源并处理迟到 promise；固定错误不带原异常、秘密或秘密 hash。HTTP 的 legacy apiKey 与 CredentialProvider 输入互斥，凭据失败使用非重试 `credential_*` 分类（不是可重试模型 timeout），失败/取消不会产生新 HTTP 请求。auth 与只读 doctor 共用元数据状态；doctor 不打开、迁移或重建 SQLite。
+阶段 6 当前实现 `CredentialProvider.status/resolve`、env/显式注入 adapter 与 macOS Keychain adapter（ADR-0017）：
+
+- 来源优先级：显式注入 → `OPENAI_API_KEY` → 显式 opt-in 的 keychain。显式来源损坏不回退到下一个来源。
+- Keychain 由 `NEXORA_KEYCHAIN=1` 开启；`status` 只检查开关、平台与 `/usr/bin/security` 是否存在，不读取条目、不弹窗。`resolve` 用 `execFile` 调用固定路径 + 参数数组（无 shell），4 秒超时 + `SIGKILL`、16 KiB 输出上限、丢弃 stderr，退出码 `44`→`missing`、`51`→`denied`、其他→`unavailable`。
+- 产品不写入或清理 keychain；用户用 `security add-generic-password` 创建条目。
+- Linux/Windows 未实现，运行时报告 `unavailable`；不得据此宣称跨平台 keychain 支持。
+- `available` 只表示本地配置/格式可用，不验证远端凭据。解析默认 5 秒硬 deadline，向来源转发独立子 AbortSignal，超时和取消都终止来源并处理迟到 promise；固定错误不带原异常、秘密或秘密 hash。
+- HTTP 的 legacy apiKey 与 CredentialProvider 输入互斥，凭据失败使用非重试 `credential_*` 分类（不是可重试模型 timeout），失败/取消不会产生新 HTTP 请求。auth 与只读 doctor 共用元数据状态；doctor 不打开、迁移或重建 SQLite。
+
 
 若未来提供不安全文件存储，必须显式启用、二次确认、设置严格文件权限，并确保配置、journal、日志和 doctor bundle 不包含 secret。
 
