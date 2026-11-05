@@ -1,0 +1,64 @@
+name: Release
+
+# Manual only: publishing must never be triggered by a push or a pull request.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact version from packages/nexora/package.json
+        required: true
+        type: string
+      confirm:
+        description: Type "publish" to confirm this release
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish with provenance
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Protected environment: a maintainer must approve before the job runs, and
+    # the npm trusted publisher is bound to this workflow file.
+    environment: npm-release
+    permissions:
+      contents: read
+      # OIDC token for npm provenance; nothing else in this job needs write access.
+      id-token: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.20.0
+
+      # Node 22/24 ship npm 10/11; trusted publishing needs at least 11.5.1.
+      - name: Install npm with trusted publishing support
+        run: npm install --global npm@11.5.1
+
+      - name: Validate the release request
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CONFIRM: ${{ inputs.confirm }}
+        run: node scripts/assert-release-request.mjs
+
+      - name: Install pnpm
+        run: npm install --global pnpm@11.24.0
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run checks
+        run: pnpm check
+
+      - name: Enforce the release gate
+        run: pnpm verify:pack -- --release
+
+      - name: Publish
+        run: npm publish --provenance --access public
+        working-directory: packages/nexora

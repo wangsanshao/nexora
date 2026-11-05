@@ -23,10 +23,11 @@
     "spike:patch": "tsc -p spikes/patch/tsconfig.json && node ./.cache/spikes/patch/run-spike.js",
     "spike:keychain": "tsc -p spikes/keychain/tsconfig.json && node ./.cache/spikes/keychain/run-spike.js",
     "spike:rg": "tsc -p spikes/rg/tsconfig.json && node ./.cache/spikes/rg/run-spike.js",
-    "check": "pnpm typecheck && vitest run && pnpm spike:sqlite && pnpm spike:ink && pnpm spike:pty && pnpm spike:win-durability && pnpm spike:execa && pnpm spike:openai && pnpm spike:lock-fencing && pnpm spike:durability && pnpm spike:patch && pnpm spike:keychain && pnpm spike:rg && pnpm verify:pack",
+    "check": "pnpm typecheck && vitest run && pnpm spike:sqlite && pnpm spike:ink && pnpm spike:pty && pnpm spike:win-durability && pnpm spike:execa && pnpm spike:openai && pnpm spike:lock-fencing && pnpm spike:durability && pnpm spike:patch && pnpm spike:keychain && pnpm spike:rg && pnpm verify:release-workflow && pnpm verify:pack",
     "spike:pty": "node scripts/ensure-node-pty-helper.mjs && tsc -p spikes/pty/tsconfig.json && node ./.cache/spikes/pty/run-spike.js",
     "postinstall": "node scripts/ensure-node-pty-helper.mjs",
-    "spike:win-durability": "tsc -p spikes/windows-durability/tsconfig.json && node ./.cache/spikes/windows-durability/run-spike.js"
+    "spike:win-durability": "tsc -p spikes/windows-durability/tsconfig.json && node ./.cache/spikes/windows-durability/run-spike.js",
+    "verify:release-workflow": "node ./scripts/verify-release-workflow.mjs"
   },
   "devDependencies": {
     "@napi-rs/keyring": "1.3.0",
