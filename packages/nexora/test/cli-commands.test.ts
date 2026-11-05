@@ -183,6 +183,25 @@ describe("doctor/config/auth commands", () => {
     expect(output.stderr()).not.toContain(secret);
   });
 
+  it("distinguishes an unsupported schema version from a malformed configuration", async () => {
+    const home = stateRoot();
+    mkdirSync(path.join(home, ".nexora"), { mode: 0o700 });
+    const file = path.join(home, ".nexora", "config.jsonc");
+    writeFileSync(file, JSON.stringify({ schemaVersion: 2, modelName: "future-model" }), { mode: 0o600 });
+    const configuration = { homeDirectory: home, environment: {} };
+
+    const unsupported = createIo();
+    expect(await runCli(["config", "--workspace", home], unsupported.io, "0.0.0", { configuration })).toBe(2);
+    expect(unsupported.stderr()).toContain("CONFIG_SCHEMA_UNSUPPORTED");
+    expect(unsupported.stdout()).toBe("");
+    expect(readFileSync(file, "utf8")).toContain("\"schemaVersion\":2");
+
+    writeFileSync(file, JSON.stringify({ schemaVersion: 1, modelName: "current-model" }), { mode: 0o600 });
+    const current = createIo();
+    expect(await runCli(["config", "--workspace", home], current.io, "0.0.0", { configuration })).toBe(0);
+    expect(parseSingleLine(current.stdout())).toMatchObject({ schemaVersion: 1, modelName: "current-model" });
+  });
+
   it("reports a missing state directory as a warning without failing", async () => {
     const output = createIo();
     const missing = path.join(stateRoot(), "missing");

@@ -106,7 +106,7 @@ export function parseConfigurationArgs(args: readonly string[]) {
 
 export function configFailureMessage(error: unknown): string {
   if (error instanceof ConfigError) {
-    return ["CONFIG_INVALID", "CONFIG_POLICY_VIOLATION", "CONFIG_JSONC_INVALID"].includes(error.code)
+    return ["CONFIG_INVALID", "CONFIG_POLICY_VIOLATION", "CONFIG_JSONC_INVALID", "CONFIG_SCHEMA_UNSUPPORTED"].includes(error.code)
       ? error.code : "configuration_unavailable";
   }
   if (error instanceof Error && [

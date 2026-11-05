@@ -1,5 +1,6 @@
 import { trustProjectConfig, revokeProjectConfig } from "../../adapters/config/trust-store.js";
 import { configSchema } from "../../application/config/schema.js";
+import { currentConfigSchemaVersion } from "../../application/config/migrations.js";
 import { readCliConfiguration, configFailureMessage, type CliConfigurationOptions } from "../configuration.js";
 import { writeReport, type CommandIo } from "./shared.js";
 
@@ -50,7 +51,7 @@ export async function runConfigCommand(args: readonly string[], io: CommandIo, c
       writeReport(io, { type: "config_trust", trust: "trusted", project: identity });
     } else {
       writeReport(io, {
-        type: "config", source: "layered", ...configuration.config,
+        type: "config", source: "layered", schemaVersion: currentConfigSchemaVersion, ...configuration.config,
         workspaceRoot: configuration.workspaceRoot, configRevision: configuration.revision,
         origins: configuration.origins, project: configuration.files.projectIdentity,
         trust: configuration.files.trust, configFileLayering: "available",

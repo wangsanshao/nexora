@@ -5,8 +5,18 @@ import { ConfigError, configSchema, parseConfigDocument, parseConfigPatch } from
 describe("configuration schema", () => {
   it("requires a disk version but excludes it from in-memory patches", () => {
     expect(parseConfigDocument({ schemaVersion: 1, modelParameters: { temperature: 0 } })).toEqual({ modelParameters: { temperature: 0 } });
-    for (const value of [{}, { schemaVersion: 2 }, { schemaVersion: "1" }, { schemaVersion: null }]) {
+    for (const value of [{}, { schemaVersion: "1" }, { schemaVersion: null }, { schemaVersion: 0 }]) {
       expect(() => parseConfigDocument(value)).toThrow(ConfigError);
+      try { parseConfigDocument(value); } catch (error) { expect((error as ConfigError).code).toBe("CONFIG_INVALID"); }
+    }
+    // A readable-but-unsupported version is distinguishable from a malformed document.
+    for (const value of [{ schemaVersion: 2 }, { schemaVersion: 99 }]) {
+      try { parseConfigDocument(value); expect.fail("configuration should be rejected"); }
+      catch (error) {
+        expect(error).toBeInstanceOf(ConfigError);
+        expect((error as ConfigError).code).toBe("CONFIG_SCHEMA_UNSUPPORTED");
+        expect((error as ConfigError).message).toBe("Configuration schemaVersion is not supported.");
+      }
     }
     expect(() => parseConfigPatch({ schemaVersion: 1 })).toThrow(ConfigError);
     expect(configSchema).toMatchObject({ required: ["schemaVersion"], additionalProperties: false,

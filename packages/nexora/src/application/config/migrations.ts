@@ -1,0 +1,89 @@
+/**
+ * Forward-only configuration migration planning.
+ *
+ * No configuration file format has ever shipped before `schemaVersion: 1`, so
+ * the product registry is intentionally empty. The planner exists so the rules
+ * are executable rather than prose: migrations must be contiguous and forward
+ * only, and a document that cannot be brought to the current version is
+ * reported as unsupported instead of being silently reinterpreted.
+ *
+ * Migration is applied in memory during load. Rewriting a user file on disk is
+ * a separate, explicit operation that must add a durable backup and an atomic
+ * replace before it can be enabled (ADR-0016).
+ */
+
+export const currentConfigSchemaVersion = 1;
+
+export interface ConfigMigration {
+  readonly from: number;
+  readonly to: number;
+  readonly describe: string;
+  /** Returns the next version's document; validation happens afterwards. */
+  readonly migrate: (document: Readonly<Record<string, unknown>>) => Record<string, unknown>;
+}
+
+/** Intentionally empty: there is no released format older than version 1. */
+export const configMigrations: readonly ConfigMigration[] = Object.freeze([]);
+
+export type ConfigMigrationPlan =
+  | { readonly status: "current"; readonly version: number }
+  | { readonly status: "required"; readonly version: number; readonly steps: readonly ConfigMigration[] }
+  | { readonly status: "unsupported"; readonly version: number; readonly reason: "newer" | "unknown" };
+
+/** Strict integer read; a document without one is malformed, not migratable. */
+export function readConfigSchemaVersion(value: unknown): number | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const version = (value as Record<string, unknown>)["schemaVersion"];
+  return typeof version === "number" && Number.isSafeInteger(version) && version > 0 ? version : null;
+}
+
+export function planConfigMigration(
+  value: unknown,
+  registry: readonly ConfigMigration[] = configMigrations,
+  target: number = currentConfigSchemaVersion,
+): ConfigMigrationPlan {
+  const version = readConfigSchemaVersion(value);
+  if (version === null) return { status: "unsupported", version: 0, reason: "unknown" };
+  if (version === target) return { status: "current", version };
+  if (version > target) return { status: "unsupported", version, reason: "newer" };
+
+  const steps: ConfigMigration[] = [];
+  let cursor = version;
+  while (cursor < target) {
+    const step = registry.find((candidate) => candidate.from === cursor);
+    // A gap or a skipped version is unsupported: guessing would corrupt config.
+    if (step === undefined || step.to !== cursor + 1) {
+      return { status: "unsupported", version, reason: "unknown" };
+    }
+    steps.push(step);
+    cursor = step.to;
+  }
+  return { status: "required", version, steps };
+}
+
+export interface AppliedConfigMigration {
+  /** Document at the current schema version, ready for strict validation. */
+  readonly document: Record<string, unknown>;
+  readonly steps: readonly ConfigMigration[];
+}
+
+/**
+ * Applies the planned steps in order and pins `schemaVersion` to the current
+ * version. Field-level validation is the caller's job, so an invalid migration
+ * fails at parse time instead of producing a half-migrated document.
+ */
+export function applyConfigMigrations(
+  value: unknown,
+  registry: readonly ConfigMigration[] = configMigrations,
+  target: number = currentConfigSchemaVersion,
+): AppliedConfigMigration {
+  const plan = planConfigMigration(value, registry, target);
+  if (plan.status === "unsupported") throw new TypeError("Configuration schema version is unsupported");
+  const original = { ...(value as Record<string, unknown>) };
+  if (plan.status === "current") return { document: original, steps: [] };
+  let document = original;
+  for (const step of plan.steps) {
+    document = { ...step.migrate(document), schemaVersion: step.to };
+  }
+  return { document, steps: plan.steps };
+}

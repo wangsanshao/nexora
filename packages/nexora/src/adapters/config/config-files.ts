@@ -48,7 +48,11 @@ export function configurationHome(homeDirectory: string = homedir()): string {
     const root = realpathSync(homeDirectory);
     assertConfigDirectory(root, false);
     return root;
-  } catch {
+  } catch (error) {
+    // An unsupported schema version is a version fact, not a malformed file:
+    // keeping that code lets an operator tell "upgrade nexora" apart from
+    // "fix the document". Every other failure stays a generic config error.
+    if (error instanceof ConfigError && error.code === "CONFIG_SCHEMA_UNSUPPORTED") throw error;
     throw configFileError();
   }
 }
@@ -58,7 +62,11 @@ export function canonicalWorkspace(workspaceRoot: string): string {
     const root = realpathSync(workspaceRoot);
     assertConfigDirectory(root, false);
     return root;
-  } catch {
+  } catch (error) {
+    // An unsupported schema version is a version fact, not a malformed file:
+    // keeping that code lets an operator tell "upgrade nexora" apart from
+    // "fix the document". Every other failure stays a generic config error.
+    if (error instanceof ConfigError && error.code === "CONFIG_SCHEMA_UNSUPPORTED") throw error;
     throw configFileError();
   }
 }
@@ -186,7 +194,11 @@ export function parseTrustDocument(snapshot: ConfigFileSnapshot | null): TrustDo
       entries.push({ workspaceRoot: root, configPath, hash });
     }
     return { schemaVersion: 1, entries };
-  } catch {
+  } catch (error) {
+    // An unsupported schema version is a version fact, not a malformed file:
+    // keeping that code lets an operator tell "upgrade nexora" apart from
+    // "fix the document". Every other failure stays a generic config error.
+    if (error instanceof ConfigError && error.code === "CONFIG_SCHEMA_UNSUPPORTED") throw error;
     throw configFileError();
   }
 }
@@ -220,7 +232,11 @@ export function loadConfigFiles(options: ConfigFileOptions): LoadedConfigFiles {
       projectIdentity,
       trust: projectIdentity === null ? "absent" : trusted ? "trusted" : "untrusted",
     };
-  } catch {
+  } catch (error) {
+    // An unsupported schema version is a version fact, not a malformed file:
+    // keeping that code lets an operator tell "upgrade nexora" apart from
+    // "fix the document". Every other failure stays a generic config error.
+    if (error instanceof ConfigError && error.code === "CONFIG_SCHEMA_UNSUPPORTED") throw error;
     throw configFileError();
   }
 }

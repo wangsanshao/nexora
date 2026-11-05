@@ -1,13 +1,15 @@
 import type { JsonValue } from "../../domain/json-value.js";
 import type { ApprovalMode, PermissionProfile } from "../../domain/policy.js";
 import type { ModelRetryPolicy } from "../agent/model-request-retry.js";
+import { applyConfigMigrations, planConfigMigration, readConfigSchemaVersion } from "./migrations.js";
 
-export type ConfigErrorCode = "CONFIG_INVALID" | "CONFIG_POLICY_VIOLATION" | "CONFIG_JSONC_INVALID";
+export type ConfigErrorCode = "CONFIG_INVALID" | "CONFIG_POLICY_VIOLATION" | "CONFIG_JSONC_INVALID" | "CONFIG_SCHEMA_UNSUPPORTED";
 
 const errorMessages: Record<ConfigErrorCode, string> = {
   CONFIG_INVALID: "Configuration is invalid.",
   CONFIG_POLICY_VIOLATION: "Configuration violates layer policy.",
   CONFIG_JSONC_INVALID: "Configuration JSONC is invalid.",
+  CONFIG_SCHEMA_UNSUPPORTED: "Configuration schemaVersion is not supported.",
 };
 
 export class ConfigError extends Error {
@@ -117,7 +119,14 @@ export function parseConfigPatch(value: unknown): ConfigPatch {
 }
 
 export function parseConfigDocument(value: unknown): ConfigPatch {
-  const document = parseValue(value, {
+  // A missing or non-integer version is a malformed document; a valid but
+  // different version is a version we cannot read, and the two must be
+  // distinguishable in diagnostics.
+  if (readConfigSchemaVersion(value) === null) throw new ConfigError();
+  const plan = planConfigMigration(value);
+  if (plan.status === "unsupported") throw new ConfigError("CONFIG_SCHEMA_UNSUPPORTED");
+  const migrated = plan.status === "required" ? applyConfigMigrations(value).document : value;
+  const document = parseValue(migrated, {
     type: "object",
     properties: { schemaVersion: { type: "integer", const: 1 }, ...fields },
   }) as Record<string, unknown>;

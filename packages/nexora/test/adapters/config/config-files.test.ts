@@ -99,7 +99,6 @@ describe("read-only layered configuration files", () => {
   });
 
   it.each([
-    '{"schemaVersion":2}',
     '{"modelName":"missing-version"}',
     '{"schemaVersion":1,"apiKey":"secret-content"}',
     '{"schemaVersion":1,"modelName":"a","modelName":"secret-content"}',
@@ -109,6 +108,21 @@ describe("read-only layered configuration files", () => {
   ])("fails closed with a sanitized error for invalid project content %s", (text) => {
     const options = fixture();
     config(options.workspaceRoot, text);
+    expectSafeError(() => loadConfigFiles(options));
+  });
+
+  it("reports an unsupported schema version with a fixed code and no version echo", () => {
+    const options = fixture();
+    config(options.workspaceRoot, '{"schemaVersion":2}');
+    try {
+      loadConfigFiles(options);
+      expect.fail("configuration should be rejected");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ConfigError);
+      expect((error as ConfigError).code).toBe("CONFIG_SCHEMA_UNSUPPORTED");
+      expect((error as Error).message).toBe("Configuration schemaVersion is not supported.");
+    }
+    config(options.workspaceRoot, '{"schemaVersion":0}');
     expectSafeError(() => loadConfigFiles(options));
   });
 
