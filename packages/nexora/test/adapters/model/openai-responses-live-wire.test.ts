@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SafeCredentialProvider } from "../../../src/adapters/credentials/safe-credential-provider.js";
 import { CredentialProviderError } from "../../../src/ports/credential-provider.js";
 
-import { OpenAiResponsesHttpTransport } from "../../../src/adapters/model/openai-responses-http-transport.js";
+import { OpenAiResponsesSdkClient } from "../../../src/adapters/model/openai-responses-sdk-client.js";
 import { OpenAiResponsesModelProvider } from "../../../src/adapters/model/openai-responses-model-provider.js";
 import { collectCompletedModelResponse } from "../../../src/application/agent/model-response-collector.js";
 import { collectModelResponseWithRetry } from "../../../src/application/agent/model-request-retry.js";
@@ -96,7 +96,7 @@ describe("OpenAI wire contract", () => {
 
     const provider = new OpenAiResponsesModelProvider({
       model: "gpt-test",
-      client: new OpenAiResponsesHttpTransport({ baseUrl: server.baseUrl, apiKey: "sk-wire" }),
+      client: new OpenAiResponsesSdkClient({ baseUrl: server.baseUrl, apiKey: "sk-wire" }),
     });
 
     await expect(
@@ -136,7 +136,7 @@ describe("OpenAI wire contract", () => {
 
     const provider = new OpenAiResponsesModelProvider({
       model: "gpt-test",
-      client: new OpenAiResponsesHttpTransport({ baseUrl: server.baseUrl, apiKey: "sk-wire" }),
+      client: new OpenAiResponsesSdkClient({ baseUrl: server.baseUrl, apiKey: "sk-wire" }),
     });
 
     const error = await collectCompletedModelResponse({
@@ -170,7 +170,7 @@ describe("OpenAI wire contract", () => {
     const resolve = vi.spyOn(credentialProvider, "resolve");
     const provider = new OpenAiResponsesModelProvider({
       model: "gpt-test",
-      client: new OpenAiResponsesHttpTransport({ baseUrl: server.baseUrl, credentialProvider }),
+      client: new OpenAiResponsesSdkClient({ baseUrl: server.baseUrl, credentialProvider }),
     });
     const error: unknown = await collectModelResponseWithRetry({
       provider,
@@ -196,7 +196,7 @@ describe("OpenAI wire contract", () => {
     const apiKey = vi.fn(() => { if (mode === "sync") throw raw; return Promise.reject(raw); });
     const provider = new OpenAiResponsesModelProvider({
       model: "gpt-test",
-      client: new OpenAiResponsesHttpTransport({ baseUrl: server.baseUrl, apiKey }),
+      client: new OpenAiResponsesSdkClient({ baseUrl: server.baseUrl, apiKey }),
     });
     const error: unknown = await collectModelResponseWithRetry({
       provider,
@@ -242,7 +242,7 @@ describe("OpenAI wire contract", () => {
 
     const inner = new OpenAiResponsesModelProvider({
       model: "gpt-test",
-      client: new OpenAiResponsesHttpTransport({ baseUrl: server.baseUrl, apiKey: "sk-wire" }),
+      client: new OpenAiResponsesSdkClient({ baseUrl: server.baseUrl, apiKey: "sk-wire" }),
     });
     let attempts = 0;
     const counting: ModelProvider = {

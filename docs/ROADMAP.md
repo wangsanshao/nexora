@@ -624,6 +624,9 @@ queued → preparing → sampling
 ---
 
 ## 阶段 7：MCP 与 Beta
+> 第二十七批「Responses 传输迁移到 SDK」已落地（2026-11-05）：新增 `OpenAiResponsesSdkClient` 取代自实现传输，删除 `openai-responses-sse.ts` 与 `openai-responses-http-transport.ts`（约 730 行）。边界保持不变：请求体上限仍在 `JSON.stringify` 之前按节点计算，凭据每请求解析并校验 `Authorization` 值，`x-request-id` 与 `retry-after` 仍走白名单清洗，非 2xx 仍映射为 `http` 分类且 `maxRetries: 0`。三处实现随 SDK 换代：不跟随重定向改用 `fetch(redirect: "manual")`（`error` 会把 3xx 变成可重试失败）、原始帧上限改为事件上限、坏 JSON 帧从 `protocol/invalid_openai_event` 变为可重试的 `transport`（此时尚无 item 产出，重试安全）。
+>
+> 本批本地验收（macOS，2026-11-05）：类型检查、42 个客户端行为测试、16 个 wire 契约测试、`test/adapters/model` + `test/transports` + `test/cli` 共 268 个测试通过；事件映射的 42 个测试未改动即通过。未执行 live API。
 
 ### 目标
 

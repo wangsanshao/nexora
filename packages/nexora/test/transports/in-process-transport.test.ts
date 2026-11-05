@@ -10,7 +10,7 @@ import { threadId } from "../../src/domain/model.js";
 import { InProcessTransport, type TransportEvent } from "../../src/transports/in-process/in-process-transport.js";
 import type { ModelProvider, ModelRequest, ModelStreamEvent, ResolvedModel } from "../../src/ports/model-provider.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "../adapters/persistence/test-state-directory-hooks.js";
-import { OpenAiResponsesHttpTransport } from "../../src/adapters/model/openai-responses-http-transport.js";
+import { OpenAiResponsesSdkClient } from "../../src/adapters/model/openai-responses-sdk-client.js";
 import { OpenAiResponsesModelProvider } from "../../src/adapters/model/openai-responses-model-provider.js";
 import { openProductionThreadProjection } from "../../src/adapters/persistence/production-thread-storage.js";
 import { threadJournalSegmentsDirectoryPath } from "../../src/adapters/persistence/state-directory.js";
@@ -108,7 +108,7 @@ describe("InProcessTransport", () => {
       onProjectionUnavailable: projectionUnavailable,
       provider: new OpenAiResponsesModelProvider({
         model: "image-integration-test",
-        client: new OpenAiResponsesHttpTransport({ baseUrl: server.baseUrl, apiKey: "dummy-image-key" }),
+        client: new OpenAiResponsesSdkClient({ baseUrl: server.baseUrl, apiKey: "dummy-image-key" }),
       }),
     });
     let transport: InProcessTransport | undefined;
@@ -219,7 +219,7 @@ describe("InProcessTransport", () => {
         ...options(tempRoot()),
         provider: new OpenAiResponsesModelProvider({
           model: "image-interrupt-test",
-          client: new OpenAiResponsesHttpTransport({ baseUrl: server.baseUrl, apiKey: () => { started(); return pendingKey; } }),
+          client: new OpenAiResponsesSdkClient({ baseUrl: server.baseUrl, apiKey: () => { started(); return pendingKey; } }),
         }),
       });
       transport = new InProcessTransport(client);

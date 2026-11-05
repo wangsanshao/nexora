@@ -2,7 +2,7 @@ import { validateHeaderValue } from "node:http";
 import { SafeCredentialProvider } from "../adapters/credentials/safe-credential-provider.js";
 import { KeychainCredentialSource } from "../adapters/credentials/keychain-credential-source.js";
 import { HeuristicTokenEstimator } from "../adapters/model/heuristic-token-estimator.js";
-import { OpenAiResponsesHttpTransport } from "../adapters/model/openai-responses-http-transport.js";
+import { OpenAiResponsesSdkClient } from "../adapters/model/openai-responses-sdk-client.js";
 import { OpenAiResponsesModelProvider, type OpenAiResponsesStreamClient } from "../adapters/model/openai-responses-model-provider.js";
 import { createNodeApplyPatchTool } from "../adapters/tools/node-apply-patch-tool.js";
 import { createNodeListFilesTool } from "../adapters/tools/node-list-files-tool.js";
@@ -93,7 +93,7 @@ export async function createProviderRuntime(input: {
     }
     try {
       const client = input.overrides?.createOpenAiStreamClient?.(credentials)
-        ?? new OpenAiResponsesHttpTransport({ baseUrl: "https://api.openai.com/v1", credentialProvider: credentials });
+        ?? new OpenAiResponsesSdkClient({ baseUrl: "https://api.openai.com/v1", credentialProvider: credentials });
       assertNotAborted(input.signal);
       provider = new OpenAiResponsesModelProvider({ model: effective.modelName, client });
     } catch {

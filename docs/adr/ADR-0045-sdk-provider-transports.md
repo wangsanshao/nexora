@@ -4,7 +4,19 @@
 
 Accepted（2026-11-05，本地 macOS 验收）
 
-P1 只落地"依赖与政策"：两个 SDK 已按精确版本加入，`verify-pack` 的依赖 allowlist、许可证断言与 SBOM 已更新，ADR-0026 从"零依赖"改写为"受控依赖集"。传输迁移、配置 v3、TUI 选择器在后续批次实现，本文记录它们共同遵循的架构决定。
+P1 落地"依赖与政策"：两个 SDK 按精确版本加入，`verify-pack` 的依赖 allowlist、许可证断言与 SBOM 已更新，ADR-0026 从"零依赖"改写为"受控依赖集"。
+
+P2 落地"Responses 传输迁移"：`OpenAiResponsesSdkClient` 取代自实现的 `OpenAiResponsesHttpTransport`，`openai-responses-sse.ts` 与 `openai-responses-http-transport.ts` 已删除。事件映射（`OpenAiResponsesModelProvider`）未改动，42 个映射测试原样通过；wire 级 16 个测试与 42 个客户端行为测试全部通过。
+
+迁移中保留与让渡的语义：
+
+- **保留**：请求体上限（在 JSON.stringify 之前逐节点计算）、每次请求解析凭据、`Authorization` 头值校验、`x-request-id`（含回退头）清洗、`retry-after` 解析与钳制、非 2xx 的 `http` 分类与可重试判定、`aborted`/`timeout`/`transport` 分类、`maxRetries: 0`。
+- **保留但换实现**：不跟随重定向改为 `fetch(redirect: "manual")`——`error` 会把 3xx 变成可重试的 transport 失败，`manual` 让 302 仍映射为不可重试的 `http`。
+- **保留**：非 `text/event-stream` 的 200 仍报 `protocol/unexpected_content_type`。
+- **让渡给 SDK**：SSE 分帧（LF/CRLF/多行 data/注释）、连接与头部超时、坏帧的 JSON 合法性。原始帧字节上限随之改为**事件字节上限**（序列化后的 SDK 事件）。
+- **行为变化**：坏 JSON 帧不再报 `protocol/invalid_openai_event`，而是作为可重试的 `transport` 失败上报；此时尚未产出任何 item，重试安全。
+
+配置 v3、per-Turn 解析、chat/anthropic kind 与 TUI 选择器在后续批次实现。
 
 ## 背景
 

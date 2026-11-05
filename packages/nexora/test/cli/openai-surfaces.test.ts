@@ -6,7 +6,7 @@ import { PassThrough } from "node:stream";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { OpenAiResponsesHttpTransport } from "../../src/adapters/model/openai-responses-http-transport.js";
+import { OpenAiResponsesSdkClient } from "../../src/adapters/model/openai-responses-sdk-client.js";
 import { SegmentedThreadJournal } from "../../src/adapters/persistence/segmented-thread-journal.js";
 import { AgentClient } from "../../src/application/client/agent-client.js";
 import { createProviderRuntime } from "../../src/cli/provider-runtime.js";
@@ -80,7 +80,7 @@ function answerScenario(id: string, text: string, delayBetweenMs = 0): FakeSseSc
 async function localServer(scenarios: readonly FakeSseScenario[]) {
   const server = await startFakeSseServer(scenarios);
   servers.push(server);
-  const factory = vi.fn((credentials: CredentialProvider) => new OpenAiResponsesHttpTransport({ baseUrl: server.baseUrl, credentialProvider: credentials }));
+  const factory = vi.fn((credentials: CredentialProvider) => new OpenAiResponsesSdkClient({ baseUrl: server.baseUrl, credentialProvider: credentials }));
   return { server, factory };
 }
 

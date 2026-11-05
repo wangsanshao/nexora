@@ -553,6 +553,8 @@ interface ModelProvider {
 - 注入 `boundedFetch`：不跟随 3xx、不带 ambient credentials；caller 不能覆盖 `authorization`/`host`/`content-length`。
 - raw 与 neutral 两层预算：raw frame 数量与累计字节由 adapter 计数并立即中止，neutral event 由 collector 按 `ModelRequestLimits` 校验；未闭合尾部帧由 collector 报 `unexpected_eof`。
 - 错误体只提取 `error.code`/`error.type`；`x-request-id` 与 `retry-after` 经白名单清洗后才成为 metadata；provider 的 `message`/`param` 不进入 `DomainFailure`。
+- 不跟随重定向靠 `fetch(redirect: "manual")`：`error` 会把 3xx 变成可重试的 transport 失败，`manual` 让 302 仍映射为不可重试的 `http`。
+- 非 `text/event-stream` 的 200 仍报 `protocol/unexpected_content_type`；坏 JSON 帧由 SDK 判定，作为可重试的 `transport` 上报（此时尚无 item 产出）。
 - 事件 → `ModelItem`、reasoning summary、opaque state、工具调用拼装全部由本项目 mapper 实现（ADR-0045）。
 
 ### 8.3 OpenAI 首发范围

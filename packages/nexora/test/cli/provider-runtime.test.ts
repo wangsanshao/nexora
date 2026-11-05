@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { defaultCredentialTimeoutMs, SafeCredentialProvider } from "../../src/adapters/credentials/safe-credential-provider.js";
 import { HeuristicTokenEstimator } from "../../src/adapters/model/heuristic-token-estimator.js";
-import { OpenAiResponsesHttpTransport } from "../../src/adapters/model/openai-responses-http-transport.js";
+import { OpenAiResponsesSdkClient } from "../../src/adapters/model/openai-responses-sdk-client.js";
 import type { OpenAiResponsesStreamClient } from "../../src/adapters/model/openai-responses-model-provider.js";
 import { createDefaultConfig, resolveConfig } from "../../src/application/config/resolver.js";
 import type { ConfigPatch } from "../../src/application/config/schema.js";
@@ -376,7 +376,7 @@ describe("createProviderRuntime", () => {
     const environment = { OPENAI_API_KEY: secret, OPENAI_BASE_URL: "ignored-untrusted-endpoint" };
     const source = new SafeCredentialProvider({ env: environment });
     const resolve = vi.spyOn(source, "resolve");
-    const createOpenAiStreamClient = vi.fn((credentials: CredentialProvider) => new OpenAiResponsesHttpTransport({ baseUrl: server!.baseUrl, credentialProvider: credentials }));
+    const createOpenAiStreamClient = vi.fn((credentials: CredentialProvider) => new OpenAiResponsesSdkClient({ baseUrl: server!.baseUrl, credentialProvider: credentials }));
     const runtime = await createProviderRuntime({ ...input, environment, overrides: { credentialProvider: source, createOpenAiStreamClient } });
     expect(resolve).toHaveBeenCalledTimes(1);
     expect(server.requests).toHaveLength(0);

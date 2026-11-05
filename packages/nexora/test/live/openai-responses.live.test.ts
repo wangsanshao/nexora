@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { OpenAiResponsesHttpTransport } from "../../src/adapters/model/openai-responses-http-transport.js";
+import { OpenAiResponsesSdkClient } from "../../src/adapters/model/openai-responses-sdk-client.js";
 import { OpenAiResponsesModelProvider } from "../../src/adapters/model/openai-responses-model-provider.js";
 import { collectCompletedModelResponse } from "../../src/application/agent/model-response-collector.js";
 import { modelItemId } from "../../src/domain/model.js";
@@ -56,7 +56,7 @@ describe.skipIf(!enabled)("live OpenAI Responses smoke", () => {
     const provider = new OpenAiResponsesModelProvider({
       model,
       capabilities: { providerOpaqueState: false, structuredOutput: false },
-      client: new OpenAiResponsesHttpTransport({
+      client: new OpenAiResponsesSdkClient({
         baseUrl,
         apiKey: () => process.env.OPENAI_API_KEY ?? "",
       }),
