@@ -27,6 +27,8 @@ import { McpConfigError, hasNetworkTransport, readMcpConfigFile } from "../appli
 import { createCliApprovalResolver } from "./approval-policy.js";
 import { McpStartError, openMcpTools, type McpToolSource } from "../adapters/mcp/stdio-mcp-tool-source.js";
 import { builtinProviders, providerKindCapabilities } from "../application/model/provider-registry.js";
+import { SafeCredentialProvider } from "../adapters/credentials/safe-credential-provider.js";
+import { KeychainCredentialSource } from "../adapters/credentials/keychain-credential-source.js";
 import type { TuiModelOption } from "../tui/session.js";
 import type { ToolDefinition } from "../application/tools/tool-registry.js";
 import { ToolRegistry } from "../application/tools/tool-registry.js";
@@ -379,7 +381,12 @@ async function runCliInner(args: readonly string[], io: CliIo, version: string, 
     return runMcpCommand(args.slice(1), io);
   }
   if (args[0] === "auth") {
-    return runAuthCommand(args.slice(1), io, options.configuration?.environment);
+    return runAuthCommand(
+      args.slice(1),
+      io,
+      options.configuration?.environment,
+      authProviders(options.resolvedConfig),
+    );
   }
   if (args[0] !== "exec") {
     io.stderr.write("Unknown argument. Run 'nexora --help' for usage.\n");
@@ -553,7 +560,43 @@ async function surfaceOptions(
  * without a declared model list still contributes its selected model, so the
  * picker can always show what is running.
  */
-function buildTuiModels(config: ResolvedConfig | undefined): {
+/** Providers an `auth status` report covers: configured ones, else the default. */
+function authProviders(config: ResolvedConfig | undefined): Array<{ provider: string; env?: string }> {
+  const registry = config?.config.providers;
+  if (registry === undefined) return [];
+  return Object.entries(registry).map(([provider, entry]) => ({
+    provider,
+    ...(entry.credential?.env === undefined ? {} : { env: entry.credential.env }),
+  }));
+}
+
+/**
+ * Whether `/model` should let the operator pick a provider. Only definitely
+ * missing credentials mark a row unavailable: the keychain is reported through
+ * status() without reading the item, and an unprobed source is not a "no".
+ */
+function tuiCredentialStatus(options: CliRunOptions): (provider: string) => boolean {
+  const environment = options.configuration?.environment ?? process.env;
+  const envNames: Record<string, string> = {};
+  for (const [provider, entry] of Object.entries(options.resolvedConfig?.config.providers ?? {})) {
+    if (entry.credential?.env !== undefined) envNames[provider] = entry.credential.env;
+  }
+  const source = new SafeCredentialProvider({
+    env: environment,
+    envNames,
+    fallback: new KeychainCredentialSource({ env: environment }),
+  });
+  return (provider) => {
+    if (provider === "scripted") return true;
+    const status = source.status(provider).status;
+    return status !== "missing" && status !== "invalid";
+  };
+}
+
+function buildTuiModels(
+  config: ResolvedConfig | undefined,
+  isAvailable: (provider: string) => boolean,
+): {
   readonly current: { readonly provider: string; readonly id: string };
   readonly options: readonly TuiModelOption[];
 } | null {
@@ -576,9 +619,7 @@ function buildTuiModels(config: ResolvedConfig | undefined): {
         provider,
         id,
         kind: entry.kind,
-        // Credential gating per provider lands with its own credential source;
-        // claiming a row is unusable without checking would be a guess.
-        available: true,
+        available: isAvailable(provider),
         note: notes.length === 0 ? null : notes.join(", "),
       });
     }
@@ -588,7 +629,7 @@ function buildTuiModels(config: ResolvedConfig | undefined): {
       provider: current.provider,
       id: current.id,
       kind: registry[current.provider]?.kind ?? "openai-responses",
-      available: true,
+      available: isAvailable(current.provider),
       note: null,
     });
   }
@@ -624,7 +665,8 @@ async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRun
     const openThread = (threadId: ThreadId): Promise<AgentClient> => AgentClient.open({ ...sharedOptions, threadId });
     client = await AgentClient.open({ ...sharedOptions, threadId: thread, signal: startup.signal });
     startup.throwIfInterrupted();
-    const models = buildTuiModels(options.resolvedConfig);
+    const credentialStatus = tuiCredentialStatus(options);
+    const models = buildTuiModels(options.resolvedConfig, (provider) => credentialStatus(provider));
     return await runTui({
       startupSignal: startup.signal,
       onReady: () => startup.dispose(),

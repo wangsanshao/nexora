@@ -140,12 +140,29 @@ describe("SafeCredentialProvider", () => {
     expect(inspect(error)).not.toContain(dummySecret);
   });
 
-  it("rejects an unsupported reference without executing candidates", async () => {
+  it("rejects a malformed reference without executing candidates", async () => {
     const injected = vi.fn(() => dummySecret);
     const provider = new SafeCredentialProvider({ env: {}, injected });
-    await failure(provider.resolve(dummySecret as CredentialRef, signal()), "unavailable");
+    for (const ref of ["", "OpenAI", "bad/ref", "x".repeat(33)]) {
+      await failure(provider.resolve(ref, signal()), "unavailable");
+      expect(() => provider.status(ref)).toThrow("Credential resolution failed: unavailable");
+    }
     expect(injected).not.toHaveBeenCalled();
-    expect(() => provider.status(dummySecret as CredentialRef)).toThrow("Credential resolution failed: unavailable");
+  });
+
+  it("reads one environment variable per provider", async () => {
+    const provider = new SafeCredentialProvider({
+      env: { OPENAI_API_KEY: "sk-openai-fixture", DEEPSEEK_API_KEY: "sk-deepseek-fixture" },
+    });
+    expect(await provider.resolve("deepseek", signal())).toBe("sk-deepseek-fixture");
+    expect(provider.status("deepseek")).toMatchObject({ source: "environment", status: "available" });
+    // A configured name wins over the derived default.
+    const named = new SafeCredentialProvider({
+      env: { GATEWAY_KEY: "sk-gateway-fixture" },
+      envNames: { gateway: "GATEWAY_KEY" },
+    });
+    expect(await named.resolve("gateway", signal())).toBe("sk-gateway-fixture");
+    expect(new SafeCredentialProvider({ env: {} }).status("deepseek").status).toBe("missing");
   });
 
   it("rejects a pre-aborted signal without resolving or leaking the abort reason", async () => {

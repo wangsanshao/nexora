@@ -117,6 +117,7 @@ nexora exec --provider openai --model <id> --allow-model-network --mcp-config ./
 - `providers` 只允许写在用户配置里；项目配置声明它会被拒绝。
 - `kind` 决定传输：`openai-responses` 已可用；`openai-chat`、`anthropic-messages` 已能解析与校验，但适配器尚未实现，运行时会报 `provider_kind_unavailable`。
 - `config read` 只显示 provider 名称、kind、模型 id 与凭据引用，不显示 baseUrl。
+- 每个 provider 用自己的密钥：默认读 `<PROVIDER>_API_KEY`（如 `DEEPSEEK_API_KEY`），也可在 `providers.<name>.credential.env` 指定变量名；keychain 条目按 provider 分开（`security find-generic-password -s nexora -a <provider>`，需 `NEXORA_KEYCHAIN=1`）。`nexora auth status` 会逐个列出状态。
 - TUI 里用 `/model` 打开选择器，`/model <id>` 或 `/model @provider <id>` 直接切换；切换从下一个 Turn 生效，状态栏会显示当前模型。
 
 ## 遥测（opt-in）

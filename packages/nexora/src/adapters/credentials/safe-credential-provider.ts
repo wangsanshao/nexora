@@ -1,5 +1,7 @@
 import {
   CredentialProviderError,
+  credentialEnvName,
+  isCredentialRef,
   type CredentialFallback,
   type CredentialProvider,
   type CredentialRef,
@@ -8,6 +10,8 @@ import {
 
 export interface SafeCredentialProviderOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
+  /** Per-provider environment variable names; defaults to `<REF>_API_KEY`. */
+  readonly envNames?: Readonly<Record<string, string>>;
   readonly injected?: string | ((signal: AbortSignal) => string | Promise<string>);
   /** Used only when neither explicit injection nor the environment provides a key. */
   readonly fallback?: CredentialFallback;
@@ -21,6 +25,7 @@ export class SafeCredentialProvider implements CredentialProvider {
   readonly #injected: SafeCredentialProviderOptions["injected"];
   readonly #fallback: CredentialFallback | undefined;
   readonly #timeoutMs: number;
+  readonly #envNames: Readonly<Record<string, string>>;
 
   constructor(options: SafeCredentialProviderOptions = {}) {
     const timeoutMs = options.timeoutMs ?? defaultCredentialTimeoutMs;
@@ -31,6 +36,7 @@ export class SafeCredentialProvider implements CredentialProvider {
     this.#injected = options.injected;
     this.#fallback = options.fallback;
     this.#timeoutMs = timeoutMs;
+    this.#envNames = options.envNames ?? {};
   }
 
   status(ref: CredentialRef): CredentialStatus {
@@ -43,7 +49,7 @@ export class SafeCredentialProvider implements CredentialProvider {
         keychain,
       });
     }
-    const environment = this.#env.OPENAI_API_KEY;
+    const environment = this.#env[this.#envName(ref)];
     if (environment !== undefined) {
       return Object.freeze({ source: "environment" as const, status: credentialStatus(environment), keychain });
     }
@@ -76,7 +82,7 @@ export class SafeCredentialProvider implements CredentialProvider {
         }, this.#timeoutMs);
       });
       const candidate = new Promise<unknown>((resolve) => {
-        const configured = this.#injected !== undefined ? this.#injected : this.#env.OPENAI_API_KEY;
+        const configured = this.#injected !== undefined ? this.#injected : this.#env[this.#envName(ref)];
         if (configured !== undefined) {
           resolve(typeof configured === "function" ? configured(source.signal) : configured);
           return;
@@ -99,10 +105,14 @@ export class SafeCredentialProvider implements CredentialProvider {
       if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
     }
   }
+
+  #envName(ref: CredentialRef): string {
+    return this.#envNames[ref] ?? credentialEnvName(ref);
+  }
 }
 
 function assertRef(ref: CredentialRef): void {
-  if (ref !== "openai") throw new CredentialProviderError("unavailable");
+  if (!isCredentialRef(ref)) throw new CredentialProviderError("unavailable");
 }
 
 function credentialStatus(value: unknown): CredentialStatus["status"] {

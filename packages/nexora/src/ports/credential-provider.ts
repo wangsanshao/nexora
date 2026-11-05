@@ -1,4 +1,19 @@
-export type CredentialRef = "openai";
+/** A provider name from configuration; each provider owns one credential. */
+export type CredentialRef = string;
+
+const credentialRefPattern = /^[a-z][a-z0-9_-]{0,31}$/u;
+
+export function isCredentialRef(value: unknown): value is CredentialRef {
+  return typeof value === "string" && credentialRefPattern.test(value);
+}
+
+/**
+ * Default environment variable for a provider: `openai` -> `OPENAI_API_KEY`.
+ * A configuration may name a different variable; this is only the fallback.
+ */
+export function credentialEnvName(ref: CredentialRef): string {
+  return `${ref.toUpperCase().replace(/[^A-Z0-9]+/gu, "_")}_API_KEY`;
+}
 
 export type KeychainBackend = "macos-security" | "unavailable";
 

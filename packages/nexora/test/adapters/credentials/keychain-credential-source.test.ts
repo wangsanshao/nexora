@@ -104,9 +104,19 @@ describe("macOS keychain credential source", () => {
     await failure(source.resolve("openai", during.signal), "aborted");
   });
 
-  it("rejects an unsupported reference before touching the keychain", async () => {
+  it("rejects a malformed reference before touching the keychain", async () => {
     const env = harness();
-    await failure(env.source.resolve("other" as never, signal()), "unavailable");
+    for (const ref of ["", "OpenAI", "bad/ref", "x".repeat(33)]) {
+      await failure(env.source.resolve(ref, signal()), "unavailable");
+    }
     expect(env.calls).toEqual([]);
+  });
+
+  it("looks up one keychain item per provider", async () => {
+    const env = harness();
+    await env.source.resolve("deepseek", signal());
+    expect(env.calls[0]).toEqual([
+      "find-generic-password", "-s", "nexora", "-a", "deepseek", "-w",
+    ]);
   });
 });

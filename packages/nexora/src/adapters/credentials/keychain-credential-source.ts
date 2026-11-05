@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 
 import {
   CredentialProviderError,
+  isCredentialRef,
   type CredentialFallback,
   type CredentialRef,
   type KeychainBackend,
@@ -28,6 +29,7 @@ export interface KeychainCredentialSourceOptions {
   readonly exists?: (filePath: string) => boolean;
   readonly runner?: KeychainCommandRunner;
   readonly service?: string;
+  /** Fixed account override; by default the account is the provider name. */
   readonly account?: string;
 }
 
@@ -72,7 +74,8 @@ export class KeychainCredentialSource implements CredentialFallback {
   readonly backend: KeychainBackend;
   readonly #enabled: boolean;
   readonly #runner: KeychainCommandRunner;
-  readonly #args: readonly string[];
+  readonly #service: string;
+  readonly #account: string | undefined;
 
   constructor(options: KeychainCredentialSourceOptions = {}) {
     const env = options.env ?? process.env;
@@ -80,7 +83,8 @@ export class KeychainCredentialSource implements CredentialFallback {
     const exists = options.exists ?? existsSync;
     const runner = options.runner ?? ((args, signal) => defaultRunner(signal, args));
     this.#runner = runner;
-    this.#args = keychainLookupArgs(options.service, options.account);
+    this.#service = options.service ?? keychainServiceName;
+    this.#account = options.account;
     const optedIn = env.NEXORA_KEYCHAIN === "1";
     this.#enabled = optedIn && platform === "darwin" && exists(macOsSecurityPath);
     this.backend = this.#enabled ? "macos-security" : "unavailable";
@@ -95,7 +99,9 @@ export class KeychainCredentialSource implements CredentialFallback {
     assertRef(ref);
     if (!this.#enabled) throw new CredentialProviderError("unavailable");
     if (signal.aborted) throw new CredentialProviderError("aborted");
-    const result = await this.#runner(this.#args, signal);
+    // One keychain item per provider, so switching providers cannot read the
+    // wrong secret.
+    const result = await this.#runner(keychainLookupArgs(this.#service, this.#account ?? ref), signal);
     if (signal.aborted) throw new CredentialProviderError("aborted");
     if (result.code === 0) {
       const value = stripSingleTrailingNewline(result.stdout);
@@ -116,5 +122,5 @@ function stripSingleTrailingNewline(value: string): string {
 }
 
 function assertRef(ref: CredentialRef): void {
-  if (ref !== "openai") throw new CredentialProviderError("unavailable");
+  if (!isCredentialRef(ref)) throw new CredentialProviderError("unavailable");
 }

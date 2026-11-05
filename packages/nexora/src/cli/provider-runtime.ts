@@ -95,19 +95,29 @@ export async function createProviderRuntime(input: {
       throw protocolFailure("openai_model_required");
     }
     assertNotAborted(input.signal);
+    const target = resolveTarget(effective.model?.provider ?? "openai", effective.modelName, effective.providers);
     const environment = input.environment ?? process.env;
+    // Each provider owns its own environment variable and keychain item, so a
+    // switch cannot silently reuse another provider's secret.
+    const ref = target.provider;
+    const envNames = { [ref]: target.credential.env };
     const source = input.overrides?.credentialProvider ?? new SafeCredentialProvider({
       env: environment,
+      envNames,
       fallback: input.overrides?.credentialFallback ?? new KeychainCredentialSource({ env: environment }),
     });
-    const credentials = new SafeCredentialProvider({ env: {}, injected: (signal) => source.resolve("openai", signal) });
+    const credentials = new SafeCredentialProvider({
+      env: {},
+      envNames,
+      injected: (signal) => source.resolve(ref, signal),
+    });
     try {
-      const status = source.status("openai");
+      const status = source.status(ref);
       assertNotAborted(input.signal);
       if (status.status === "missing" || status.status === "invalid") throw new CredentialProviderError(status.status);
       // Validate before any client/storage composition, but never retain this secret.
       try {
-        validateHeaderValue("authorization", `Bearer ${await credentials.resolve("openai", input.signal)}`);
+        validateHeaderValue("authorization", `Bearer ${await credentials.resolve(ref, input.signal)}`);
       } catch (error) {
         if (error instanceof CredentialProviderError) throw error;
         throw new CredentialProviderError("invalid");
@@ -118,7 +128,6 @@ export async function createProviderRuntime(input: {
       const code = error instanceof CredentialProviderError ? error.code : "candidate_failure";
       throw protocolFailure(`credential_${code}`);
     }
-    const target = resolveTarget(effective.model?.provider ?? "openai", effective.modelName, effective.providers);
     const buildProvider = (resolved: ResolvedProviderTarget): ModelProvider => {
       if (resolved.kind === "openai-responses") {
         const client = input.overrides?.createOpenAiStreamClient?.(credentials)
@@ -130,12 +139,10 @@ export async function createProviderRuntime(input: {
         });
       }
       if (resolved.kind === "openai-chat") {
-        // Per-provider credentials land in P8; until then every kind resolves
-        // through the same credential source.
         const client = input.overrides?.createOpenAiChatStreamClient?.(credentials)
           ?? new OpenAiChatSdkClient({
             baseUrl: resolved.baseUrl,
-            apiKey: () => credentials.resolve("openai", input.signal),
+            apiKey: () => credentials.resolve(resolved.provider, input.signal),
           });
         return new OpenAiChatModelProvider({
           id: resolved.provider,
@@ -148,7 +155,7 @@ export async function createProviderRuntime(input: {
         const client = input.overrides?.createAnthropicMessagesStreamClient?.(credentials)
           ?? new AnthropicMessagesSdkClient({
             baseUrl: resolved.baseUrl,
-            apiKey: () => credentials.resolve("openai", input.signal),
+            apiKey: () => credentials.resolve(resolved.provider, input.signal),
           });
         return new AnthropicMessagesModelProvider({
           id: resolved.provider,

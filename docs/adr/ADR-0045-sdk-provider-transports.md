@@ -57,7 +57,21 @@ P7 落地 TUI 选择器：
 - 选择器数据由 `run-cli` 的 `buildTuiModels` 从配置展开：没有 `models` 清单的 provider 也会贡献当前模型，因此永远能看到"现在跑的是什么"。
 - 斜杠命令在提交前拦截，拼错的模型名不会作为 prompt 发给模型。
 
-已知未完成：**per-provider 凭据**（P8）。因此当前所有行都标记为可用，`available: false`（无凭据不可确认）这条分支要等 P8 才能被真实数据触发——这是刻意的：在能查证之前不猜测某行不可用。按模型重算 token 预算、以及三个 kind 的真实厂商联调仍未做。
+P8 落地 per-provider 凭据：
+
+- `CredentialRef` 从字面量 `"openai"` 扩成 provider 名（`^[a-z][a-z0-9_-]{0,31}$`），`SafeCredentialProvider` 按 ref 读取 `<PROVIDER>_API_KEY`（`credentialEnvName`），并可被配置里的 `credential.env` 覆盖。
+- keychain 条目按 provider 分开：`security find-generic-password -s nexora -a <provider> -w`，切换 provider 不会读到别人的密钥。仍然只在 `NEXORA_KEYCHAIN=1` 时启用。
+- `provider-runtime` 在所有 kind 上都用解析出的 `target.provider` 作为 ref、`target.credential.env` 作为变量名，包括 `resolveModelProvider` 造的 per-Turn provider。
+- `nexora auth status` 按配置列出每个 provider 的 `status` 与 `envName`（单个 provider 时保持旧的扁平形状）；`NODE` 侧只报来源与状态，永不输出值。
+- TUI 的 `/model` 行现在用真实的 credential status 决定是否可选：只有**确定缺失**才标 `no credential`，未探测到的情况不算"没有"。
+
+未做 `auth login/logout`：把密钥交给 `security` 的唯一非交互方式是 argv（`-w <secret>`），在 `ps` 里可见；`security` 的交互式提示又无法从我们的 CLI 驱动。因此写入仍由用户自己完成，推荐用提示式命令：
+
+```
+security add-generic-password -U -s nexora -a deepseek -w   # 交互输入，不进历史
+```
+
+已知未完成：按模型重算 token 预算；三个 kind 的真实厂商联调。
 
 ## 背景
 

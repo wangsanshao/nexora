@@ -664,6 +664,11 @@ queued → preparing → sampling
 > 第三十二批「TUI /model 选择器」已落地（2026-11-05）：`/model` 打开选择器（j/k、Enter、Esc），行内给出 `provider / model · kind · 能力提示 · 无凭据`；`/model <id>`、`/model @provider <id>`、`/provider` 为快捷形式。切换仅作用于之后提交的 Turn——`TuiSession` 保存选择并在 `submit` 时作为 `configOverrides.model` 交给 `AgentClient`，状态栏显示当前模型。选择器数据由 `buildTuiModels` 从配置展开，没有模型清单的 provider 也会贡献当前模型。
 >
 > 本批本地验收（macOS，2026-11-05）：类型检查、4 个 session 测试（打开/移动/确认、选择只作用于下一个 Turn、未知模型与无凭据行被拒、非命令文本按 prompt 处理）、1 个渲染测试（行内容与状态栏）、既有 67 个 TUI 测试与完整 `pnpm check`（148 文件，1803 passed）+ `verify:pack` 通过。无凭据行暂不可达（per-provider 凭据在 P8），TUI 交互未在真实终端手工验证。
+> 第三十三批「per-provider 凭据」已落地（2026-11-05）：`CredentialRef` 从 `"openai"` 扩成 provider 名，`SafeCredentialProvider` 按 ref 读 `<PROVIDER>_API_KEY` 并接受配置里的变量名覆盖；keychain 条目改为 `-a <provider>`，切换 provider 不会读到别人的密钥（仍需 `NEXORA_KEYCHAIN=1`）。`provider-runtime` 在所有 kind 与 per-Turn resolver 上都用解析出的 provider 作为 ref。`nexora auth status` 按配置列出每个 provider 的状态与变量名；TUI 的 `/model` 行改用真实 status 判断可选性——只有确定缺失才标 `no credential`。
+>
+> 未做 `auth login/logout`：向 `security` 传密钥的唯一非交互方式是 argv（`ps` 可见），交互式提示又无法从 CLI 驱动；写入仍由用户用提示式 `security add-generic-password -U -s nexora -a <provider> -w` 完成。
+>
+> 本批本地验收（macOS，2026-11-05）：类型检查、per-ref 环境变量与配置名覆盖、keychain 按 provider 查条目、畸形 ref 拒绝、`auth status` 多 provider 输出、完整 `pnpm check`（148 文件，1805 passed）与 `verify:pack` 通过。未在真实 keychain 条目与真实厂商上验证。
 
 ### 测试
 
