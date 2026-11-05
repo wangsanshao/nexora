@@ -113,7 +113,7 @@ describe("read-only layered configuration files", () => {
 
   it("reports an unsupported schema version with a fixed code and no version echo", () => {
     const options = fixture();
-    config(options.workspaceRoot, '{"schemaVersion":3}');
+    config(options.workspaceRoot, '{"schemaVersion":4}');
     try {
       loadConfigFiles(options);
       expect.fail("configuration should be rejected");

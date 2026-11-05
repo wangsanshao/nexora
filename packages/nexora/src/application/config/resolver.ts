@@ -39,22 +39,50 @@ export function createDefaultConfig(options: { readonly stateDir: string; readon
 export function resolveConfig(options: ResolveConfigOptions): ResolvedConfig {
   let config = requireEffectiveConfig(options.defaults);
   const origins: Record<string, { layer: ConfigLayer }> = {};
+  // Each half of the selection is attributed separately: a layer that only
+  // switches the provider must not look like it also chose the model id, or the
+  // "explicit model required" rule would stop firing.
+  let providerLayer: ConfigLayer | undefined;
+  let modelNameLayer: ConfigLayer | undefined;
   setOrigins(config, "defaults", origins);
   for (const layer of ["user", "project", "environment", "cli", "turn"] as const) {
     const value = options[layer];
     if (value === undefined) continue;
     const patch = parseConfigPatch(value);
-    // MCP servers spawn processes or receive repository data, so they belong to
-    // the user layer only: a repository must not start anything by being opened.
-    if (layer === "project" && (patch.stateDir !== undefined || patch.provider !== undefined || patch.mcp !== undefined)) {
+    // MCP servers spawn processes, provider endpoints decide where requests go,
+    // and the project must not choose either by being opened.
+    if (layer === "project"
+      && (patch.stateDir !== undefined || patch.provider !== undefined || patch.mcp !== undefined
+        || patch.model !== undefined || patch.providers !== undefined)) {
       throw new ConfigError("CONFIG_POLICY_VIOLATION");
     }
-    if (layer === "turn" && Object.keys(patch).some((key) => key !== "modelParameters" && key !== "retryPolicy")) {
+    // A Turn may switch model; it may not redefine where that model lives.
+    if (layer === "turn"
+      && Object.keys(patch).some((key) => key !== "modelParameters" && key !== "retryPolicy" && key !== "model")) {
       throw new ConfigError("CONFIG_POLICY_VIOLATION");
+    }
+    // A layer that sets the legacy pair replaces the model wholesale; otherwise
+    // a stale `model` from a lower layer would survive the projection.
+    const currentModel = config.model ?? { provider: config.provider, id: config.modelName };
+    const mergedModel = patch.model ?? (
+      patch.provider !== undefined || patch.modelName !== undefined
+        ? {
+            provider: patch.provider ?? currentModel.provider,
+            id: patch.modelName ?? currentModel.id,
+          }
+        : currentModel
+    );
+    if (patch.model !== undefined) {
+      providerLayer = layer;
+      modelNameLayer = layer;
+    } else {
+      if (patch.provider !== undefined) providerLayer = layer;
+      if (patch.modelName !== undefined) modelNameLayer = layer;
     }
     const next = requireEffectiveConfig({
       ...config,
       ...patch,
+      model: mergedModel,
       modelParameters: { ...config.modelParameters, ...patch.modelParameters },
       retryPolicy: { ...config.retryPolicy, ...patch.retryPolicy },
       contextBudget: { ...config.contextBudget, ...patch.contextBudget },
@@ -63,7 +91,25 @@ export function resolveConfig(options: ResolveConfigOptions): ResolvedConfig {
     config = next;
     setOrigins(patch, layer, origins);
   }
-  return freeze({ config, origins, revision: hashCanonicalJson(config as unknown as JsonValue) });
+  const normalized = normalizeModelSelection(config);
+  // `provider`/`modelName` are projections of `model`; keep each half's origin.
+  if (providerLayer !== undefined) origins.provider = { layer: providerLayer };
+  if (modelNameLayer !== undefined) origins.modelName = { layer: modelNameLayer };
+  if (providerLayer !== undefined) origins["model.provider"] = { layer: providerLayer };
+  if (modelNameLayer !== undefined) origins["model.id"] = { layer: modelNameLayer };
+  return freeze({ config: normalized, origins, revision: hashCanonicalJson(normalized as unknown as JsonValue) });
+}
+
+/**
+ * `model` is the source of truth once present; `provider`/`modelName` stay as
+ * the normalized projection every existing consumer already reads. A selection
+ * whose provider has no implemented transport is kept verbatim so the runtime
+ * reports `provider_kind_unavailable` instead of silently using OpenAI.
+ */
+function normalizeModelSelection(config: EffectiveConfig): EffectiveConfig {
+  const selection = config.model ?? { provider: config.provider, id: config.modelName };
+  const provider = selection.provider === "scripted" ? "scripted" : "openai";
+  return { ...config, provider, modelName: selection.id, model: selection };
 }
 
 function requireEffectiveConfig(value: unknown): EffectiveConfig {

@@ -258,7 +258,7 @@ describe("provider configuration and invocation-only consent", () => {
     const io = { stdout: { write(text: string) { stdout += text; return true; } }, stderr: { write() { return true; } } };
     expect(await runConfigCommand(["read"], io, options.workspaceRoot, options)).toBe(0);
     const report = JSON.parse(stdout) as Record<string, unknown>;
-    expect(report).toMatchObject({ schemaVersion: 2, mcp: { servers: [
+    expect(report).toMatchObject({ schemaVersion: 3, mcp: { servers: [
       { name: "local", kind: "stdio", readOnly: true, environmentNames: ["API_TOKEN"] },
       { name: "remote", kind: "http", readOnly: true, headerNames: ["authorization"] },
     ] } });
@@ -275,5 +275,36 @@ describe("provider configuration and invocation-only consent", () => {
     const identity = loadConfigFiles(options).projectIdentity!;
     trustProjectConfig({ workspaceRoot: options.workspaceRoot, expectedHash: identity.hash, homeDirectory: options.homeDirectory });
     expect(() => read(options)).toThrow(expect.objectContaining({ code: "CONFIG_POLICY_VIOLATION" }));
+  });
+
+  it("reads a provider registry from the user config and hides base URLs", async () => {
+    const options = fixture();
+    writeConfig(options.homeDirectory, {
+      model: { provider: "gateway", id: "m1" },
+      providers: {
+        gateway: {
+          kind: "openai-chat",
+          baseUrl: "https://tenant-42.gateway.invalid/v1",
+          credential: { env: "GATEWAY_KEY" },
+          models: [{ id: "m1", contextWindowTokens: 32_768 }],
+        },
+      },
+    }, true);
+
+    const configuration = read(options);
+    expect(configuration.config.model).toEqual({ provider: "gateway", id: "m1" });
+    expect(configuration.config.modelName).toBe("m1");
+    expect(configuration.origins.provider).toEqual({ layer: "user" });
+    expect(configuration.origins.modelName).toEqual({ layer: "user" });
+
+    let stdout = "";
+    const io = { stdout: { write(text: string) { stdout += text; return true; } }, stderr: { write() { return true; } } };
+    expect(await runConfigCommand(["read"], io, options.workspaceRoot, options)).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({
+      model: { provider: "gateway", id: "m1" },
+      providers: [{ name: "gateway", kind: "openai-chat", models: ["m1"], credential: { env: "GATEWAY_KEY" } }],
+    });
+    // Tenant identifiers live in gateway paths, so the URL never reaches stdout.
+    expect(stdout).not.toContain("tenant-42");
   });
 });

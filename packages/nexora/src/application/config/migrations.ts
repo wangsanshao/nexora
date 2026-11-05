@@ -10,7 +10,7 @@
  * replace before it can be enabled (ADR-0016).
  */
 
-export const currentConfigSchemaVersion = 2;
+export const currentConfigSchemaVersion = 3;
 
 export interface ConfigMigration {
   readonly from: number;
@@ -21,9 +21,8 @@ export interface ConfigMigration {
 }
 
 /**
- * 1 → 2 adds the optional `mcp` block. Every existing field keeps its meaning,
- * so the step only restates the version; a v1 file that never mentions MCP is
- * already a valid v2 file.
+ * 1 → 2 adds the optional `mcp` block. 2 → 3 replaces the `provider` +
+ * `modelName` pair with `model: { provider, id }` and adds `providers`.
  */
 export const configMigrations: readonly ConfigMigration[] = Object.freeze([
   Object.freeze({
@@ -31,6 +30,26 @@ export const configMigrations: readonly ConfigMigration[] = Object.freeze([
     to: 2,
     describe: "add optional MCP server configuration",
     migrate: (document: Readonly<Record<string, unknown>>): Record<string, unknown> => ({ ...document }),
+  }),
+  Object.freeze({
+    from: 2,
+    to: 3,
+    describe: "select the model through model.provider and model.id",
+    migrate: (document: Readonly<Record<string, unknown>>): Record<string, unknown> => {
+      const { provider, modelName, ...rest } = document;
+      if (rest["model"] !== undefined || (provider !== undefined && modelName !== undefined)) {
+        return provider === undefined && modelName === undefined
+          ? rest
+          : { ...rest, ...(rest["model"] !== undefined ? {} : { model: { provider, id: modelName } }) };
+      }
+      // A document with only one half of the pair keeps it: folding an
+      // incomplete selection would silently discard the value.
+      return {
+        ...rest,
+        ...(provider === undefined ? {} : { provider }),
+        ...(modelName === undefined ? {} : { modelName }),
+      };
+    },
   }),
 ]);
 

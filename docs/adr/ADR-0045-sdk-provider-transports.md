@@ -16,7 +16,17 @@ P2 落地"Responses 传输迁移"：`OpenAiResponsesSdkClient` 取代自实现�
 - **让渡给 SDK**：SSE 分帧（LF/CRLF/多行 data/注释）、连接与头部超时、坏帧的 JSON 合法性。原始帧字节上限随之改为**事件字节上限**（序列化后的 SDK 事件）。
 - **行为变化**：坏 JSON 帧不再报 `protocol/invalid_openai_event`，而是作为可重试的 `transport` 失败上报；此时尚未产出任何 item，重试安全。
 
-配置 v3、per-Turn 解析、chat/anthropic kind 与 TUI 选择器在后续批次实现。
+P3 落地"配置 v3 与 ProviderRegistry"：
+
+- `schemaVersion: 3` 增加 `model: { provider, id }` 与 `providers`（每个厂商：`kind`、`baseUrl`、可选 `credential`/`discovery`、`models[]`）。
+- `application/model/provider-registry.ts` 把「选择」解析成「目标」：kind、baseUrl、capability 预设、凭据引用、模型预算。描述符只能**收窄** kind 的能力，声明超出协议能力会报 `provider_kind_unavailable`。
+- `provider` / `modelName` 保留为 `model` 的**投影**：resolver 在合并每层后归一化，`EffectiveConfig` 的这两个字段语义不变，所有既有消费者无需改动。
+- origin 按选择的两半分别归属：只切 `provider` 的层不会被误记为"也选了模型 id"，`openai_model_required` 规则因此保持有效。
+- `providers` 只允许用户层；项目层出现即策略违规，`turn` 层只允许 `model`。
+- `config read` 打印 `providers` 时只给名称、kind、模型 id 与凭据引用，**不打印 baseUrl**（网关路径常含租户标识）。
+- 尚未实现的 kind（`openai-chat`、`anthropic-messages`）在运行期报 `provider_kind_unavailable`，未知 provider 名报 `provider_unknown`；两者都是协议类失败，不会静默退回 OpenAI。
+
+per-Turn 解析（P4）、chat/anthropic kind（P5/P6）与 TUI 选择器（P7）仍待实现。
 
 ## 背景
 

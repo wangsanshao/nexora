@@ -26,7 +26,7 @@ nexora app-server --provider openai --model <模型ID> --allow-model-network --w
 - OpenAI 模式仅提供 `read_file`、`list_files`、`search_text`，仍经过 policy/approval；不开放文件修改、进程或 MCP。文件权限约束不是 OS sandbox。
 - OpenAI `exec` 把位置参数解释为任务，plain 模式输出最终回答，`--jsonl` 只输出协议行。旧 scripted `exec` 保留文件路径预览语义，`exec --fake` 强制离线，不受用户配置的 OpenAI 选择影响。
 - 用户配置位于 `~/.nexora/config.jsonc`；可设置 `provider`、`modelName` 和采样参数，但授权 flag 不持久化。项目不能设置 provider/端点/凭据或提权，未信任的项目配置须先通过 `config read/trust` 检查。
-- 配置文档必须声明 `schemaVersion`（当前为 `2`）：版本号缺失或非法报 `CONFIG_INVALID`，可读但不支持的版本报 `CONFIG_SCHEMA_UNSUPPORTED`（需要升级或迁移）。`schemaVersion: 1` 的文件仍可读，会按 1 → 2 在内存中迁移。迁移只前向、只在内存发生，不会自动改写你的文件。
+- 配置文档必须声明 `schemaVersion`（当前为 `3`）：版本号缺失或非法报 `CONFIG_INVALID`，可读但不支持的版本报 `CONFIG_SCHEMA_UNSUPPORTED`（需要升级或迁移）。早期版本的文件（1/2）仍可读，会在内存中按 1 → 2 → 3 迁移。迁移只前向、只在内存发生，不会自动改写你的文件。
 
 macOS 也可以把 key 放进 Keychain，用显式开关启用（默认关闭）：
 
@@ -98,6 +98,25 @@ nexora exec --provider openai --model <id> --allow-model-network --mcp-config ./
 - HTTP 流被中断时用 `Last-Event-ID` 续读（最多 2 次、1 s 内），续读只重放已产生的事件，不会重发工具调用；服务器不支持续读时按调用超时失败。MCP doctor 尚未实现。
 - 每次运行都重新列举 catalog，不缓存；工具身份由工具名 + `inputSchema` 的哈希决定，schema 一变就是新身份，因此旧批准不会套用到新契约。每个 server 的 `catalogRevision` 会写进日志，便于比较两次运行。
 - 子进程只继承 `PATH`/`HOME` 等白名单环境变量，不会拿到 `OPENAI_API_KEY`。
+
+## 多 Provider 配置（v3，进行中）
+
+`schemaVersion: 3` 用 `model` 选择模型，用 `providers` 声明它在哪里：
+
+```jsonc
+{
+  "schemaVersion": 3,
+  "model": { "provider": "openai", "id": "gpt-5.1" },
+  "providers": {
+    "openai": { "kind": "openai-responses", "baseUrl": "https://api.openai.com/v1",
+                "models": [{ "id": "gpt-5.1", "contextWindowTokens": 400000 }] }
+  }
+}
+```
+
+- `providers` 只允许写在用户配置里；项目配置声明它会被拒绝。
+- `kind` 决定传输：`openai-responses` 已可用；`openai-chat`、`anthropic-messages` 已能解析与校验，但适配器尚未实现，运行时会报 `provider_kind_unavailable`。
+- `config read` 只显示 provider 名称、kind、模型 id 与凭据引用，不显示 baseUrl。
 
 ## 遥测（opt-in）
 

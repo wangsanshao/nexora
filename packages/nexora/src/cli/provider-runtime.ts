@@ -11,6 +11,12 @@ import { createNodeSearchTextTool } from "../adapters/tools/node-search-text-too
 import type { ModelRetryPolicy } from "../application/agent/model-request-retry.js";
 import type { ResolvedConfig } from "../application/config/resolver.js";
 import type { ConfigContextBudget } from "../application/config/schema.js";
+import {
+  ProviderRegistryError,
+  builtinProviders,
+  resolveProviderTarget,
+  type ResolvedProviderTarget,
+} from "../application/model/provider-registry.js";
 import { PolicyEngine } from "../application/tools/policy-engine.js";
 import { ProductionSideEffectSafetyGate, type SideEffectSafetyGate } from "../application/tools/side-effect-safety-gate.js";
 import type { DurabilityCapability } from "../domain/durability.js";
@@ -91,11 +97,19 @@ export async function createProviderRuntime(input: {
       const code = error instanceof CredentialProviderError ? error.code : "candidate_failure";
       throw protocolFailure(`credential_${code}`);
     }
+    const target = resolveTarget(effective.model?.provider ?? "openai", effective.modelName, effective.providers);
+    // Only the Responses transport exists so far (P3); the other kinds are
+    // configured but not runnable until their adapters land.
+    if (target.kind !== "openai-responses") throw protocolFailure("provider_kind_unavailable");
     try {
       const client = input.overrides?.createOpenAiStreamClient?.(credentials)
-        ?? new OpenAiResponsesSdkClient({ baseUrl: "https://api.openai.com/v1", credentialProvider: credentials });
+        ?? new OpenAiResponsesSdkClient({ baseUrl: target.baseUrl, credentialProvider: credentials });
       assertNotAborted(input.signal);
-      provider = new OpenAiResponsesModelProvider({ model: effective.modelName, client });
+      provider = new OpenAiResponsesModelProvider({
+        model: target.model,
+        client,
+        capabilities: target.capabilities,
+      });
     } catch {
       assertNotAborted(input.signal);
       throw protocolFailure("provider_runtime_unavailable");
@@ -134,6 +148,20 @@ export async function createProviderRuntime(input: {
       ? { sideEffectSafetyGate: (durability) => new ProductionSideEffectSafetyGate({ durability, allowedWriteTools: ["apply_patch"] }) }
       : {}),
   };
+}
+
+/** Maps registry rejections onto the fixed protocol codes the CLI reports. */
+function resolveTarget(
+  providerName: string,
+  model: string,
+  providers: Parameters<typeof resolveProviderTarget>[0] | undefined,
+): ResolvedProviderTarget {
+  try {
+    return resolveProviderTarget(providers ?? builtinProviders, { provider: providerName, model });
+  } catch (error) {
+    if (error instanceof ProviderRegistryError) throw protocolFailure(error.code);
+    throw protocolFailure("provider_runtime_unavailable");
+  }
 }
 
 function assertNotAborted(signal: AbortSignal): void {

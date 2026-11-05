@@ -401,4 +401,46 @@ describe("createProviderRuntime", () => {
     }
     assertNoState(input);
   });
+
+  it("resolves the model through the configured provider registry", async () => {
+    const runtime = await createProviderRuntime({
+      ...runtimeInput({
+        model: { provider: "openai", id: "gpt-declared" },
+        providers: {
+          openai: {
+            kind: "openai-responses",
+            baseUrl: "https://api.openai.com/v1",
+            models: [{ id: "gpt-declared", capabilities: { imageInput: false } }],
+          },
+        },
+      }),
+      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
+    });
+    expect(runtime.modelName).toBe("gpt-declared");
+    const resolved = await runtime.provider.resolveModel(runtime.modelName);
+    // The descriptor narrows the transport preset.
+    expect(resolved.capabilities.imageInput).toBe(false);
+    expect(resolved.capabilities.toolCalls).toBe(true);
+  });
+
+  it("reports a configured transport that has no adapter yet", async () => {
+    const error = await createProviderRuntime({
+      ...runtimeInput({
+        model: { provider: "local", id: "llama" },
+        providers: { local: { kind: "openai-chat", baseUrl: "http://127.0.0.1:11434/v1", models: [] } },
+      }),
+      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({ failure: { kind: "protocol", code: "provider_kind_unavailable" } });
+  });
+
+  it("reports an unknown provider name instead of guessing a transport", async () => {
+    const error = await createProviderRuntime({
+      ...runtimeInput({ model: { provider: "nobody", id: "x" }, providers: { openai: { kind: "openai-responses", baseUrl: "https://api.openai.com/v1", models: [] } } }),
+      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({ failure: { kind: "protocol", code: "provider_unknown" } });
+  });
 });

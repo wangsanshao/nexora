@@ -179,4 +179,30 @@ describe("six-layer configuration resolver", () => {
         .toThrow(expect.objectContaining({ code: "CONFIG_POLICY_VIOLATION" }));
     }
   });
+
+  it("projects model into provider/modelName and lets a Turn switch only the model", () => {
+    const user = resolveConfig({ defaults, user: { model: { provider: "openai", id: "gpt-5.1" } } });
+    expect(user.config).toMatchObject({ provider: "openai", modelName: "gpt-5.1", model: { provider: "openai", id: "gpt-5.1" } });
+    expect(user.origins.provider).toEqual({ layer: "user" });
+    expect(user.origins["model.id"]).toEqual({ layer: "user" });
+
+    const turn = resolveConfig({ defaults, user: { model: { provider: "openai", id: "gpt-5.1" } }, turn: { model: { provider: "openai", id: "gpt-5.2" } } });
+    expect(turn.config.modelName).toBe("gpt-5.2");
+    expect(turn.origins.modelName).toEqual({ layer: "turn" });
+
+    const legacy = resolveConfig({ defaults, user: { provider: "openai", modelName: "legacy" }, cli: { modelName: "cli-model" } });
+    expect(legacy.config).toMatchObject({ provider: "openai", modelName: "cli-model", model: { provider: "openai", id: "cli-model" } });
+  });
+
+  it("refuses providers and model selection from a project", () => {
+    const providers = { p: { kind: "openai-chat" as const, baseUrl: "https://example.invalid/v1", models: [] } };
+    for (const layers of [
+      { project: { providers } },
+      { project: { model: { provider: "openai", id: "project-model" } } },
+      { turn: { providers } },
+    ]) {
+      expect(() => resolveConfig({ defaults, ...layers }))
+        .toThrow(expect.objectContaining({ code: "CONFIG_POLICY_VIOLATION" }));
+    }
+  });
 });

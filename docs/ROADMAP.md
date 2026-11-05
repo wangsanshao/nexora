@@ -649,6 +649,9 @@ queued → preparing → sampling
 - MCP policy/approval。
 - output cap、cancel、故障隔离（不重连）与握手重试。
 - MCP doctor/status。
+> 第二十八批「配置 v3 与 ProviderRegistry」已落地（2026-11-05）：配置契约升到 `schemaVersion: 3`，新增 `model: {provider, id}` 与 `providers`（kind/baseUrl/credential/models/discovery）；2 → 3 迁移把 `provider` + `modelName` 折叠成 `model`，残缺的一半保留不丢。`provider`/`modelName` 保留为 `model` 的投影，既有消费者零改动；origin 按选择的两半分别归属，`openai_model_required` 规则仍然有效。`providers` 只允许用户层，项目层即 `CONFIG_POLICY_VIOLATION`，`turn` 层只允许 `model`。新增 `application/model/provider-registry.ts`：按 kind 给能力预设，模型描述符只能收窄；未实现的 kind 报 `provider_kind_unavailable`，未知 provider 报 `provider_unknown`，不会静默退回 OpenAI。`config read` 不打印 baseUrl。
+>
+> 本批本地验收（macOS，2026-11-05）：类型检查、v3 校验与幂等重解析、2 → 3 迁移、origin 归属、项目/turn 层拒绝、registry 解析与能力收窄、运行期 kind/unknown 错误码、`config read` 脱敏、完整 `pnpm check`（144 文件，1777 passed）与 `verify:pack` 通过。per-Turn 解析、chat/anthropic 适配器与 TUI 选择器仍未实现。
 
 ### 测试
 

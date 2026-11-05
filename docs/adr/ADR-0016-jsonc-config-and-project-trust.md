@@ -8,7 +8,7 @@ Accepted
 
 ## 实施状态
 
-已实现严格 JSONC 文档（当前 `schemaVersion: 2`）、六层合并（defaults/user/trusted project/env/CLI/per-turn）、逐叶 origin 与有效配置 hash；用户文件 `~/.nexora/config.jsonc`、项目文件 `<workspace>/.nexora/config.jsonc`，项目不搜索父目录；项目配置通过内容与 realpath 绑定的显式 hash 信任，变化后重新授权；项目不能设置 provider、`stateDir`、MCP server、凭据、endpoint 或提权。
+已实现严格 JSONC 文档（当前 `schemaVersion: 3`）、六层合并（defaults/user/trusted project/env/CLI/per-turn）、逐叶 origin 与有效配置 hash；用户文件 `~/.nexora/config.jsonc`、项目文件 `<workspace>/.nexora/config.jsonc`，项目不搜索父目录；项目配置通过内容与 realpath 绑定的显式 hash 信任，变化后重新授权；项目不能设置 provider、`stateDir`、MCP server、凭据、endpoint 或提权。
 
 版本处理：`application/config/migrations.ts` 提供前向迁移规划与内存应用。版本 2 增加了可选的 `mcp` 块，其余字段语义不变，因此 1 → 2 是一步只重述版本的迁移；版本 1 的文件仍可读，并在内存中迁移后按版本 2 校验。迁移不写盘。`CONFIG_SCHEMA_UNSUPPORTED` 与 `CONFIG_INVALID` 在错误码上分离。
 
@@ -22,8 +22,10 @@ Accepted
 
 ### 严格子集 + 逐层校验
 
-- 磁盘文档必须有正整数 `schemaVersion`，当前为 `2`；版本 1 的文件在内存中迁移后读入。
-- 字段是封闭集合：`provider`、`stateDir`、`modelName`、`modelParameters`、`retryPolicy`、`contextBudget`、`permissionProfile`、`approvalMode`、`mcp`。
+- 磁盘文档必须有正整数 `schemaVersion`，当前为 `3`；版本 1/2 的文件在内存中迁移后读入。
+- 字段是封闭集合：`provider`、`stateDir`、`modelName`、`modelParameters`、`retryPolicy`、`contextBudget`、`permissionProfile`、`approvalMode`、`mcp`、`model`、`providers`。
+- `model`（`{provider, id}`）是模型选择的正式表达，`provider`/`modelName` 保留为兼容别名，由 resolver 归一化为其投影。
+- `providers` 只允许用户层：声明 provider 等于声明请求发往哪里，项目不得通过被打开而改变它。
 - JSONC 允许注释和尾逗号；重复键、危险键（`__proto__` 等）、非法 UTF-8、未知字段、秘密字段一律拒绝。
 - 每层先独立校验，再按叶覆盖；来源逐叶保留，revision 对有效值计算 canonical hash。
 - 解析上限：128 KiB、32 层、4096 节点与固定字符串上限。
@@ -46,7 +48,7 @@ Accepted
 
 - `ConfigMigration` 必须满足 `from → from + 1`；缺口、跳版本、回退都判为 unsupported，不猜测。
 - 加载时对当前版本做"内存迁移"，不写盘：磁盘文件在用户明确执行写操作前保持不变。
-- 每一步都必须能说明它改了什么。版本 2 只增加可选字段，因此 1 → 2 是恒等映射；仅当字段语义真的改变时才允许重写值。
+- 每一步都必须能说明它改了什么。版本 2 只增加可选字段，因此 1 → 2 是恒等映射；版本 2 → 3 把 `provider` + `modelName` 折叠成 `model`，残缺的一半保留原样而不是被丢弃。
 - 未来的迁移必须同时提供：durable backup、同目录原子替换、迁移后严格校验失败时回滚；三者缺一不得开启写盘迁移。
 - 项目配置文件永不自动迁移：内容变化会使 trust hash 失效，迁移应由用户在重新授权时显式完成。
 
@@ -88,9 +90,9 @@ Accepted
 ## 验证
 
 1. `test/application/config/schema.test.ts`：版本缺失/非整数 → `CONFIG_INVALID`；`3`/`99` → `CONFIG_SCHEMA_UNSUPPORTED`；未知字段与秘密字段拒绝；`mcp` 块接受合法服务器、拒绝 MCP 文档同样拒绝的形状、可重复解析（分层每次 resolve 都会重解析）。
-2. `test/application/config/migrations.test.ts`：注册表连续且止于当前版本、1 → 2 只重述版本、current/newer/malformed 三态、缺口/跳版本/回退判 unsupported、current 返回副本、不可规划时拒绝应用。
+2. `test/application/config/migrations.test.ts`：注册表连续且止于当前版本、1 → 2 只重述版本、2 → 3 折叠选择并保留残缺的一半、current/newer/malformed 三态、缺口/跳版本/回退判 unsupported、current 返回副本、不可规划时拒绝应用。
 3. `test/adapters/config/config-files.test.ts`：分层、trust、权限、symlink、上限、版本码保留与不泄露内容。
-4. `test/cli-commands.test.ts`：v3 文件 → exit 2 + `CONFIG_SCHEMA_UNSUPPORTED` 且文件未被改写；v1 文件报告为 `schemaVersion: 2`，磁盘内容保持不变。
+4. `test/cli-commands.test.ts`：v4 文件 → exit 2 + `CONFIG_SCHEMA_UNSUPPORTED` 且文件未被改写；v1 文件迁移后按 `schemaVersion: 3` 报告，磁盘内容保持不变。
 5. `test/cli/configuration.test.ts`、`test/cli/doctor.test.ts`：origin/trust 报告与未信任项目告警；用户层 `mcp` 生效且 `config read` 不含命令、URL 或值；项目层 `mcp` 即使已信任也拒绝。
 6. `test/cli/mcp.test.ts`：用户配置里的 server 会被启动；HTTP server 仍需 `--allow-mcp-network`；`--mcp-config` 完全覆盖用户层；`exec --fake` 不启动任何配置的 server。
 

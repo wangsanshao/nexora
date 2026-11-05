@@ -1116,7 +1116,9 @@ built-in defaults
 阶段 6 已实现的安全基线（2026-11-04）：
 
 - 用户文件为 `~/.nexora/config.jsonc`，项目文件为显式 workspace 根的 `.nexora/config.jsonc`，不搜索父目录。HOME 本身作为 workspace 时，同一文件只承担用户配置角色。
-- 磁盘文档要求 `schemaVersion`（当前 `2`，`1` 在内存中迁移）；字段为 `provider`（scripted/openai）、`stateDir`、`modelName`、`modelParameters`（temperature/top_p/max_output_tokens）、`retryPolicy`、`contextBudget`、`permissionProfile`、`approvalMode`、`mcp`（仅用户层）。项目还禁止 `provider` 与 `stateDir`；权限只可收紧，`never` 按真实 policy 的拒绝语义比较，不视为免审批。
+- 磁盘文档要求 `schemaVersion`（当前 `3`，`1`/`2` 在内存中迁移）；字段为 `provider`（兼容别名）、`stateDir`、`modelName`（兼容别名）、`modelParameters`、`retryPolicy`、`contextBudget`、`permissionProfile`、`approvalMode`、`mcp`（仅用户层）、`model`、`providers`（仅用户层）。
+- `model: {provider, id}` 是模型选择的正式表达；resolver 将其归一化为 `provider`/`modelName` 投影，并按选择的两半分别记录 origin。
+- `ProviderRegistry` 把选择解析成 kind、baseUrl、capability 预设与模型预算；描述符只能收窄 kind 能力，未实现的 kind 在运行期报 `provider_kind_unavailable`。项目还禁止 `provider` 与 `stateDir`；权限只可收紧，`never` 按真实 policy 的拒绝语义比较，不视为免审批。
 - 解析有 128 KiB、32 层、4096 节点及字符串上限；支持 JSONC 注释和尾逗号，重复键、危险键、非法 UTF-8、未知字段及秘密字段拒绝。每层先校验，再按叶覆盖；来源逐叶保留，revision 对有效值计算 canonical hash。`stateDir` 相对路径按 invocation cwd 解释。
 - `config [read]` 报告有效值、来源及项目 hash/trust；未信任项目不应用。运行入口遇到未信任项目配置拒绝启动。`config trust --workspace <path> --hash <已查看hash>` 复核内容后写入用户 `.nexora/trust.json`；内容或 realpath 变化重新授权。`config revoke` 不要求项目配置仍然可解析。
 - 配置读取不创建/修复文件；有界 fd 读取复核 inode/size/mtime/ctime，拒绝 symlink 和不安全类型。用户配置和 trust 在 POSIX 检查私有权限/ownership；Windows 目前执行路径/类型检查，不把它宣称为 OS keychain 或新 ACL 证据。

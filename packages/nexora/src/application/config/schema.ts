@@ -1,7 +1,16 @@
 import type { JsonValue } from "../../domain/json-value.js";
 import type { ApprovalMode, PermissionProfile } from "../../domain/policy.js";
+import type { ModelCapabilities } from "../../domain/step-snapshot.js";
 import type { ModelRetryPolicy } from "../agent/model-request-retry.js";
 import { parseMcpConfig, type McpConfig } from "../tools/mcp-config.js";
+import {
+  providerKinds,
+  type ProviderCredentialConfig,
+  type ProviderEntry,
+  type ProviderKind,
+  type ProviderModelDescriptor,
+  type ProviderRegistry,
+} from "../model/provider-registry.js";
 import { applyConfigMigrations, currentConfigSchemaVersion, planConfigMigration, readConfigSchemaVersion } from "./migrations.js";
 
 export type ConfigErrorCode = "CONFIG_INVALID" | "CONFIG_POLICY_VIOLATION" | "CONFIG_JSONC_INVALID" | "CONFIG_SCHEMA_UNSUPPORTED";
@@ -37,7 +46,14 @@ export interface ConfigContextBudget {
 
 export type ConfigProvider = "scripted" | "openai";
 
+/** The model a Turn will use, independent of how the provider is reached. */
+export interface ConfigModelSelection {
+  readonly provider: string;
+  readonly id: string;
+}
+
 export interface ConfigPatch {
+  /** Retained as a compatibility alias; validation folds it into `model`. */
   readonly provider?: ConfigProvider;
   readonly stateDir?: string;
   readonly modelName?: string;
@@ -48,6 +64,10 @@ export interface ConfigPatch {
   readonly approvalMode?: ApprovalMode;
   /** MCP servers from the user layer; validated by the MCP document parser. */
   readonly mcp?: McpConfig;
+  /** Provider/model selection; supersedes `provider` + `modelName` (ADR-0045). */
+  readonly model?: ConfigModelSelection;
+  /** Provider definitions; user layer only, see ADR-0045. */
+  readonly providers?: ProviderRegistry;
 }
 
 export interface EffectiveConfig {
@@ -60,6 +80,8 @@ export interface EffectiveConfig {
   readonly permissionProfile: PermissionProfile;
   readonly approvalMode: ApprovalMode;
   readonly mcp?: McpConfig;
+  readonly model?: ConfigModelSelection;
+  readonly providers?: ProviderRegistry;
 }
 
 type Definition =
@@ -102,6 +124,220 @@ const mcpJsonSchema: JsonValue = {
  * two sources cannot drift. That parser is idempotent, which matters because
  * layers are re-parsed on every resolve.
  */
+const capabilitiesJsonSchema: JsonValue = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    toolCalls: { type: "boolean" },
+    parallelToolCalls: { type: "boolean" },
+    reasoningSummaries: { type: "boolean" },
+    providerOpaqueState: { type: "boolean" },
+    structuredOutput: { type: "boolean" },
+    imageInput: { type: "boolean" },
+  },
+};
+
+const modelSelectionJsonSchema: JsonValue = {
+  type: "object",
+  additionalProperties: false,
+  required: ["provider", "id"],
+  properties: {
+    provider: { type: "string", minLength: 1, maxLength: 32, pattern: "^[a-z][a-z0-9_-]{0,31}$" },
+    id: { type: "string", minLength: 1, maxLength: 128 },
+  },
+};
+
+const providersJsonSchema: JsonValue = {
+  type: "object",
+  additionalProperties: false,
+  maxProperties: 16,
+  properties: {
+    kind: { type: "string", enum: [...providerKinds] },
+    baseUrl: { type: "string", maxLength: 2_048 },
+    credential: {
+      type: "object",
+      additionalProperties: false,
+      properties: { env: { type: "string" }, keychain: { type: "string" } },
+    },
+    models: {
+      type: "array",
+      maxItems: 64,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id"],
+        properties: {
+          id: { type: "string", maxLength: 128 },
+          contextWindowTokens: { type: "integer", minimum: 1, maximum: 1_048_576 },
+          maxOutputTokens: { type: "integer", minimum: 1, maximum: 1_048_576 },
+          capabilities: capabilitiesJsonSchema,
+        },
+      },
+    },
+    discovery: { type: "object", additionalProperties: false, required: ["enabled"], properties: { enabled: { type: "boolean" } } },
+  },
+};
+
+const providerNamePattern = /^[a-z][a-z0-9_-]{0,31}$/u;
+const envNamePattern = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+const loopbackHosts = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+const capabilityKeys = [
+  "toolCalls",
+  "parallelToolCalls",
+  "reasoningSummaries",
+  "providerOpaqueState",
+  "structuredOutput",
+  "imageInput",
+] as const;
+const maxProviders = 16;
+const maxModelsPerProvider = 64;
+
+function parseModelField(value: unknown): ConfigModelSelection {
+  const record = requireRecord(value);
+  requireExactKeys(record, ["provider", "id"]);
+  const provider = record["provider"];
+  const id = record["id"];
+  if (typeof provider !== "string" || !providerNamePattern.test(provider)) throw new ConfigError();
+  if (typeof id !== "string" || id.length === 0 || id.length > 128 || /[\u0000-\u001f\u007f-\u009f]/u.test(id)) {
+    throw new ConfigError();
+  }
+  return freeze({ provider, id });
+}
+
+/**
+ * Provider definitions are validated here rather than by the registry so a bad
+ * document fails before any resolution happens. Re-parsing a resolved value
+ * must succeed: the resolver re-parses every layer.
+ */
+function parseProvidersField(value: unknown): ProviderRegistry {
+  const record = requireRecord(value);
+  const names = Object.keys(record);
+  if (names.length === 0 || names.length > maxProviders) throw new ConfigError();
+  const registry: Record<string, ProviderEntry> = {};
+  for (const name of names) {
+    if (!providerNamePattern.test(name)) throw new ConfigError();
+    registry[name] = parseProviderEntry(requireRecord(record[name]));
+  }
+  return freeze(registry);
+}
+
+function parseProviderEntry(entry: Record<string, unknown>): ProviderEntry {
+  const allowed = ["baseUrl", "credential", "discovery", "kind", "models"];
+  requireExactKeys(entry, allowed, true);
+  const kind = entry["kind"];
+  if (typeof kind !== "string" || !providerKinds.includes(kind as ProviderKind)) throw new ConfigError();
+  const baseUrl = parseProviderBaseUrl(entry["baseUrl"]);
+  const rawModels = entry["models"];
+  if (!Array.isArray(rawModels) || rawModels.length > maxModelsPerProvider) throw new ConfigError();
+  const models = rawModels.map((model) => parseModelDescriptor(requireRecord(model)));
+  const credential = entry["credential"] === undefined
+    ? undefined
+    : parseProviderCredential(requireRecord(entry["credential"]));
+  const discovery = entry["discovery"] === undefined
+    ? undefined
+    : parseDiscovery(requireRecord(entry["discovery"]));
+  return freeze({
+    kind: kind as ProviderKind,
+    baseUrl,
+    models,
+    ...(credential === undefined ? {} : { credential }),
+    ...(discovery === undefined ? {} : { discovery }),
+  });
+}
+
+function parseProviderBaseUrl(value: unknown): string {
+  if (typeof value !== "string" || value.length === 0 || value.length > 2_048 || value.includes("\0")) {
+    throw new ConfigError();
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new ConfigError();
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") throw new ConfigError();
+  if (parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "") throw new ConfigError();
+  if (parsed.protocol === "http:" && !loopbackHosts.has(parsed.hostname)) throw new ConfigError();
+  return parsed.toString();
+}
+
+function parseModelDescriptor(model: Record<string, unknown>): ProviderModelDescriptor {
+  requireExactKeys(model, ["capabilities", "contextWindowTokens", "id", "maxOutputTokens"], true);
+  const id = model["id"];
+  if (typeof id !== "string" || id.length === 0 || id.length > 128 || /[\u0000-\u001f\u007f-\u009f]/u.test(id)) {
+    throw new ConfigError();
+  }
+  const contextWindowTokens = optionalTokenBudget(model["contextWindowTokens"]);
+  const maxOutputTokens = optionalTokenBudget(model["maxOutputTokens"]);
+  const capabilities = model["capabilities"] === undefined
+    ? undefined
+    : parseCapabilities(requireRecord(model["capabilities"]));
+  return freeze({
+    id,
+    ...(contextWindowTokens === undefined ? {} : { contextWindowTokens }),
+    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+    ...(capabilities === undefined ? {} : { capabilities }),
+  });
+}
+
+function optionalTokenBudget(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 1_048_576) throw new ConfigError();
+  return value;
+}
+
+function parseCapabilities(value: Record<string, unknown>): Partial<ModelCapabilities> {
+  requireExactKeys(value, capabilityKeys, true);
+  const capabilities: Record<string, boolean> = {};
+  for (const key of capabilityKeys) {
+    const flag = value[key];
+    if (flag === undefined) continue;
+    if (typeof flag !== "boolean") throw new ConfigError();
+    capabilities[key] = flag;
+  }
+  return freeze(capabilities) as Partial<ModelCapabilities>;
+}
+
+function parseProviderCredential(value: Record<string, unknown>): ProviderCredentialConfig {
+  requireExactKeys(value, ["env", "keychain"], true);
+  const env = value["env"];
+  const keychain = value["keychain"];
+  if (env === undefined && keychain === undefined) throw new ConfigError();
+  if (env !== undefined && (typeof env !== "string" || !envNamePattern.test(env))) throw new ConfigError();
+  if (keychain !== undefined && (typeof keychain !== "string" || keychain.length === 0 || keychain.length > 128)) {
+    throw new ConfigError();
+  }
+  return freeze({
+    ...(env === undefined ? {} : { env }),
+    ...(keychain === undefined ? {} : { keychain }),
+  });
+}
+
+function parseDiscovery(value: Record<string, unknown>): { readonly enabled: boolean } {
+  requireExactKeys(value, ["enabled"]);
+  const enabled = value["enabled"];
+  if (typeof enabled !== "boolean") throw new ConfigError();
+  return freeze({ enabled });
+}
+
+function requireRecord(value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new ConfigError();
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) throw new ConfigError();
+  return value as Record<string, unknown>;
+}
+
+function requireExactKeys(value: Record<string, unknown>, allowed: readonly string[], optional = false): void {
+  for (const key of Object.keys(value)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") throw new ConfigError();
+    if (!allowed.includes(key)) throw new ConfigError();
+  }
+  if (optional) return;
+  for (const key of allowed) {
+    if (!(key in value)) throw new ConfigError();
+  }
+}
+
 function parseMcpField(value: unknown): McpConfig {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new ConfigError();
   const record = value as Record<string, unknown>;
@@ -149,6 +385,8 @@ const fields: Readonly<Record<string, Definition>> = {
   permissionProfile: { type: "string", enum: ["untrusted", "workspace-write", "dangerous-host-access"] },
   approvalMode: { type: "string", enum: ["always", "on-risk", "never"] },
   mcp: { type: "custom", jsonSchema: mcpJsonSchema, parse: parseMcpField },
+  model: { type: "custom", jsonSchema: modelSelectionJsonSchema, parse: parseModelField },
+  providers: { type: "custom", jsonSchema: providersJsonSchema, parse: parseProvidersField },
 };
 
 function toJsonSchema(definition: Definition): JsonValue {

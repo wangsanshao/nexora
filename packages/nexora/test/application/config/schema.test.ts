@@ -10,7 +10,7 @@ describe("configuration schema", () => {
       try { parseConfigDocument(value); } catch (error) { expect((error as ConfigError).code).toBe("CONFIG_INVALID"); }
     }
     // A readable-but-unsupported version is distinguishable from a malformed document.
-    for (const value of [{ schemaVersion: 3 }, { schemaVersion: 99 }]) {
+    for (const value of [{ schemaVersion: 4 }, { schemaVersion: 99 }]) {
       try { parseConfigDocument(value); expect.fail("configuration should be rejected"); }
       catch (error) {
         expect(error).toBeInstanceOf(ConfigError);
@@ -20,7 +20,7 @@ describe("configuration schema", () => {
     }
     expect(() => parseConfigPatch({ schemaVersion: 1 })).toThrow(ConfigError);
     expect(configSchema).toMatchObject({ required: ["schemaVersion"], additionalProperties: false,
-      properties: { schemaVersion: { const: 2 }, modelParameters: { additionalProperties: false } } });
+      properties: { schemaVersion: { const: 3 }, modelParameters: { additionalProperties: false } } });
     expect(Object.isFrozen(configSchema)).toBe(true);
   });
 
@@ -134,5 +134,48 @@ describe("configuration schema", () => {
     const properties = (configSchema as unknown as { properties: Record<string, Record<string, unknown>> }).properties;
     expect(properties.mcp).toMatchObject({ type: "object", required: ["servers"], additionalProperties: false });
     expect(properties.mcp?.properties).toMatchObject({ servers: { maxItems: 8 } });
+  });
+
+  it("accepts a provider registry and a model selection, and re-parses them", () => {
+    const parsed = parseConfigPatch({
+      model: { provider: "deepseek", id: "deepseek-chat" },
+      providers: {
+        deepseek: {
+          kind: "openai-chat",
+          baseUrl: "https://api.deepseek.com/v1",
+          credential: { env: "DEEPSEEK_API_KEY" },
+          models: [{ id: "deepseek-chat", contextWindowTokens: 65_536, capabilities: { imageInput: false } }],
+          discovery: { enabled: false },
+        },
+        local: { kind: "openai-chat", baseUrl: "http://127.0.0.1:11434/v1", models: [] },
+      },
+    });
+    expect(parsed.model).toEqual({ provider: "deepseek", id: "deepseek-chat" });
+    expect(parsed.providers?.deepseek?.models[0]).toMatchObject({ id: "deepseek-chat", contextWindowTokens: 65_536 });
+    // The resolver re-parses every layer, so a parsed value must survive.
+    expect(parseConfigPatch(parsed)).toEqual(parsed);
+    expect(Object.isFrozen(parsed.providers)).toBe(true);
+  });
+
+  it("rejects provider documents that cannot be executed safely", () => {
+    for (const providers of [
+      {},
+      { "1bad": { kind: "openai-chat", baseUrl: "https://example.invalid/v1", models: [] } },
+      { Remote: { kind: "openai-chat", baseUrl: "https://example.invalid/v1", models: [] } },
+      { p: { kind: "unknown-kind", baseUrl: "https://example.invalid/v1", models: [] } },
+      { p: { kind: "openai-chat", baseUrl: "http://example.invalid/v1", models: [] } },
+      { p: { kind: "openai-chat", baseUrl: "https://user:pass@example.invalid/v1", models: [] } },
+      { p: { kind: "openai-chat", baseUrl: "https://example.invalid/v1?x=1", models: [] } },
+      { p: { kind: "openai-chat", baseUrl: "https://example.invalid/v1", models: [], extra: true } },
+      { p: { kind: "openai-chat", baseUrl: "https://example.invalid/v1", models: [{ id: "m", contextWindowTokens: 0 }] } },
+      { p: { kind: "openai-chat", baseUrl: "https://example.invalid/v1", models: [{ id: "m", capabilities: { unknown: true } }] } },
+      { p: { kind: "openai-chat", baseUrl: "https://example.invalid/v1", models: [], credential: {} } },
+      { p: { kind: "openai-chat", baseUrl: "https://example.invalid/v1", models: [], discovery: {} } },
+    ]) {
+      expect(() => parseConfigPatch({ providers })).toThrow(ConfigError);
+    }
+    for (const model of [{}, { provider: "openai" }, { provider: "OpenAI", id: "x" }, { provider: "openai", id: "" }, { provider: "openai", id: "x", extra: 1 }]) {
+      expect(() => parseConfigPatch({ model })).toThrow(ConfigError);
+    }
   });
 });
