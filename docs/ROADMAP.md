@@ -517,7 +517,11 @@ queued → preparing → sampling
 >
 > 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（125 个文件，1658 passed / 5 skipped）与 verify-pack 零依赖断言通过；未执行 live API 或新的跨平台 CI。
 >
-> 剩余：配置版本迁移及独立 ADR-0016、正式 keychain adapter、OTel、protocol schema 生成、pack 元数据与 provenance 门槛交接。真实副作用仍须独立 durability 门槛，不据本次模型入口接入宣告 Alpha。
+> 第十一批「可选 OTLP 遥测」已落地（2026-11-04）：新增 `ports/telemetry.ts`、`ports/telemetry-exporter.ts`、`adapters/telemetry/{otlp-json,otlp-http-exporter}.ts` 与 `application/observability/telemetry-runtime.ts`。只由 `NEXORA_OTEL_EXPORTER_OTLP_ENDPOINT`（可选 `NEXORA_OTEL_SERVICE_NAME`）开启，项目配置不能开关或重定向；非法 endpoint（非 http/https、带凭据）进入 disabled 状态并记录 `otel_endpoint_invalid`。自带 OTLP/HTTP JSON 编码，不引入 SDK：资源属性仅 service.name/service.version，span 树为 `nexora.turn` → `nexora.model.request` / `nexora.tool.execute`，指标为 turn/model/tool duration（固定直方图边界）、model retries 与 tokens。属性与标签复用 `telemetryAttributeKeys` 白名单，Thread/Turn/Step/Call ID、路径、prompt、工具参数与输出在编码层再过滤。缓冲 512 span/128 series/每 series 1024 样本，分批 POST，单请求 512 KiB 与 2 秒超时，socket unref；错误/非 2xx/超时只计失败，不重试不抛出；CLI 退出最多等 1.5 秒 flush。决策记录见 ADR-0043（Accepted）。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、完整普通 Vitest（128 个文件，1674 passed / 5 skipped）、loopback collector 端到端与 verify-pack 零依赖断言通过；未连接真实 collector 或 live API，未执行新的跨平台 CI。
+>
+> 剩余：配置版本迁移及独立 ADR-0016、正式 keychain adapter、protocol schema 生成、pack 元数据与 provenance 门槛交接。真实副作用仍须独立 durability 门槛，不据本次模型入口接入宣告 Alpha。
 
 ### 目标
 

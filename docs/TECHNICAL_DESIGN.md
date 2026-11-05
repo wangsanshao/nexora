@@ -1182,30 +1182,37 @@ Skills 是：
 
 ### 16.2 OpenTelemetry
 
-opt-in traces/metrics：
+opt-in traces/metrics（ADR-0043），只由环境变量开启：
+
+- `NEXORA_OTEL_EXPORTER_OTLP_ENDPOINT`（必填，http/https，不可带凭据）
+- `NEXORA_OTEL_SERVICE_NAME`（可选，默认 `nexora`）
+
+已实现的 span 树：
 
 ```text
 nexora.turn
-├── nexora.model.request
-├── nexora.tool.execute
-├── nexora.mcp.call
-├── nexora.persistence.flush
-└── nexora.context.compact
+├── nexora.model.request   (每次 sampling step 一个)
+└── nexora.tool.execute    (有 accepted calls 时一个)
 ```
 
-指标：
+已实现的指标：
 
-- Turn latency 和 TTFT。
-- model retry。
-- tool duration/error。
-- token usage。
-- context usage。
-- output truncation。
-- queue depth。
-- journal flush latency。
-- SQLite projection lag。
+| 名称 | 类型 | 单位 | 标签 |
+| --- | --- | --- | --- |
+| `nexora.turn.duration` | histogram | ms | status |
+| `nexora.model.request.duration` | histogram | ms | provider, status |
+| `nexora.tool.execution.duration` | histogram | ms | status |
+| `nexora.model.retries` | sum | 1 | provider, code |
+| `nexora.model.tokens` | sum | 1 | provider, kind |
 
-Thread ID、文件路径和 call ID 不作为 metric label，避免高基数。
+边界与失败语义：
+
+- 属性与标签复用 `telemetryAttributeKeys` 白名单，Thread/Turn/Step/Call ID、路径、prompt、工具参数与输出不会进入 payload（编码层再过滤一次）。
+- 缓冲上限 512 span / 128 series / 每 series 1024 样本；每批 128 span 或 64 series；单请求 512 KiB；每请求 2 秒超时；socket `unref()`。
+- 错误、非 2xx、超时只增加 `failures`，不重试、不抛出、不写 stdout/stderr；CLI 退出最多等待 1.5 秒 flush。
+- 直方图边界固定为 10/25/50/100/250/500/1000/2500/5000/10000 ms；未注册指标名按 sum/1 处理。
+
+尚未实现：TTFT、context usage、queue depth、journal flush latency、projection lag、output truncation 指标，`nexora.mcp.call`（阶段 7）、`nexora.persistence.flush` 与 `nexora.context.compact` span，采样与批量重试。
 
 ### 16.3 Doctor
 
