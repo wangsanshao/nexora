@@ -64,12 +64,17 @@ export function resolveConfig(options: ResolveConfigOptions): ResolvedConfig {
     // A layer that sets the legacy pair replaces the model wholesale; otherwise
     // a stale `model` from a lower layer would survive the projection.
     const currentModel = config.model ?? { provider: config.provider, id: config.modelName };
+    // The legacy `provider` flag says *how* to reach a model (scripted or a real
+    // endpoint), not which configured provider to use: `--provider openai` must
+    // not rename a selection that already names `deepseek`.
+    const legacyProvider = patch.provider === "scripted"
+      ? "scripted"
+      : patch.provider === "openai" && currentModel.provider === "scripted"
+        ? "openai"
+        : currentModel.provider;
     const mergedModel = patch.model ?? (
       patch.provider !== undefined || patch.modelName !== undefined
-        ? {
-            provider: patch.provider ?? currentModel.provider,
-            id: patch.modelName ?? currentModel.id,
-          }
+        ? { provider: legacyProvider, id: patch.modelName ?? currentModel.id }
         : currentModel
     );
     if (patch.model !== undefined) {

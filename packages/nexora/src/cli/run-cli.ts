@@ -381,11 +381,21 @@ async function runCliInner(args: readonly string[], io: CliIo, version: string, 
     return runMcpCommand(args.slice(1), io);
   }
   if (args[0] === "auth") {
+    // `auth` is a read-only probe, so a broken configuration must not hide the
+    // credential status: fall back to the default provider list instead.
+    let resolved = options.resolvedConfig;
+    if (resolved === undefined) {
+      try {
+        resolved = readCliConfiguration([], "config", options.configuration);
+      } catch {
+        resolved = undefined;
+      }
+    }
     return runAuthCommand(
       args.slice(1),
       io,
       options.configuration?.environment,
-      authProviders(options.resolvedConfig),
+      authProviders(resolved),
     );
   }
   if (args[0] !== "exec") {

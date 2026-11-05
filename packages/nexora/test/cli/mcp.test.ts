@@ -55,9 +55,11 @@ describe("MCP CLI wiring", () => {
     const capture = io();
     const config = path.join(root(), "mcp.json");
     writeFileSync(config, JSON.stringify({ schemaVersion: 1, servers: [{ name: "s", command: "node" }] }));
+    // An isolated HOME keeps the developer's own config from deciding the
+    // provider for this test.
     expect(await runCli([
       "exec", "--workspace", root(), "--state-dir", root(), "--mcp-config", config, "hello",
-    ], capture.io, "test")).toBe(2);
+    ], capture.io, "test", { configuration: { homeDirectory: root(), environment: {} } })).toBe(2);
     expect(capture.stderr()).toContain("MCP servers require --provider openai");
   });
 

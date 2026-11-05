@@ -205,4 +205,20 @@ describe("six-layer configuration resolver", () => {
         .toThrow(expect.objectContaining({ code: "CONFIG_POLICY_VIOLATION" }));
     }
   });
+
+  it("does not let the legacy provider flag rename a configured provider", () => {
+    const providers = { deepseek: { kind: "openai-chat" as const, baseUrl: "https://api.deepseek.com/v1", models: [] } };
+    const selection = { provider: "deepseek", id: "deepseek-chat" };
+
+    // `--provider openai` selects a real endpoint; it must not overwrite the
+    // provider the user configured, or the registry lookup fails with
+    // provider_unknown.
+    const resolved = resolveConfig({ defaults, user: { providers, model: selection }, cli: { provider: "openai" } });
+    expect(resolved.config.model).toEqual(selection);
+    expect(resolved.config.provider).toBe("openai");
+
+    const scripted = resolveConfig({ defaults, user: { providers, model: selection }, cli: { provider: "scripted" } });
+    expect(scripted.config.model?.provider).toBe("scripted");
+    expect(scripted.config.provider).toBe("scripted");
+  });
 });

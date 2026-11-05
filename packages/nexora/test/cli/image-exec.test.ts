@@ -194,7 +194,7 @@ describe("exec image submission over loopback SSE", () => {
     const env = fixture();
     const scripted = ["--workspace", env.workspace, "--state-dir", env.state];
 
-    expect(await runCli(["exec", ...scripted, "--image", "images/one.png", "Describe."], env, "test")).toBe(2);
+    expect(await runCli(["exec", ...scripted, "--image", "images/one.png", "Describe."], env, "test", env.options)).toBe(2);
     expect(env.stderr.lines.join("")).toContain("--image requires an image-capable provider");
 
     const fakeStdout = new OutputSink();
