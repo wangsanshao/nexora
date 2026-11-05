@@ -24,6 +24,7 @@ import { PolicyEngine } from "../application/tools/policy-engine.js";
 import { AgentClient } from "../application/client/agent-client.js";
 import { createWriteToolGate } from "../application/tools/side-effect-safety-gate.js";
 import { McpConfigError, hasNetworkTransport, readMcpConfigFile } from "../application/tools/mcp-config.js";
+import { createCliApprovalResolver } from "./approval-policy.js";
 import { McpStartError, openMcpTools, type McpToolSource } from "../adapters/mcp/stdio-mcp-tool-source.js";
 import type { ToolDefinition } from "../application/tools/tool-registry.js";
 import { ToolRegistry } from "../application/tools/tool-registry.js";
@@ -49,6 +50,7 @@ import { AppServer, type AppServerThreadSummary } from "../app-server/server.js"
 import { runAuthCommand } from "./commands/auth.js";
 import { runConfigCommand } from "./commands/config.js";
 import { runProtocolCommand } from "./commands/protocol.js";
+import { runMcpCommand } from "./commands/mcp.js";
 import { runDoctorCommand } from "./commands/doctor.js";
 import { readCliConfiguration, requireRunnableConfiguration, configFailureMessage, type CliConfigurationOptions } from "./configuration.js";
 import type { ResolvedConfig } from "../application/config/resolver.js";
@@ -137,6 +139,7 @@ Commands:
   config [read]   Print layered configuration, origins and project trust [--workspace <path>] [--state-dir <path>]
   config schema   Print the strict JSONC configuration schema
   protocol schema [jsonl|all]  Print the frozen public protocol schema
+  mcp status --config <path>  Inspect configured MCP servers without starting them
   config trust    Trust the inspected project config --workspace <path> --hash <sha256>
   config revoke   Revoke project config trust --workspace <path>
   auth status     Report local credential status, never the value or remote validity
@@ -349,6 +352,9 @@ async function runCliInner(args: readonly string[], io: CliIo, version: string, 
   }
   if (args[0] === "protocol") {
     return runProtocolCommand(args.slice(1), io);
+  }
+  if (args[0] === "mcp") {
+    return runMcpCommand(args.slice(1), io);
   }
   if (args[0] === "auth") {
     return runAuthCommand(args.slice(1), io, options.configuration?.environment);
@@ -1440,26 +1446,6 @@ function jsonlResultStatus(status: string): "completed" | "interrupted" | "faile
   return status === "completed" || status === "interrupted" || status === "failed" ? status : "unknown";
 }
 
-function createCliApprovalResolver(options: { readonly allowApplyPatch: boolean; readonly allowMetadataLoss?: boolean }): ApprovalResolver {
-  const readonlyTools = new Set(["read_file", "list_files", "search_text"]);
-  return {
-    async resolve({ intent, decision, signal, purpose }) {
-      if (signal.aborted) return { status: "cancelled", reason: "approval_wait_cancelled" };
-      // Metadata loss (ACL/xattr/timestamps) is a separate risk: it needs its own
-      // acknowledgement rather than riding on the durability acceptance.
-      if (purpose === "metadata-loss") {
-        return options.allowMetadataLoss === true
-          ? { status: "approved" }
-          : { status: "denied", reason: "cli_metadata_loss_denied" };
-      }
-      if (decision.risk === "read" && readonlyTools.has(intent.tool.name)) return { status: "approved" };
-      if (options.allowApplyPatch && intent.tool.name === "apply_patch" && decision.risk === "write" && intent.backend.kind === "file" && intent.backend.revision === "node-file-patch:v2") {
-        return { status: "approved" };
-      }
-      return { status: "denied", reason: "cli_exec_denied" };
-    },
-  };
-}
 
 function findToolOutputFailure(items: readonly ModelItem[]): string | null {
   for (const item of items) {

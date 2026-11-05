@@ -1,6 +1,12 @@
 #!/usr/bin/env node
 // Minimal MCP stdio server used by adapter tests: NDJSON requests, no SDK.
+import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+
+const logFile = process.env.FAKE_MCP_LOG;
+function log(line) {
+  if (typeof logFile === "string" && logFile.length > 0) appendFileSync(logFile, `${line}\n`);
+}
 
 const tools = [
   {
@@ -67,10 +73,12 @@ lines.on("line", (line) => {
     return;
   }
   if (method === "tools/list") {
+    log("list");
     send({ jsonrpc: "2.0", id, result: { tools } });
     return;
   }
   if (method === "tools/call") {
+    log("call");
     const name = params?.name;
     const args = params?.arguments ?? {};
     if (name === "boom") {

@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
@@ -27,12 +30,68 @@ describe("stdio MCP tool source", () => {
       expect(source.tools.map((tool) => tool.name).sort()).toEqual([
         "mcp__fake__boom", "mcp__fake__count", "mcp__fake__echo", "mcp__fake__huge",
       ]);
-      expect(source.servers).toEqual([{ name: "fake", readOnly: true, toolCount: 4 }]);
+      expect(source.servers).toEqual([{ name: "fake", readOnly: true, toolCount: 4, skippedCount: 1 }]);
       const echo = source.tools.find((tool) => tool.name === "mcp__fake__echo")!;
-      expect(echo).toMatchObject({ sideEffect: "read", concurrency: "parallel-safe" });
-      expect(echo.revision).toBe("mcp-fake-v1");
+      expect(echo).toMatchObject({
+        sideEffect: "read",
+        concurrency: "parallel-safe",
+        revision: "mcp-fake-v1",
+        backend: { kind: "mcp", revision: "mcp-fake-v1" },
+      });
     } finally {
       await source.close();
+    }
+  }, 20_000);
+
+  it("exposes only allowlisted tools and counts the rest as skipped", async () => {
+    const config = parseMcpConfig({
+      schemaVersion: 1,
+      servers: [{
+        name: "fake",
+        command: process.execPath,
+        args: [fixture],
+        readOnly: true,
+        tools: ["echo", "count"],
+        timeoutMs: 5_000,
+      }],
+    });
+    const source = await openMcpTools(config, { version: "test", startTimeoutMs: 5_000 });
+    try {
+      expect(source.tools.map((tool) => tool.name).sort()).toEqual(["mcp__fake__count", "mcp__fake__echo"]);
+      expect(source.servers).toEqual([{ name: "fake", readOnly: true, toolCount: 2, skippedCount: 3 }]);
+    } finally {
+      await source.close();
+    }
+  }, 20_000);
+
+  it("lists the catalog once and reuses it for every call", async () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "nexora-mcp-log-"));
+    try {
+      const log = path.join(directory, "requests.log");
+      const config = parseMcpConfig({
+        schemaVersion: 1,
+        servers: [{
+          name: "fake",
+          command: process.execPath,
+          args: [fixture],
+          env: { FAKE_MCP_LOG: log },
+          readOnly: true,
+          timeoutMs: 5_000,
+        }],
+      });
+      const source = await openMcpTools(config, { version: "test", startTimeoutMs: 5_000 });
+      try {
+        const echo = source.tools.find((tool) => tool.name === "mcp__fake__echo")!;
+        await echo.execute({ text: "one" }, { signal: new AbortController().signal });
+        await echo.execute({ text: "two" }, { signal: new AbortController().signal });
+      } finally {
+        await source.close();
+      }
+      const lines = readFileSync(log, "utf8").trim().split("\n");
+      expect(lines.filter((line) => line === "list")).toHaveLength(1);
+      expect(lines.filter((line) => line === "call")).toHaveLength(2);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
     }
   }, 20_000);
 

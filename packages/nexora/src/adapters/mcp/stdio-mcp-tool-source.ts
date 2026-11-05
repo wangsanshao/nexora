@@ -27,7 +27,10 @@ export class McpStartError extends Error {
 export interface McpServerSummary {
   readonly name: string;
   readonly readOnly: boolean;
+  /** Tools exposed after the allowlist, schema and size checks. */
   readonly toolCount: number;
+  /** Tools the server offered that were not exposed. */
+  readonly skippedCount: number;
 }
 
 export interface McpToolSource {
@@ -210,6 +213,9 @@ function buildTool(
     name: localName,
     description,
     revision: `mcp-${server.name}-v1`,
+    // The backend is part of the canonical intent, so approvals and snapshots
+    // record that this tool belongs to an MCP server rather than "none".
+    backend: { kind: "mcp", revision: `mcp-${server.name}-v1` },
     // Side effect follows the operator's assertion, not the server annotation:
     // a tool that writes must not be able to declare itself read-only.
     sideEffect: server.readOnly ? "read" : "process",
@@ -278,14 +284,25 @@ export async function openMcpTools(config: McpConfig, options: OpenMcpToolSource
           void client.close().catch(() => undefined);
         });
         let accepted = 0;
+        let skipped = 0;
         for (const remote of listed) {
-          if (accepted >= maxToolsPerServer) break;
+          if (accepted >= maxToolsPerServer) { skipped += 1; continue; }
+          const remoteName = remote["name"];
+          if (server.tools !== undefined && (typeof remoteName !== "string" || !server.tools.includes(remoteName))) {
+            skipped += 1;
+            continue;
+          }
           const tool = buildTool(server, remote, client, usedNames, compile);
-          if (tool === null) continue;
+          if (tool === null) { skipped += 1; continue; }
           tools.push(tool);
           accepted += 1;
         }
-        servers.push(Object.freeze({ name: server.name, readOnly: server.readOnly, toolCount: accepted }));
+        servers.push(Object.freeze({
+          name: server.name,
+          readOnly: server.readOnly,
+          toolCount: accepted,
+          skippedCount: skipped,
+        }));
       } catch {
         throw new McpStartError("mcp_tools_unavailable");
       }

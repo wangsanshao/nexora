@@ -102,6 +102,22 @@ describe("MCP configuration", () => {
     }))).toBe("mcp_config_invalid");
   });
 
+  it("validates the per-server tool allowlist", () => {
+    const allowlisted = parseMcpConfig({
+      schemaVersion: 1,
+      servers: [{ name: "srv", command: "node", tools: ["echo", "ns.tool:v1"] }],
+    });
+    expect(allowlisted.servers[0]).toMatchObject({ tools: ["echo", "ns.tool:v1"] });
+
+    expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ name: "srv", command: "node", tools: [] }] }))).toBe("mcp_config_invalid");
+    expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ name: "srv", command: "node", tools: ["dup", "dup"] }] }))).toBe("mcp_config_invalid");
+    expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ name: "srv", command: "node", tools: ["bad name"] }] }))).toBe("mcp_config_invalid");
+    expect(code(() => parseMcpConfig({
+      schemaVersion: 1,
+      servers: [{ name: "srv", command: "node", tools: Array.from({ length: 65 }, (_, index) => `t${index}`) }],
+    }))).toBe("mcp_config_limit_exceeded");
+  });
+
   it("bounds the timeout", () => {
     expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ name: "a", command: "node", timeoutMs: 10 }] }))).toBe("mcp_config_invalid");
     expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ name: "a", command: "node", timeoutMs: 120_001 }] }))).toBe("mcp_config_invalid");

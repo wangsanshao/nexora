@@ -12,6 +12,8 @@ export interface McpServerBaseConfig {
   /** Operator assertion that this server only reads. Annotations are not trusted. */
   readonly readOnly: boolean;
   readonly timeoutMs: number;
+  /** Optional allowlist of remote tool names; absent means every tool is exposed. */
+  readonly tools?: readonly string[];
 }
 
 export interface McpStdioServerConfig extends McpServerBaseConfig {
@@ -44,6 +46,7 @@ export const mcpLimits = Object.freeze({
   maxUrlChars: 2_048,
   maxHeaders: 16,
   maxHeaderValueChars: 2_048,
+  maxToolAllowlist: 64,
   maxConfigBytes: 65_536,
   minTimeoutMs: 1_000,
   maxTimeoutMs: 120_000,
@@ -68,6 +71,7 @@ export class McpConfigError extends Error {
 const serverNamePattern = /^[a-z][a-z0-9_-]{0,31}$/;
 const envNamePattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const headerNamePattern = /^[A-Za-z0-9-]{1,64}$/;
+const toolNamePattern = /^[A-Za-z0-9_.:-]{1,128}$/;
 const loopbackHosts = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
 function invalid(): never {
@@ -125,6 +129,19 @@ function parseHeaders(value: unknown): Readonly<Record<string, string>> {
   return Object.freeze(parsed);
 }
 
+function parseToolAllowlist(value: unknown): readonly string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length === 0) invalid();
+  if (value.length > mcpLimits.maxToolAllowlist) limit();
+  const names: string[] = [];
+  for (const entry of value) {
+    const name = boundedString(entry, 128);
+    if (!toolNamePattern.test(name) || names.includes(name)) invalid();
+    names.push(name);
+  }
+  return Object.freeze(names);
+}
+
 function parseServer(raw: unknown, names: Set<string>): McpServerConfig {
   const server = plainObject(raw);
   const name = boundedString(server["name"], 32);
@@ -138,12 +155,14 @@ function parseServer(raw: unknown, names: Set<string>): McpServerConfig {
   if (typeof timeoutMs !== "number" || !Number.isSafeInteger(timeoutMs)
     || timeoutMs < mcpLimits.minTimeoutMs || timeoutMs > mcpLimits.maxTimeoutMs) invalid();
 
+  const tools = parseToolAllowlist(server["tools"]);
+
   const hasCommand = server["command"] !== undefined;
   const hasUrl = server["url"] !== undefined;
   if (hasCommand === hasUrl) invalid();
 
   if (hasCommand) {
-    exactKeys(server, ["name", "command", "args", "env", "readOnly", "timeoutMs"]);
+    exactKeys(server, ["name", "command", "args", "env", "readOnly", "timeoutMs", "tools"]);
     const command = boundedString(server["command"], mcpLimits.maxCommandChars);
     const rawArgs: unknown = server["args"] === undefined ? [] : server["args"];
     if (!Array.isArray(rawArgs)) invalid();
@@ -167,10 +186,11 @@ function parseServer(raw: unknown, names: Set<string>): McpServerConfig {
       env: Object.freeze(parsedEnv),
       readOnly,
       timeoutMs,
+      ...(tools === undefined ? {} : { tools }),
     });
   }
 
-  exactKeys(server, ["name", "url", "headers", "readOnly", "timeoutMs"]);
+  exactKeys(server, ["name", "url", "headers", "readOnly", "timeoutMs", "tools"]);
   const url = assertEndpoint(boundedString(server["url"], mcpLimits.maxUrlChars));
   return Object.freeze({
     kind: "http" as const,
@@ -179,6 +199,7 @@ function parseServer(raw: unknown, names: Set<string>): McpServerConfig {
     headers: parseHeaders(server["headers"]),
     readOnly,
     timeoutMs,
+    ...(tools === undefined ? {} : { tools }),
   });
 }
 

@@ -90,7 +90,7 @@ describe("streamable HTTP MCP transport", () => {
     const source = await openMcpTools(httpConfig(fake.url), { version: "test", startTimeoutMs: 5_000 });
     try {
       expect(source.tools.map((tool) => tool.name)).toEqual(["mcp__remote__lookup"]);
-      expect(source.servers).toEqual([{ name: "remote", readOnly: true, toolCount: 1 }]);
+      expect(source.servers).toEqual([{ name: "remote", readOnly: true, toolCount: 1, skippedCount: 0 }]);
 
       const lookup = source.tools[0]!;
       const output = await lookup.execute({ key: "k1" }, { signal: new AbortController().signal });
