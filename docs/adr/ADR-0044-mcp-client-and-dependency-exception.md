@@ -4,7 +4,7 @@
 
 Accepted
 
-阶段 7 前三批（stdio、Streamable HTTP 与 client-side 校验）在本地 macOS 验收通过后接受。catalog revision、MCP doctor、reconnect 仍未实现。
+阶段 7 前四批（stdio、Streamable HTTP、client-side 校验、取消与握手重试）在本地 macOS 验收通过后接受。catalog revision（跨 invocation 刷新）与 SSE 恢复仍未实现。
 
 ## 实施状态
 
@@ -19,6 +19,8 @@ Accepted
 - CLI/TUI/app-server 共用 `--mcp-config`；`--fake` 与 scripted preview 明确拒绝。
 - 每个服务器可声明 `tools` 白名单（≤64 个名称）；未声明的工具不注册，`skippedCount` 记录被白名单、schema、尺寸或上限过滤掉的数量。
 - `nexora mcp status --config <path>` 只读展示配置：名称、`kind`、`readOnly`、timeout、白名单与 header/env **名称**；不 spawn、不联网，也不输出命令行、URL、环境值或 header 值。
+- 启动握手失败会再试一次（间隔 200 ms，共两次）；工具调用失败不会重试，并让该 server 在本次 invocation 内保持不可用。
+- Turn 的 signal 直接传给 `callTool`：取消时 SDK 发送 `notifications/cancelled`，客户端侧映射为 `mcp_request_cancelled`，server 不被标记为故障。
 
 ## 背景
 
@@ -65,10 +67,12 @@ MCP 工具进入同一个 `ToolRegistry`、`PolicyEngine`、approval 与 durabil
 
 启动时一次性列全工具并注册到 `ToolRegistry`，`catalogRevision`/`visibleSpecsHash` 由现有 registry 计算。服务器中途新增的工具只在下一次 invocation 可见，保证一个 Step 内的工具集合稳定。
 
-### 有界、无重连、失败固定码
+### 有界、只重试握手、失败固定码
 
 - 握手与 `tools/list` 各受启动预算约束；超时会关闭该 server 并让整个 invocation 失败（`mcp_server_unavailable` / `mcp_tools_unavailable`），不静默跳过。
-- 调用阶段的任何失败都映射为 `mcp_tool_error`（工具自报错误）或 `mcp_server_unavailable`（传输/超时），不自动重连、不重试。
+- **只有握手可以重试**：第一次失败后等 200 ms 再试一次，最多两次。握手没有副作用，重试是安全的；工具调用可能有副作用，重试等于允许重复执行。
+- 调用阶段的失败映射为 `mcp_tool_error`（工具自报错误）或 `mcp_server_unavailable`（传输/超时）。后者把 server 标记为本次 invocation 内不可用，后续调用直接失败而不重建连接——崩溃后的重连无法证明第一次调用没有已经产生效果。
+- 取消走 Turn 的 `AbortSignal`：SDK 向服务器发送 `notifications/cancelled` 并结束本地等待，客户端侧映射为 `mcp_request_cancelled`。取消不是故障，server 保持可用；这就是 Phase 7 要求的第一种"恢复"语义。
 - 输出按内容块裁剪，二进制只保留大小；错误消息不包含命令、参数或服务器输出。
 
 ## 替代方案
@@ -96,7 +100,7 @@ MCP 工具进入同一个 `ToolRegistry`、`PolicyEngine`、approval 与 durabil
 - HTTP 使用 SDK 的 `fetch` 路径（包装后有界），与模型 transport 的自实现 HTTP 不是同一份代码；两条出站路径各自维护。
 - `format` 不校验：`email`/`uri` 等注解会被忽略。需要格式断言时应由服务器承担，或未来引入 `ajv-formats` 并单独评估依赖。
 - 客户端不做 JSON Schema 校验（服务端负责）；请求参数只做"必须是对象"的形状检查。
-- 没有 reconnect、catalog 变更检测或跨 invocation 刷新；服务器崩溃后本次 invocation 的工具调用全部失败。
+- 没有 catalog 变更检测或跨 invocation 刷新；服务器在调用中崩溃后，本次 invocation 的后续调用全部失败，这是刻意的取舍（不重连以免重复副作用）。只有启动握手会在失败后重试一次。
 - MCP 非只读工具在当前 durability 档下不可用：即使操作者愿意批准，`process` 仍被门禁拒绝。要开放必须先有 OS-crash 证据或为该类工具定义可检测的重复执行保护。
 - `mcp status` 不会告诉你服务器实际提供了什么（那需要启动服务器），它只反映配置。
 - 环境变量白名单可能需要随真实服务器补充，属于有意的收缩。
@@ -109,13 +113,14 @@ MCP 工具进入同一个 `ToolRegistry`、`PolicyEngine`、approval 与 durabil
 4. `test/cli/mcp.test.ts`：fake/scripted 拒绝、不可读配置 → exit 2、无法启动 → exit 1、固定码。
 5. `test/adapters/mcp/streamable-http-tool-source.test.ts`：loopback HTTP 的握手、catalog、调用与 `authorization` 透传；不可达端点固定错误；`readOnly` 映射。
 6. `test/cli/mcp.test.ts`：HTTP 配置缺少 `--allow-mcp-network` 时 exit 2 且不发请求。
-7. `pnpm verify:pack`：依赖 allowlist、安装后依赖一致、预取后离线重装、SBOM 列出依赖。
+7. `test/adapters/mcp/stdio-mcp-tool-source.test.ts`：首次握手失败后重试成功（进程启动两次、`tools/list` 一次）；调用中崩溃的 server 不再被连接（`call` 只出现一次）；中止 signal 会把 `notifications/cancelled` 送达服务器，映射为 `mcp_request_cancelled`，且同一 server 的后续调用仍成功。
+8. `pnpm verify:pack`：依赖 allowlist、安装后依赖一致、预取后离线重装、SBOM 列出依赖。
 
 ## 复审条件
 
 - 需要 OAuth、SSE 恢复（resumption token）或 mTLS。
 - 需要把 HTTP 允许的 loopback 规则扩展到远程或企业网关。
 - 需要校验 `format` 或业务级约束（当前只做 2020-12 结构校验）。
-- 需要 reconnect、catalog 变更检测或 MCP doctor。
+- 需要 reconnect、catalog 变更检测或 MCP doctor；或需要在调用阶段也重试（必须先证明重复执行可检测）。
 - SDK 大版本升级或依赖树显著变化。
 - 需要把 MCP 配置迁移进 `~/.nexora/config.jsonc`（需要 schemaVersion 2 与 trust 规则）。

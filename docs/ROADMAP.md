@@ -561,7 +561,11 @@ queued → preparing → sampling
 >
 > 本批本地验收（macOS，2026-11-04）：类型检查、approval resolver 全分支单测（内置读/MCP 读/伪 MCP/写与进程/apply_patch 后端/metadata-loss/取消）、MCP 工具 backend 断言、`verify-pack` 通过。
 >
-> 剩余：cancel/reconnect 与 SSE resumption、跨 invocation 的 catalog 刷新、把 MCP 配置迁入用户配置（schemaVersion 2）；以及 OS-crash 证据与发布门槛。
+> 第二十二批「MCP 取消与故障隔离」已落地（2026-11-04）：Turn 的 `AbortSignal` 直接传给 `client.callTool`，SDK 因此向服务器发送 `notifications/cancelled` 并结束本地等待，客户端侧映射为 `mcp_request_cancelled`；取消不是故障，同一 server 的后续调用仍然成功。启动握手允许一次重试（间隔 200 ms，共两次），因为握手没有副作用；工具调用**不重试**——失败即把该 server 标记为本次 invocation 内不可用，后续调用直接返回 `mcp_server_unavailable`，避免重复执行可能已经产生的效果。fake server 增加 `die`/`sleep` 工具与一次性启动失败开关，测试用请求日志断言"启动两次、`tools/list` 一次"、"崩溃后 `call` 只出现一次"、"取消已送达服务器且会话仍可用"。
+>
+> 本批本地验收（macOS，2026-11-04）：类型检查、重试/崩溃/取消三组 adapter 测试（真实 SDK 对 fake stdio server）、`verify-pack` 通过；未做 SSE resumption，未验证网络分区下的行为。
+>
+> 剩余：SSE resumption、跨 invocation 的 catalog 刷新、把 MCP 配置迁入用户配置（schemaVersion 2）；以及 OS-crash 证据与发布门槛。
 
 ### 目标
 
@@ -625,7 +629,7 @@ queued → preparing → sampling
 - Ajv 2020 schema validation。
 - namespace 和 collision policy。
 - MCP policy/approval。
-- output cap、cancel、reconnect。
+- output cap、cancel、故障隔离（不重连）与握手重试。
 - MCP doctor/status。
 
 ### 测试

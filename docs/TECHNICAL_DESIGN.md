@@ -1157,6 +1157,8 @@ built-in defaults
 - tool 名使用稳定 namespace。
 - catalog 数量、schema 深度/字节、output 字节均有上限。
 - MCP annotation 只是提示，不是信任依据。
+- 取消沿 Turn 的 `AbortSignal` 传到 `callTool`，由 SDK 转发 `notifications/cancelled`；取消不影响会话可用性。
+- 只有启动握手可重试（一次）；工具调用失败后该 server 在本次 invocation 内不再连接，避免重复副作用。
 
 ### 15.2 Skills
 

@@ -78,7 +78,8 @@ nexora exec --provider openai --model <id> --allow-model-network --mcp-config ./
 - 也支持 Streamable HTTP：把 `command`/`args`/`env` 换成 `url`（远程必须 `https:`，`http:` 仅限 loopback），并可带 `headers`；含 HTTP 服务器时必须同时给出 `--allow-mcp-network`。
 - 每个 server 可用 `tools` 白名单限制暴露的工具；`nexora mcp status --config <path>` 只读查看配置（不启动服务、不输出 URL/环境值/header 值）。
 - `exec` 会自动批准 `readOnly` 的 MCP 只读工具；非只读工具需要 `dangerous-host-access`，且在当前 durability 档下会被拒绝（approval 不能覆盖 durability）。
-- 参数在客户端按 JSON Schema 2020-12 校验（不做类型强制/默认值/format 检查）；schema 无法编译的工具不会注册。reconnect/SSE resumption 与 MCP doctor 尚未实现。
+- 参数在客户端按 JSON Schema 2020-12 校验（不做类型强制/默认值/format 检查）；schema 无法编译的工具不会注册。
+- Ctrl-C 取消会转发给服务器（`notifications/cancelled`），会话保持可用；工具调用失败后该 server 本次运行内不再连接（不重试，避免重复副作用），只有启动握手会重试一次。SSE resumption 与 MCP doctor 尚未实现。
 - 子进程只继承 `PATH`/`HOME` 等白名单环境变量，不会拿到 `OPENAI_API_KEY`。
 
 ## 遥测（opt-in）
