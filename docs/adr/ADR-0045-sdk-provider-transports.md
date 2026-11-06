@@ -37,7 +37,7 @@ P4 落地"per-Turn 模型解析"：
 P5 落地 `openai-chat` 适配器：
 
 - `adapters/model/openai-chat-model-provider.ts`：`chat.completions` 流式映射到同一套 neutral event（文本、工具调用、usage、`finish_reason: length` → `incomplete`）。
-- 线协议表达不了的项被**丢弃而不是近似**：reasoning summary 与 opaque state；适配器因此拒绝声明 `providerOpaqueState`，`opaqueStateCompatibilityKey` 恒为 null。
+- 线协议表达不了的项被**丢弃而不是近似**：reasoning summary 与 opaque state；适配器因此拒绝声明 `providerOpaqueState`，`opaqueStateCompatibilityKey` 恒为 null。（P9 修订：thinking 续接见下节。）
 - 工具调用按 `index` 聚合，跨 chunk 的 `arguments` 片段拼成完整 JSON；图片走 `image_url` 的 data URL；结构化输出走 `response_format.json_schema`。
 - `OpenAiChatSdkClient` 用 openai SDK，约束与 Responses 相同（`maxRetries: 0`、`redirect: "manual"`、`credentials: "omit"`），并有 loopback wire 测试覆盖成功与 400 失败路径。
 
@@ -136,13 +136,30 @@ security add-generic-password -U -s nexora -a deepseek -w   # 交互输入，不
 | `imageInput` | ✓ | ✓（按模型声明）| ✓ |
 | `structuredOutput` | ✓ `json_schema` | ✓ `response_format.json_schema` | **默认 false** |
 | `reasoningSummaries` | ✓ | 默认 false | 默认 false（thinking 视为 opaque）|
-| `providerOpaqueState` | ✓ | 默认 false | ✓（thinking blocks）|
+| `providerOpaqueState` | ✓ | ✓（thinking 回放，P9）| ✓（thinking blocks）|
 
 带图但模型声明 `imageInput: false`、要求结构化输出但能力为 false，都在**发送前**失败（`model_capability_unsupported`），不发请求再报错。
 
 ### 跨 provider 的历史与 opaque state
 
-`opaqueStateCompatibilityKey` 取 `<provider>:<kind>`。切换 provider 后，历史里不匹配的 opaque items 被丢弃，只回放文本与工具调用——这是正确语义而不是缺陷，必须写进用户可见的限制说明。
+`opaqueStateCompatibilityKey` 取 `<provider>:<kind>`。切换 provider 后，历史里不匹配的 opaque items 被丢弃，只回放文本与工具调用——这是正确语义而不是缺陷，必须写进用户可见的限制说明。丢弃发生在 `AgentClient.#material`：快照窗口在构造时就排除不匹配的项，而不是等到适配器里静默忽略。
+
+### chat 的 thinking 续接（P9 修订）
+
+P5 的"chat 不携带续接状态"只对普通 chat 模型成立。DeepSeek 等厂商在 thinking 模式下把思维链放在 `delta.reasoning_content`，并要求下一次请求把这段内容随工具调用一起送回；只要 `tool_calls` 那条 assistant 消息缺 `reasoning_content`，API 就回 400 `The reasoning_content in the thinking mode must be passed back`，且报错文案与真实原因（消息结构或字段缺失）并不一致。
+
+因此 `openai-chat` 适配器：
+
+- 声明 `providerOpaqueState`，`opaqueStateCompatibilityKey = openai-chat:<provider>:reasoning-content:v1`；key **按 provider 而不是按模型**，这样同一 provider 内切模型仍能继续回放。
+- 只要有工具调用，就把 `reasoning_content`（可能为空串）写成 `provider_opaque_state`（payloadVersion 1，`payload: { reasoning }`）。空串也必须写：API 只检查字段是否存在。
+- 回放时把该 payload 挂到**承载工具调用的那条** assistant 消息上；`tool_calls` 的 id 用的是我们自己的 canonical id，服务端无法按 id 找回它缓存过的思维链，所以字段必须显式给出。
+- 同一条响应的文本与工具调用合并成**一条** assistant 消息。拆成"文本消息 + 工具调用消息"两条连续 assistant 消息同样触发上面的 400，这是实践中最常见的触发方式。
+
+代价与限制：思维链会占用上下文预算（计入 opaque state 的字节上限）；另一个 provider 的 opaque items 在切模型时被丢弃，pending 的工具调用因此需要模型重新发起，而不是静默重放对方从未签发过的内容。
+
+### 文件工具的边界与截断
+
+`list_files` 的条目上限是**预算**而不是前置条件：树太大（`node_modules`）时返回已读到的条目加 `truncated: true`，让调用方收窄 `path`/`maxDepth`，而不是让整个 Turn 失败。`search_text` 仍坚持"覆盖完整或失败"，因为它无法在截断结果上给出可信答案。遍历时目录内的 symlink 条目被跳过而不是拒绝：pnpm/monorepo 工作区满是链接，跳过既保住"不越出 root"，也不会让一次只读列举整体失败；显式把 symlink 当路径参数传入仍然报 `symlink_not_allowed`。
 
 ### per-Turn 解析
 

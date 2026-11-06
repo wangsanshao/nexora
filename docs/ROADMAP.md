@@ -673,6 +673,10 @@ queued → preparing → sampling
 >
 > 本批本地验收（macOS，2026-11-05）：类型检查、schema 接受/拒绝用例与幂等重解析、12 个字段的格式化结果、未知取值跳过、运行态 spinner、自定义顺序的渲染帧、完整 `pnpm check`（149 文件，1819 passed）与 `verify:pack` 通过。
 
+> 第三十五批「DeepSeek thinking 续接与文件列举边界」已落地（2026-11-06）：真机复现并修掉 `list_files` 之后的下一次采样 400。根因有两条且报错文案都指向"reasoning_content 必须回传"：(1) 同一条响应被拆成"文本 assistant 消息 + 工具调用 assistant 消息"两条连续 assistant 消息；(2) 工具调用消息缺少厂商的 `reasoning_content`，而我们的工具调用 id 是 canonical id，服务端无法按 id 找回它缓存过的思维链。修法：chat 适配器把文本与工具调用合并成一条消息、把 `reasoning_content`（含空串）写成 `provider_opaque_state`（`openai-chat:<provider>:reasoning-content:v1`，payloadVersion 1）并在下一请求挂回承载工具调用的那条消息；`openai-chat` 因此改为声明 `providerOpaqueState`，跨 provider 的 opaque 项在 `AgentClient.#material` 构造快照窗口时就被排除。同时修文件工具：遍历中遇到的 symlink 条目跳过而不是让整次列举失败（pnpm/monorepo 工作区满是链接），条目/字节上限从"报错"改为"返回部分结果 + `truncated: true`"，`search_text` 仍要求完整覆盖。
+>
+> 本批本地验收（macOS，2026-11-06）：`pnpm check`（149 文件，1828 passed / 5 skipped）与 `verify:pack` 通过；用 DeepSeek 真机跑通 `exec` 的两步工具往返（usage 440 → 937 tokens，工具成功、最终文本正常），并确认顶层 `list_files` 在 `node_modules` 上返回 `truncated: true` 后模型自行收窄到 `maxDepth: 1`。未重跑 Linux/Windows，未做长会话下的 reasoning 体积压测。
+
 ### 测试
 
 - 恶意/无效 schema。

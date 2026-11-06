@@ -434,12 +434,12 @@ describe("createProviderRuntime", () => {
     expect(await runtime.provider.resolveModel("chat-model")).toMatchObject({
       provider: "gateway",
       model: "chat-model",
-      opaqueStateCompatibilityKey: null,
+      opaqueStateCompatibilityKey: "openai-chat:gateway:reasoning-content:v1",
     });
     expect((await runtime.provider.resolveModel("chat-model")).capabilities).toMatchObject({
       toolCalls: true,
       reasoningSummaries: false,
-      providerOpaqueState: false,
+      providerOpaqueState: true,
       structuredOutput: true,
       // Chat completions can carry images; the vendor decides per model.
       imageInput: true,

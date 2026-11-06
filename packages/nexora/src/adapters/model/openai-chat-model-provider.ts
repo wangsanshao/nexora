@@ -19,6 +19,9 @@ import {
 } from "../../ports/model-provider.js";
 import { readRetryAfterMs, sanitizeProviderCode } from "./openai-responses-error.js";
 
+/** Version of the `{ reasoning }` payload this adapter writes and replays. */
+const opaqueStatePayloadVersion = 1;
+
 /** The wire call, kept behind a seam so the mapping can be tested offline. */
 export interface OpenAiChatStreamClient {
   stream(
@@ -38,17 +41,22 @@ export interface OpenAiChatModelProviderOptions {
 /**
  * Chat Completions transport (ADR-0045).
  *
- * Chat completions carries no continuation state, so the adapter never emits
- * opaque items and never advertises `providerOpaqueState`. Everything else —
- * text, tool calls, images, structured output — maps onto the same neutral
+ * Text, tool calls, images and structured output map onto the same neutral
  * events the Responses adapter produces, which is why the collector, snapshot
  * and journal code needs no knowledge of which wire format was used.
+ *
+ * Vendors in "thinking" mode (DeepSeek is one) stream a private chain of
+ * thought as `reasoning_content` and reject the next request that replays their
+ * tool calls without it. That text is provider state the adapter must hand back
+ * verbatim, so it travels as `provider_opaque_state` and never as a user-visible
+ * reasoning summary.
  */
 export class OpenAiChatModelProvider implements ModelProvider {
   readonly id: string;
   readonly #model: string;
   readonly #client: OpenAiChatStreamClient;
   readonly #capabilities: ModelCapabilities;
+  readonly #opaqueStateCompatibilityKey: string | null;
 
   constructor(options: OpenAiChatModelProviderOptions) {
     this.id = options.id;
@@ -58,16 +66,17 @@ export class OpenAiChatModelProvider implements ModelProvider {
       toolCalls: true,
       parallelToolCalls: true,
       reasoningSummaries: false,
-      providerOpaqueState: false,
+      providerOpaqueState: true,
       structuredOutput: true,
       imageInput: false,
       ...options.capabilities,
     };
-    // The wire format cannot carry continuation state, so the capability and
-    // the compatibility key must agree or `parseResolvedModel` will reject it.
-    if (this.#capabilities.providerOpaqueState) {
-      throw new TypeError("chat completions cannot advertise provider opaque state");
-    }
+    // The key is provider-scoped rather than model-scoped: a model switch
+    // inside one provider must keep replaying the reasoning it already sent,
+    // or the vendor rejects the pending tool calls.
+    this.#opaqueStateCompatibilityKey = this.#capabilities.providerOpaqueState
+      ? `openai-chat:${this.id}:reasoning-content:v${opaqueStatePayloadVersion}`
+      : null;
   }
 
   async resolveModel(requested: string): Promise<ResolvedModel> {
@@ -75,7 +84,7 @@ export class OpenAiChatModelProvider implements ModelProvider {
       provider: this.id,
       model: requested,
       capabilities: this.#capabilities,
-      opaqueStateCompatibilityKey: null,
+      opaqueStateCompatibilityKey: this.#opaqueStateCompatibilityKey,
     };
   }
 
@@ -92,6 +101,7 @@ export class OpenAiChatModelProvider implements ModelProvider {
     let responseId: string | null = null;
     let text = "";
     let textOpen = false;
+    let reasoning = "";
     const calls = new Map<number, { id: string; name: string; arguments: string; open: boolean }>();
     let usage: ModelUsage | null = null;
     let finishReason: string | null = null;
@@ -108,6 +118,7 @@ export class OpenAiChatModelProvider implements ModelProvider {
         if (chunk.usage !== null) usage = chunk.usage;
 
         for (const choice of chunk.choices) {
+          if (choice.reasoning.length > 0) reasoning += choice.reasoning;
           if (choice.content.length > 0) {
             if (!textOpen) {
               textOpen = true;
@@ -182,6 +193,20 @@ export class OpenAiChatModelProvider implements ModelProvider {
       };
     }
 
+    // Replayed on the assistant message that carries these calls; the vendor
+    // refuses the follow-up request when the field is missing, even if the
+    // chain of thought came back empty.
+    if (calls.size > 0 && this.#opaqueStateCompatibilityKey !== null) {
+      yield {
+        type: "provider_opaque_state",
+        providerItemId: `${responseId}-reasoning`,
+        provider: this.id,
+        compatibilityKey: this.#opaqueStateCompatibilityKey,
+        payloadVersion: opaqueStatePayloadVersion,
+        payload: { reasoning },
+      };
+    }
+
     if (finishReason === "length") {
       yield {
         type: "response.failed",
@@ -210,6 +235,7 @@ interface ChatChunk {
   readonly usage: ModelUsage | null;
   readonly choices: readonly {
     readonly content: string;
+    readonly reasoning: string;
     readonly finishReason: string | null;
     readonly toolCalls: readonly {
       readonly index: number;
@@ -234,6 +260,7 @@ function asChunk(value: unknown): ChatChunk | null {
     const rawCalls = Array.isArray(delta["tool_calls"]) ? delta["tool_calls"] : [];
     return {
       content: typeof delta["content"] === "string" ? delta["content"] : "",
+      reasoning: typeof delta["reasoning_content"] === "string" ? delta["reasoning_content"] : "",
       finishReason: typeof entry["finish_reason"] === "string" ? entry["finish_reason"] : null,
       toolCalls: rawCalls.flatMap((call) => {
         if (typeof call !== "object" || call === null) return [];
@@ -275,19 +302,37 @@ function numberOrNull(value: unknown): number | null {
 }
 
 /**
- * Builds `chat.completions` parameters. Items the wire format cannot express
- * (reasoning summaries, opaque state) are dropped rather than approximated.
+ * Builds `chat.completions` parameters. Reasoning summaries have no wire
+ * equivalent and are dropped; opaque state is replayed only when it was issued
+ * by the provider this request is going to.
  */
 export function buildChatRequest(model: string, request: ModelRequest, capabilities: ModelCapabilities): JsonObject {
   const snapshot = request.snapshot;
+  const providerKey = snapshot.model.opaqueStateCompatibilityKey;
   const messages: JsonValue[] = [];
   for (const fragment of snapshot.context.fragments) {
     messages.push({ role: fragment.role, content: fragment.content });
   }
+  // A response that carried both text and tool calls must leave as a single
+  // assistant message. Splitting it into a text turn followed by a tool-call
+  // turn makes thinking-mode servers (DeepSeek among them) reject the request
+  // because that second turn has no `reasoning_content` to hand back.
   const pendingCalls: JsonValue[] = [];
-  const flushCalls = (): void => {
-    if (pendingCalls.length === 0) return;
-    messages.push({ role: "assistant", content: null, tool_calls: pendingCalls.splice(0) });
+  let pendingText: string | null = null;
+  let pendingReasoning: string | null = null;
+  const flushAssistant = (): void => {
+    if (pendingCalls.length > 0) {
+      messages.push({
+        role: "assistant",
+        content: pendingText !== null && pendingText.length > 0 ? pendingText : null,
+        tool_calls: pendingCalls.splice(0),
+        ...(pendingReasoning === null ? {} : { reasoning_content: pendingReasoning }),
+      });
+    } else if (pendingText !== null) {
+      messages.push({ role: "assistant", content: pendingText });
+    }
+    pendingText = null;
+    pendingReasoning = null;
   };
   for (const item of request.input) {
     if (item.type === "tool_call") {
@@ -298,11 +343,29 @@ export function buildChatRequest(model: string, request: ModelRequest, capabilit
       });
       continue;
     }
-    flushCalls();
+    if (item.type === "assistant_message") {
+      // Held back until the item stream shows whether tool calls follow it.
+      if (pendingText !== null) flushAssistant();
+      pendingText = item.text;
+      continue;
+    }
+    if (item.type === "provider_opaque_state") {
+      // The normalizer appends this after the tool calls it belongs to, so it
+      // has to survive until the assistant message is flushed.
+      if (providerKey !== null
+        && item.provider === snapshot.model.provider
+        && item.compatibilityKey === providerKey
+        && item.payloadVersion === opaqueStatePayloadVersion) {
+        const reasoning = (item.payload as Record<string, unknown>)["reasoning"];
+        if (typeof reasoning === "string") pendingReasoning = reasoning;
+      }
+      continue;
+    }
+    flushAssistant();
     const mapped = mapInputItem(item);
     if (mapped !== null) messages.push(mapped);
   }
-  flushCalls();
+  flushAssistant();
 
   const parameters = snapshot.model.parameters;
   const params: Record<string, JsonValue> = {
@@ -329,7 +392,9 @@ export function buildChatRequest(model: string, request: ModelRequest, capabilit
   return params as JsonObject;
 }
 
-function mapInputItem(item: ModelInputItem): JsonObject | null {
+function mapInputItem(
+  item: Extract<ModelInputItem, { type: "user_message" | "tool_output" | "reasoning_summary" }>,
+): JsonObject | null {
   switch (item.type) {
     case "user_message": {
       if ((item.images ?? []).length === 0) return { role: "user", content: item.text };
@@ -339,8 +404,6 @@ function mapInputItem(item: ModelInputItem): JsonObject | null {
       }
       return { role: "user", content };
     }
-    case "assistant_message":
-      return { role: "assistant", content: item.text };
     case "tool_output":
       return {
         role: "tool",
@@ -348,8 +411,6 @@ function mapInputItem(item: ModelInputItem): JsonObject | null {
         content: typeof item.output === "string" ? item.output : JSON.stringify(item.output),
       };
     case "reasoning_summary":
-    case "provider_opaque_state":
-    case "tool_call":
       return null;
   }
 }

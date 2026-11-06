@@ -13,6 +13,17 @@ export interface ResolveDirectoryOptions {
   readonly maxDepth: number;
   readonly maxEntries: number;
   readonly maxScanBytes: number;
+  /**
+   * `throw` (default) reports a bound as an error; `truncate` stops the walk
+   * and returns what was read, for callers that can act on a partial answer.
+   */
+  readonly onLimit?: "throw" | "truncate";
+}
+
+export interface DirectoryListing {
+  readonly entries: readonly WorkspaceDirectoryEntry[];
+  /** True when a bound stopped the walk before the tree was exhausted. */
+  readonly truncated: boolean;
 }
 
 export interface WorkspaceFileIdentity {
@@ -156,17 +167,19 @@ export class WorkspacePathResolver {
     }
   }
 
-  async listDirectory(inputPath: string, options: ResolveDirectoryOptions, signal?: AbortSignal): Promise<readonly WorkspaceDirectoryEntry[]> {
+  async listDirectory(inputPath: string, options: ResolveDirectoryOptions, signal?: AbortSignal): Promise<DirectoryListing> {
     assertNonNegativeSafeInteger(options.maxDepth, "maxDepth");
     assertPositiveSafeInteger(options.maxEntries, "maxEntries");
     assertPositiveSafeInteger(options.maxScanBytes, "maxScanBytes");
+    const truncate = options.onLimit === "truncate";
     const root = this.resolveDirectory(inputPath, signal);
     const entries: WorkspaceDirectoryEntry[] = [];
     let scannedBytes = 0;
     let scannedNames = 0;
+    let truncated = false;
     const visit = async (directoryPath: string, depth: number): Promise<void> => {
       signal?.throwIfAborted();
-      if (depth > options.maxDepth) return;
+      if (depth > options.maxDepth || truncated) return;
       const relativeInput = path.relative(this.#cwd, directoryPath) || ".";
       const snapshot = this.resolveDirectory(relativeInput, signal);
       const directory = opendirSync(directoryPath, { bufferSize: 1 });
@@ -175,19 +188,25 @@ export class WorkspacePathResolver {
         while ((child = directory.readSync()) !== null) {
           signal?.throwIfAborted();
           if (++scannedNames > options.maxEntries) {
+            if (truncate) { truncated = true; break; }
             throw new WorkspacePathResolutionError("entry_limit_exceeded", "workspace entry limit exceeded");
           }
           scannedBytes += Buffer.byteLength(child.name);
           const childPath = path.join(directoryPath, child.name);
+          const stat = lstatSync(childPath, { bigint: true });
+          // A listing must not fail because the tree contains a link: pnpm and
+          // monorepo workspaces are full of them. Skipping is the safe answer,
+          // because following one could read or report outside the root.
+          if (stat.isSymbolicLink()) continue;
           assertNoSymlinkComponents(this.#workspaceRoot, childPath, signal);
           const realPath = realpathSync.native(childPath);
           if (!isInsideOrEqual(realPath, this.#workspaceRootRealPath)) {
             throw new WorkspacePathResolutionError("path_outside_workspace", "realpath escapes the workspace root");
           }
-          const stat = lstatSync(childPath, { bigint: true });
           const type = stat.isDirectory() ? "directory" : stat.isFile() ? "file" : null;
           if (!type) throw new WorkspacePathResolutionError("not_regular_file", "workspace entries must be regular files or directories");
           if (stat.size > BigInt(options.maxScanBytes - scannedBytes)) {
+            if (truncate) { truncated = true; break; }
             throw new WorkspacePathResolutionError("scan_limit_exceeded", "workspace scan byte limit exceeded");
           }
           scannedBytes += Number(stat.size);
@@ -205,7 +224,7 @@ export class WorkspacePathResolver {
     };
     await visit(root.absolutePath, 1);
     this.revalidateResolvedDirectory(root, signal);
-    return entries.sort((left, right) => left.path.localeCompare(right.path));
+    return { entries: entries.sort((left, right) => left.path.localeCompare(right.path)), truncated };
   }
 
   #resolveAny(inputPath: string, signal?: AbortSignal): ResolvedWorkspaceDirectory {

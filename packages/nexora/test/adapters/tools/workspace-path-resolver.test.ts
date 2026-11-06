@@ -91,13 +91,25 @@ describe("WorkspacePathResolver", () => {
     const resolver = new WorkspacePathResolver({ workspaceRoot: root, cwd: "src", maxFileBytes: 1024 });
 
     expect(resolver.resolveDirectory(".")).toMatchObject({ relativePath: "src" });
-    expect((await resolver.listDirectory(".", { maxDepth: 2, maxEntries: 10, maxScanBytes: 1024 * 1024 })).map((entry) => entry.path)).toEqual([
+    expect((await resolver.listDirectory(".", { maxDepth: 2, maxEntries: 10, maxScanBytes: 1024 * 1024 })).entries.map((entry) => entry.path)).toEqual([
       "src/a.txt",
       "src/nested",
       "src/nested/b.txt",
     ]);
     await expect(resolver.listDirectory(".", { maxDepth: 2, maxEntries: 1, maxScanBytes: 1024 * 1024 })).rejects.toThrow("entry limit");
     await expect(resolver.listDirectory(".", { maxDepth: 2, maxEntries: 10, maxScanBytes: 1 })).rejects.toThrow("scan byte limit");
+  });
+
+  it("skips symlink entries instead of failing the whole listing", async () => {
+    const root = workspace();
+    const outside = mkdtempSync(path.join(tmpdir(), "nexora-outside-"));
+    writeFileSync(path.join(outside, "secret.txt"), "hidden");
+    symlinkSync(outside, path.join(root, "src", "linked-dir"), "dir");
+    symlinkSync(path.join(root, "src", "a.txt"), path.join(root, "src", "linked-file.txt"));
+    const resolver = new WorkspacePathResolver({ workspaceRoot: root, cwd: "src", maxFileBytes: 1024 });
+
+    expect((await resolver.listDirectory(".", { maxDepth: 2, maxEntries: 10, maxScanBytes: 1024 * 1024 })).entries.map((entry) => entry.path))
+      .toEqual(["src/a.txt"]);
   });
 
   it("rejects same-size new file identities and changed mode", () => {
@@ -149,6 +161,15 @@ describe("WorkspacePathResolver", () => {
     readProbe.directoryReads = 0;
     await expect(resolver.listDirectory("src", { maxDepth: 1, maxEntries: 1, maxScanBytes: 1024 })).rejects.toThrow("entry limit");
     expect(readProbe.directoryReads).toBe(2);
+  });
+
+  it("stops at the cap and reports truncation when asked to", async () => {
+    const root = workspace();
+    for (let index = 0; index < 20; index++) writeFileSync(path.join(root, "src", `entry-${index}`), "x");
+    const resolver = new WorkspacePathResolver({ workspaceRoot: root, maxFileBytes: 1024 });
+    const listing = await resolver.listDirectory("src", { maxDepth: 1, maxEntries: 4, maxScanBytes: 1024, onLimit: "truncate" });
+    expect(listing.truncated).toBe(true);
+    expect(listing.entries).toHaveLength(4);
   });
 
   it("reads at most cap+1 bytes even if the opened inode grows after fstat", () => {

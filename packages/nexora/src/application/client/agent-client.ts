@@ -10,6 +10,7 @@ import {
   turnId,
   type CorrelationId,
   type DomainFailure,
+  type ModelItem,
   type ThreadId,
   type ThreadState,
   type TurnId,
@@ -683,8 +684,9 @@ export class AgentClient {
     const active = this.#turnModel ?? this.#model;
     const checkpoint = request.state.checkpoints.at(-1);
     const retained = new Set(checkpoint?.retainedItemIds);
-    const items = request.state.modelItems.filter((item) => !checkpoint || retained.has(item.id)
-      || item.appendedRecordSequence > checkpoint.sourceRecordSequence);
+    const items = request.state.modelItems.filter((item) => (!checkpoint || retained.has(item.id)
+      || item.appendedRecordSequence > checkpoint.sourceRecordSequence)
+      && isOpaqueStateReplayable(item, active));
     return {
       model: {
         provider: active.provider,
@@ -776,6 +778,17 @@ export class AgentClient {
       }
     }
   }
+}
+
+/**
+ * Opaque state may only be replayed to the provider that issued it: another
+ * vendor would receive a signature or reasoning trace it never produced.
+ */
+export function isOpaqueStateReplayable(item: ModelItem, model: ResolvedModel): boolean {
+  if (item.type !== "provider_opaque_state") return true;
+  return model.capabilities.providerOpaqueState
+    && item.provider === model.provider
+    && item.compatibilityKey === model.opaqueStateCompatibilityKey;
 }
 
 const stepSnapshotLimits: ThreadActorOptions["stepSnapshotLimits"] = {

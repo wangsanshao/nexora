@@ -10,6 +10,7 @@ import { parseStepSnapshot } from "../../../src/domain/step-snapshot.js";
 import {
   ModelProviderError,
   createModelRequest,
+  type ModelInputItem,
   type ModelProvider,
   type ModelProviderFailure,
   type ModelRequest,
@@ -68,10 +69,12 @@ interface RequestOptions {
   readonly capabilities?: Partial<ModelRequest["snapshot"]["model"]["capabilities"]>;
   readonly limits?: Partial<ModelRequestLimits>;
   readonly outputJson?: Partial<ModelRequestLimits["outputJson"]>;
+  /** Overrides the single user message; the snapshot window follows it. */
+  readonly input?: readonly ModelInputItem[];
 }
 
 export function requestFixture(options: RequestOptions = {}): ModelRequest {
-  const input = [{ type: "user_message" as const, itemId: modelItemId("user-1"), text: "Fix it" }];
+  const input = options.input ?? [{ type: "user_message" as const, itemId: modelItemId("user-1"), text: "Fix it" }];
   const source = createStepSnapshotInput({ itemIds: input.map(({ itemId }) => itemId) });
   const capabilities = {
     toolCalls: true,

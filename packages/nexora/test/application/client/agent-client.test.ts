@@ -4,10 +4,10 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { AgentClient, type AgentClientOptions } from "../../../src/application/client/agent-client.js";
+import { AgentClient, isOpaqueStateReplayable, type AgentClientOptions } from "../../../src/application/client/agent-client.js";
 import { ToolRegistry } from "../../../src/application/tools/tool-registry.js";
 import { HeuristicTokenEstimator } from "../../../src/adapters/model/heuristic-token-estimator.js";
-import { threadId } from "../../../src/domain/model.js";
+import { modelItemId, samplingStepId, threadId, turnId } from "../../../src/domain/model.js";
 import type { PublicDraftEvent } from "../../../src/application/projection/public-draft-events.js";
 import type { ModelProvider, ModelRequest, ModelStreamEvent, ResolvedModel } from "../../../src/ports/model-provider.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "../../adapters/persistence/test-state-directory-hooks.js";
@@ -834,4 +834,41 @@ describe("AgentClient per-Turn model selection", () => {
       await fixed.close();
     }
   }, 20_000);
+});
+
+describe("isOpaqueStateReplayable", () => {
+  const opaqueItem = {
+    type: "provider_opaque_state" as const,
+    id: modelItemId("opaque-1"),
+    threadId: THREAD_ID,
+    turnId: turnId("turn-1"),
+    stepId: samplingStepId("step-1"),
+    appendedRecordSequence: 1,
+    providerItemId: "response-1-reasoning",
+    provider: "deepseek",
+    compatibilityKey: "openai-chat:deepseek:reasoning-content:v1",
+    payloadVersion: 1,
+    payload: { reasoning: "because" },
+  };
+  const model = (overrides: Partial<ResolvedModel> = {}): ResolvedModel => ({
+    ...resolvedModel,
+    provider: "deepseek",
+    capabilities: { ...resolvedModel.capabilities, providerOpaqueState: true },
+    opaqueStateCompatibilityKey: "openai-chat:deepseek:reasoning-content:v1",
+    ...overrides,
+  });
+
+  it("keeps state for the provider that issued it", () => {
+    expect(isOpaqueStateReplayable(opaqueItem, model())).toBe(true);
+  });
+
+  it("drops state from another provider, key, or a model without the capability", () => {
+    expect(isOpaqueStateReplayable(opaqueItem, model({ provider: "anthropic" }))).toBe(false);
+    expect(isOpaqueStateReplayable(opaqueItem, model({ opaqueStateCompatibilityKey: "anthropic:messages:v1" }))).toBe(false);
+    expect(isOpaqueStateReplayable(opaqueItem, model({
+      capabilities: { ...resolvedModel.capabilities, providerOpaqueState: false },
+      opaqueStateCompatibilityKey: null,
+    }))).toBe(false);
+    expect(isOpaqueStateReplayable({ ...opaqueItem, type: "assistant_message", text: "hi" } as never, model())).toBe(true);
+  });
 });

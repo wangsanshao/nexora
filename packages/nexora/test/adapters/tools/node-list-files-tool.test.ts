@@ -29,6 +29,7 @@ describe("createNodeListFilesTool", () => {
         { path: "src/nested", type: "directory" },
         { path: "src/nested/b.txt", type: "file", sizeBytes: 5 },
       ],
+      truncated: false,
     });
   });
 
@@ -51,10 +52,21 @@ describe("createNodeListFilesTool", () => {
     const tool = createNodeListFilesTool({ workspaceRoot: root, cwd: "src", maxEntries: 10 });
 
     await expect(tool.execute({ path: "link" }, { signal: new AbortController().signal })).resolves.toMatchObject({ error: { code: "symlink_not_allowed" } });
+    // A link inside the tree is skipped; it must not fail the listing.
+    await expect(tool.execute({ path: "." }, { signal: new AbortController().signal })).resolves.toMatchObject({
+      entries: [
+        { path: "src/a.txt" },
+        { path: "src/nested" },
+        { path: "src/nested/b.txt" },
+      ],
+    });
 
+    // A tree larger than the entry cap is listed partially, not rejected.
     const limitedRoot = workspace();
     const limitedTool = createNodeListFilesTool({ workspaceRoot: limitedRoot, cwd: "src", maxEntries: 1 });
-    await expect(limitedTool.execute({ path: "." }, { signal: new AbortController().signal })).resolves.toMatchObject({ error: { code: "entry_limit_exceeded" } });
+    const limited = await limitedTool.execute({ path: "." }, { signal: new AbortController().signal }) as { entries: unknown[]; truncated: boolean };
+    expect(limited.truncated).toBe(true);
+    expect(limited.entries).toHaveLength(1);
   });
 
   it("rejects fields excluded by its schema", () => {

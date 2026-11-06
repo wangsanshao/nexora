@@ -1033,7 +1033,8 @@ Canonical intent 是版本化协议，不使用隐式 `JSON.stringify()`：定�
 - 拒绝 `..` 逃逸。
 - 检查 realpath 和 symlink/junction 最终目标。
 - `nlink > 1` 的 regular file 默认拒绝内容读取和修改；`list_files` 只能返回有界 metadata。需要例外时必须走独立的主机文件权限，不能标记为 workspace-only。
-- 文件大小、遍历深度、条目数和响应字节数有上限。
+- 文件大小、遍历深度、条目数和响应字节数有上限。`list_files` 触到条目/字节上限时返回部分结果并置 `truncated: true`，由调用方收窄范围；`search_text` 仍要求完整覆盖，触限即失败。
+- 遍历中遇到的 symlink 条目被跳过（不跟随、不列出），只有把 symlink 本身作为路径参数请求时才报 `symlink_not_allowed`。
 - 路径逻辑约束不是 OS sandbox。
 
 ### 13.5 Patch

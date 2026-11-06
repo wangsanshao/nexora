@@ -29,7 +29,7 @@ export function createNodeSearchTextTool(options: NodeSearchTextToolOptions): To
   const search = async (snapshot: ResolvedWorkspaceDirectory, query: string, signal: AbortSignal) => {
     if (query.length === 0) throw new TypeError("search_text query must not be empty");
     resolver.revalidateResolvedDirectory(snapshot, signal);
-    const entries = await resolver.listDirectory(snapshot.inputPath, {
+    const { entries } = await resolver.listDirectory(snapshot.inputPath, {
       maxDepth: options.maxDepth ?? 8, maxEntries: options.maxEntries ?? 1_024, maxScanBytes: options.maxScanBytes ?? 8 * 1024 * 1024,
     }, signal);
     const matches: { path: string; line: number; preview: string }[] = [];

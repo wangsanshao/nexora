@@ -21,13 +21,21 @@ export function createNodeListFilesTool(options: NodeListFilesToolOptions): Tool
   const resolver = new WorkspacePathResolver({ workspaceRoot: options.workspaceRoot, ...(options.cwd ? { cwd: options.cwd } : {}), maxFileBytes: options.maxFileBytes ?? 256 * 1024 });
   const list = async (snapshot: ResolvedWorkspaceDirectory, maxDepth: number, signal: AbortSignal) => {
     resolver.revalidateResolvedDirectory(snapshot, signal);
-    const entries = (await resolver.listDirectory(snapshot.inputPath, {
+    // A large tree (node_modules, build output) is a normal workspace, not an
+    // error: return what fits and let the caller narrow `path` or `maxDepth`.
+    const listing = await resolver.listDirectory(snapshot.inputPath, {
       maxDepth, maxEntries: options.maxEntries ?? 512, maxScanBytes: options.maxScanBytes ?? 8 * 1024 * 1024,
-    }, signal)).map((entry): JsonObject => ({ path: entry.path, type: entry.type, sizeBytes: entry.sizeBytes, nlink: entry.nlink }));
-    return { entries };
+      onLimit: "truncate",
+    }, signal);
+    return {
+      entries: listing.entries.map((entry): JsonObject => ({
+        path: entry.path, type: entry.type, sizeBytes: entry.sizeBytes, nlink: entry.nlink,
+      })),
+      truncated: listing.truncated,
+    };
   };
   return {
-    name: "list_files", description: "List files in a workspace directory", revision: "node-list-files:v1",
+    name: "list_files", description: "List files in a workspace directory; `truncated` means narrow the path or maxDepth", revision: "node-list-files:v1",
     input: {
       schema: { type: "object", properties: { path: { type: "string" }, maxDepth: { type: "string" } }, required: ["path"], additionalProperties: false },
       parse(input) {
