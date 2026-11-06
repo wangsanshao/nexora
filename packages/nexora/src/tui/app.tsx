@@ -226,7 +226,9 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       {view.notice === null ? null : (
         <Text {...paint(theme, theme.tone.notice)}>{truncateToColumns(`! ${view.notice}`, columns)}</Text>
       )}
-      <Text>{separator}</Text>
+      {view.entries.length === 0 && view.notice === null ? null : (
+        <Text {...paint(theme, theme.tone.chrome)}>{separator}</Text>
+      )}
       {view.approval === null ? null : (
         <Box flexDirection="column">
           <Text bold {...paint(theme, theme.tone.approval)}>{truncateToColumns(`! ${view.approval.title}`, columns)}</Text>
@@ -265,9 +267,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           <Text>{"Enter resume · Esc cancel · j/k move"}</Text>
         </Box>
       )}
-      <Text {...paint(theme, view.running ? "accent" : view.approval !== null ? "warning" : theme.tone.chrome)}>
-        {truncateToColumns(statusLineText, columns)}
-      </Text>
+      <Text>{`${"> "}${composer}`}</Text>
       {view.attachments.length === 0 ? null : (
         <Text {...paint(theme, "warning")}>
           {truncateToColumns(
@@ -276,7 +276,9 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           )}
         </Text>
       )}
-      <Text>{`${"> "}${composer}`}</Text>
+      <Text {...paint(theme, view.running ? "accent" : view.approval !== null ? "warning" : theme.tone.chrome)}>
+        {truncateToColumns(statusLineText, columns)}
+      </Text>
       <Text {...paint(theme, theme.tone.chrome)}>
         {truncateToColumns(`status: ${view.status} · projection: ${view.projection ? "on" : "off"} · durability: ${view.durabilityTier}`, columns)}
       </Text>
