@@ -46,16 +46,24 @@ export function readCliConfiguration(
       ...(parsed.args.includes("--allow-apply-patch") ? { permissionProfile: "workspace-write" as const } : {}),
     },
   });
+  // Network consent is an invocation acknowledgement that only the user layer
+  // may persist; a project config cannot grant it (the resolver rejects it).
+  // The explicit `--mcp-config` file is never read for consent either.
+  const user = files.user;
+  if (user?.allowMcpNetwork !== undefined && user?.network_access !== undefined
+    && user.allowMcpNetwork !== user.network_access) {
+    throw new ConfigError();
+  }
   return {
     ...resolved,
     files,
     workspaceRoot,
     args: parsed.args,
-    allowModelNetwork: parsed.allowModelNetwork,
+    allowModelNetwork: parsed.allowModelNetwork || user?.allowModelNetwork === true,
     durabilityAcceptance: parsed.durabilityAcceptance,
     metadataLossAcceptance: parsed.metadataLossAcceptance,
     ...(parsed.mcpConfigPath === undefined ? {} : { mcpConfigPath: parsed.mcpConfigPath }),
-    allowMcpNetwork: parsed.allowMcpNetwork,
+    allowMcpNetwork: parsed.allowMcpNetwork || user?.allowMcpNetwork === true || user?.network_access === true,
   };
 }
 

@@ -4,7 +4,7 @@ import type { JsonValue } from "../../domain/json-value.js";
 import { samplingStepId, threadId, toolCallId, turnId } from "../../domain/model.js";
 import { decidePolicy, type PermissionProfile, type PolicySideEffect } from "../../domain/policy.js";
 import { defaultModelRetryPolicy } from "../agent/model-request-retry.js";
-import { ConfigError, parseConfigPatch, type ConfigPatch, type EffectiveConfig } from "./schema.js";
+import { ConfigError, mapPolicyAliases, parseConfigPatch, stripInvocationConsent, type ConfigPatch, type EffectiveConfig } from "./schema.js";
 
 export type ConfigLayer = "defaults" | "user" | "project" | "environment" | "cli" | "turn";
 
@@ -48,19 +48,27 @@ export function resolveConfig(options: ResolveConfigOptions): ResolvedConfig {
   for (const layer of ["user", "project", "environment", "cli", "turn"] as const) {
     const value = options[layer];
     if (value === undefined) continue;
-    const patch = parseConfigPatch(value);
+    const raw = parseConfigPatch(value);
     // MCP servers spawn processes, provider endpoints decide where requests go,
-    // and the project must not choose either by being opened.
+    // and the project must not choose either by being opened. Network consent
+    // is the same class: a project config can never grant it, trusted or not.
     if (layer === "project"
-      && (patch.stateDir !== undefined || patch.provider !== undefined || patch.mcp !== undefined
-        || patch.model !== undefined || patch.providers !== undefined)) {
+      && (raw.stateDir !== undefined || raw.provider !== undefined || raw.mcp !== undefined
+        || raw.model !== undefined || raw.providers !== undefined
+        || raw.allowModelNetwork !== undefined || raw.allowMcpNetwork !== undefined
+        || raw.network_access !== undefined)) {
       throw new ConfigError("CONFIG_POLICY_VIOLATION");
     }
-    // A Turn may switch model; it may not redefine where that model lives.
+    // A Turn may switch model; it may not redefine where that model lives, and
+    // it never carries consent (a mid-conversation prompt is not a consenting
+    // operator action).
     if (layer === "turn"
-      && Object.keys(patch).some((key) => key !== "modelParameters" && key !== "retryPolicy" && key !== "model")) {
+      && Object.keys(raw).some((key) => key !== "modelParameters" && key !== "retryPolicy" && key !== "model")) {
       throw new ConfigError("CONFIG_POLICY_VIOLATION");
     }
+    // Fold Codex-style aliases first (so project/turn policy checks above see
+    // the raw intent), then drop consent before it can enter the config.
+    const patch = mapPolicyAliases(stripInvocationConsent(raw));
     // A layer that sets the legacy pair replaces the model wholesale; otherwise
     // a stale `model` from a lower layer would survive the projection.
     const currentModel = config.model ?? { provider: config.provider, id: config.modelName };

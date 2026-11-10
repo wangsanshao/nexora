@@ -89,6 +89,34 @@ export interface ConfigPatch {
   readonly contextBudget?: Partial<ConfigContextBudget>;
   readonly permissionProfile?: PermissionProfile;
   readonly approvalMode?: ApprovalMode;
+  /**
+   * Codex-compatible alias for `permissionProfile`; folded by
+   * `mapPolicyAliases`. `read-only` / `workspace-write` / `danger-full-access`
+   * map onto `untrusted` / `workspace-write` / `dangerous-host-access`.
+   * Snake case on purpose: it is Codex's exact config key.
+   */
+  readonly sandbox_mode?: "read-only" | "workspace-write" | "danger-full-access";
+  /**
+   * Codex-compatible alias for `approvalMode`; folded by `mapPolicyAliases`.
+   * Codex's `never` ("auto-approve everything") is intentionally unsupported:
+   * this engine's `never` means "deny side effects", so the alias would
+   * invert the intent. Snake case on purpose: it is Codex's exact config key.
+   */
+  readonly approval_policy?: "on-request" | "on-failure";
+  /**
+   * Codex-compatible alias for `allowMcpNetwork`: the agent's outbound
+   * network reach (MCP servers over HTTP). User layer only. Snake case on
+   * purpose: it is Codex's exact config key.
+   */
+  readonly network_access?: boolean;
+  /**
+   * Invocation consent, not configuration: it never enters the effective
+   * config or its revision hash. Only the user layer may persist it; a
+   * project config carrying consent is a policy violation.
+   */
+  readonly allowModelNetwork?: boolean;
+  /** Invocation consent for MCP servers reached over HTTP(S). User layer only. */
+  readonly allowMcpNetwork?: boolean;
   /** MCP servers from the user layer; validated by the MCP document parser. */
   readonly mcp?: McpConfig;
   /** Provider/model selection; supersedes `provider` + `modelName` (ADR-0045). */
@@ -120,6 +148,7 @@ type Definition =
   | { readonly type: "string"; readonly enum: readonly string[] }
   | { readonly type: "number" | "integer"; readonly minimum?: number; readonly exclusiveMinimum?: number; readonly maximum: number }
   | { readonly type: "integer"; readonly const: number }
+  | { readonly type: "boolean" }
   | { readonly type: "custom"; readonly jsonSchema: JsonValue; readonly parse: (value: unknown) => unknown };
 
 const mcpServerJsonSchema: JsonValue = {
@@ -439,6 +468,11 @@ const fields: Readonly<Record<string, Definition>> = {
   },
   permissionProfile: { type: "string", enum: ["untrusted", "workspace-write", "dangerous-host-access"] },
   approvalMode: { type: "string", enum: ["always", "on-risk", "never"] },
+  sandbox_mode: { type: "string", enum: ["read-only", "workspace-write", "danger-full-access"] },
+  approval_policy: { type: "string", enum: ["on-request", "on-failure"] },
+  network_access: { type: "boolean" },
+  allowModelNetwork: { type: "boolean" },
+  allowMcpNetwork: { type: "boolean" },
   mcp: { type: "custom", jsonSchema: mcpJsonSchema, parse: parseMcpField },
   model: { type: "custom", jsonSchema: modelSelectionJsonSchema, parse: parseModelField },
   providers: { type: "custom", jsonSchema: providersJsonSchema, parse: parseProvidersField },
@@ -464,6 +498,53 @@ export function parseConfigPatch(value: unknown): ConfigPatch {
   const patch = parseValue(value, { type: "object", properties: fields }) as ConfigPatch;
   checkCrossLimits(patch);
   return freeze(patch);
+}
+
+const sandboxModeProfiles: Readonly<Record<string, PermissionProfile>> = Object.freeze({
+  "read-only": "untrusted",
+  "workspace-write": "workspace-write",
+  "danger-full-access": "dangerous-host-access",
+});
+
+const approvalPolicyModes: Readonly<Record<string, ApprovalMode>> = Object.freeze({
+  "on-request": "always",
+  "on-failure": "on-risk",
+});
+
+/**
+ * Folds the Codex-compatible aliases into the canonical policy fields. An
+ * alias and its canonical field may both appear, but only when they agree; a
+ * conflict is a configuration error rather than a silent tie-break. Consent
+ * fields (`allowModelNetwork` etc.) pass through untouched and are stripped
+ * by `stripInvocationConsent` before merging.
+ */
+export function mapPolicyAliases(patch: ConfigPatch): ConfigPatch {
+  const output: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (key === "sandbox_mode") {
+      const profile = sandboxModeProfiles[value as string]!;
+      if (patch.permissionProfile !== undefined && patch.permissionProfile !== profile) throw new ConfigError();
+      output["permissionProfile"] = profile;
+    } else if (key === "approval_policy") {
+      const mode = approvalPolicyModes[value as string]!;
+      if (patch.approvalMode !== undefined && patch.approvalMode !== mode) throw new ConfigError();
+      output["approvalMode"] = mode;
+    } else {
+      output[key] = value;
+    }
+  }
+  return output as ConfigPatch;
+}
+
+/** Consent is not configuration: it must not enter the effective config or revision. */
+const invocationConsentKeys = new Set(["allowModelNetwork", "allowMcpNetwork", "network_access"]);
+
+export function stripInvocationConsent(patch: ConfigPatch): ConfigPatch {
+  const output: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (!invocationConsentKeys.has(key)) output[key] = value;
+  }
+  return output as ConfigPatch;
 }
 
 export function parseConfigDocument(value: unknown): ConfigPatch {
@@ -508,6 +589,10 @@ function parseValue(value: unknown, definition: Definition): unknown {
     } else if (value.length < definition.minLength || value.length > definition.maxLength || !new RegExp(definition.pattern, "u").test(value)) {
       throw new ConfigError();
     }
+    return value;
+  }
+  if (definition.type === "boolean") {
+    if (typeof value !== "boolean") throw new ConfigError();
     return value;
   }
   if (typeof value !== "number" || !Number.isFinite(value)) throw new ConfigError();

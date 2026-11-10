@@ -120,12 +120,75 @@ describe("provider configuration and invocation-only consent", () => {
     expect(read(options, ["--provider", "scripted", "--model", "fake-exec-model"]).origins.provider).toEqual({ layer: "cli" });
   });
 
-  it("does not hide an invalid user provider or persisted consent under fake CLI selection", () => {
+  it("does not hide an invalid user provider under fake CLI selection, while persisted consent stays valid", () => {
     const options = fixture();
-    for (const patch of [{ provider: "unsupported-secret-fixture" }, { provider: "openai", allowModelNetwork: true }]) {
-      writeConfig(options.homeDirectory, patch, true);
-      expect(() => read(options, ["--provider", "scripted", "--fake", "hello"])).toThrow(ConfigError);
-    }
+    writeConfig(options.homeDirectory, { provider: "unsupported-secret-fixture" }, true);
+    expect(() => read(options, ["--provider", "scripted", "--fake", "hello"])).toThrow(ConfigError);
+    writeConfig(options.homeDirectory, { provider: "openai", modelName: "user-fixture-model", allowModelNetwork: true }, true);
+    const fake = read(options, ["--provider", "scripted", "--fake", "hello"]);
+    expect(fake.config).toMatchObject({ provider: "scripted", modelName: "fake-exec-model" });
+    expect(fake.allowModelNetwork).toBe(true);
+    expect(() => requireRunnableConfiguration(fake, "exec")).not.toThrow();
+  });
+
+  it("persists network consent from the user config without entering the effective config or revision", () => {
+    const options = fixture();
+    writeConfig(options.homeDirectory, { provider: "openai", modelName: "user-fixture-model" }, true);
+    const without = read(options);
+    writeConfig(options.homeDirectory, { provider: "openai", modelName: "user-fixture-model", allowModelNetwork: true }, true);
+    const withConsent = read(options);
+    expect(without.allowModelNetwork).toBe(false);
+    expect(withConsent.allowModelNetwork).toBe(true);
+    expect(withConsent.config).not.toHaveProperty("allowModelNetwork");
+    expect(withConsent.origins).not.toHaveProperty("allowModelNetwork");
+    expect(withConsent.revision).toBe(without.revision);
+    expect(() => requireRunnableConfiguration(without, "exec")).toThrow("model_network_not_allowed");
+    expect(() => requireRunnableConfiguration(withConsent, "exec")).not.toThrow();
+  });
+
+  it("refuses network consent from a project config even when it is trusted", () => {
+    const options = fixture();
+    writeConfig(options.workspaceRoot, { allowModelNetwork: true });
+    expect(() => read(options)).toThrow(expect.objectContaining({ code: "CONFIG_POLICY_VIOLATION" }));
+    const identity = loadConfigFiles(options).projectIdentity!;
+    trustProjectConfig({ workspaceRoot: options.workspaceRoot, expectedHash: identity.hash, homeDirectory: options.homeDirectory });
+    expect(() => read(options)).toThrow(expect.objectContaining({ code: "CONFIG_POLICY_VIOLATION" }));
+    writeConfig(options.workspaceRoot, { network_access: true });
+    expect(() => read(options)).toThrow(expect.objectContaining({ code: "CONFIG_POLICY_VIOLATION" }));
+  });
+
+  it("maps Codex-style sandbox_mode and approval_policy aliases onto the canonical policy fields", () => {
+    const options = fixture();
+    writeConfig(options.homeDirectory, {
+      sandbox_mode: "workspace-write", approval_policy: "on-request",
+    }, true);
+    const configuration = read(options);
+    expect(configuration.config.permissionProfile).toBe("workspace-write");
+    expect(configuration.config.approvalMode).toBe("always");
+    expect(configuration.origins.permissionProfile).toEqual({ layer: "user" });
+    expect(configuration.origins.approvalMode).toEqual({ layer: "user" });
+    writeConfig(options.homeDirectory, { sandbox_mode: "read-only", approval_policy: "on-failure" }, true);
+    const moderate = read(options);
+    expect(moderate.config.permissionProfile).toBe("untrusted");
+    expect(moderate.config.approvalMode).toBe("on-risk");
+  });
+
+  it("rejects conflicting alias and canonical policy fields and the unsupported approval_policy never", () => {
+    const options = fixture();
+    writeConfig(options.homeDirectory, { sandbox_mode: "workspace-write", permissionProfile: "untrusted" }, true);
+    expect(() => read(options)).toThrow(ConfigError);
+    writeConfig(options.homeDirectory, { approval_policy: "on-request", approvalMode: "on-risk" }, true);
+    expect(() => read(options)).toThrow(ConfigError);
+    writeConfig(options.homeDirectory, { approval_policy: "never" }, true);
+    expect(() => read(options)).toThrow(ConfigError);
+  });
+
+  it("maps the Codex network_access alias onto MCP network consent and rejects conflicts", () => {
+    const options = fixture();
+    writeConfig(options.homeDirectory, { network_access: true }, true);
+    expect(read(options).allowMcpNetwork).toBe(true);
+    writeConfig(options.homeDirectory, { allowMcpNetwork: true, network_access: false }, true);
+    expect(() => read(options)).toThrow(ConfigError);
   });
 
   it.each(["", "OPENAI", " openai", "openai\n", "unsupported-secret-fixture"])("rejects invalid env provider even under a valid CLI override (%j)", (provider) => {
@@ -231,7 +294,7 @@ describe("provider configuration and invocation-only consent", () => {
     const io = { stdout: { write: (text: string) => { stdout += text; } }, stderr: { write: (text: string) => { stderr += text; } } };
     expect(await runConfigCommand(["read", "--provider", "openai", "--model", "fixture-model"], io, options.workspaceRoot, options)).toBe(0);
     expect(JSON.parse(stdout)).toMatchObject({ provider: "openai", modelName: "fixture-model", origins: { provider: { layer: "cli" } } });
-    expect(JSON.parse(stdout)).not.toHaveProperty("allowModelNetwork");
+    expect(JSON.parse(stdout)).toMatchObject({ allowModelNetwork: false, allowMcpNetwork: false });
     expect(stderr).toBe("");
     stdout = "";
     expect(await runConfigCommand(["schema"], io, options.workspaceRoot, options)).toBe(0);

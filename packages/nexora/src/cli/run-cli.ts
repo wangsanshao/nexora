@@ -122,7 +122,7 @@ Options:
   -v, --version   Show version
   --provider <scripted|openai>  Select the provider (default scripted)
   --model <name>  Select an explicit model ID for the chosen provider
-  --allow-model-network  Permit model data transfer and billing for this invocation only
+  --allow-model-network  Permit model data transfer and billing (or persist allowModelNetwork: true in the user config)
   --temperature <n>  Override sampling temperature
   --max-output-tokens <n>  Override the model output token limit
   --retry-attempts <n>  Override the bounded model request attempt budget
@@ -131,7 +131,13 @@ Options:
   --allow-apply-patch  Register the apply_patch tool (requires --accept-process-crash-durability)
   --accept-process-crash-durability  Acknowledge that only process crashes are covered, not OS crashes or power loss
   --accept-metadata-loss  Acknowledge that file ACL/xattr/timestamps may change when applying a patch
-  --allow-mcp-network  Permit MCP servers reached over HTTP(S) for this invocation only
+  --allow-mcp-network  Permit MCP servers reached over HTTP(S) (or persist network_access: true in the user config)
+
+Config:
+  The user config (~/.nexora/config.jsonc) may persist invocation consent
+  (allowModelNetwork, allowMcpNetwork / network_access) and the Codex-named
+  policy aliases (sandbox_mode for permissionProfile, approval_policy for
+  approvalMode). A project config never grants network consent.
 
 Commands:
   exec --jsonl    Stream stable-candidate jsonl/v1 lines before the final result line
@@ -331,11 +337,13 @@ async function runCliInner(args: readonly string[], io: CliIo, version: string, 
       options = {
         ...options,
         resolvedConfig: configuration,
-        allowModelNetwork: configuration.allowModelNetwork,
+        // A caller-provided override (an embedding host or a test) wins; the
+        // layered configuration (CLI flag or user config consent) fills the gap.
+        allowModelNetwork: options.allowModelNetwork === true || configuration.allowModelNetwork,
         durabilityAcceptance: configuration.durabilityAcceptance,
         metadataLossAcceptance: configuration.metadataLossAcceptance,
         ...(configuration.mcpConfigPath ? { mcpConfigPath: configuration.mcpConfigPath } : {}),
-        allowMcpNetwork: configuration.allowMcpNetwork,
+        allowMcpNetwork: options.allowMcpNetwork === true || configuration.allowMcpNetwork,
       };
     } catch (error) {
       io.stderr.write(`${configFailureMessage(error)}\n`);

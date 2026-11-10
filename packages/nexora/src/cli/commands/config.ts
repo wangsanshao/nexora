@@ -59,6 +59,9 @@ export async function runConfigCommand(args: readonly string[], io: CommandIo, c
         // paths often enough that only their shape is reported.
         ...(mcp === undefined ? {} : { mcp: { servers: summarizeMcpServers(mcp.servers) } }),
         ...(providers === undefined ? {} : { providers: summarizeProviderRegistry(providers) }),
+        // Consent is reported as the effective boolean, never in the config hash.
+        allowModelNetwork: configuration.allowModelNetwork,
+        allowMcpNetwork: configuration.allowMcpNetwork,
         workspaceRoot: configuration.workspaceRoot, configRevision: configuration.revision,
         origins: configuration.origins, project: configuration.files.projectIdentity,
         trust: configuration.files.trust, configFileLayering: "available",
