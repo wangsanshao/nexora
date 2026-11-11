@@ -28,13 +28,14 @@ import { formatCliError, reportModelNetwork } from "../output.js";
 import { createProviderRuntime } from "../provider-runtime.js";
 import type { CliIo, CliRunOptions } from "../types.js";
 
+/** `args` are the arguments after the command name, like every other command. */
 export async function runExecCommand(args: readonly string[], io: CliIo, options: CliRunOptions): Promise<number> {
-  const jsonlRequested = args[0] === "exec" && args.includes("--jsonl");
+  const jsonlRequested = args.includes("--jsonl");
   const commandArgs = jsonlRequested ? args.filter((arg) => arg !== "--jsonl") : args;
   if (commandArgs.includes("--fake")) {
     if (options.mcpConfigPath) { io.stderr.write("Fake exec does not accept MCP servers\n"); return 2; }
     const promptParts: string[] = [];
-    for (let index = 1; index < commandArgs.length; index += 1) {
+    for (let index = 0; index < commandArgs.length; index += 1) {
       const arg = commandArgs[index]!;
       if (arg === "--workspace" || arg === "--state-dir") { index += 1; continue; }
       if (arg === "--image") { io.stderr.write("Fake exec does not accept images\n"); return 2; }
@@ -49,7 +50,7 @@ export async function runExecCommand(args: readonly string[], io: CliIo, options
     }
     return runExecPreview(prompt, null, io, options, jsonlRequested);
   }
-  const parsed = parseReadonlyExecArgs(commandArgs.slice(1));
+  const parsed = parseReadonlyExecArgs(commandArgs);
   if (!parsed.ok) {
     io.stderr.write(`${parsed.error}\n`);
     return 2;

@@ -2,19 +2,8 @@ import { homedir } from "node:os";
 
 import { createFileLogger, defaultLogDirectory, parseLogLevel } from "../adapters/logging/ndjson-file-logger.js";
 import { createOtlpExporter } from "../adapters/telemetry/otlp-http-exporter.js";
-import type { ResolvedConfig } from "../application/config/resolver.js";
 import { createTelemetryRuntime } from "../application/observability/telemetry-runtime.js";
-import { runAppServerCommand } from "./commands/app-server.js";
-import { runAuthCommand } from "./commands/auth.js";
-import { runConfigCommand } from "./commands/config.js";
-import { runDoctorCommand } from "./commands/doctor.js";
-import { runExecCommand } from "./commands/exec.js";
-import { runGcCommand } from "./commands/gc.js";
-import { runMcpCommand } from "./commands/mcp.js";
-import { runProtocolCommand } from "./commands/protocol.js";
-import { runThreadCommand } from "./commands/thread.js";
-import { runTuiCommand } from "./commands/tui.js";
-import { configFailureMessage, readCliConfiguration, requireRunnableConfiguration } from "./configuration.js";
+import { findCommand, prepareCommand } from "./command-table.js";
 import { HELP_TEXT } from "./help.js";
 import type { CliIo, CliRunOptions } from "./types.js";
 
@@ -87,97 +76,12 @@ async function runCliInner(args: readonly string[], io: CliIo, version: string, 
     io.stdout.write(`${version}\n`);
     return 0;
   }
-  if (args[0] === "tui" || args[0] === "app-server" || args[0] === "exec") {
-    try {
-      const mode = args[0];
-      const configuration = readCliConfiguration(args.slice(1), mode, options.configuration);
-      requireRunnableConfiguration(configuration, mode);
-      args = [mode, ...configuration.args];
-      options = {
-        ...options,
-        resolvedConfig: configuration,
-        // A caller-provided override (an embedding host or a test) wins; the
-        // layered configuration (CLI flag or user config consent) fills the gap.
-        allowModelNetwork: options.allowModelNetwork === true || configuration.allowModelNetwork,
-        durabilityAcceptance: configuration.durabilityAcceptance,
-        metadataLossAcceptance: configuration.metadataLossAcceptance,
-        ...(configuration.mcpConfigPath ? { mcpConfigPath: configuration.mcpConfigPath } : {}),
-        allowMcpNetwork: options.allowMcpNetwork === true || configuration.allowMcpNetwork,
-      };
-    } catch (error) {
-      io.stderr.write(`${configFailureMessage(error)}\n`);
-      return 2;
-    }
-  }
-  if (args[0] === "thread" || args[0] === "gc") {
-    try {
-      const configuration = readCliConfiguration(args.slice(1), "config", options.configuration);
-      if (!args.includes("--state-dir")) args = [...args, "--state-dir", configuration.config.stateDir];
-      options = { ...options, resolvedConfig: configuration };
-    } catch (error) {
-      io.stderr.write(`${configFailureMessage(error)}\n`);
-      return 2;
-    }
-  }
-  if (args[0] === "thread") {
-    return runThreadCommand(args.slice(1), io, options);
-  }
-  if (args[0] === "gc") {
-    return runGcCommand(args.slice(1), io, options);
-  }
-  if (args[0] === "tui") {
-    return runTuiCommand(args.slice(1), io, options);
-  }
-  if (args[0] === "app-server") {
-    return runAppServerCommand(args.slice(1), io, options);
-  }
-  if (args[0] === "doctor") {
-    return runDoctorCommand(args.slice(1), io, {
-      ...(options.configuration?.homeDirectory ? { homeDirectory: options.configuration.homeDirectory } : {}),
-      ...(options.configuration?.environment ? { environment: options.configuration.environment } : {}),
-      version,
-    });
-  }
-  if (args[0] === "config") {
-    return runConfigCommand(args.slice(1), io, process.cwd(), options.configuration);
-  }
-  if (args[0] === "protocol") {
-    return runProtocolCommand(args.slice(1), io);
-  }
-  if (args[0] === "mcp") {
-    return runMcpCommand(args.slice(1), io);
-  }
-  if (args[0] === "auth") {
-    // `auth` is a read-only probe, so a broken configuration must not hide the
-    // credential status: fall back to the default provider list instead.
-    let resolved = options.resolvedConfig;
-    if (resolved === undefined) {
-      try {
-        resolved = readCliConfiguration([], "config", options.configuration);
-      } catch {
-        resolved = undefined;
-      }
-    }
-    return runAuthCommand(
-      args.slice(1),
-      io,
-      options.configuration?.environment,
-      authProviders(resolved),
-    );
-  }
-  if (args[0] !== "exec") {
+  const command = findCommand(args[0]);
+  if (command === undefined) {
     io.stderr.write("Unknown argument. Run 'nexora --help' for usage.\n");
     return 2;
   }
-  return runExecCommand(args, io, options);
-}
-
-/** Providers an `auth status` report covers: configured ones, else the default. */
-function authProviders(config: ResolvedConfig | undefined): Array<{ provider: string; env?: string }> {
-  const registry = config?.config.providers;
-  if (registry === undefined) return [];
-  return Object.entries(registry).map(([provider, entry]) => ({
-    provider,
-    ...(entry.credential?.env === undefined ? {} : { env: entry.credential.env }),
-  }));
+  const prepared = prepareCommand(command, args.slice(1), io, options);
+  if (!prepared.ok) return prepared.exitCode;
+  return command.run({ args: prepared.args, io, options: prepared.options, version });
 }
