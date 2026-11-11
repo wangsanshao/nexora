@@ -4,8 +4,8 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { commands, findCommand, prepareCommand } from "../../src/cli/command-table.js";
-import { HELP_TEXT } from "../../src/cli/help.js";
+import { commands, findCommand, prepareCommand, type CliCommand } from "../../src/cli/command-table.js";
+import { HELP_TEXT, formatCommandEntry, renderHelp } from "../../src/cli/help.js";
 import type { CliIo, CliRunOptions } from "../../src/cli/types.js";
 import { runCli } from "../fixtures/isolated-cli.js";
 
@@ -40,16 +40,6 @@ function commandNamed(name: string) {
 }
 
 describe("command table", () => {
-  it("lists exactly the commands the help text documents", () => {
-    const section = HELP_TEXT.slice(HELP_TEXT.indexOf("\nCommands:\n"), HELP_TEXT.indexOf("\nExit codes"));
-    expect(section.length).toBeGreaterThan(0);
-    const documented = new Set(
-      [...section.matchAll(/^ {2}([a-z][a-z-]*)\b/gm)].map((match) => match[1]!),
-    );
-    const registered = new Set(commands.map((command) => command.name));
-    expect([...registered].sort()).toEqual([...documented].sort());
-  });
-
   it("registers each name once", () => {
     const names = commands.map((command) => command.name);
     expect(new Set(names).size).toBe(names.length);
@@ -93,6 +83,61 @@ describe("command table", () => {
     const version = capture();
     expect(await runCli(["gc", "--version"], version.io, "9.9.9")).toBe(0);
     expect(version.stdout()).toBe("9.9.9\n");
+  });
+});
+
+describe("generated help", () => {
+  it("describes every command, using labels that start with its name", () => {
+    for (const command of commands) {
+      expect(command.help.entries.length, command.name).toBeGreaterThan(0);
+      for (const entry of command.help.entries) {
+        expect(entry.label.split(" ")[0], `${command.name}: ${entry.label}`).toBe(command.name);
+        expect(entry.text.trim(), entry.label).not.toBe("");
+      }
+      for (const form of command.help.usage) expect(form.split(" ")[0], form).toBe(command.name);
+    }
+    const labels = commands.flatMap((command) => command.help.entries.map((entry) => entry.label));
+    expect(new Set(labels).size).toBe(labels.length);
+  });
+
+  it("puts every entry and usage form of every command into --help", () => {
+    const lines = new Set(HELP_TEXT.split("\n"));
+    for (const command of commands) {
+      for (const entry of command.help.entries) expect(lines.has(formatCommandEntry(entry)), entry.label).toBe(true);
+      for (const form of command.help.usage) expect(lines.has(`  nexora ${form}`), form).toBe(true);
+    }
+  });
+
+  it("pads labels to one column and separates longer labels with two spaces", () => {
+    expect(formatCommandEntry({ label: "gc", text: "Run" })).toBe("  gc              Run");
+    expect(formatCommandEntry({ label: "exec --jsonl", text: "Stream" })).toBe("  exec --jsonl    Stream");
+    expect(formatCommandEntry({ label: "thread resume", text: "Reopen" })).toBe("  thread resume   Reopen");
+    // exactly the column width, and past it
+    expect(formatCommandEntry({ label: "a".repeat(14), text: "x" })).toBe(`  ${"a".repeat(14)}  x`);
+    expect(formatCommandEntry({ label: "protocol schema [jsonl|all]", text: "Print" })).toBe("  protocol schema [jsonl|all]  Print");
+  });
+
+  it("renders commands in table order and shows a command that is added", () => {
+    const extra: CliCommand = {
+      name: "zeta",
+      config: { phase: "none" },
+      help: { usage: ["zeta <thing>"], entries: [{ label: "zeta", text: "Does zeta things" }] },
+      run: async () => 0,
+    };
+    const text = renderHelp([...commands, extra]);
+    expect(text).toContain("  nexora zeta <thing>\n");
+    expect(text).toContain("  zeta            Does zeta things\n");
+    expect(text.indexOf("  gc              ")).toBeLessThan(text.indexOf("  zeta            "));
+    expect(renderHelp(commands)).toBe(HELP_TEXT);
+  });
+
+  it("keeps the sections that are not about one command", () => {
+    expect(HELP_TEXT.startsWith("Nexora Code\n\nUsage:\n  nexora [options]\n")).toBe(true);
+    for (const heading of ["\nOptions:\n", "\nConfig:\n", "\nCommands:\n", "\nExit codes (candidate until 1.0):\n"]) {
+      expect(HELP_TEXT).toContain(heading);
+    }
+    expect(HELP_TEXT.indexOf("\nCommands:\n")).toBeLessThan(HELP_TEXT.indexOf("--allow-apply-patch with --scripted-tool-call"));
+    expect(HELP_TEXT.endsWith("a second Ctrl+C requests resource shutdown.\n")).toBe(true);
   });
 });
 

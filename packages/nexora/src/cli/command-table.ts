@@ -36,9 +36,23 @@ export interface CommandInvocation {
   readonly version: string;
 }
 
+/** One row of the `Commands:` section: a label, then what it does. */
+export interface CommandHelpEntry {
+  readonly label: string;
+  readonly text: string;
+}
+
+export interface CommandHelp {
+  /** Invocation forms for the `Usage:` section, without the leading `nexora `. */
+  readonly usage: readonly string[];
+  /** Rows for the `Commands:` section; every label starts with the command name. */
+  readonly entries: readonly CommandHelpEntry[];
+}
+
 export interface CliCommand {
   readonly name: string;
   readonly config: CommandConfig;
+  readonly help: CommandHelp;
   run(invocation: CommandInvocation): Promise<number>;
 }
 
@@ -53,31 +67,107 @@ function authProviders(config: ResolvedConfig | undefined): Array<{ provider: st
 }
 
 /**
- * The registered commands. Adding one means adding a row here and a line to the
- * `Commands:` section of `help.ts`; `command-table.test.ts` fails if the two
- * disagree.
+ * The registered commands, in the order `--help` lists them. A command is one
+ * row: how its configuration is prepared, how it runs, and how it is described.
+ * `--help` is rendered from these rows (see help.ts), so there is no second
+ * list to keep in step.
  */
 export const commands: readonly CliCommand[] = Object.freeze([
-  { name: "exec", config: { phase: "surface", mode: "exec" }, run: ({ args, io, options }) => runExecCommand(args, io, options) },
-  { name: "tui", config: { phase: "surface", mode: "tui" }, run: ({ args, io, options }) => runTuiCommand(args, io, options) },
-  { name: "app-server", config: { phase: "surface", mode: "app-server" }, run: ({ args, io, options }) => runAppServerCommand(args, io, options) },
-  { name: "thread", config: { phase: "stateful" }, run: ({ args, io, options }) => runThreadCommand(args, io, options) },
-  { name: "gc", config: { phase: "stateful" }, run: ({ args, io, options }) => runGcCommand(args, io, options) },
+  {
+    name: "exec",
+    config: { phase: "surface", mode: "exec" },
+    help: {
+      usage: [
+        "exec --fake <prompt>",
+        "exec --provider openai --model <id> --allow-model-network [--workspace <path>] <task>",
+        "exec --provider openai --model <id> --allow-model-network --image <path> [--image <path>] [<task>]",
+        "exec [--workspace <path>] [--cwd <path>] [--state-dir <path>] <path>",
+        "exec --allow-apply-patch --scripted-tool-call <json> [--workspace <path>] [--cwd <path>] [--state-dir <path>]",
+      ],
+      entries: [
+        { label: "exec --jsonl", text: "Stream stable-candidate jsonl/v1 lines before the final result line" },
+        { label: "exec --fake", text: "Run the side-effect-free fake exec preview" },
+        { label: "exec", text: "Run scripted read-only workspace exec preview (not a live model)" },
+      ],
+    },
+    run: ({ args, io, options }) => runExecCommand(args, io, options),
+  },
+  {
+    name: "tui",
+    config: { phase: "surface", mode: "tui" },
+    help: {
+      usage: [
+        "tui --provider openai --model <id> --allow-model-network [--workspace <path>]",
+        "tui [--workspace <path>] [--cwd <path>] [--state-dir <path>] [--thread <id>]",
+      ],
+      entries: [{ label: "tui", text: "Start the interactive surface (requires a TTY; scripted echo model)" }],
+    },
+    run: ({ args, io, options }) => runTuiCommand(args, io, options),
+  },
+  {
+    name: "app-server",
+    config: { phase: "surface", mode: "app-server" },
+    help: {
+      usage: [
+        "app-server --provider openai --model <id> --allow-model-network [--workspace <path>]",
+        "app-server [--workspace <path>] [--cwd <path>] [--state-dir <path>] [--thread <id>]",
+      ],
+      entries: [{ label: "app-server", text: "Serve the experimental JSON-RPC/NDJSON app-server over stdio" }],
+    },
+    run: ({ args, io, options }) => runAppServerCommand(args, io, options),
+  },
   {
     name: "doctor",
     config: { phase: "none" },
+    help: {
+      usage: [],
+      entries: [{ label: "doctor", text: "Check node, state directory, projection and TUI runtime [--state-dir <path>]" }],
+    },
     run: ({ args, io, options, version }) => runDoctorCommand(args, io, {
       ...(options.configuration?.homeDirectory ? { homeDirectory: options.configuration.homeDirectory } : {}),
       ...(options.configuration?.environment ? { environment: options.configuration.environment } : {}),
       version,
     }),
   },
-  { name: "config", config: { phase: "none" }, run: ({ args, io, options }) => runConfigCommand(args, io, process.cwd(), options.configuration) },
-  { name: "protocol", config: { phase: "none" }, run: ({ args, io }) => runProtocolCommand(args, io) },
-  { name: "mcp", config: { phase: "none" }, run: ({ args, io }) => runMcpCommand(args, io) },
+  {
+    name: "config",
+    config: { phase: "none" },
+    help: {
+      usage: [],
+      entries: [
+        { label: "config [read]", text: "Print layered configuration, origins and project trust [--workspace <path>] [--state-dir <path>]" },
+        { label: "config schema", text: "Print the strict JSONC configuration schema" },
+        { label: "config trust", text: "Trust the inspected project config --workspace <path> --hash <sha256>" },
+        { label: "config revoke", text: "Revoke project config trust --workspace <path>" },
+      ],
+    },
+    run: ({ args, io, options }) => runConfigCommand(args, io, process.cwd(), options.configuration),
+  },
+  {
+    name: "protocol",
+    config: { phase: "none" },
+    help: {
+      usage: [],
+      entries: [{ label: "protocol schema [jsonl|all]", text: "Print the frozen public protocol schema" }],
+    },
+    run: ({ args, io }) => runProtocolCommand(args, io),
+  },
+  {
+    name: "mcp",
+    config: { phase: "none" },
+    help: {
+      usage: [],
+      entries: [{ label: "mcp status --config <path>", text: "Inspect configured MCP servers without starting them" }],
+    },
+    run: ({ args, io }) => runMcpCommand(args, io),
+  },
   {
     name: "auth",
     config: { phase: "none" },
+    help: {
+      usage: [],
+      entries: [{ label: "auth status", text: "Report local credential status, never the value or remote validity" }],
+    },
     run: ({ args, io, options }) => {
       // `auth` is a read-only probe, so a broken configuration must not hide the
       // credential status: fall back to the default provider list instead.
@@ -91,6 +181,32 @@ export const commands: readonly CliCommand[] = Object.freeze([
       }
       return runAuthCommand(args, io, options.configuration?.environment, authProviders(resolved));
     },
+  },
+  {
+    name: "thread",
+    config: { phase: "stateful" },
+    help: {
+      usage: [],
+      entries: [
+        { label: "thread list", text: "List projected Threads [--state-dir <path>] [--limit <n>]" },
+        { label: "thread search", text: "Search projected Thread text and tool names <query> [--state-dir <path>] [--limit <n>]" },
+        { label: "thread show", text: "Show one projected Thread summary <threadId> [--state-dir <path>]" },
+        { label: "thread resume", text: "Reopen a persisted Thread, recover uncertain work and report its state <threadId> [--state-dir <path>]" },
+        { label: "thread archive", text: "Mark a persisted Thread archived so it only accepts reads <threadId> [--state-dir <path>]" },
+        { label: "thread delete", text: "Permanently remove a Thread, its artifacts and projection <threadId> [--state-dir <path>] --yes" },
+        { label: "thread export", text: "Export one Thread snapshot <threadId> --out <path> [--include-artifacts] [--state-dir <path>]" },
+      ],
+    },
+    run: ({ args, io, options }) => runThreadCommand(args, io, options),
+  },
+  {
+    name: "gc",
+    config: { phase: "stateful" },
+    help: {
+      usage: [],
+      entries: [{ label: "gc", text: "Run the bounded retention sweep [--dry-run] [--state-dir <path>]" }],
+    },
+    run: ({ args, io, options }) => runGcCommand(args, io, options),
   },
 ]);
 
