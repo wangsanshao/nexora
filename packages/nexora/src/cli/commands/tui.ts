@@ -1,0 +1,143 @@
+import type { McpToolSource } from "../../adapters/mcp/stdio-mcp-tool-source.js";
+import { KeychainCredentialSource } from "../../adapters/credentials/keychain-credential-source.js";
+import { SafeCredentialProvider } from "../../adapters/credentials/safe-credential-provider.js";
+import { AgentClient } from "../../application/client/agent-client.js";
+import type { ResolvedConfig } from "../../application/config/resolver.js";
+import { builtinProviders, providerKindCapabilities } from "../../application/model/provider-registry.js";
+import { threadId, type ThreadId } from "../../domain/model.js";
+import { InProcessApprovalController } from "../../tui/approval-controller.js";
+import { runTui } from "../../tui/index.js";
+import type { TuiModelOption } from "../../tui/session.js";
+import { CliInterruptCoordinator } from "../interrupt-coordinator.js";
+import { openInvocationMcp } from "../mcp-invocation.js";
+import { formatCliError, reportModelNetwork } from "../output.js";
+import { createCliThreadCatalog, parseSurfaceArgs, surfaceOptions } from "../surface.js";
+import type { CliIo, CliRunOptions } from "../types.js";
+
+/**
+ * Whether `/model` should let the operator pick a provider. Only definitely
+ * missing credentials mark a row unavailable: the keychain is reported through
+ * status() without reading the item, and an unprobed source is not a "no".
+ */
+function tuiCredentialStatus(options: CliRunOptions): (provider: string) => boolean {
+  const environment = options.configuration?.environment ?? process.env;
+  const envNames: Record<string, string> = {};
+  for (const [provider, entry] of Object.entries(options.resolvedConfig?.config.providers ?? {})) {
+    if (entry.credential?.env !== undefined) envNames[provider] = entry.credential.env;
+  }
+  const source = new SafeCredentialProvider({
+    env: environment,
+    envNames,
+    fallback: new KeychainCredentialSource({ env: environment }),
+  });
+  return (provider) => {
+    if (provider === "scripted") return true;
+    const status = source.status(provider).status;
+    return status !== "missing" && status !== "invalid";
+  };
+}
+
+/**
+ * Flattens the configured providers into the rows `/model` shows. A provider
+ * without a declared model list still contributes its selected model, so the
+ * picker can always show what is running.
+ */
+function buildTuiModels(
+  config: ResolvedConfig | undefined,
+  isAvailable: (provider: string) => boolean,
+): {
+  readonly current: { readonly provider: string; readonly id: string };
+  readonly options: readonly TuiModelOption[];
+} | null {
+  if (config === undefined) return null;
+  const effective = config.config;
+  const registry = effective.providers ?? builtinProviders;
+  const current = effective.model ?? { provider: effective.provider, id: effective.modelName };
+  const options: TuiModelOption[] = [];
+  for (const [provider, entry] of Object.entries(registry)) {
+    const capabilities = providerKindCapabilities[entry.kind];
+    const notes = [
+      ...(capabilities.imageInput ? [] : ["no images"]),
+      ...(capabilities.structuredOutput ? [] : ["no schema"]),
+    ];
+    const ids = entry.models.length > 0
+      ? entry.models.map((model) => model.id)
+      : provider === current.provider ? [current.id] : [];
+    for (const id of ids) {
+      options.push({
+        provider,
+        id,
+        kind: entry.kind,
+        available: isAvailable(provider),
+        note: notes.length === 0 ? null : notes.join(", "),
+      });
+    }
+  }
+  if (!options.some((option) => option.provider === current.provider && option.id === current.id)) {
+    options.unshift({
+      provider: current.provider,
+      id: current.id,
+      kind: registry[current.provider]?.kind ?? "openai-responses",
+      available: isAvailable(current.provider),
+      note: null,
+    });
+  }
+  return { current, options };
+}
+
+export async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRunOptions): Promise<number> {
+  const parsed = parseSurfaceArgs(args, "tui", options.resolvedConfig?.config.stateDir);
+  if ("ok" in parsed) {
+    io.stderr.write(`${parsed.error}\n`);
+    return 2;
+  }
+  const stdin = io.stdin ?? process.stdin;
+  if (!stdin.isTTY) {
+    io.stderr.write("tui_requires_tty: run 'nexora exec --jsonl' for non-interactive use\n");
+    return 2;
+  }
+  const thread = parsed.thread ?? threadId(`thread-tui-${process.pid}-${Date.now()}`);
+  let projectionAvailable = options.projection?.enabled !== false;
+  let client: AgentClient | null = null;
+  let mcp: McpToolSource | null = null;
+  const approvals = new InProcessApprovalController();
+  const startup = new CliInterruptCoordinator(options.signals, io.stderr, options.shutdownTimeoutMs);
+  try {
+    reportModelNetwork(options, io);
+    const opened = await openInvocationMcp(options, io);
+    if ("code" in opened) return opened.exitCode;
+    mcp = opened.source;
+    const sharedOptions = await surfaceOptions(parsed, approvals, options, "cli-tui", () => {
+      projectionAvailable = false;
+    }, startup.signal, mcp?.tools ?? []);
+    startup.throwIfInterrupted();
+    const openThread = (threadId: ThreadId): Promise<AgentClient> => AgentClient.open({ ...sharedOptions, threadId });
+    client = await AgentClient.open({ ...sharedOptions, threadId: thread, signal: startup.signal });
+    startup.throwIfInterrupted();
+    const credentialStatus = tuiCredentialStatus(options);
+    const models = buildTuiModels(options.resolvedConfig, (provider) => credentialStatus(provider));
+    return await runTui({
+      startupSignal: startup.signal,
+      onReady: () => startup.dispose(),
+      client,
+      projection: projectionAvailable,
+      approval: approvals,
+      catalog: createCliThreadCatalog(parsed.stateRoot, io, options),
+      openThread,
+      ...(models === null ? {} : { models }),
+      ...(options.resolvedConfig?.config.tui?.statusLine === undefined
+        ? {}
+        : { statusLine: options.resolvedConfig.config.tui.statusLine }),
+      stdin,
+    });
+  } catch (error) {
+    if (startup.interrupted) return 130;
+    io.stderr.write(`${formatCliError(error)}\n`);
+    return 1;
+  } finally {
+    startup.dispose();
+    approvals.close();
+    await client?.close().catch(() => undefined);
+    await mcp?.close().catch(() => undefined);
+  }
+}
