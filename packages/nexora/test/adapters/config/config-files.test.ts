@@ -5,7 +5,12 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { loadConfigFiles, maximumConfigFileBytes } from "../../../src/adapters/config/config-files.js";
-import { ConfigError } from "../../../src/application/config/schema.js";
+import { ConfigError, parseConfigDocument } from "../../../src/application/config/schema.js";
+
+vi.mock("../../../src/application/config/schema.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../../src/application/config/schema.js")>();
+  return { ...actual, parseConfigDocument: vi.fn(actual.parseConfigDocument) };
+});
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
@@ -18,6 +23,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.mocked(readSync).mockReset();
   vi.mocked(fstatSync).mockReset();
+  vi.mocked(parseConfigDocument).mockReset();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -386,6 +392,47 @@ describe("TOML configuration files", () => {
       }
       return result;
     }) as typeof readSync);
+    expectSafeError(() => loadConfigFiles(options));
+  });
+});
+
+describe("error code boundary of loadConfigFiles", () => {
+  // CONFIG_UNSUPPORTED_KEY is defined by the schema layer on another branch,
+  // so the test fabricates the error instead of importing the code.
+  function failWith(code: string, layer: "user" | "project"): ReturnType<typeof fixture> {
+    const options = fixture();
+    if (layer === "user") config(options.homeDirectory, '{"schemaVersion":3}', true);
+    else config(options.workspaceRoot, '{"schemaVersion":3}');
+    vi.mocked(parseConfigDocument).mockImplementation((() => { throw new ConfigError(code as never); }) as typeof parseConfigDocument);
+    return options;
+  }
+
+  it.each(["user", "project"] as const)("rethrows CONFIG_UNSUPPORTED_KEY from the %s layer unchanged", (layer) => {
+    const options = failWith("CONFIG_UNSUPPORTED_KEY", layer);
+    try {
+      loadConfigFiles(options);
+      expect.fail("configuration should be rejected");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ConfigError);
+      expect((error as ConfigError).code).toBe("CONFIG_UNSUPPORTED_KEY");
+    }
+  });
+
+  it.each(["CONFIG_SCHEMA_UNSUPPORTED"])("still rethrows %s unchanged", (code) => {
+    const options = failWith(code, "user");
+    expect(() => loadConfigFiles(options)).toThrow(expect.objectContaining({ code }));
+  });
+
+  it.each(["CONFIG_POLICY_VIOLATION", "CONFIG_JSONC_INVALID", "CONFIG_INVALID", "CONFIG_SOMETHING_ELSE"])(
+    "still collapses %s into the generic configuration error", (code) => {
+      const options = failWith(code, "user");
+      expectSafeError(() => loadConfigFiles(options));
+    });
+
+  it("collapses non-ConfigError failures", () => {
+    const options = fixture();
+    config(options.homeDirectory, '{"schemaVersion":3}', true);
+    vi.mocked(parseConfigDocument).mockImplementation((() => { throw Object.assign(new Error("secret"), { code: "CONFIG_UNSUPPORTED_KEY" }); }) as typeof parseConfigDocument);
     expectSafeError(() => loadConfigFiles(options));
   });
 });
