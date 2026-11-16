@@ -17,7 +17,7 @@ GitHub Actions run `41015734903` 已在 macOS / Linux / Windows × Node 22.13.1 
 ### 预算判定
 
 - 请求前只使用 `estimatedTokens`；Provider 返回的 `usage` 单独保存，二者不互相覆盖。
-- `availableTokens = contextWindowTokens - reserveOutputTokens`，`compactAtTokens = floor(availableTokens × compactAtRatio)`，`compactAtRatio` 默认 0.8。
+- `availableTokens = contextWindowTokens - reserveOutputTokens`，`compactAtTokens = floor(availableTokens × compactAtRatio)`，`compactAtRatio` 默认 0.8。也可以改用互斥的绝对阈值 `compactAtTokens`（`min(compactAtTokens, availableTokens)`，不换算；见 ADR-0047）。
 - 三态结果：`ok`、`compact`、`exceeded`。`exceeded` 必须 fail closed（`context_window_exceeded`），不做静默截断或丢弃。
 - 估算器是面向未知 encoding 的保守 byte heuristic（默认 3 UTF-8 bytes/token），不宣称是任意 tokenizer 的绝对上界；阈值必须保留 reserve 与软阈值余量。
 

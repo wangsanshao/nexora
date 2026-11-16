@@ -207,3 +207,14 @@ describe("tui status projection", () => {
     expect(truncateToColumns("ab\u0000cd", 80)).toBe("abcd");
   });
 });
+
+describe("tui status with an absolute compaction threshold", () => {
+  it("shows the token threshold as its share of the available window", () => {
+    const view = (budget: Parameters<typeof buildUsageView>[1]) => buildUsageView(null, budget, "m").compactAtRatio;
+    expect(view({ contextWindowTokens: 1_000, reserveOutputTokens: 200, compactAtTokens: 400 })).toBe(0.5);
+    expect(view({ contextWindowTokens: 1_000, compactAtTokens: 5_000 })).toBe(1);
+    expect(view({ contextWindowTokens: 1_000, reserveOutputTokens: 999, compactAtTokens: 1 })).toBe(1);
+    expect(view({ contextWindowTokens: 1_000, compactAtRatio: 0.7 })).toBe(0.7);
+    expect(view({ contextWindowTokens: 1_000 })).toBe(0.8);
+  });
+});

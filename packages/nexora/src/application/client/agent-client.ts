@@ -338,6 +338,7 @@ export class AgentClient {
       contextWindowTokens: budget.contextWindowTokens,
       ...(budget.reserveOutputTokens === undefined ? {} : { reserveOutputTokens: budget.reserveOutputTokens }),
       ...(budget.compactAtRatio === undefined ? {} : { compactAtRatio: budget.compactAtRatio }),
+      ...(budget.compactAtTokens === undefined ? {} : { compactAtTokens: budget.compactAtTokens }),
     };
   }
 

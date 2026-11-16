@@ -71,6 +71,13 @@ nexora 更严，且**不静默剔除**（见 ADR-0016）：项目层禁止 `prov
 | `web_search` | `disabled`/`cached`(默认)/`indexed`/`live` | ✓ | 已支持（仅 `disabled`） | nexora 无 web search，等价 `disabled`；其余值报 `CONFIG_UNSUPPORTED_KEY` |
 | `profile` | string | ✗ | 已支持（ADR-0046） | 选择 `profiles` 里的一项；user/environment/cli 可选，**项目层写入报 `CONFIG_POLICY_VIOLATION`**；不进有效配置。见 §3.5 |
 | `profiles` | `map<name, ConfigProfile>` | ✗ | 已支持（ADR-0046） | 仅 user 与项目层可定义；每项是“部分配置”，在定义它的层内作为一次预合并。见 §3.5 |
+| `model_reasoning_effort` | `none/minimal/low/medium(默认)/high/xhigh/max/ultra/persistent` + 自定义字符串（`openai_models.rs:74`） | ✓ | 别名映射（封闭枚举） | → `modelParameters.reasoning.effort`，Responses 请求体 `reasoning.effort`。自定义字符串（Codex `Custom`）**待核/不接受**（`CONFIG_INVALID`）。仅 Responses 传输，见 §7 |
+| `model_reasoning_summary` | `auto(默认)/concise/detailed/none`（`config_types.rs:65`） | ✓ | 别名映射 | → `modelParameters.reasoning.summary`；`none` = 不发送 summary（与 Codex 一致，也压制“有 effort 时默认 auto”）。非 `none` 需要模型 `reasoningSummaries` 能力 |
+| `model_verbosity` | `low/medium(默认)/high`（`config_types.rs:92`） | ✓ | 别名映射 | → `modelParameters.text.verbosity`，请求体 `text.verbosity` |
+| `service_tier` | string（`default`/`priority`/`flex`，旧 `fast`；`config_toml.rs:416`） | ✗（nexora 更严） | 别名映射 | → `modelParameters.service_tier`，请求体 `service_tier`。接受 `default/flex/priority`；`fast` 的线上取值**待核**，不接受。Codex 项目层允许，nexora 仅用户层（服务层级改变计费与处理条款，属账户决策），见 ADR-0047 |
+| `model_auto_compact_token_limit` | i64 tokens（`config_toml.rs:182`） | ✓ | 别名映射 | → `contextBudget.compactAtTokens`（绝对 token 阈值，与 `compactAtRatio` 互斥），不依赖窗口，见 §7 |
+| `model_auto_compact_token_limit_scope` | `total`(默认)/`body_after_prefix` | ✓ | 已支持（仅 `total`） | `total` 即 nexora 唯一行为，接受并丢弃；`body_after_prefix` 需要“前缀基线”记账，报 `CONFIG_UNSUPPORTED_KEY` |
+| `model_post_turn_compact_threshold_percent` | u8 0–100；0/缺省 = 关闭回合结束压缩（`config_toml.rs:192`） | ✓ | 别名映射（1–100） | → `contextBudget.compactAtRatio = percent / 100`（精确）；`0` 报 `CONFIG_UNSUPPORTED_KEY`（nexora 无“关闭压缩”状态），见 §7 |
 | `model_max_output_tokens`（**不是当前 Codex 键**） | — | — | 不适用 | 全仓库源码检索 0 命中（`gh search code`），ConfigToml 中不存在；leader 调研中的该键来自旧文档。nexora 对应的是 `modelParameters.max_output_tokens`（已有），不新增别名 |
 
 ### 3.2 语义冲突
@@ -81,15 +88,18 @@ nexora 更严，且**不静默剔除**（见 ADR-0016）：项目层禁止 `prov
 | `approval_policy = "never"` | 见 §1 |
 | `sandbox_workspace_write.*`（`writable_roots`/`network_access`/`exclude_tmpdir_env_var`/`exclude_slash_tmp`） | nexora 无 OS 沙箱与可写根配置；`network_access` 语义与 nexora `network_access` 别名不同，见 §1。整个键 `需新增能力`/冲突 |
 
-### 3.3 需新增能力（识别并报 `CONFIG_UNSUPPORTED_KEY`，顶层键共 64 个 + 子键）
+### 3.3 需新增能力（识别并报 `CONFIG_UNSUPPORTED_KEY`，共 57 个顶层键 + 子键）
 
 分组按依赖/工作量排序，供 leader 派发：
 
-**A. 模型参数（小；Responses transport 已有 `reasoning{effort,summary}` 与 `text.verbosity` 读取，`adapters/model/openai-responses-request.ts:91-97`，缺的是 config 暴露与按 provider kind 的能力校验）**
-`model_reasoning_effort`（`none/minimal/low/medium(默认)/high/xhigh/max/ultra/persistent` + 自定义字符串）、`plan_mode_reasoning_effort`、`model_reasoning_summary`（`auto(默认)/concise/detailed/none`）、`model_verbosity`（`low/medium(默认)/high`）、`service_tier`、`review_model`、`tool_output_token_limit`。
+**A. 模型参数 —— 已完成 4/7（见 §3.1、§7）；剩余 3 个保持 `需新增能力`**
+`model_reasoning_effort`、`model_reasoning_summary`、`model_verbosity`、`service_tier` 已支持。仍报 `CONFIG_UNSUPPORTED_KEY`：
+- `plan_mode_reasoning_effort`：nexora 没有 plan mode，无对应运行时概念。
+- `review_model`：Codex `/review` 专用模型；nexora 没有 review 功能，不存在“第二个模型”的选择点。
+- `tool_output_token_limit`（`usize`，“存入上下文管理器的工具输出 token 预算”）：需要在上下文装配管线里按 token 截断工具输出并保持可审计（现有工具输出走各自的字节上限与 artifact），工作量中等且牵涉 ADR-0013 的投影一致性，本批不做。
 
-**B. 上下文压缩（小-中；`contextBudget.compactAtRatio` 是比例而非 token 数，换算依赖窗口，跨层合并有顺序问题，故不做静默换算）**
-`model_auto_compact_token_limit`、`model_auto_compact_token_limit_scope`、`model_post_turn_compact_threshold_percent`。
+**B. 上下文压缩 —— 已完成（见 §3.1、§7）**
+`model_auto_compact_token_limit`、`model_auto_compact_token_limit_scope`（仅 `total`）、`model_post_turn_compact_threshold_percent`（1–100）。
 
 **C. Provider（中；依赖 B 之外，需要 registry 支持“无 models 清单的 provider / 自定义 header / 重试 / query_params”，nexora 原生已有 `providers`）**
 `model_providers`（`ModelProviderInfo` 25 字段：`name/base_url/env_key/wire_api/http_headers/env_http_headers/query_params/request_max_retries/stream_*/auth/aws/...`，`wire_api` 仅 `responses`）、`openai_base_url`、`oss_provider`、`model_catalog_json`。均用户层专属。
@@ -165,4 +175,30 @@ nexora 原生仅有 `tui.statusLine`（底栏条目，封闭枚举）。
 - `schemaVersion` 升到 4：3 → 4 是恒等的内存迁移，只声明本文的键集合（有效配置与 hash 不变）；1/2/3 的文件仍可读。`profile`/`profiles`（§3.5）是新增可选键，没有升版。
 - 已知不一致（仅标注，未改）：Codex 中 `on-failure` 只是 `on-request` 的 serde alias（二者同义），nexora 分别映射为 `on-risk` / `always`；两者都比 Codex 更严，后续是否统一由 leader 决定。
 - 安全不变量不变：项目层禁止字段、权限只能收紧、consent 字段剥离、provider/凭据/MCP 仅用户层。
-- 对账方式：`test/application/config/codex-compat.test.ts` 内置本文 108 键清单，断言每个键要么被 schema 接受（经别名/映射），要么落入 `CONFIG_UNSUPPORTED_KEY` 词表；上游新增键会在复核时暴露为差集。
+- 对账方式：`test/application/config/codex-compat.test.ts` 内置本文 108 键清单，断言每个键要么被 schema 接受（经别名/映射），要么落入 `CONFIG_UNSUPPORTED_KEY` 词表；上游新增键会在复核时暴露为差集。当前 16 个已处理 + 92 个识别但不支持 = 108（§7 落地后；此前为 9 + 99）。
+
+## 7. 模型参数与压缩阈值（ADR-0047）
+
+**规范字段**（均为既有对象下的新增叶子，别名在解析时折叠，规则与 §6 相同：别名与规范字段不一致 → `CONFIG_INVALID`）：
+
+| 规范字段 | Codex 别名 | 备注 |
+|---|---|---|
+| `modelParameters.reasoning.effort` | `model_reasoning_effort` | 9 个封闭取值；Codex 的自定义字符串不接受 |
+| `modelParameters.reasoning.summary` | `model_reasoning_summary` | `none` 不上线；其余需要 `reasoningSummaries` 能力 |
+| `modelParameters.text.verbosity` | `model_verbosity` | `low/medium/high` |
+| `modelParameters.service_tier` | `service_tier` | `default/flex/priority`；**仅用户层** |
+| `contextBudget.compactAtTokens` | `model_auto_compact_token_limit` | 1–1048576；与 `compactAtRatio` 互斥 |
+| `contextBudget.compactAtRatio`（既有） | `model_post_turn_compact_threshold_percent` | `percent / 100`，1–100 |
+
+**阈值不做换算，只做互斥与取代**：token 数与比例是同一阈值的两种写法，各自保持原单位，从不互相转换，所以不需要知道窗口，也没有“窗口未知”的歧义（有效配置里 `contextWindowTokens` 总是存在，默认 128000）。
+
+- 同一层同时出现两种写法（含别名与规范混用，如 `model_auto_compact_token_limit` + `contextBudget.compactAtRatio`，或 token 限额 + `model_post_turn_compact_threshold_percent`）→ `CONFIG_INVALID`，不择一。
+- 跨层：设置其中一种的层取代下层的另一种（并清除过期的 origin）；未触碰阈值的层保持当前写法。有效配置里至多出现一种。
+- 判定时（`decideContextBudget`）：`compactAtTokens` 与 `availableTokens = window - reserveOutputTokens` 取较小值；阈值 ≥ 可用窗口时没有压缩区间，先触发 `exceeded`（窗口为 1、`compactAtTokens` 极大、`compactAtRatio = 1` 均有测试）。比较是 `estimated > threshold`（Codex 为 `>=`，差 1 token，且 nexora 用启发式估算）。
+- 与 Codex 的语义差：Codex 的 post-turn 百分比针对“窗口 × effective_context_window_percent”，在回合结束后触发；nexora 针对可用窗口（扣除输出预留），在下一个回合开始前触发（既有的预压缩点）。`model_post_turn_compact_threshold_percent = 0`（Codex：关闭回合结束压缩）在 nexora 无对应状态，报 `CONFIG_UNSUPPORTED_KEY`，不映射为默认 0.8。`model_auto_compact_token_limit_scope = body_after_prefix` 需要前缀基线记账，同样报错。
+
+**传输能力校验**：reasoning / verbosity / service tier 只有 Responses 传输有线上映射。Chat Completions 与 Messages 传输上，用户显式配置任一项 → 解析有效配置时 `CONFIG_INVALID`（`resolveConfig`，覆盖 Turn 切换模型的情况）；请求构造层再兜底抛不可重试的 `protocol/unsupported_model_parameter`。`reasoning.summary`（非 `none`）还要求所选模型的 `reasoningSummaries` 能力（描述符可收窄）。未知 provider、scripted provider 不在这里报错，交给运行时既有的错误。Chat Completions 实际有 `reasoning_effort`/`verbosity`/`service_tier`，但各厂商支持不一，本批不实现映射。
+
+**项目层**：`reasoning.*`、`text.verbosity`、两个压缩阈值与既有的 `temperature`/`max_output_tokens` 同类（模型行为参数，无凭据/权限含义），沿用 `modelParameters`/`contextBudget` 允许项目层的规则；`service_tier` 例外，项目层出现（任一写法）→ `CONFIG_POLICY_VIOLATION`。`reasoning`/`text` 逐叶跨层合并（项目只写 `summary` 不会抹掉用户的 `effort`）。
+
+**待核**：Codex `fast` 服务层级的线上取值；`ReasoningEffort::Custom` 是否值得放开（需要有格式约束的自由字符串）；`max/ultra/persistent` 在 OpenAI Responses 之外的 provider 上是否被接受（目前原样透传）。

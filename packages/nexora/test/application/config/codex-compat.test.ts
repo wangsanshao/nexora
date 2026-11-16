@@ -71,8 +71,8 @@ describe("Codex config.toml inventory", () => {
     expect(codexConfigTomlKeys).toHaveLength(108);
     expect(new Set(codexConfigTomlKeys).size).toBe(108);
     const handled = new Set(codexHandledTopLevelKeys);
-    expect(handled.size).toBe(11);
-    expect(codexUnsupportedTopLevelKeys.size).toBe(97);
+    expect(handled.size).toBe(18);
+    expect(codexUnsupportedTopLevelKeys.size).toBe(90);
     for (const key of handled) expect(codexUnsupportedTopLevelKeys.has(key)).toBe(false);
     const classified = new Set([...handled, ...codexUnsupportedTopLevelKeys]);
     expect([...classified].sort()).toEqual([...codexConfigTomlKeys].sort());

@@ -56,16 +56,44 @@ function unsupportedKey(key: string): ConfigError {
   return new ConfigError("CONFIG_UNSUPPORTED_KEY", key);
 }
 
+/**
+ * Wire-shaped on purpose: `reasoning`, `text` and `service_tier` carry the
+ * Responses API field names, so the resolved parameters reach the request
+ * builder unchanged. Values follow Codex (codex-rs protocol `ReasoningEffort`,
+ * `ReasoningSummary`, `Verbosity`; docs/CODEX_CONFIG_ALIGNMENT.md section 3.3).
+ * Codex's free-form `Custom` effort and the legacy `fast` tier are not accepted.
+ */
+export const reasoningEfforts = Object.freeze(
+  ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const,
+);
+export const reasoningSummaryModes = Object.freeze(["auto", "concise", "detailed", "none"] as const);
+export const textVerbosityLevels = Object.freeze(["low", "medium", "high"] as const);
+export const serviceTiers = Object.freeze(["default", "flex", "priority"] as const);
+
+export type ConfigReasoningEffort = (typeof reasoningEfforts)[number];
+export type ConfigReasoningSummary = (typeof reasoningSummaryModes)[number];
+export type ConfigTextVerbosity = (typeof textVerbosityLevels)[number];
+export type ConfigServiceTier = (typeof serviceTiers)[number];
+
 export interface ConfigModelParameters {
   readonly temperature?: number;
   readonly top_p?: number;
   readonly max_output_tokens?: number;
+  readonly reasoning?: { readonly effort?: ConfigReasoningEffort; readonly summary?: ConfigReasoningSummary };
+  readonly text?: { readonly verbosity?: ConfigTextVerbosity };
+  readonly service_tier?: ConfigServiceTier;
 }
 
+/**
+ * The compaction threshold is one of two mutually exclusive spellings: a ratio
+ * of the available window, or an absolute token count. A layer that sets one
+ * replaces the other from lower layers; one layer setting both is an error.
+ */
 export interface ConfigContextBudget {
   readonly contextWindowTokens: number;
   readonly reserveOutputTokens: number;
-  readonly compactAtRatio: number;
+  readonly compactAtRatio?: number;
+  readonly compactAtTokens?: number;
 }
 
 export type ConfigProvider = "scripted" | "openai";
@@ -683,6 +711,18 @@ function parseIdentityOnly(key: string, accepted: string, rejected: readonly str
   };
 }
 
+/**
+ * Codex: percent of the usable window that triggers compaction after a final
+ * response; 0 or omitted disables turn-end compaction. nexora compacts before a
+ * Turn and has no "off" state, so 0 is recognised but unsupported rather than
+ * quietly mapped onto the default threshold.
+ */
+function parsePostTurnCompactPercent(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 100) throw new ConfigError();
+  if (value === 0) throw unsupportedKey("model_post_turn_compact_threshold_percent");
+  return value;
+}
+
 const fields: Readonly<Record<string, Definition>> = {
   provider: { type: "string", enum: ["scripted", "openai"] },
   stateDir: { type: "string", minLength: 1, maxLength: 4_096, pattern: "^[^\\u0000]*$" },
@@ -693,6 +733,15 @@ const fields: Readonly<Record<string, Definition>> = {
       temperature: { type: "number", minimum: 0, maximum: 2 },
       top_p: { type: "number", minimum: 0, maximum: 1 },
       max_output_tokens: { type: "integer", minimum: 1, maximum: 1_048_576 },
+      reasoning: {
+        type: "object",
+        properties: {
+          effort: { type: "string", enum: [...reasoningEfforts] },
+          summary: { type: "string", enum: [...reasoningSummaryModes] },
+        },
+      },
+      text: { type: "object", properties: { verbosity: { type: "string", enum: [...textVerbosityLevels] } } },
+      service_tier: { type: "string", enum: [...serviceTiers] },
     },
   },
   retryPolicy: {
@@ -710,6 +759,7 @@ const fields: Readonly<Record<string, Definition>> = {
       contextWindowTokens: { type: "integer", minimum: 1, maximum: 1_048_576 },
       reserveOutputTokens: { type: "integer", minimum: 0, maximum: 1_048_575 },
       compactAtRatio: { type: "number", exclusiveMinimum: 0, maximum: 1 },
+      compactAtTokens: { type: "integer", minimum: 1, maximum: 1_048_576 },
     },
   },
   permissionProfile: { type: "string", enum: ["untrusted", "workspace-write", "dangerous-host-access"] },
@@ -738,6 +788,18 @@ const fields: Readonly<Record<string, Definition>> = {
     type: "custom", jsonSchema: { type: "string", pattern: "^[a-z][a-z0-9_-]{0,31}$" }, parse: parseModelProviderField,
   },
   model_context_window: { type: "integer", minimum: 1, maximum: 1_048_576 },
+  model_reasoning_effort: { type: "string", enum: [...reasoningEfforts] },
+  model_reasoning_summary: { type: "string", enum: [...reasoningSummaryModes] },
+  model_verbosity: { type: "string", enum: [...textVerbosityLevels] },
+  service_tier: { type: "string", enum: [...serviceTiers] },
+  model_auto_compact_token_limit: { type: "integer", minimum: 1, maximum: 1_048_576 },
+  model_auto_compact_token_limit_scope: {
+    type: "custom", jsonSchema: { type: "string", enum: ["total"] },
+    parse: parseIdentityOnly("model_auto_compact_token_limit_scope", "total", ["body_after_prefix"]),
+  },
+  model_post_turn_compact_threshold_percent: {
+    type: "custom", jsonSchema: { type: "integer", minimum: 1, maximum: 100 }, parse: parsePostTurnCompactPercent,
+  },
   providers: { type: "custom", jsonSchema: providersJsonSchema, parse: parseProvidersField },
   tui: { type: "custom", jsonSchema: tuiJsonSchema, parse: parseTuiField },
 };
@@ -877,6 +939,9 @@ function foldCodexAliases(parsed: Record<string, unknown>): Record<string, unkno
     output["contextBudget"] = { ...budget, contextWindowTokens: window };
   }
 
+  foldModelParameterAliases(output);
+  foldCompactionAliases(output);
+
   const table = output["mcp_servers"];
   if (table !== undefined) {
     delete output["mcp_servers"];
@@ -888,6 +953,49 @@ function foldCodexAliases(parsed: Record<string, unknown>): Record<string, unkno
     }
   }
   return output;
+}
+
+/** Moves one Codex alias into `<group>.<leaf>`; an existing canonical value must agree. */
+function foldInto(output: Record<string, unknown>, alias: string, group: string, path: readonly string[]): void {
+  const value = output[alias];
+  if (value === undefined) return;
+  delete output[alias];
+  const root = { ...((output[group] ?? {}) as Record<string, unknown>) };
+  let node = root;
+  for (const key of path.slice(0, -1)) {
+    node[key] = { ...((node[key] ?? {}) as Record<string, unknown>) };
+    node = node[key] as Record<string, unknown>;
+  }
+  const leaf = path[path.length - 1]!;
+  if (node[leaf] !== undefined && node[leaf] !== value) throw new ConfigError();
+  node[leaf] = value;
+  output[group] = root;
+}
+
+function foldModelParameterAliases(output: Record<string, unknown>): void {
+  foldInto(output, "model_reasoning_effort", "modelParameters", ["reasoning", "effort"]);
+  foldInto(output, "model_reasoning_summary", "modelParameters", ["reasoning", "summary"]);
+  foldInto(output, "model_verbosity", "modelParameters", ["text", "verbosity"]);
+  foldInto(output, "service_tier", "modelParameters", ["service_tier"]);
+}
+
+/**
+ * Compaction thresholds keep their native unit and are never converted into one
+ * another: a token limit becomes `compactAtTokens`, a percent becomes
+ * `compactAtRatio` (percent / 100, exact), and the two spellings exclude each
+ * other (see `checkCrossLimits`). The window is therefore never needed here.
+ */
+function foldCompactionAliases(output: Record<string, unknown>): void {
+  foldInto(output, "model_auto_compact_token_limit", "contextBudget", ["compactAtTokens"]);
+  const percent = output["model_post_turn_compact_threshold_percent"];
+  if (percent !== undefined) {
+    delete output["model_post_turn_compact_threshold_percent"];
+    const budget = { ...((output["contextBudget"] ?? {}) as Record<string, unknown>) };
+    const ratio = (percent as number) / 100;
+    if (budget["compactAtRatio"] !== undefined && budget["compactAtRatio"] !== ratio) throw new ConfigError();
+    budget["compactAtRatio"] = ratio;
+    output["contextBudget"] = budget;
+  }
 }
 
 const sandboxModeProfiles: Readonly<Record<string, PermissionProfile>> = Object.freeze({
@@ -1007,6 +1115,7 @@ function checkCrossLimits(patch: ConfigPatch): void {
     throw new ConfigError();
   }
   const budget = patch.contextBudget;
+  if (budget?.compactAtRatio !== undefined && budget.compactAtTokens !== undefined) throw new ConfigError();
   if (budget?.contextWindowTokens !== undefined && budget.reserveOutputTokens !== undefined
     && budget.reserveOutputTokens >= budget.contextWindowTokens) {
     throw new ConfigError();

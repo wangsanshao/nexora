@@ -168,9 +168,9 @@ describe("profile schema", () => {
   });
 
   it("keeps a recognised Codex key it cannot honour a CONFIG_UNSUPPORTED_KEY inside a profile, and a typo a CONFIG_INVALID", () => {
-    const unsupported = errorOf(() => parseConfigPatch({ profiles: { a: { model_reasoning_effort: secret } } }));
+    const unsupported = errorOf(() => parseConfigPatch({ profiles: { a: { history: secret } } }));
     expect(unsupported.code).toBe("CONFIG_UNSUPPORTED_KEY");
-    expect(unsupported.key).toBe("model_reasoning_effort");
+    expect(unsupported.key).toBe("history");
     expect(unsupported.message).not.toContain(secret);
     expect(codeOf(() => parseConfigPatch({ profiles: { a: { features: {} } } }))).toBe("CONFIG_UNSUPPORTED_KEY");
     expect(codeOf(() => parseConfigPatch({ profiles: { a: { nonsense: secret } } }))).toBe("CONFIG_INVALID");
@@ -411,7 +411,7 @@ describe("TOML round trip", () => {
     for (const [source, code] of [
       ['[profiles.a]\nprofile = "b"\n', "CONFIG_INVALID"],
       ["[profiles.a.profiles.b]\nmodelName = \"x\"\n", "CONFIG_INVALID"],
-      ['[profiles.a]\nmodel_reasoning_effort = "high"\n', "CONFIG_UNSUPPORTED_KEY"],
+      ['[profiles.a]\nhistory = "high"\n', "CONFIG_UNSUPPORTED_KEY"],
       ['[profiles."a b"]\nmodelName = "x"\n', "CONFIG_INVALID"],
       ["[profiles.a]\nstateDir = \"/x\"\n", undefined],
     ] as const) {

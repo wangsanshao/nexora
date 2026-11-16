@@ -1,9 +1,11 @@
 import { hashCanonicalJson } from "../../domain/canonical-hash.js";
 import { createToolCallIntentV1 } from "../../domain/canonical-intent.js";
-import type { JsonValue } from "../../domain/json-value.js";
+import type { JsonObject, JsonValue } from "../../domain/json-value.js";
 import { samplingStepId, threadId, toolCallId, turnId } from "../../domain/model.js";
 import { decidePolicy, type PermissionProfile, type PolicySideEffect } from "../../domain/policy.js";
 import { defaultModelRetryPolicy } from "../agent/model-request-retry.js";
+import { unsupportedModelParameters } from "../model/model-parameter-support.js";
+import { builtinProviders, ProviderRegistryError, resolveProviderTarget } from "../model/provider-registry.js";
 import { planConfigSteps, type SelectedProfile } from "./profiles.js";
 import { ConfigError, mapPolicyAliases, parseConfigPatch, stripInvocationConsent, type ConfigPatch, type EffectiveConfig } from "./schema.js";
 
@@ -69,7 +71,9 @@ export function resolveConfig(options: ResolveConfigOptions): ResolvedConfig {
       && (raw.stateDir !== undefined || raw.provider !== undefined || raw.mcp !== undefined
         || raw.model !== undefined || raw.providers !== undefined || raw.model_provider !== undefined
         || raw.allowModelNetwork !== undefined || raw.allowMcpNetwork !== undefined
-        || raw.network_access !== undefined)) {
+        || raw.network_access !== undefined
+        // Billing tier (priority/flex) is an account-level choice, not a repository's.
+        || raw.modelParameters?.service_tier !== undefined)) {
       throw new ConfigError("CONFIG_POLICY_VIOLATION");
     }
     // An unselected project profile only had to pass the project-layer rules above.
@@ -115,15 +119,19 @@ export function resolveConfig(options: ResolveConfigOptions): ResolvedConfig {
       ...config,
       ...patch,
       model: mergedModel,
-      modelParameters: { ...config.modelParameters, ...patch.modelParameters },
+      modelParameters: mergeModelParameters(config.modelParameters, patch.modelParameters),
       retryPolicy: { ...config.retryPolicy, ...patch.retryPolicy },
-      contextBudget: { ...config.contextBudget, ...patch.contextBudget },
+      contextBudget: mergeContextBudget(config.contextBudget, patch.contextBudget),
     });
     if (layer === "project") assertProjectPolicy(config, next);
     config = next;
     setOrigins(patch, origin, origins);
+    // The threshold has one spelling at a time; the replaced one has no origin.
+    if (patch.contextBudget?.compactAtTokens !== undefined) delete origins["contextBudget.compactAtRatio"];
+    if (patch.contextBudget?.compactAtRatio !== undefined) delete origins["contextBudget.compactAtTokens"];
   }
   const normalized = normalizeModelSelection(config);
+  assertModelParametersSupported(normalized);
   // `provider`/`modelName` are projections of `model`; keep each half's origin.
   if (providerOrigin !== undefined) origins.provider = providerOrigin;
   if (modelNameOrigin !== undefined) origins.modelName = modelNameOrigin;
@@ -149,6 +157,59 @@ function normalizeModelSelection(config: EffectiveConfig): EffectiveConfig {
   return { ...config, provider, modelName: selection.id, model: selection };
 }
 
+/**
+ * `reasoning` and `text` are objects with independent leaves: a project that
+ * sets `reasoning.summary` must not erase the user's `reasoning.effort`.
+ */
+function mergeModelParameters(
+  base: EffectiveConfig["modelParameters"],
+  patch: ConfigPatch["modelParameters"],
+): EffectiveConfig["modelParameters"] {
+  if (patch === undefined) return base;
+  return {
+    ...base,
+    ...patch,
+    ...(base.reasoning === undefined || patch.reasoning === undefined ? {} : { reasoning: { ...base.reasoning, ...patch.reasoning } }),
+    ...(base.text === undefined || patch.text === undefined ? {} : { text: { ...base.text, ...patch.text } }),
+  };
+}
+
+/**
+ * A ratio and an absolute token count are alternative spellings of one
+ * threshold. The layer that sets either replaces the other from below; a single
+ * layer setting both is rejected at parse time, so no tie-break exists here.
+ */
+function mergeContextBudget(
+  base: EffectiveConfig["contextBudget"],
+  patch: ConfigPatch["contextBudget"],
+): EffectiveConfig["contextBudget"] {
+  if (patch === undefined) return base;
+  const { compactAtRatio, compactAtTokens, ...rest } = { ...base, ...patch };
+  const useTokens = patch.compactAtTokens !== undefined || (patch.compactAtRatio === undefined && compactAtTokens !== undefined);
+  return { ...rest, ...(useTokens ? { compactAtTokens: compactAtTokens! } : { compactAtRatio: compactAtRatio! }) };
+}
+
+/**
+ * Reasoning, verbosity and service tier exist only on the Responses wire. A
+ * selection whose transport (or model capability) lacks them fails here rather
+ * than sending a request that quietly ignores what the operator configured.
+ * Selections the registry does not know are left to the runtime's own error.
+ */
+function assertModelParametersSupported(config: EffectiveConfig): void {
+  const selection = config.model;
+  if (selection === undefined || selection.provider === "scripted") return;
+  let target: ReturnType<typeof resolveProviderTarget>;
+  try {
+    target = resolveProviderTarget(config.providers ?? builtinProviders, { provider: selection.provider, model: selection.id });
+  } catch (error) {
+    if (error instanceof ProviderRegistryError) return;
+    throw error;
+  }
+  if (unsupportedModelParameters(target.kind, target.capabilities, config.modelParameters as unknown as JsonObject).length > 0) {
+    throw new ConfigError();
+  }
+}
+
 function requireEffectiveConfig(value: unknown): EffectiveConfig {
   const patch = parseConfigPatch(value);
   if (patch.provider === undefined || patch.stateDir === undefined || patch.modelName === undefined || patch.modelParameters === undefined
@@ -156,7 +217,7 @@ function requireEffectiveConfig(value: unknown): EffectiveConfig {
     || patch.retryPolicy?.maxAttempts === undefined || patch.retryPolicy.baseDelayMs === undefined
     || patch.retryPolicy.maxDelayMs === undefined || patch.retryPolicy.jitterRatio === undefined
     || patch.contextBudget?.contextWindowTokens === undefined || patch.contextBudget.reserveOutputTokens === undefined
-    || patch.contextBudget.compactAtRatio === undefined) {
+    || (patch.contextBudget.compactAtRatio === undefined && patch.contextBudget.compactAtTokens === undefined)) {
     throw new ConfigError();
   }
   return patch as EffectiveConfig;
