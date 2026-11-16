@@ -41,7 +41,7 @@ Accepted
 - **认得但不支持**：其余 Codex 键（含 `tui.*`、`mcp_servers.<id>.*` 的不可表达子键）统一抛 `CONFIG_UNSUPPORTED_KEY`。错误只携带来自封闭词表的键名（`mcp_servers.<id>.<field>` 用模板写法，不含用户命名的服务器名），不含值、路径；`configFailureMessage` 输出 `CONFIG_UNSUPPORTED_KEY key=<name>`。拼写错误或 nexora 不认识的键仍是 `CONFIG_INVALID`，两者可区分。
 - **语义冲突，宁拒不映射**：`approval_policy = "never"` 与 `granular` 不接受。Codex 的 `never` 既不是“全部自动批准”（提权请求被拒、危险命令 Forbidden），也不是“拒绝一切副作用”（沙箱内命令照常运行，`core/src/exec_policy.rs` 的 `AskForApproval::Never => Decision::Allow`）；nexora 的 `never` 拒绝所有非 `none` 副作用，任一方向的映射都会改变操作者写下的含义，放行型映射还需要新的审批模式，属权限模型变更，须单独决策。`projects.<path>.trust_level` 同理：Codex 按路径信任，接受 `trusted` 会绕过下文的内容 hash 绑定。
 
-项目层的新增限制：`model_provider`、`mcp_servers` 与 `mcp`/`providers`/对象形式的 `model` 同级，出现即 `CONFIG_POLICY_VIOLATION`（Codex 允许项目层 `mcp_servers`，nexora 不允许，理由见下文“把 MCP server 也放进项目配置”）；字符串形式的 `model` 等价 `modelName`，允许。Codex 自己在项目层静默剔除的键（`openai_base_url`、`model_providers`、`notify`、`profile(s)`、`otel` 等）在 nexora 里报 `CONFIG_UNSUPPORTED_KEY`，不静默剔除。因此升到 `schemaVersion: 4`：别名折叠到既有字段，有效配置与其 hash 不变，所以 3 → 4 是恒等迁移；升版的目的是让旧版 Nexora 读到使用这些键的文件时报 `CONFIG_SCHEMA_UNSUPPORTED`（需要升级），而不是误导性的 `CONFIG_INVALID`。版本 3 的文件内容没有变化，仍按版本 4 读取。
+项目层的新增限制：`model_provider`、`mcp_servers` 与 `mcp`/`providers`/对象形式的 `model` 同级，出现即 `CONFIG_POLICY_VIOLATION`（Codex 允许项目层 `mcp_servers`，nexora 不允许，理由见下文“把 MCP server 也放进项目配置”）；字符串形式的 `model` 等价 `modelName`，允许。Codex 自己在项目层静默剔除的键（`openai_base_url`、`model_providers`、`notify`、`otel` 等；`profile(s)` 已由 ADR-0046 实现）在 nexora 里按能力状态报 `CONFIG_UNSUPPORTED_KEY`，不静默剔除。因此升到 `schemaVersion: 4`：别名折叠到既有字段，有效配置与其 hash 不变，所以 3 → 4 是恒等迁移；升版的目的是让旧版 Nexora 读到使用这些键的文件时报 `CONFIG_SCHEMA_UNSUPPORTED`（需要升级），而不是误导性的 `CONFIG_INVALID`。版本 3 的文件内容没有变化，仍按版本 4 读取。
 
 后续：`model_reasoning_effort`、`model_reasoning_summary`、`model_verbosity`、`service_tier`、`model_auto_compact_token_limit`（及 `_scope = total`）、`model_post_turn_compact_threshold_percent` 已从“认得但不支持”转为别名映射（折叠为 `modelParameters`/`contextBudget` 的新增叶子，项目层规则与 `service_tier` 的例外见 ADR-0047）。
 
@@ -61,6 +61,13 @@ Accepted
 - 解析器 `parseToml(text)`（文档）与 `parseTomlValue(text)`（单个值，供 `-c key=value`）：bare/quoted/dotted key、基本/字面字符串（含多行与行尾续行）、十进制/十六进制/八进制/二进制整数（含 `_`）、浮点（含 `inf`/`nan`）、布尔、混合嵌套数组、表、内联表、表数组；日期时间只做合法性校验并返回原文字符串。拒绝重复键、重复/冲突的表定义（含 dotted key 与 header 互相扩展、内联表与静态数组被封闭）、`__proto__`/`constructor`/`prototype` 键、控制字符、孤立代理项、BOM。上限与 JSONC 同级：128 KiB（UTF-8 字节）、32 层、4096 节点、单字符串 64 KiB。所有失败收敛为固定的 `CONFIG_INVALID`，不回显路径或内容。
 - 有意偏离“完整 TOML”：超出 JS 安全整数范围的整数一律拒绝（不静默丢精度）；溢出为无穷的浮点字面量拒绝（显式 `inf` 允许，但后续 schema 校验会拒绝非有限数）；不接受 TOML 1.1 的放宽（内联表换行、`\e`、省略秒）。
 - Trust 对 TOML 同样生效：`trust.json` 的 `configPath` 必须恰好等于 `<root>/.nexora/config.jsonc` 或 `<root>/.nexora/config.toml`，hash 绑定该文件的原始字节与 realpath。信任不跨格式迁移——把 `config.jsonc` 换成内容等价的 `config.toml` 会使信任失效，需要重新授权。`nexora config trust --hash` 对 TOML 项目文件可用，`nexora config` 的 `project.configPath` 指明受信文件，`configFormats` 报告每层实际读取的格式。
+
+### 命令行覆盖层
+
+- `-c key=value`（`--config`，可重复）与 `--sandbox`/`--ask-for-approval` 只在 `exec`/`tui`/`app-server` 生效，构成 CLI 层补丁，优先级高于环境变量，逐叶 origin 为 `cli`。其它命令收到这些 flag 是用法错误（退出码 2）。
+- `-c` 的 value 用 `parseTomlValue` 解析，失败回退为字符串（Codex 习惯）；key 为点路径。补丁与配置文件走同一个 `parseConfigPatch`：别名折叠、未知键拒绝、`CONFIG_UNSUPPORTED_KEY` 词表、范围与跨字段限制一致，`-c` 没有第二套校验。
+- `-c` 是用户显式调用，等同 CLI 层，可设置 provider/model/MCP 等用户层字段；但不能设置 consent 字段（`CONFIG_POLICY_VIOLATION`），consent 只能走各自的专用 flag 或用户层配置。项目层文件的禁止字段与权限收紧检查先于 CLI 层执行，CLI 覆盖无法掩盖。
+- `-c` 与专用 flag 对同一设置给出不同值是错误（`cli_override_conflict`），不静默择一；`--allow-apply-patch` 隐含 workspace-write，与显式的其它 CLI 层沙箱冲突同样报错（`allow_apply_patch_sandbox_conflict`）。
 
 ### 版本错误与文档错误分离
 
@@ -137,6 +144,7 @@ Accepted
 8. `test/adapters/config/config-files.test.ts`（TOML 一节）：无 `schemaVersion` 加载、显式版本规则、双格式冲突、混合格式、symlink/多硬链接/非常规文件/权限/路径替换拒绝、错误不回显内容。
 9. `test/adapters/config/trust-store.test.ts`（TOML 一节）：TOML 项目授权、内容变化（含空白）后失效、跨格式不继承、`configPath` 白名单、symlink/权限拒绝、撤销。
 10. `test/cli-commands.test.ts`：`nexora config` 报告 TOML 来源、`config trust` 对 TOML 项目生效、双格式冲突 exit 2。
+11. `test/cli/config-overrides.test.ts`：`-c` 点路径展开、TOML 值与字符串回退、重复键后者覆盖、非法 key、consent 拒绝、项目层检查不被掩盖、origin 与 revision 与专用 flag 等价、`--sandbox`/`--ask-for-approval` 映射与错误、与 `-c`/`--allow-apply-patch` 的冲突、各命令对 flag 的接受/拒绝、参数闸门、help 输出。
 
 ## 复审条件
 

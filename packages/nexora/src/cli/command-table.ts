@@ -53,8 +53,20 @@ export interface CliCommand {
   readonly name: string;
   readonly config: CommandConfig;
   readonly help: CommandHelp;
+  /**
+   * Configuration override flags (see `configOverrideFlags`) this command parses
+   * with its own meaning, so the table must not reject them for it.
+   */
+  readonly ownFlags?: readonly string[];
   run(invocation: CommandInvocation): Promise<number>;
 }
+
+/**
+ * Flags that override configuration for one invocation. Only `surface` commands
+ * resolve a configuration, so only they accept them; any other command rejects
+ * them with a usage error instead of passing them on to its own parser.
+ */
+const configOverrideFlags: readonly string[] = Object.freeze(["-c", "--config", "--sandbox", "--ask-for-approval", "--profile"]);
 
 /** Providers an `auth status` report covers: configured ones, else the default. */
 function authProviders(config: ResolvedConfig | undefined): Array<{ provider: string; env?: string }> {
@@ -78,6 +90,7 @@ export const commands: readonly CliCommand[] = Object.freeze([
     config: { phase: "surface", mode: "exec" },
     help: {
       usage: [
+        "exec [-c <key=value>] [--sandbox <mode>] [--ask-for-approval <policy>] [--profile <name>] ...",
         "exec --fake <prompt>",
         "exec --provider openai --model <id> --allow-model-network [--workspace <path>] <task>",
         "exec --provider openai --model <id> --allow-model-network --image <path> [--image <path>] [<task>]",
@@ -97,6 +110,7 @@ export const commands: readonly CliCommand[] = Object.freeze([
     config: { phase: "surface", mode: "tui" },
     help: {
       usage: [
+        "tui [-c <key=value>] [--sandbox <mode>] [--ask-for-approval <policy>] [--profile <name>] ...",
         "tui --provider openai --model <id> --allow-model-network [--workspace <path>]",
         "tui [--workspace <path>] [--cwd <path>] [--state-dir <path>] [--thread <id>]",
       ],
@@ -109,6 +123,7 @@ export const commands: readonly CliCommand[] = Object.freeze([
     config: { phase: "surface", mode: "app-server" },
     help: {
       usage: [
+        "app-server [-c <key=value>] [--sandbox <mode>] [--ask-for-approval <policy>] [--profile <name>] ...",
         "app-server --provider openai --model <id> --allow-model-network [--workspace <path>]",
         "app-server [--workspace <path>] [--cwd <path>] [--state-dir <path>] [--thread <id>]",
       ],
@@ -155,6 +170,8 @@ export const commands: readonly CliCommand[] = Object.freeze([
   {
     name: "mcp",
     config: { phase: "none" },
+    // `mcp status --config <path>` names an MCP document, not a configuration override.
+    ownFlags: ["--config"],
     help: {
       usage: [],
       entries: [{ label: "mcp status --config <path>", text: "Inspect configured MCP servers without starting them" }],
@@ -237,6 +254,14 @@ export function prepareCommand(
   options: CliRunOptions,
 ): PreparedCommand {
   const config = command.config;
+  if (config.phase !== "surface") {
+    const flag = args.find((arg) => configOverrideFlags.includes(arg) && !command.ownFlags?.includes(arg));
+    if (flag !== undefined) {
+      const surfaces = commands.filter((entry) => entry.config.phase === "surface").map((entry) => entry.name);
+      io.stderr.write(`${flag} is not supported by 'nexora ${command.name}'; it applies to ${surfaces.join(", ")}\n`);
+      return { ok: false, exitCode: 2 };
+    }
+  }
   if (config.phase === "none") return { ok: true, args, options };
   try {
     if (config.phase === "surface") {

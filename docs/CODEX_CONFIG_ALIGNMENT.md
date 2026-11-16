@@ -175,7 +175,7 @@ nexora 原生仅有 `tui.statusLine`（底栏条目，封闭枚举）。
 - `schemaVersion` 升到 4：3 → 4 是恒等的内存迁移，只声明本文的键集合（有效配置与 hash 不变）；1/2/3 的文件仍可读。`profile`/`profiles`（§3.5）是新增可选键，没有升版。
 - 已知不一致（仅标注，未改）：Codex 中 `on-failure` 只是 `on-request` 的 serde alias（二者同义），nexora 分别映射为 `on-risk` / `always`；两者都比 Codex 更严，后续是否统一由 leader 决定。
 - 安全不变量不变：项目层禁止字段、权限只能收紧、consent 字段剥离、provider/凭据/MCP 仅用户层。
-- 对账方式：`test/application/config/codex-compat.test.ts` 内置本文 108 键清单，断言每个键要么被 schema 接受（经别名/映射），要么落入 `CONFIG_UNSUPPORTED_KEY` 词表；上游新增键会在复核时暴露为差集。当前 16 个已处理 + 92 个识别但不支持 = 108（§7 落地后；此前为 9 + 99）。
+- 对账方式：`test/application/config/codex-compat.test.ts` 内置本文 108 键清单，断言每个键要么被 schema 接受（经别名/映射），要么落入 `CONFIG_UNSUPPORTED_KEY` 词表；上游新增键会在复核时暴露为差集。当前 18 个已处理 + 90 个识别但不支持 = 108（profile/profiles 与模型参数落地后；初始为 9 + 99）。
 
 ## 7. 模型参数与压缩阈值（ADR-0047）
 
@@ -202,3 +202,12 @@ nexora 原生仅有 `tui.statusLine`（底栏条目，封闭枚举）。
 **项目层**：`reasoning.*`、`text.verbosity`、两个压缩阈值与既有的 `temperature`/`max_output_tokens` 同类（模型行为参数，无凭据/权限含义），沿用 `modelParameters`/`contextBudget` 允许项目层的规则；`service_tier` 例外，项目层出现（任一写法）→ `CONFIG_POLICY_VIOLATION`。`reasoning`/`text` 逐叶跨层合并（项目只写 `summary` 不会抹掉用户的 `effort`）。
 
 **待核**：Codex `fast` 服务层级的线上取值；`ReasoningEffort::Custom` 是否值得放开（需要有格式约束的自由字符串）；`max/ultra/persistent` 在 OpenAI Responses 之外的 provider 上是否被接受（目前原样透传）。
+
+## 8. 命令行覆盖（`-c`、`--sandbox`、`--ask-for-approval`）
+
+- `-c key=value` / `--config key=value`（可重复，仅 `exec`/`tui`/`app-server`）与 Codex 一致：按第一个 `=` 分割，key 为点路径，value 先按 TOML 值解析（`parseTomlValue`），失败则取去掉首尾引号的字符串。同键后者覆盖。结果是 CLI 层补丁，经 `parseConfigPatch`（与文件同一套 schema、别名折叠与 `CONFIG_UNSUPPORTED_KEY` 词表），逐叶 origin 为 `cli`，优先级高于环境变量。
+- `-c` 视为用户显式调用，可设置 `provider`、`model`、`mcp_servers` 等用户层字段；不能设置 consent（`allowModelNetwork`/`allowMcpNetwork`/`network_access` → `CONFIG_POLICY_VIOLATION`，仍只走 `--allow-model-network`/`--allow-mcp-network`/用户配置）。项目层文件的禁止字段与“权限只能收紧”检查先于 CLI 层执行，不会被 `-c` 掩盖。
+- `--sandbox <read-only|workspace-write|danger-full-access>`、`--ask-for-approval <untrusted|on-request|on-failure>` 等价于 `sandbox_mode`/`approval_policy`；`never` 与 `granular` 报 `CONFIG_UNSUPPORTED_KEY key=approval_policy`，其它取值 `CONFIG_INVALID`。重复 flag、缺值、含 `\0` 报 `CONFIG_INVALID`；`-c` 可重复。
+- 同一设置同时由 `-c` 与专用 flag（含 alias/canonical 互换，如 `--sandbox` 与 `-c permissionProfile=`）给出且取值不同 → `cli_override_conflict`，不静默择一。`--allow-apply-patch` 隐含 workspace-write；与显式的非 workspace-write 的 CLI 层沙箱（`--sandbox`、`-c sandbox_mode/permissionProfile`）冲突 → `allow_apply_patch_sandbox_conflict`。用户/项目层配置里的沙箱不算“显式 CLI 选择”（保持原有行为）。
+- `--profile <name>` 与 `-c profile=<name>` 等价，选择 `profiles.<name>`（ADR-0046）；两者取值不同 → `cli_override_conflict`。`profiles.*` 在命令行层不能定义（resolve 阶段报 `CONFIG_POLICY_VIOLATION`）：profile 表只能写在 user / project 配置文件里。
+- 其它命令（`thread`、`gc`、`doctor`、`config`、`protocol`、`auth`、`mcp`）收到这些 flag 时报用法错误，退出码 2；`mcp status --config <path>` 的 `--config` 仍是 MCP 文档路径。参数闸门（256 个/64 KiB）同样适用。
