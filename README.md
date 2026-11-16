@@ -99,13 +99,13 @@ nexora exec --provider openai --model <id> --allow-model-network --mcp-config ./
 - 每次运行都重新列举 catalog，不缓存；工具身份由工具名 + `inputSchema` 的哈希决定，schema 一变就是新身份，因此旧批准不会套用到新契约。每个 server 的 `catalogRevision` 会写进日志，便于比较两次运行。
 - 子进程只继承 `PATH`/`HOME` 等白名单环境变量，不会拿到 `OPENAI_API_KEY`。
 
-## 多 Provider 配置（v3，进行中）
+## 多 Provider 配置（进行中）
 
-`schemaVersion: 3` 用 `model` 选择模型，用 `providers` 声明它在哪里：
+`schemaVersion: 3` 起用 `model` 选择模型（当前版本为 4，旧版本在内存中迁移），用 `providers` 声明它在哪里：
 
 ```jsonc
 {
-  "schemaVersion": 3,
+  "schemaVersion": 4,
   "model": { "provider": "openai", "id": "gpt-5.1" },
   "providers": {
     "openai": { "kind": "openai-responses", "baseUrl": "https://api.openai.com/v1",

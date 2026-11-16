@@ -1117,7 +1117,7 @@ built-in defaults
 阶段 6 已实现的安全基线（2026-11-04）：
 
 - 用户文件为 `~/.nexora/config.jsonc`，项目文件为显式 workspace 根的 `.nexora/config.jsonc`，不搜索父目录。HOME 本身作为 workspace 时，同一文件只承担用户配置角色。
-- 磁盘文档要求 `schemaVersion`（当前 `3`，`1`/`2` 在内存中迁移）；字段为 `provider`（兼容别名）、`stateDir`、`modelName`（兼容别名）、`modelParameters`、`retryPolicy`、`contextBudget`、`permissionProfile`、`approvalMode`、`mcp`（仅用户层）、`model`、`providers`（仅用户层）。
+- 磁盘文档要求 `schemaVersion`（当前 `4`，`1`/`2`/`3` 在内存中迁移）；字段为 `provider`（兼容别名）、`stateDir`、`modelName`（兼容别名）、`modelParameters`、`retryPolicy`、`contextBudget`、`permissionProfile`、`approvalMode`、`mcp`（仅用户层）、`model`、`providers`（仅用户层）。
 - `model: {provider, id}` 是模型选择的正式表达；resolver 将其归一化为 `provider`/`modelName` 投影，并按选择的两半分别记录 origin。
 - `ProviderRegistry` 把选择解析成 kind、baseUrl、capability 预设与模型预算；描述符只能收窄 kind 能力，未实现的 kind 在运行期报 `provider_kind_unavailable`。项目还禁止 `provider` 与 `stateDir`；权限只可收紧，`never` 按真实 policy 的拒绝语义比较，不视为免审批。
 - 解析有 128 KiB、32 层、4096 节点及字符串上限；支持 JSONC 注释和尾逗号，重复键、危险键、非法 UTF-8、未知字段及秘密字段拒绝。每层先校验，再按叶覆盖；来源逐叶保留，revision 对有效值计算 canonical hash。`stateDir` 相对路径按 invocation cwd 解释。
