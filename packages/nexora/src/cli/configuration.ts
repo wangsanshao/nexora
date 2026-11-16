@@ -5,6 +5,7 @@ import { loadConfigFiles } from "../adapters/config/config-files.js";
 import { createDefaultConfig, resolveConfig } from "../application/config/resolver.js";
 import { isReportableUnsupportedKey } from "../application/config/codex-compat.js";
 import { ConfigError, parseConfigPatch, type ConfigProvider } from "../application/config/schema.js";
+import { buildConfigOverridePatch, mergeCliPatches } from "./config-overrides.js";
 
 export interface CliConfigurationOptions {
   readonly homeDirectory?: string;
@@ -36,6 +37,12 @@ export function readCliConfiguration(
   if (fake && parsed.patch.modelName !== undefined && parsed.patch.modelName !== "fake-exec-model") {
     throw new Error("fake_model_conflict");
   }
+  // `--allow-apply-patch` implies workspace-write at the CLI layer. An explicit
+  // `--sandbox` / `-c` choice that says otherwise is a conflict, not a tie-break.
+  const allowApplyPatch = parsed.args.includes("--allow-apply-patch");
+  if (allowApplyPatch && parsed.patch.permissionProfile !== undefined && parsed.patch.permissionProfile !== "workspace-write") {
+    throw new Error("allow_apply_patch_sandbox_conflict");
+  }
   const resolved = resolveConfig({
     defaults,
     ...(files.user ? { user: files.user } : {}),
@@ -44,7 +51,7 @@ export function readCliConfiguration(
     cli: {
       ...parsed.patch,
       ...(fake ? { provider: "scripted" as const, modelName: "fake-exec-model" } : {}),
-      ...(parsed.args.includes("--allow-apply-patch") ? { permissionProfile: "workspace-write" as const } : {}),
+      ...(allowApplyPatch ? { permissionProfile: "workspace-write" as const } : {}),
     },
   });
   // Network consent is an invocation acknowledgement that only the user layer
@@ -91,7 +98,8 @@ export function requireRunnableConfiguration(configuration: ReturnType<typeof re
 
 export function parseConfigurationArgs(args: readonly string[]) {
   const remaining: string[] = [];
-  const patch: { provider?: ConfigProvider; stateDir?: string; modelName?: string; modelParameters?: { temperature?: number; max_output_tokens?: number }; retryPolicy?: { maxAttempts?: number }; contextBudget?: { contextWindowTokens?: number } } = {};
+  const flagPatch: { provider?: ConfigProvider; stateDir?: string; modelName?: string; modelParameters?: { temperature?: number; max_output_tokens?: number }; retryPolicy?: { maxAttempts?: number }; contextBudget?: { contextWindowTokens?: number }; sandbox_mode?: string; approval_policy?: string } = {};
+  const overrides: string[] = [];
   let workspaceRoot: string | undefined;
   let allowModelNetwork = false;
   let durabilityAcceptance = false;
@@ -118,12 +126,17 @@ export function parseConfigurationArgs(args: readonly string[]) {
       if (consumed.has(arg)) throw new ConfigError();
       consumed.add(arg);
       allowMcpNetwork = true;
+    } else if (arg === "-c" || arg === "--config") {
+      // Repeatable: the same key given twice keeps the last value.
+      const value = args[++index];
+      if (!value || value.includes("\0")) throw new ConfigError();
+      overrides.push(value);
     } else if (arg === "--mcp-config") {
       const value = args[++index];
       if (!value || value.includes("\0") || consumed.has(arg)) throw new ConfigError();
       consumed.add(arg);
       mcpConfigPath = path.resolve(value);
-    } else if (arg === "--workspace" || arg === "--state-dir" || arg === "--provider" || arg === "--model" || arg === "--temperature" || arg === "--max-output-tokens" || arg === "--retry-attempts" || arg === "--context-window-tokens") {
+    } else if (arg === "--workspace" || arg === "--state-dir" || arg === "--provider" || arg === "--model" || arg === "--sandbox" || arg === "--ask-for-approval" || arg === "--temperature" || arg === "--max-output-tokens" || arg === "--retry-attempts" || arg === "--context-window-tokens") {
       const value = args[++index];
       if (!value || value.includes("\0") || consumed.has(arg)) throw new ConfigError();
       consumed.add(arg);
@@ -131,26 +144,28 @@ export function parseConfigurationArgs(args: readonly string[]) {
         workspaceRoot = path.resolve(value);
         remaining.push(arg, value);
       } else if (arg === "--state-dir") {
-        patch.stateDir = path.resolve(value);
+        flagPatch.stateDir = path.resolve(value);
         remaining.push(arg, value);
       } else if (arg === "--provider") {
         if (value !== "scripted" && value !== "openai") throw new ConfigError();
-        patch.provider = value;
-      } else if (arg === "--model") patch.modelName = value;
+        flagPatch.provider = value;
+      } else if (arg === "--model") flagPatch.modelName = value;
+      else if (arg === "--sandbox") flagPatch.sandbox_mode = value;
+      else if (arg === "--ask-for-approval") flagPatch.approval_policy = value;
       else {
         if (!/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)) throw new ConfigError();
         const number = Number(value);
-        if (arg === "--temperature") patch.modelParameters = { ...patch.modelParameters, temperature: number };
-        if (arg === "--max-output-tokens") patch.modelParameters = { ...patch.modelParameters, max_output_tokens: number };
-        if (arg === "--retry-attempts") patch.retryPolicy = { maxAttempts: number };
-        if (arg === "--context-window-tokens") patch.contextBudget = { contextWindowTokens: number };
+        if (arg === "--temperature") flagPatch.modelParameters = { ...flagPatch.modelParameters, temperature: number };
+        if (arg === "--max-output-tokens") flagPatch.modelParameters = { ...flagPatch.modelParameters, max_output_tokens: number };
+        if (arg === "--retry-attempts") flagPatch.retryPolicy = { maxAttempts: number };
+        if (arg === "--context-window-tokens") flagPatch.contextBudget = { contextWindowTokens: number };
       }
     } else remaining.push(arg);
   }
   return {
     args: remaining,
     workspaceRoot,
-    patch: parseConfigPatch(patch),
+    patch: mergeCliPatches(buildConfigOverridePatch(overrides), parseConfigPatch(flagPatch)),
     allowModelNetwork,
     durabilityAcceptance,
     metadataLossAcceptance,
@@ -173,7 +188,7 @@ export function configFailureMessage(error: unknown): string {
   if (error instanceof Error && [
     "project_config_untrusted", "configured_model_not_supported_by_scripted_surface",
     "model_network_not_allowed", "openai_model_required", "fake_provider_conflict",
-    "fake_model_conflict", "openai_scripted_options_conflict", "openai_write_tools_require_durability_acceptance",
+    "fake_model_conflict", "openai_scripted_options_conflict", "cli_override_conflict", "allow_apply_patch_sandbox_conflict", "openai_write_tools_require_durability_acceptance",
   ].includes(error.message)) return error.message;
   return "configuration_unavailable";
 }

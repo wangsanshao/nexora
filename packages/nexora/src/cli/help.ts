@@ -9,6 +9,9 @@ const optionsSection = `Options:
   --provider <scripted|openai>  Select the provider (default scripted)
   --model <name>  Select an explicit model ID for the chosen provider
   --allow-model-network  Permit model data transfer and billing (or persist allowModelNetwork: true in the user config)
+  -c, --config <key=value>  Override one config.toml key (exec, tui, app-server; repeatable; dotted keys; TOML value, else string)
+  --sandbox <read-only|workspace-write|danger-full-access>  Same as sandbox_mode in the config (exec, tui, app-server)
+  --ask-for-approval <untrusted|on-request|on-failure>  Same as approval_policy in the config (exec, tui, app-server)
   --temperature <n>  Override sampling temperature
   --max-output-tokens <n>  Override the model output token limit
   --retry-attempts <n>  Override the bounded model request attempt budget
@@ -23,7 +26,13 @@ const configSection = `Config:
   The user config (~/.nexora/config.jsonc or config.toml) may persist invocation consent
   (allowModelNetwork, allowMcpNetwork / network_access) and the Codex-named
   policy aliases (sandbox_mode for permissionProfile, approval_policy for
-  approvalMode). A project config never grants network consent.`;
+  approvalMode). A project config never grants network consent.
+  Command line overrides (-c key=value with the config.toml keys and value
+  syntax, and flags such as --model or --sandbox) rank above the environment.
+  Two of them that disagree about one setting are an error. -c cannot set consent (use the dedicated
+  flags). --allow-apply-patch implies workspace-write and conflicts with a
+  different --sandbox. Codex values nexora lacks (--ask-for-approval never)
+  fail with CONFIG_UNSUPPORTED_KEY.`;
 
 /** A note about flag combinations, not a command, so it follows the generated rows. */
 const commandsNote = "  --allow-apply-patch with --scripted-tool-call previews apply_patch and fails closed without verified durability";
