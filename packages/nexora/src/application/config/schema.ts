@@ -1,8 +1,16 @@
+import { hashCanonicalJson } from "../../domain/canonical-hash.js";
 import type { JsonValue } from "../../domain/json-value.js";
 import type { ApprovalMode, PermissionProfile } from "../../domain/policy.js";
 import type { ModelCapabilities } from "../../domain/step-snapshot.js";
 import type { ModelRetryPolicy } from "../agent/model-request-retry.js";
 import { parseMcpConfig, type McpConfig } from "../tools/mcp-config.js";
+import {
+  codexUnsupportedMcpServerKeys,
+  codexUnsupportedTopLevelKeys,
+  codexUnsupportedTuiKeys,
+  isReportableUnsupportedKey,
+  mcpServerKeyName,
+} from "./codex-compat.js";
 import {
   providerKinds,
   type ProviderCredentialConfig,
@@ -13,23 +21,39 @@ import {
 } from "../model/provider-registry.js";
 import { applyConfigMigrations, currentConfigSchemaVersion, planConfigMigration, readConfigSchemaVersion } from "./migrations.js";
 
-export type ConfigErrorCode = "CONFIG_INVALID" | "CONFIG_POLICY_VIOLATION" | "CONFIG_JSONC_INVALID" | "CONFIG_SCHEMA_UNSUPPORTED";
+export type ConfigErrorCode =
+  | "CONFIG_INVALID"
+  | "CONFIG_POLICY_VIOLATION"
+  | "CONFIG_JSONC_INVALID"
+  | "CONFIG_SCHEMA_UNSUPPORTED"
+  | "CONFIG_UNSUPPORTED_KEY";
 
 const errorMessages: Record<ConfigErrorCode, string> = {
   CONFIG_INVALID: "Configuration is invalid.",
   CONFIG_POLICY_VIOLATION: "Configuration violates layer policy.",
   CONFIG_JSONC_INVALID: "Configuration JSONC is invalid.",
   CONFIG_SCHEMA_UNSUPPORTED: "Configuration schemaVersion is not supported.",
+  CONFIG_UNSUPPORTED_KEY: "Configuration uses a Codex key that nexora does not support.",
 };
 
 export class ConfigError extends Error {
   readonly code: ConfigErrorCode;
+  /**
+   * Set only for `CONFIG_UNSUPPORTED_KEY`, and only to a name from the closed
+   * Codex vocabulary. Never a value, a path, or user-chosen text.
+   */
+  readonly key: string | undefined;
 
-  constructor(code: ConfigErrorCode = "CONFIG_INVALID") {
+  constructor(code: ConfigErrorCode = "CONFIG_INVALID", key?: string) {
     super(errorMessages[code]);
     this.name = "ConfigError";
     this.code = code;
+    this.key = code === "CONFIG_UNSUPPORTED_KEY" && key !== undefined && isReportableUnsupportedKey(key) ? key : undefined;
   }
+}
+
+function unsupportedKey(key: string): ConfigError {
+  return new ConfigError("CONFIG_UNSUPPORTED_KEY", key);
 }
 
 export interface ConfigModelParameters {
@@ -98,11 +122,25 @@ export interface ConfigPatch {
   readonly sandbox_mode?: "read-only" | "workspace-write" | "danger-full-access";
   /**
    * Codex-compatible alias for `approvalMode`; folded by `mapPolicyAliases`.
-   * Codex's `never` ("auto-approve everything") is intentionally unsupported:
-   * this engine's `never` means "deny side effects", so the alias would
-   * invert the intent. Snake case on purpose: it is Codex's exact config key.
+   * `on-request` -> `always`, `on-failure` -> `on-risk`, `untrusted` -> `always`:
+   * Codex lets sandboxed commands run unprompted, nexora has no OS sandbox, so
+   * every mapping asks at least as often as Codex would.
+   *
+   * Codex's `never` is deliberately not accepted. It does not mean "auto-approve
+   * everything" (escalations are rejected, dangerous commands forbidden), and it
+   * does not mean "deny every side effect" either: sandboxed commands still run
+   * unprompted (codex-rs core/src/exec_policy.rs `AskForApproval::Never =>
+   * Decision::Allow`). This engine's `never` denies every side effect, so either
+   * mapping would change what the operator wrote. `granular` has no counterpart.
+   * Both raise CONFIG_UNSUPPORTED_KEY. Snake case on purpose: it is Codex's exact
+   * config key. See docs/CODEX_CONFIG_ALIGNMENT.md.
    */
-  readonly approval_policy?: "on-request" | "on-failure";
+  readonly approval_policy?: "on-request" | "on-failure" | "untrusted";
+  /**
+   * Codex `model_provider`: which configured provider serves the model. Folded by
+   * the resolver into `model.provider`; user layer only, like `provider`.
+   */
+  readonly model_provider?: string;
   /**
    * Codex-compatible alias for `allowMcpNetwork`: the agent's outbound
    * network reach (MCP servers over HTTP). User layer only. Snake case on
@@ -397,21 +435,23 @@ function requireExactKeys(value: Record<string, unknown>, allowed: readonly stri
   }
 }
 
+const statusLineJsonSchema: JsonValue = {
+  type: "array", minItems: 1, maxItems: 12, items: { type: "string", enum: [...tuiStatusItems] },
+};
+
 const tuiJsonSchema: JsonValue = {
   type: "object",
   additionalProperties: false,
   properties: {
-    statusLine: { type: "array", minItems: 1, maxItems: 12, items: { type: "string", enum: [...tuiStatusItems] } },
+    statusLine: statusLineJsonSchema,
+    // Codex spelling of `statusLine`; the entry vocabulary is still nexora's.
+    status_line: statusLineJsonSchema,
   },
 };
 
 const maxTuiStatusItems = 12;
 
-function parseTuiField(value: unknown): ConfigTui {
-  const record = requireRecord(value);
-  requireExactKeys(record, ["statusLine"], true);
-  const raw = record["statusLine"];
-  if (raw === undefined) return freeze({});
+function parseStatusLine(raw: unknown): TuiStatusItem[] {
   if (!Array.isArray(raw) || raw.length === 0 || raw.length > maxTuiStatusItems) throw new ConfigError();
   const items: TuiStatusItem[] = [];
   for (const entry of raw) {
@@ -419,7 +459,22 @@ function parseTuiField(value: unknown): ConfigTui {
     if (items.includes(entry as TuiStatusItem)) throw new ConfigError();
     items.push(entry as TuiStatusItem);
   }
-  return freeze({ statusLine: items });
+  return items;
+}
+
+function parseTuiField(value: unknown): ConfigTui {
+  const record = requireRecord(value);
+  for (const key of Object.keys(record)) {
+    if (key === "statusLine" || key === "status_line") continue;
+    // Recognised Codex keys get their own code; anything else is a typo.
+    if (codexUnsupportedTuiKeys.has(key)) throw unsupportedKey(`tui.${key}`);
+    throw new ConfigError();
+  }
+  const camel = record["statusLine"] === undefined ? undefined : parseStatusLine(record["statusLine"]);
+  const snake = record["status_line"] === undefined ? undefined : parseStatusLine(record["status_line"]);
+  if (camel !== undefined && snake !== undefined && camel.join("\0") !== snake.join("\0")) throw new ConfigError();
+  const items = camel ?? snake;
+  return items === undefined ? freeze({}) : freeze({ statusLine: items });
 }
 
 function parseMcpField(value: unknown): McpConfig {
@@ -435,6 +490,180 @@ function parseMcpField(value: unknown): McpConfig {
   } catch {
     throw new ConfigError();
   }
+}
+
+/** `[mcp_servers.<id>]` as Codex spells it; the subset nexora can express. */
+export interface CodexMcpServerEntry {
+  readonly command?: string;
+  readonly args?: readonly string[];
+  readonly env?: Readonly<Record<string, string>>;
+  readonly url?: string;
+  readonly http_headers?: Readonly<Record<string, string>>;
+  readonly tool_timeout_sec?: number;
+  readonly enabled_tools?: readonly string[];
+  readonly enabled?: boolean;
+  readonly required?: true;
+  /** nexora extension: the operator's read-only assertion (ADR-0044). */
+  readonly read_only?: boolean;
+}
+
+export type CodexMcpServersTable = Readonly<Record<string, CodexMcpServerEntry>>;
+
+const mcpServerEntryKeys = [
+  "command", "args", "env", "url", "http_headers", "tool_timeout_sec", "enabled_tools", "enabled", "required", "read_only",
+] as const;
+const maxMcpServerTableEntries = 16;
+const mcpServerNamePattern = /^[a-z][a-z0-9_-]{0,31}$/u;
+
+const mcpServersJsonSchema: JsonValue = {
+  type: "object",
+  maxProperties: maxMcpServerTableEntries,
+  propertyNames: { pattern: "^[a-z][a-z0-9_-]{0,31}$" },
+  additionalProperties: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      command: { type: "string", maxLength: 1_024 },
+      args: { type: "array", maxItems: 32, items: { type: "string", maxLength: 512 } },
+      env: { type: "object", maxProperties: 32, additionalProperties: { type: "string", maxLength: 2_048 } },
+      url: { type: "string", maxLength: 2_048 },
+      http_headers: { type: "object", maxProperties: 16, additionalProperties: { type: "string", maxLength: 2_048 } },
+      tool_timeout_sec: { type: "number", minimum: 1, maximum: 120 },
+      enabled_tools: { type: "array", maxItems: 64, items: { type: "string" } },
+      enabled: { type: "boolean" },
+      required: { type: "boolean", const: true },
+      read_only: { type: "boolean" },
+    },
+  },
+};
+
+/** Copies a JSON value so the caller's objects are never frozen or aliased. */
+function copyJson(value: unknown, depth = 0): unknown {
+  if (depth > 3) throw new ConfigError();
+  if (typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (Array.isArray(value)) return value.map((item) => copyJson(item, depth + 1));
+  const record = requireRecord(value);
+  const copy: Record<string, unknown> = {};
+  for (const key of Object.keys(record)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") throw new ConfigError();
+    copy[key] = copyJson(record[key], depth + 1);
+  }
+  return copy;
+}
+
+/**
+ * Validates a Codex `mcp_servers` table and returns a normalised copy in the
+ * same (Codex) spelling, so re-parsing is a no-op. The conversion to the nexora
+ * document runs here too: a table that can not become a valid `mcp` block fails
+ * at the layer that wrote it.
+ */
+function parseMcpServersField(value: unknown): CodexMcpServersTable {
+  const table = requireRecord(value);
+  const names = Object.keys(table).sort();
+  if (names.length > maxMcpServerTableEntries) throw new ConfigError();
+  const normalized: Record<string, CodexMcpServerEntry> = {};
+  for (const name of names) {
+    if (!mcpServerNamePattern.test(name)) throw new ConfigError();
+    const entry = requireRecord(table[name]);
+    for (const key of Object.keys(entry)) {
+      if (key === "required" && entry[key] === false) throw unsupportedKey(mcpServerKeyName("required"));
+      if (codexUnsupportedMcpServerKeys.has(key)) throw unsupportedKey(mcpServerKeyName(key));
+      if (!(mcpServerEntryKeys as readonly string[]).includes(key)) throw new ConfigError();
+    }
+    if (entry["enabled"] !== undefined && typeof entry["enabled"] !== "boolean") throw new ConfigError();
+    if (entry["required"] !== undefined && entry["required"] !== true) throw new ConfigError();
+    normalized[name] = copyJson(entry) as CodexMcpServerEntry;
+  }
+  mcpServersToConfig(normalized);
+  return freeze(normalized);
+}
+
+/**
+ * Codex `mcp_servers` -> nexora `mcp`. `kind` follows from `command`/`url`;
+ * `enabled = false` drops the server after it validated. Returns undefined when
+ * no enabled server remains.
+ */
+export function mcpServersToConfig(table: CodexMcpServersTable): McpConfig | undefined {
+  const servers: Record<string, unknown>[] = [];
+  const disabled = new Set<string>();
+  for (const name of Object.keys(table).sort()) {
+    const entry = table[name]!;
+    const server: Record<string, unknown> = { name };
+    if (entry.command !== undefined) server["command"] = entry.command;
+    if (entry.args !== undefined) server["args"] = entry.args;
+    if (entry.env !== undefined) server["env"] = entry.env;
+    if (entry.url !== undefined) server["url"] = entry.url;
+    if (entry.http_headers !== undefined) server["headers"] = entry.http_headers;
+    if (entry.enabled_tools !== undefined) server["tools"] = entry.enabled_tools;
+    if (entry.read_only !== undefined) server["readOnly"] = entry.read_only;
+    if (entry.tool_timeout_sec !== undefined) {
+      const seconds = entry.tool_timeout_sec;
+      if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) throw new ConfigError();
+      server["timeoutMs"] = Math.round(seconds * 1_000);
+    }
+    if (entry.enabled === false) disabled.add(name);
+    servers.push(server);
+  }
+  if (servers.length === 0) return undefined;
+  let parsed: McpConfig;
+  try {
+    parsed = parseMcpConfig({ schemaVersion: 1, servers });
+  } catch {
+    throw new ConfigError();
+  }
+  const enabled = parsed.servers.filter((server) => !disabled.has(server.name));
+  return enabled.length === 0 ? undefined : freeze({ schemaVersion: 1 as const, servers: enabled });
+}
+
+function sameMcpServers(left: McpConfig, right: McpConfig): boolean {
+  const canonical = (config: McpConfig): string => hashCanonicalJson({
+    servers: [...config.servers].sort((a, b) => a.name.localeCompare(b.name)),
+  } as unknown as JsonValue);
+  return canonical(left) === canonical(right);
+}
+
+/** `model` accepts Codex's bare model id as well as nexora's `{provider, id}`. */
+function parseModelAliasField(value: unknown): ConfigModelSelection | string {
+  if (typeof value === "string") {
+    if (value.length === 0 || value.length > 128 || /[\u0000-\u001f\u007f-\u009f]/u.test(value)) throw new ConfigError();
+    return value;
+  }
+  return parseModelField(value);
+}
+
+function parseModelProviderField(value: unknown): string {
+  if (typeof value !== "string" || !providerNamePattern.test(value)) throw new ConfigError();
+  return value;
+}
+
+const approvalPolicyAliases = ["on-request", "on-failure", "untrusted"] as const;
+
+function parseApprovalPolicyField(value: unknown): string {
+  if (typeof value === "string") {
+    if ((approvalPolicyAliases as readonly string[]).includes(value)) return value;
+    // Recognised Codex value with no faithful nexora equivalent.
+    if (value === "never") throw unsupportedKey("approval_policy");
+    throw new ConfigError();
+  }
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    const keys = Object.keys(value);
+    if (keys.length === 1 && keys[0] === "granular") throw unsupportedKey("approval_policy");
+  }
+  throw new ConfigError();
+}
+
+/**
+ * Keys whose only value nexora can honour is Codex's default behaviour. The
+ * accepted value changes nothing, so it is dropped (returns undefined); any
+ * other recognised value is unsupported.
+ */
+function parseIdentityOnly(key: string, accepted: string, rejected: readonly string[]): (value: unknown) => undefined {
+  return (value) => {
+    if (value === accepted) return undefined;
+    if (typeof value === "string" && rejected.includes(value)) throw unsupportedKey(key);
+    throw new ConfigError();
+  };
 }
 
 const fields: Readonly<Record<string, Definition>> = {
@@ -469,12 +698,29 @@ const fields: Readonly<Record<string, Definition>> = {
   permissionProfile: { type: "string", enum: ["untrusted", "workspace-write", "dangerous-host-access"] },
   approvalMode: { type: "string", enum: ["always", "on-risk", "never"] },
   sandbox_mode: { type: "string", enum: ["read-only", "workspace-write", "danger-full-access"] },
-  approval_policy: { type: "string", enum: ["on-request", "on-failure"] },
+  approval_policy: { type: "custom", jsonSchema: { type: "string", enum: [...approvalPolicyAliases] }, parse: parseApprovalPolicyField },
+  approvals_reviewer: {
+    type: "custom", jsonSchema: { type: "string", enum: ["user"] },
+    parse: parseIdentityOnly("approvals_reviewer", "user", ["auto_review"]),
+  },
+  web_search: {
+    type: "custom", jsonSchema: { type: "string", enum: ["disabled"] },
+    parse: parseIdentityOnly("web_search", "disabled", ["cached", "indexed", "live"]),
+  },
   network_access: { type: "boolean" },
   allowModelNetwork: { type: "boolean" },
   allowMcpNetwork: { type: "boolean" },
   mcp: { type: "custom", jsonSchema: mcpJsonSchema, parse: parseMcpField },
-  model: { type: "custom", jsonSchema: modelSelectionJsonSchema, parse: parseModelField },
+  mcp_servers: { type: "custom", jsonSchema: mcpServersJsonSchema, parse: parseMcpServersField },
+  model: {
+    type: "custom",
+    jsonSchema: { oneOf: [modelSelectionJsonSchema, { type: "string", minLength: 1, maxLength: 128 }] },
+    parse: parseModelAliasField,
+  },
+  model_provider: {
+    type: "custom", jsonSchema: { type: "string", pattern: "^[a-z][a-z0-9_-]{0,31}$" }, parse: parseModelProviderField,
+  },
+  model_context_window: { type: "integer", minimum: 1, maximum: 1_048_576 },
   providers: { type: "custom", jsonSchema: providersJsonSchema, parse: parseProvidersField },
   tui: { type: "custom", jsonSchema: tuiJsonSchema, parse: parseTuiField },
 };
@@ -495,9 +741,72 @@ export const configSchema = freeze({
 });
 
 export function parseConfigPatch(value: unknown): ConfigPatch {
-  const patch = parseValue(value, { type: "object", properties: fields }) as ConfigPatch;
+  rejectUnsupportedTopLevelKeys(value);
+  const parsed = parseValue(value, { type: "object", properties: fields }) as Record<string, unknown>;
+  const patch = foldCodexAliases(parsed) as ConfigPatch;
   checkCrossLimits(patch);
   return freeze(patch);
+}
+
+/**
+ * A Codex key nexora recognises but can not honour must not read as a typo
+ * (`CONFIG_INVALID`) and must never be dropped. Only the key name is reported.
+ */
+function rejectUnsupportedTopLevelKeys(value: unknown): void {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return;
+  for (const key of Object.keys(value)) {
+    if (codexUnsupportedTopLevelKeys.has(key)) throw unsupportedKey(key);
+  }
+}
+
+/**
+ * Parse-time fold of the Codex spellings that map onto existing canonical
+ * fields. Doing it here (rather than in the resolver) keeps every consumer of a
+ * parsed patch on one vocabulary and keeps the fold idempotent: the output no
+ * longer contains the alias, so re-parsing it is a no-op. An alias and its
+ * canonical field may both appear, but only when they agree.
+ *
+ * Intentionally NOT folded here: `sandbox_mode`, `approval_policy`,
+ * `network_access` (the project layer must see the raw intent, see
+ * `mapPolicyAliases`) and `model_provider` (needs the layer below to know the
+ * model id; resolved by the resolver).
+ */
+function foldCodexAliases(parsed: Record<string, unknown>): Record<string, unknown> {
+  const output: Record<string, unknown> = { ...parsed };
+
+  const model = output["model"];
+  if (typeof model === "string") {
+    if (output["modelName"] !== undefined && output["modelName"] !== model) throw new ConfigError();
+    output["modelName"] = model;
+    delete output["model"];
+  }
+
+  const provider = output["model_provider"];
+  if (typeof provider === "string") {
+    const selected = output["model"] as ConfigModelSelection | undefined;
+    if (selected !== undefined && selected.provider !== provider) throw new ConfigError();
+    if (output["provider"] !== undefined && output["provider"] !== provider) throw new ConfigError();
+  }
+
+  const window = output["model_context_window"];
+  if (window !== undefined) {
+    delete output["model_context_window"];
+    const budget = (output["contextBudget"] ?? {}) as Record<string, unknown>;
+    if (budget["contextWindowTokens"] !== undefined && budget["contextWindowTokens"] !== window) throw new ConfigError();
+    output["contextBudget"] = { ...budget, contextWindowTokens: window };
+  }
+
+  const table = output["mcp_servers"];
+  if (table !== undefined) {
+    delete output["mcp_servers"];
+    const converted = mcpServersToConfig(table as CodexMcpServersTable);
+    const existing = output["mcp"] as McpConfig | undefined;
+    if (converted !== undefined) {
+      if (existing !== undefined && !sameMcpServers(existing, converted)) throw new ConfigError();
+      output["mcp"] = existing ?? converted;
+    }
+  }
+  return output;
 }
 
 const sandboxModeProfiles: Readonly<Record<string, PermissionProfile>> = Object.freeze({
@@ -509,6 +818,7 @@ const sandboxModeProfiles: Readonly<Record<string, PermissionProfile>> = Object.
 const approvalPolicyModes: Readonly<Record<string, ApprovalMode>> = Object.freeze({
   "on-request": "always",
   "on-failure": "on-risk",
+  "untrusted": "always",
 });
 
 /**
@@ -555,6 +865,7 @@ export function parseConfigDocument(value: unknown): ConfigPatch {
   const plan = planConfigMigration(value);
   if (plan.status === "unsupported") throw new ConfigError("CONFIG_SCHEMA_UNSUPPORTED");
   const migrated = plan.status === "required" ? applyConfigMigrations(value).document : value;
+  rejectUnsupportedTopLevelKeys(migrated);
   const document = parseValue(migrated, {
     type: "object",
     properties: { schemaVersion: { type: "integer", const: currentConfigSchemaVersion }, ...fields },
@@ -578,7 +889,10 @@ function parseValue(value: unknown, definition: Definition): unknown {
       const property = Object.getOwnPropertyDescriptor(value, key);
       const field = Object.hasOwn(definition.properties, key) ? definition.properties[key] : undefined;
       if (!property || !property.enumerable || !("value" in property) || !field) throw new ConfigError();
-      output[key] = parseValue(property.value, field);
+      const parsed = parseValue(property.value, field);
+      // A custom parser returns undefined when the only accepted value carries
+      // no state (e.g. `approvals_reviewer = "user"`); the key is dropped.
+      if (parsed !== undefined) output[key] = parsed;
     }
     return output;
   }

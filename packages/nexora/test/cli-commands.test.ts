@@ -220,20 +220,20 @@ describe("doctor/config/auth commands", () => {
     const home = stateRoot();
     mkdirSync(path.join(home, ".nexora"), { mode: 0o700 });
     const file = path.join(home, ".nexora", "config.jsonc");
-    writeFileSync(file, JSON.stringify({ schemaVersion: 4, modelName: "future-model" }), { mode: 0o600 });
+    writeFileSync(file, JSON.stringify({ schemaVersion: 5, modelName: "future-model" }), { mode: 0o600 });
     const configuration = { homeDirectory: home, environment: {} };
 
     const unsupported = createIo();
     expect(await runCli(["config", "--workspace", home], unsupported.io, "0.0.0", { configuration })).toBe(2);
     expect(unsupported.stderr()).toContain("CONFIG_SCHEMA_UNSUPPORTED");
     expect(unsupported.stdout()).toBe("");
-    expect(readFileSync(file, "utf8")).toContain("\"schemaVersion\":4");
+    expect(readFileSync(file, "utf8")).toContain("\"schemaVersion\":5");
 
     writeFileSync(file, JSON.stringify({ schemaVersion: 1, modelName: "current-model" }), { mode: 0o600 });
     const current = createIo();
     expect(await runCli(["config", "--workspace", home], current.io, "0.0.0", { configuration })).toBe(0);
     // A version 1 file is migrated in memory and reported at the current version.
-    expect(parseSingleLine(current.stdout())).toMatchObject({ schemaVersion: 3, modelName: "current-model" });
+    expect(parseSingleLine(current.stdout())).toMatchObject({ schemaVersion: 4, modelName: "current-model" });
     expect(readFileSync(file, "utf8")).toContain("\"schemaVersion\":1");
   });
 

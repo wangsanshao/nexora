@@ -1,0 +1,151 @@
+# Codex `config.toml` 键与 nexora 配置 schema 对齐清单
+
+## 范围与依据
+
+目标：nexora 配置（JSON 形态；TOML 加载后走同一入口）能够**写下** Codex `config.toml` 的全部顶层键，并且每个键要么被正确映射，要么得到一个明确、不泄露内容的 `CONFIG_UNSUPPORTED_KEY` 错误，绝不静默忽略。
+
+- Codex 基线：`openai/codex` `main` @ `e5839cbc591df02408d5009e287887c7d57a9167`（2026-11-16），用 `gh api` 读取原始源码核对，下文 `file:line` 均指该提交。
+- 顶层键清单：`codex-rs/config/src/config_toml.rs:167-574`（`pub struct ConfigToml`，共 108 个字段）。子结构：`config/src/types.rs`（`Tui` 起于 :908、`TuiNotificationSettings` :829）、`config/src/mcp_types.rs`（`McpServerConfig` :232、`McpServerTransportConfig` :658）、`config/src/shell_environment_policy.rs`、`config/src/profile_toml.rs`、`protocol/src/protocol.rs`（`AskForApproval` :1191-1213、`SandboxPolicy` :1278）、`protocol/src/config_types.rs`。
+- 官方文档：`developers.openai.com/codex/config-reference`、`config-advanced`、`agent-approvals-security`（与源码一致处不再重复）。
+- **待核**：`features.*` 是 217 项的快速变化注册表（`codex-rs/features/src/lib.rs`），只记录“整体 = 需新增能力”，不逐项维护；`permissions.<name>.*`、`otel.*`、`hooks.*`、`apps.*`、`agents.*` 等子结构只核对到顶层键，子键未逐一核对（它们整体归入“需新增能力/不适用”，不影响映射结论）。`tui.status_line` 的条目词表（Codex 标识符）未抓取，见 §3。
+
+状态只使用：`已支持` / `别名映射` / `需新增能力` / `语义冲突` / `不适用`。
+
+## 1. `approval_policy` 真实语义与映射结论
+
+Codex 源码（`protocol.rs:1191-1213`，`AskForApproval`，kebab-case）：
+
+| Codex 值 | 源码语义 | 备注 |
+|---|---|---|
+| `untrusted` | `UnlessTrusted`：“除非 exec policy 规则放行，所有命令都要审批” | 官方文档称已退役，写入会导致客户端无法启动；内部仍由 `projects.<path>.trust_level = "untrusted"` 派生 |
+| `on-failure` | **不是独立取值**：`#[serde(alias = "on-failure")]` 挂在 `OnRequest` 上（:1199） | 与 `on-request` 完全同义 |
+| `on-request`（默认，:1200 `#[default]`） | “由模型决定何时询问”。受限沙箱内的非提权、非危险命令**不提示直接运行**，请求提权才提示（`core/src/exec_policy.rs:918-935`） | |
+| `granular { sandbox_approval, rules, skill_approval, request_permissions, mcp_elicitations }` | 按类别开关：`true` 允许该类提示，`false` 自动拒绝（:1202-1209） | |
+| `never` | “永不询问审批；失败直接返回给模型，从不升级给用户”（:1211-1213） | 见下 |
+
+`never` 的真实行为（回应 spec 中的争议）：
+
+- 普通命令：**直接运行，依赖沙箱保护**（`exec_policy.rs:908-911`：`AskForApproval::Never => { // We allow the command to run, relying on the sandbox for protection. Decision::Allow }`）。
+- 被判危险的命令：**Forbidden**（`exec_policy.rs:899-901`）。
+- 需要提权出沙箱的请求：自动拒绝而非提示（`core/src/safety.rs:90-94` `rejects_sandbox_approval`；apply_patch 若落在可写根内则 `AutoApprove`，否则 `Reject`，`safety.rs:111-119`）。
+- 因此两种说法都只对了一半：`never` **不是**“全部自动批准”（提权被拒、危险命令被禁），也**不是**“拒绝一切副作用”（沙箱内的读写与命令照常执行）。真正的“无沙箱无审批”是 `sandbox_mode = "danger-full-access"` 配 `never`（或 `--dangerously-bypass-approvals-and-sandbox`）。
+
+nexora 侧：`approvalMode: "never"` = 对任何 `sideEffect !== "none"` 的工具一律 `deny`（`domain/policy.ts:88-91, 156-163`，reason `approval_required_but_disabled`），连只读也拒绝；nexora 没有“在 permissionProfile 允许范围内自动放行”的审批模式。
+
+映射结论（全部为**收紧**方向，不放宽）：
+
+| Codex `approval_policy` | nexora `approvalMode` | 状态 | 依据 |
+|---|---|---|---|
+| `on-request` | `always` | 别名映射（收紧：Codex 沙箱内免提示，nexora 无沙箱，故全部提示） | 既有映射，不变 |
+| `on-failure` | `on-risk` | 别名映射（收紧） | 既有映射，不变。**注意**：Codex 中 `on-failure ≡ on-request`，而 nexora 把二者映射到不同取值（`on-risk` 比 `always` 少提示 `sideEffect = none` 的工具）；是否统一见汇报中的待决项 |
+| `untrusted` | `always` | 别名映射（新增，收紧；最严格取值） | `UnlessTrusted` 语义 |
+| `never` | — | **语义冲突**：写入报 `CONFIG_UNSUPPORTED_KEY`（键 `approval_policy`） | 映射到 nexora `never` 会把“沙箱内可执行”变成“全部拒绝”（会让依赖沙箱的配置整体失效且结果不可预期）；映射到任何放行型模式需要新增审批模式，属权限模型变更，须 leader 决策 |
+| `granular{}` | — | 需新增能力：写入报 `CONFIG_UNSUPPORTED_KEY`（键 `approval_policy`） | 无按类别审批开关 |
+
+`sandbox_mode`：`read-only`→`untrusted`、`workspace-write`→`workspace-write`、`danger-full-access`→`dangerous-host-access`（既有；`SandboxMode` 取值见 `protocol/src/config_types.rs`，默认 `ReadOnly`）。三者对应 nexora 的工具副作用上限，不是 OS 沙箱。
+
+`network_access`（顶层）**不是 Codex 键**（ConfigToml 无此字段）；它是 nexora 既有的 MCP 联网同意别名（仅用户层）。Codex 的网络开关是 `sandbox_workspace_write.network_access`（沙箱内命令联网，`SandboxPolicy::WorkspaceWrite` `protocol.rs:1278` 起），语义不同，**不得**映射到 nexora 的 `allowMcpNetwork`，所以 `sandbox_workspace_write` 整体报 `CONFIG_UNSUPPORTED_KEY`。
+
+## 2. 项目层规则
+
+Codex 项目层（`.codex/config.toml`，仅项目被信任时加载）会静默剔除这些键并告警（`config/src/loader/mod.rs:88-103`，`PROJECT_LOCAL_CONFIG_DENYLIST`）：`openai_base_url`、`chatgpt_base_url`、`apps_mcp_product_sku`、`responses_api_metadata`、`model_provider`、`model_providers`、`notify`、`profile`、`profiles`、`experimental_realtime_webrtc_call_base_url`、`experimental_realtime_ws_base_url`、`otel`。
+
+nexora 更严，且**不静默剔除**（见 ADR-0016）：项目层禁止 `provider`、`stateDir`、`mcp`、`model`（对象写法）、`providers`、`model_provider`、`mcp_servers`、各类网络同意；权限只能收紧；Codex 允许项目层使用的 `mcp_servers` 在 nexora 项目层一律 `CONFIG_POLICY_VIOLATION`（ADR-0016/0044：仓库不得启动命令）。`model = "<id>"` 字符串写法等价于 `modelName`，项目层允许（不改变 provider）。
+
+## 3. 键清单（`ConfigToml` 全部 108 个顶层键）
+
+“项目层”列：Codex 是否允许在项目配置中生效（✗ = 在 denylist 中）。
+
+### 3.1 已映射 / 部分支持
+
+| Codex 键 | 类型 / 默认 | 项目层 | 状态 | nexora 表达与说明 |
+|---|---|---|---|---|
+| `model` | string / 由客户端决定 | ✓ | 别名映射 | 字符串 → `modelName`（与 `model_provider` 同时出现时 → `model: {provider, id}`）。nexora 原生 `model` 为 `{provider,id}` 对象，二者在同一键上都接受 |
+| `model_provider` | string（`model_providers` 的键） | ✗ | 别名映射 | → `model.provider`；仅用户层；单独出现时保留当前 model id |
+| `model_context_window` | i64 tokens | ✓ | 别名映射 | → `contextBudget.contextWindowTokens`；与同层 `contextBudget.contextWindowTokens` 冲突须相等 |
+| `sandbox_mode` | `read-only`(默认)/`workspace-write`/`danger-full-access` | ✓ | 别名映射 | 见 §1（既有） |
+| `approval_policy` | 见 §1 | ✓ | 别名映射 / 语义冲突 / 需新增能力 | 见 §1 |
+| `mcp_servers` | `map<id, McpServerConfig>` | ✓ | 别名映射（子集） | → `mcp.servers`，见 §4；仅用户层 |
+| `tui` | `Tui` | ✓ | 别名映射（子集） | 仅 `status_line` ↔ `statusLine`；其余子键 `需新增能力`，见 §5 |
+| `approvals_reviewer` | `user`(默认)/`auto_review` | ✓ | 已支持（仅 `user`） | `user` 即 nexora 唯一行为，接受且不产生状态；`auto_review` 报 `CONFIG_UNSUPPORTED_KEY` |
+| `web_search` | `disabled`/`cached`(默认)/`indexed`/`live` | ✓ | 已支持（仅 `disabled`） | nexora 无 web search，等价 `disabled`；其余值报 `CONFIG_UNSUPPORTED_KEY` |
+| `model_max_output_tokens`（**不是当前 Codex 键**） | — | — | 不适用 | 全仓库源码检索 0 命中（`gh search code`），ConfigToml 中不存在；leader 调研中的该键来自旧文档。nexora 对应的是 `modelParameters.max_output_tokens`（已有），不新增别名 |
+
+### 3.2 语义冲突
+
+| Codex 键 | 说明 |
+|---|---|
+| `projects.<path>.trust_level`（`ProjectConfig` `config_toml.rs:~615-625`，`trusted`/`untrusted`） | Codex 按**路径**记录信任并据此默认 `workspace-write`、启用项目层；nexora 的信任绑定 realpath + **内容 hash**（ADR-0016），把 `trusted` 写进配置等于绕过 hash 绑定，必须拒绝。`untrusted` 理论上可映射为“忽略项目层 + `always`”，列为后续可选项。整个 `projects` 报 `CONFIG_UNSUPPORTED_KEY` |
+| `approval_policy = "never"` | 见 §1 |
+| `sandbox_workspace_write.*`（`writable_roots`/`network_access`/`exclude_tmpdir_env_var`/`exclude_slash_tmp`） | nexora 无 OS 沙箱与可写根配置；`network_access` 语义与 nexora `network_access` 别名不同，见 §1。整个键 `需新增能力`/冲突 |
+
+### 3.3 需新增能力（识别并报 `CONFIG_UNSUPPORTED_KEY`，共 66 个顶层键 + 子键）
+
+分组按依赖/工作量排序，供 leader 派发：
+
+**A. 模型参数（小；Responses transport 已有 `reasoning{effort,summary}` 与 `text.verbosity` 读取，`adapters/model/openai-responses-request.ts:91-97`，缺的是 config 暴露与按 provider kind 的能力校验）**
+`model_reasoning_effort`（`none/minimal/low/medium(默认)/high/xhigh/max/ultra/persistent` + 自定义字符串）、`plan_mode_reasoning_effort`、`model_reasoning_summary`（`auto(默认)/concise/detailed/none`）、`model_verbosity`（`low/medium(默认)/high`）、`service_tier`、`review_model`、`tool_output_token_limit`。
+
+**B. 上下文压缩（小-中；`contextBudget.compactAtRatio` 是比例而非 token 数，换算依赖窗口，跨层合并有顺序问题，故不做静默换算）**
+`model_auto_compact_token_limit`、`model_auto_compact_token_limit_scope`、`model_post_turn_compact_threshold_percent`。
+
+**C. Provider（中；依赖 B 之外，需要 registry 支持“无 models 清单的 provider / 自定义 header / 重试 / query_params”，nexora 原生已有 `providers`）**
+`model_providers`（`ModelProviderInfo` 25 字段：`name/base_url/env_key/wire_api/http_headers/env_http_headers/query_params/request_max_retries/stream_*/auth/aws/...`，`wire_api` 仅 `responses`）、`openai_base_url`、`oss_provider`、`model_catalog_json`。均用户层专属。
+
+**D. 指令与项目文档（中；需提示词装配管线）**
+`instructions`、`developer_instructions`、`model_instructions_file`、`compact_prompt`、`experimental_compact_prompt_file`、`include_permissions_instructions`、`include_apps_instructions`、`include_collaboration_mode_instructions`、`include_environment_context`、`include_environment_context_time`、`project_doc_max_bytes`、`project_doc_fallback_filenames`、`project_root_markers`。
+
+**E. 权限与进程环境（大；涉及权限模型，须单独评审，禁止项目层放宽）**
+`approval_policy = never/granular`、`approvals_reviewer = auto_review`、`auto_review`、`default_permissions`、`permissions`（命名权限 profile）、`sandbox_workspace_write`、`allow_login_shell`、`allow_symlinked_codex_home`、`shell_environment_policy`（`inherit`(默认 `all`)、`ignore_default_excludes`(默认 `true`)、`exclude`、`set`、`include_only`、`filters`、`experimental_use_profile`；nexora MCP 子进程环境为固定白名单，shell 工具被 durability 门禁拒绝）。
+
+**F. 持久化与可观测（中）**
+`history`（`persistence = save-all/none`、`max_bytes`）、`log_dir`、`sqlite_home`、`otel`、`analytics`、`feedback`、`notify`（外部命令，**须仅用户层**）、`file_opener`、`hide_agent_reasoning`、`show_raw_agent_reasoning`、`background_terminal_max_timeout`、`thread_unload_delay_secs`。
+
+**G. 配置结构与功能开关（大；profile 分层是跨层机制）**
+`profile` / `profiles`（命名配置叠加，Codex 项目层禁止）、`features`（217 项注册表，待核）、`tools`、`tool_suggest`、`code_mode`、`agents`、`goals`、`memories`、`skills`、`hooks`、`plugins`、`marketplaces`、`apps`、`windows`。
+
+**H. MCP 增强（大；OAuth 在 ADR-0044 明确未实现）**
+`mcp_enterprise_managed_auth`、`mcp_oauth_credentials_store`、`mcp_oauth_callback_port`、`mcp_oauth_callback_url`、`mcp_optional_startup_grace_ms`；`mcp_servers.<id>.*` 的增强子键见 §4。
+
+**I. TUI**：`disable_paste_burst`（旧回退键）及 `tui.*`，见 §5。
+
+### 3.4 不适用（OpenAI / ChatGPT 产品面，nexora 没有对应概念；识别后拒绝，不静默忽略）
+
+`daybreak`、`browser_use`、`computer_use`、`forced_chatgpt_workspace_id`、`forced_login_method`、`cli_auth_credentials_store`、`js_repl_node_path`、`js_repl_node_module_dirs`、`personality`、`chatgpt_base_url`、`apps_mcp_product_sku`、`responses`、`responses_api_metadata`、`orchestrator`、`cloud`、`audio`、`experimental_realtime_ws_base_url`、`experimental_realtime_webrtc_call_base_url`、`experimental_realtime_ws_model`、`realtime`、`experimental_realtime_ws_backend_prompt`、`experimental_realtime_ws_startup_context`、`experimental_realtime_start_instructions`、`experimental_thread_store_endpoint`、`experimental_thread_store`、`suppress_unstable_features_warning`、`ghost_snapshot`、`check_for_update_on_startup`、`desktop`、`notice`、`experimental_use_unified_exec_tool`。
+
+> 开放问题（leader 决策）：对“不适用”键，当前选择“识别并报 `CONFIG_UNSUPPORTED_KEY`”（把 Codex 配置整份拷过来会失败但原因明确）。若希望“拷贝即用”，可改为对这一组 accept-and-drop，但那是对 spec“不得静默忽略”的有意例外。
+
+## 4. `mcp_servers` → `mcp.servers`
+
+Codex 字段来源：`mcp_types.rs:232`（`McpServerConfig`）、`:658`（transport，`flatten`）。
+
+| Codex 字段 | 状态 | nexora |
+|---|---|---|
+| `command`、`args`、`env` | 别名映射 | 同名；`kind` 由 `command`/`url` 推断（二选一） |
+| `url` | 别名映射 | `url`（`http`；仍需 `--allow-mcp-network`，仅 https 或 loopback http） |
+| `http_headers` | 别名映射 | `headers` |
+| `tool_timeout_sec` | 别名映射 | `timeoutMs = round(sec × 1000)`，须落在 1000–120000，否则 `CONFIG_INVALID` |
+| `enabled_tools` | 别名映射 | `tools` 白名单 |
+| `enabled = false` | 别名映射 | 校验后从 `servers` 中剔除；全部被禁用则不产生 `mcp` |
+| `required = true` | 已支持 | nexora 握手失败本就让整个 invocation 失败（ADR-0044），接受且无状态 |
+| `read_only`（**nexora 扩展，非 Codex 键**） | 已支持 | → `readOnly`；沿用 ADR-0044 的“操作者断言”，默认 `false` |
+| `required = false`、`cwd`、`env_vars`、`bearer_token_env_var`、`env_http_headers`、`http_headers_helper`、`startup_timeout_sec`、`disabled_tools`、`default_tools_approval_mode`、`tools.<name>.*`、`supports_parallel_tool_calls`、`tool_input_schema_max_bytes`、`omit_tools_from`、`startup_readiness`、`environment_id`、`scopes`、`oauth`、`oauth_resource`、`auth` | 需新增能力 | 报 `CONFIG_UNSUPPORTED_KEY`，键名为 `mcp_servers.<id>.<field>` 模板（不含用户的服务器名） |
+
+限制：服务器名须满足 nexora 的 `^[a-z][a-z0-9_-]{0,31}$`（Codex 允许大写，含大写的名字报 `CONFIG_INVALID`）；最多 8 个服务器；servers 按名称排序以保证有效配置 hash 与 TOML 键顺序无关。`mcp` 与 `mcp_servers` 同时出现时折叠结果必须一致，否则 `CONFIG_INVALID`。
+
+## 5. `tui.*`
+
+nexora 原生仅有 `tui.statusLine`（底栏条目，封闭枚举）。
+
+- `tui.status_line` → 别名映射到 `statusLine`；条目词表仍是 nexora 的封闭枚举，Codex 的条目标识符未核对（待核），不在词表内的条目报 `CONFIG_INVALID`。
+- 其余 Codex `Tui` 子键（`types.rs:908`；含 `TuiNotificationSettings` 展开的 `notifications`/`notification_method`/`notification_condition`）均 `需新增能力`，报 `CONFIG_UNSUPPORTED_KEY`（键名 `tui.<key>`）：`default_hosts`、`notifications`、`notification_method`、`notification_condition`、`animations`、`screen_reader_detection_done`、`effects`、`rendering`、`show_tooltips`、`show_server_version_notice`、`auto_recap`、`disable_paste_burst`、`vim_mode_default`、`question_esc_back`、`raw_output_mode`、`fullscreen_transcript`、`collapse_turn_details`、`sidebar_width_percent`、`mouse_scroll_speed`、`copy_on_select`、`copy_on_select_clear_selection`、`right_click_paste`、`alternate_screen`、`status_line_provider`、`status_line_use_colors`、`terminal_title`、`theme`、`pet`、`pet_anchor`、`session_picker_view`、`agents_overview_grouping`、`resume_cwd`、`keymap`、`presets`、`model_availability_nux`、`terminal_resize_reflow_max_rows`。
+- 安全备注：Codex 项目层会剔除 `tui.keymap.chat.{previous,next}_permission_mode`（`loader/mod.rs:~1437-1445`），因为快捷键可以切换权限模式；nexora 暂不支持 `keymap`，若日后支持须保持同一限制。
+
+## 6. nexora 侧约定
+
+- 未识别的键仍是 `CONFIG_INVALID`；识别但不可用的键是 `CONFIG_UNSUPPORTED_KEY`，错误只带键名（来自本文的封闭词表，不含值、路径、用户命名的服务器名）。
+- 别名与规范字段同时出现必须一致，否则 `CONFIG_INVALID`（沿用既有规则）。
+- `schemaVersion` 升到 4：3 → 4 是恒等的内存迁移，只声明本文的键集合（有效配置与 hash 不变）；1/2/3 的文件仍可读。
+- 已知不一致（仅标注，未改）：Codex 中 `on-failure` 只是 `on-request` 的 serde alias（二者同义），nexora 分别映射为 `on-risk` / `always`；两者都比 Codex 更严，后续是否统一由 leader 决定。
+- 安全不变量不变：项目层禁止字段、权限只能收紧、consent 字段剥离、provider/凭据/MCP 仅用户层。
+- 对账方式：`test/application/config/codex-compat.test.ts` 内置本文 108 键清单，断言每个键要么被 schema 接受（经别名/映射），要么落入 `CONFIG_UNSUPPORTED_KEY` 词表；上游新增键会在复核时暴露为差集。
