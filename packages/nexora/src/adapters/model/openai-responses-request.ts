@@ -12,10 +12,14 @@ export const openAiResponsesOpaquePayloadVersion = 1;
 type ToolOutputItem = Extract<ModelInputItem, { readonly type: "tool_output" }>;
 
 const providerId = "openai";
-const reasoningEfforts = new Set(["minimal", "low", "medium", "high"]);
-const reasoningSummaryModes = new Set(["auto", "concise", "detailed"]);
+// Same vocabulary as the configuration schema (Codex `ReasoningEffort`,
+// `ReasoningSummary`, `Verbosity`); a test keeps the two lists in step.
+const reasoningEfforts = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
+// `none` is Codex's "send no summary": it is never put on the wire.
+const reasoningSummaryModes = new Set(["auto", "concise", "detailed", "none"]);
 const textVerbosityLevels = new Set(["low", "medium", "high"]);
-const parameterKeys = new Set(["temperature", "top_p", "max_output_tokens", "reasoning", "text"]);
+const serviceTiers = new Set(["default", "flex", "priority"]);
+const parameterKeys = new Set(["temperature", "top_p", "max_output_tokens", "reasoning", "text", "service_tier"]);
 const reasoningKeys = new Set(["effort", "summary"]);
 const textKeys = new Set(["verbosity"]);
 interface ReadParameters {
@@ -24,6 +28,7 @@ interface ReadParameters {
   readonly maxOutputTokens?: number;
   readonly reasoning?: JsonObject;
   readonly verbosity?: string;
+  readonly serviceTier?: string;
 }
 
 /**
@@ -54,6 +59,7 @@ export function buildOpenAiResponsesBody(request: ModelRequest): JsonObject {
   if (parameters.maxOutputTokens !== undefined) body.max_output_tokens = parameters.maxOutputTokens;
   if (parameters.reasoning !== undefined) body.reasoning = parameters.reasoning;
   if (text !== undefined) body.text = text;
+  if (parameters.serviceTier !== undefined) body.service_tier = parameters.serviceTier;
   if (model.capabilities.providerOpaqueState) {
     body.include = ["reasoning.encrypted_content"];
   }
@@ -74,6 +80,7 @@ function readParameters(parameters: JsonObject, reasoningSummariesEnabled: boole
     maxOutputTokens?: number;
     reasoning?: JsonObject;
     verbosity?: string;
+    serviceTier?: string;
   } = {};
   if (parameters.temperature !== undefined) {
     result.temperature = boundedNumber(parameters.temperature, 0, 2);
@@ -89,7 +96,14 @@ function readParameters(parameters: JsonObject, reasoningSummariesEnabled: boole
     result.maxOutputTokens = value;
   }
   if (parameters.reasoning !== undefined) {
-    result.reasoning = readReasoning(parameters.reasoning, reasoningSummariesEnabled);
+    const reasoning = readReasoning(parameters.reasoning, reasoningSummariesEnabled);
+    if (Object.keys(reasoning).length > 0) result.reasoning = reasoning;
+  }
+  if (parameters.service_tier !== undefined) {
+    if (typeof parameters.service_tier !== "string" || !serviceTiers.has(parameters.service_tier)) {
+      throw protocolFailure("invalid_model_parameter");
+    }
+    result.serviceTier = parameters.service_tier;
   }
   if (parameters.text !== undefined) {
     const verbosity = readVerbosity(parameters.text);
@@ -114,7 +128,7 @@ function readReasoning(value: JsonValue, reasoningSummariesEnabled: boolean): Js
     if (typeof value.summary !== "string" || !reasoningSummaryModes.has(value.summary)) {
       throw protocolFailure("invalid_model_parameter");
     }
-    reasoning.summary = value.summary;
+    if (value.summary !== "none") reasoning.summary = value.summary;
   } else if (reasoning.effort !== undefined && reasoningSummariesEnabled) {
     // Without an explicit summary mode the API emits no summary events at all,
     // which would leave the reasoning surface empty while the model still thinks.

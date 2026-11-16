@@ -18,6 +18,7 @@ import {
   type ResolvedModel,
 } from "../../ports/model-provider.js";
 import { readRetryAfterMs, sanitizeProviderCode } from "./openai-responses-error.js";
+import { assertNoResponsesOnlyParameters } from "./responses-only-parameters.js";
 
 /** Version of the `{ reasoning }` payload this adapter writes and replays. */
 const opaqueStatePayloadVersion = 1;
@@ -368,6 +369,7 @@ export function buildChatRequest(model: string, request: ModelRequest, capabilit
   flushAssistant();
 
   const parameters = snapshot.model.parameters;
+  assertNoResponsesOnlyParameters(parameters);
   const params: Record<string, JsonValue> = {
     model,
     messages,

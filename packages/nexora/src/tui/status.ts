@@ -56,7 +56,7 @@ export function buildUsageView(
     modelName,
     estimatedTokens,
     availableTokens: budget ? availableTokens(budget) : null,
-    compactAtRatio: budget ? (budget.compactAtRatio ?? defaultCompactAtRatio) : null,
+    compactAtRatio: budget ? compactRatio(budget) : null,
     compaction: checkpoint
       ? {
           reason: checkpoint.reason,
@@ -82,6 +82,13 @@ export function buildUsageView(
 
 export function availableTokens(budget: ContextWindowBudget): number {
   return Math.max(0, budget.contextWindowTokens - (budget.reserveOutputTokens ?? 0));
+}
+
+/** Display ratio of the compaction threshold; an absolute token threshold is shown as its share of the window. */
+function compactRatio(budget: ContextWindowBudget): number {
+  if (budget.compactAtTokens === undefined) return budget.compactAtRatio ?? defaultCompactAtRatio;
+  const available = availableTokens(budget);
+  return available === 0 ? 1 : Math.min(1, budget.compactAtTokens / available);
 }
 
 /** `12_345` becomes `12.3k`; values below 1k stay exact. */

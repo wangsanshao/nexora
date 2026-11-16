@@ -21,16 +21,21 @@ export const codexHandledTopLevelKeys: readonly string[] = Object.freeze([
   "tui",
   "approvals_reviewer",
   "web_search",
+  // A. model parameters and B. compaction thresholds (docs/CODEX_CONFIG_ALIGNMENT.md section 3.3)
+  "model_reasoning_effort",
+  "model_reasoning_summary",
+  "model_verbosity",
+  "service_tier",
+  "model_auto_compact_token_limit",
+  "model_auto_compact_token_limit_scope",
+  "model_post_turn_compact_threshold_percent",
 ]);
 
 /** Recognised, rejected: nexora lacks the capability, or the semantics conflict. */
 const unsupportedTopLevel = [
   // A. model parameters
-  "model_reasoning_effort", "plan_mode_reasoning_effort", "model_reasoning_summary", "model_verbosity",
-  "service_tier", "review_model", "tool_output_token_limit",
-  // B. compaction thresholds
-  "model_auto_compact_token_limit", "model_auto_compact_token_limit_scope",
-  "model_post_turn_compact_threshold_percent",
+  // (no plan mode, no /review, no per-output token budget in nexora)
+  "plan_mode_reasoning_effort", "review_model", "tool_output_token_limit",
   // C. providers
   "model_providers", "openai_base_url", "oss_provider", "model_catalog_json",
   // D. instructions and project docs
@@ -92,7 +97,10 @@ const unsupportedMcpServerKeys = [
 export const codexUnsupportedMcpServerKeys: ReadonlySet<string> = new Set(unsupportedMcpServerKeys);
 
 /** Value-level rejections on keys nexora otherwise accepts. */
-const unsupportedValueKeys = ["approval_policy", "approvals_reviewer", "web_search", "mcp_servers.<id>.required"];
+const unsupportedValueKeys = [
+  "approval_policy", "approvals_reviewer", "web_search", "mcp_servers.<id>.required",
+  "model_auto_compact_token_limit_scope", "model_post_turn_compact_threshold_percent",
+];
 
 const reportableKeys: ReadonlySet<string> = new Set([
   ...unsupportedTopLevel,

@@ -21,6 +21,14 @@ export interface ContextWindowBudget {
   readonly reserveOutputTokens?: number;
   /** Fraction of the available window that may be used before compaction. */
   readonly compactAtRatio?: number;
+  /**
+   * Absolute estimated-token threshold, mutually exclusive with `compactAtRatio`
+   * (supplying both is a RangeError, never a silent pick). Evaluated against the
+   * window at decision time, so it needs no conversion and no window knowledge
+   * at configuration time. A value at or above the available window leaves no
+   * compaction zone: the hard `exceeded` limit applies first.
+   */
+  readonly compactAtTokens?: number;
 }
 
 export type ContextBudgetDecision =
@@ -87,12 +95,8 @@ export function decideContextBudget(input: {
   if (!Number.isSafeInteger(reserve) || reserve < 0 || reserve >= window) {
     throw new RangeError("reserveOutputTokens must be a non-negative safe integer below the context window");
   }
-  const ratio = input.budget.compactAtRatio ?? defaultCompactAtRatio;
-  if (typeof ratio !== "number" || !Number.isFinite(ratio) || ratio <= 0 || ratio > 1) {
-    throw new RangeError("compactAtRatio must be greater than 0 and at most 1");
-  }
   const availableTokens = window - reserve;
-  const compactAtTokens = Math.max(1, Math.floor(availableTokens * ratio));
+  const compactAtTokens = resolveCompactAtTokens(input.budget, availableTokens);
   if (estimatedTokens > availableTokens) {
     return { outcome: "exceeded", estimatedTokens, availableTokens, reasonCode: "context_window_exceeded" };
   }
@@ -100,4 +104,22 @@ export function decideContextBudget(input: {
     return { outcome: "compact", estimatedTokens, availableTokens, compactAtTokens };
   }
   return { outcome: "ok", estimatedTokens, availableTokens, compactAtTokens };
+}
+
+function resolveCompactAtTokens(budget: ContextWindowBudget, availableTokens: number): number {
+  if (budget.compactAtTokens !== undefined) {
+    if (budget.compactAtRatio !== undefined) {
+      throw new RangeError("compactAtRatio and compactAtTokens are mutually exclusive");
+    }
+    const tokens = budget.compactAtTokens;
+    if (!Number.isSafeInteger(tokens) || tokens < 1) {
+      throw new RangeError("compactAtTokens must be a positive safe integer");
+    }
+    return Math.min(tokens, availableTokens);
+  }
+  const ratio = budget.compactAtRatio ?? defaultCompactAtRatio;
+  if (typeof ratio !== "number" || !Number.isFinite(ratio) || ratio <= 0 || ratio > 1) {
+    throw new RangeError("compactAtRatio must be greater than 0 and at most 1");
+  }
+  return Math.max(1, Math.floor(availableTokens * ratio));
 }

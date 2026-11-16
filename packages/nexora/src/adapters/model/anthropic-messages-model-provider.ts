@@ -18,6 +18,7 @@ import {
   type ResolvedModel,
 } from "../../ports/model-provider.js";
 import { sanitizeProviderCode } from "./openai-responses-error.js";
+import { assertNoResponsesOnlyParameters } from "./responses-only-parameters.js";
 
 /** Opaque payloads from this adapter; bump when the shape changes. */
 export const anthropicOpaquePayloadVersion = 1;
@@ -342,6 +343,7 @@ export function buildMessagesRequest(model: string, request: ModelRequest, capab
   }
 
   const parameters = snapshot.model.parameters;
+  assertNoResponsesOnlyParameters(parameters);
   const params: Record<string, JsonValue> = {
     model,
     messages,

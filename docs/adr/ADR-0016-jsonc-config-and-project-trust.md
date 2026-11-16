@@ -43,6 +43,8 @@ Accepted
 
 项目层的新增限制：`model_provider`、`mcp_servers` 与 `mcp`/`providers`/对象形式的 `model` 同级，出现即 `CONFIG_POLICY_VIOLATION`（Codex 允许项目层 `mcp_servers`，nexora 不允许，理由见下文“把 MCP server 也放进项目配置”）；字符串形式的 `model` 等价 `modelName`，允许。Codex 自己在项目层静默剔除的键（`openai_base_url`、`model_providers`、`notify`、`profile(s)`、`otel` 等）在 nexora 里报 `CONFIG_UNSUPPORTED_KEY`，不静默剔除。因此升到 `schemaVersion: 4`：别名折叠到既有字段，有效配置与其 hash 不变，所以 3 → 4 是恒等迁移；升版的目的是让旧版 Nexora 读到使用这些键的文件时报 `CONFIG_SCHEMA_UNSUPPORTED`（需要升级），而不是误导性的 `CONFIG_INVALID`。版本 3 的文件内容没有变化，仍按版本 4 读取。
 
+后续：`model_reasoning_effort`、`model_reasoning_summary`、`model_verbosity`、`service_tier`、`model_auto_compact_token_limit`（及 `_scope = total`）、`model_post_turn_compact_threshold_percent` 已从“认得但不支持”转为别名映射（折叠为 `modelParameters`/`contextBudget` 的新增叶子，项目层规则与 `service_tier` 的例外见 ADR-0047）。
+
 ### 项目 Trust 绑定内容而非路径
 
 - 项目配置默认不生效；`trust` 需要显式 `--workspace` 与已查看的 `sha256`。
