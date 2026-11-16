@@ -24,7 +24,7 @@ describe("configuration schema", () => {
     expect(Object.isFrozen(configSchema)).toBe(true);
   });
 
-  it.each(["apiKey", "credentials", "endpoint", "baseUrl", "mcpServers", "shell", "otel", "allowModelNetwork", "unknown"])("rejects secret or unknown field %s without including the value", (key) => {
+  it.each(["apiKey", "credentials", "endpoint", "baseUrl", "mcpServers", "shell", "allowModelNetwork", "unknown"])("rejects secret or unknown field %s without including the value", (key) => {
     try {
       parseConfigPatch({ [key]: "secret-fixture-not-for-diagnostics" });
       expect.fail("configuration should be rejected");

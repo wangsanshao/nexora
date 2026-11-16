@@ -183,6 +183,75 @@ describe("provider configuration and invocation-only consent", () => {
     expect(() => read(options)).toThrow(ConfigError);
   });
 
+  it("reads a Codex-spelled user config end to end and keeps origins and the revision stable", () => {
+    const options = fixture();
+    writeConfig(options.homeDirectory, {
+      model: "user-fixture-model", model_context_window: 64_000, approval_policy: "untrusted", sandbox_mode: "read-only",
+      approvals_reviewer: "user", web_search: "disabled", tui: { status_line: ["model", "context-used"] },
+      mcp_servers: { alpha: { command: "node", args: ["server.js"], tool_timeout_sec: 20, enabled_tools: ["search"] } },
+    }, true);
+    const configuration = read(options, [], "config");
+    expect(configuration.config).toMatchObject({
+      modelName: "user-fixture-model", approvalMode: "always", permissionProfile: "untrusted",
+      contextBudget: { contextWindowTokens: 64_000 }, tui: { statusLine: ["model", "context-used"] },
+      mcp: { servers: [{ name: "alpha", kind: "stdio", command: "node", timeoutMs: 20_000, tools: ["search"] }] },
+    });
+    expect(configuration.origins.modelName).toEqual({ layer: "user" });
+    expect(configuration.origins["contextBudget.contextWindowTokens"]).toEqual({ layer: "user" });
+    // The same settings spelled the nexora way produce the same effective configuration.
+    writeConfig(options.homeDirectory, {
+      modelName: "user-fixture-model", contextBudget: { contextWindowTokens: 64_000 }, approvalMode: "always",
+      permissionProfile: "untrusted", tui: { statusLine: ["model", "context-used"] },
+      mcp: { servers: [{ name: "alpha", command: "node", args: ["server.js"], timeoutMs: 20_000, tools: ["search"] }] },
+    }, true);
+    expect(read(options, [], "config").revision).toBe(configuration.revision);
+  });
+
+  it("refuses recognised Codex keys it cannot honour instead of ignoring them, from any file", () => {
+    const options = fixture();
+    for (const patch of [
+      { profiles: { fast: { model: "x" } } },
+      { approval_policy: "never" },
+      { projects: { "/work": { trust_level: "trusted" } } },
+      { mcp_servers: { alpha: { command: "node", oauth: { client_id: "x" } } } },
+    ]) {
+      writeConfig(options.homeDirectory, patch, true);
+      expect(() => read(options), JSON.stringify(patch)).toThrow(ConfigError);
+    }
+  });
+
+  it("never lets a trusted project config choose providers or start MCP servers, but accepts a bare model id", () => {
+    const options = fixture();
+    for (const patch of [
+      { mcp_servers: { alpha: { command: "node" } } },
+      { model_provider: "deepseek" },
+      { model: { provider: "deepseek", id: "chat" } },
+    ]) {
+      writeConfig(options.workspaceRoot, patch);
+      trustProjectConfig({
+        workspaceRoot: options.workspaceRoot, expectedHash: loadConfigFiles(options).projectIdentity!.hash,
+        homeDirectory: options.homeDirectory,
+      });
+      expect(() => read(options), JSON.stringify(patch)).toThrow(expect.objectContaining({ code: "CONFIG_POLICY_VIOLATION" }));
+    }
+    writeConfig(options.workspaceRoot, { model: "project-fixture-model" });
+    trustProjectConfig({
+      workspaceRoot: options.workspaceRoot, expectedHash: loadConfigFiles(options).projectIdentity!.hash,
+      homeDirectory: options.homeDirectory,
+    });
+    const configuration = read(options);
+    expect(configuration.config.modelName).toBe("project-fixture-model");
+    expect(configuration.config.provider).toBe("scripted");
+    expect(configuration.origins.modelName).toEqual({ layer: "project" });
+  });
+
+  it("reports an unsupported Codex key by name only", () => {
+    expect(configFailureMessage(new ConfigError("CONFIG_UNSUPPORTED_KEY", "profiles"))).toBe("CONFIG_UNSUPPORTED_KEY key=profiles");
+    expect(configFailureMessage(new ConfigError("CONFIG_UNSUPPORTED_KEY", "tui.theme"))).toBe("CONFIG_UNSUPPORTED_KEY key=tui.theme");
+    expect(configFailureMessage(new ConfigError("CONFIG_UNSUPPORTED_KEY", "secret-model-fixture"))).toBe("CONFIG_UNSUPPORTED_KEY");
+    expect(configFailureMessage(new ConfigError("CONFIG_UNSUPPORTED_KEY"))).toBe("CONFIG_UNSUPPORTED_KEY");
+  });
+
   it("maps the Codex network_access alias onto MCP network consent and rejects conflicts", () => {
     const options = fixture();
     writeConfig(options.homeDirectory, { network_access: true }, true);

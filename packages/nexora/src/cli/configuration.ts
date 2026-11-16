@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 
 import { loadConfigFiles } from "../adapters/config/config-files.js";
 import { createDefaultConfig, resolveConfig } from "../application/config/resolver.js";
+import { isReportableUnsupportedKey } from "../application/config/codex-compat.js";
 import { ConfigError, parseConfigPatch, type ConfigProvider } from "../application/config/schema.js";
 
 export interface CliConfigurationOptions {
@@ -160,6 +161,12 @@ export function parseConfigurationArgs(args: readonly string[]) {
 
 export function configFailureMessage(error: unknown): string {
   if (error instanceof ConfigError) {
+    // Only the key name from the closed Codex vocabulary may follow the code:
+    // no value, path, or user-chosen text. `ConfigError` already drops any other key.
+    if (error.code === "CONFIG_UNSUPPORTED_KEY") {
+      return error.key !== undefined && isReportableUnsupportedKey(error.key)
+        ? `CONFIG_UNSUPPORTED_KEY key=${error.key}` : "CONFIG_UNSUPPORTED_KEY";
+    }
     return ["CONFIG_INVALID", "CONFIG_POLICY_VIOLATION", "CONFIG_JSONC_INVALID", "CONFIG_SCHEMA_UNSUPPORTED"].includes(error.code)
       ? error.code : "configuration_unavailable";
   }

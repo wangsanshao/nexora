@@ -54,7 +54,7 @@ export function resolveConfig(options: ResolveConfigOptions): ResolvedConfig {
     // is the same class: a project config can never grant it, trusted or not.
     if (layer === "project"
       && (raw.stateDir !== undefined || raw.provider !== undefined || raw.mcp !== undefined
-        || raw.model !== undefined || raw.providers !== undefined
+        || raw.model !== undefined || raw.providers !== undefined || raw.model_provider !== undefined
         || raw.allowModelNetwork !== undefined || raw.allowMcpNetwork !== undefined
         || raw.network_access !== undefined)) {
       throw new ConfigError("CONFIG_POLICY_VIOLATION");
@@ -68,7 +68,10 @@ export function resolveConfig(options: ResolveConfigOptions): ResolvedConfig {
     }
     // Fold Codex-style aliases first (so project/turn policy checks above see
     // the raw intent), then drop consent before it can enter the config.
-    const patch = mapPolicyAliases(stripInvocationConsent(raw));
+    // `model_provider` is the one alias the fold can not finish: it needs the
+    // model id from the layers below, so it is resolved here and never reaches
+    // the effective config.
+    const { model_provider: providerAlias, ...patch } = mapPolicyAliases(stripInvocationConsent(raw));
     // A layer that sets the legacy pair replaces the model wholesale; otherwise
     // a stale `model` from a lower layer would survive the projection.
     const currentModel = config.model ?? { provider: config.provider, id: config.modelName };
@@ -81,15 +84,15 @@ export function resolveConfig(options: ResolveConfigOptions): ResolvedConfig {
         ? "openai"
         : currentModel.provider;
     const mergedModel = patch.model ?? (
-      patch.provider !== undefined || patch.modelName !== undefined
-        ? { provider: legacyProvider, id: patch.modelName ?? currentModel.id }
+      patch.provider !== undefined || patch.modelName !== undefined || providerAlias !== undefined
+        ? { provider: providerAlias ?? legacyProvider, id: patch.modelName ?? currentModel.id }
         : currentModel
     );
     if (patch.model !== undefined) {
       providerLayer = layer;
       modelNameLayer = layer;
     } else {
-      if (patch.provider !== undefined) providerLayer = layer;
+      if (patch.provider !== undefined || providerAlias !== undefined) providerLayer = layer;
       if (patch.modelName !== undefined) modelNameLayer = layer;
     }
     const next = requireEffectiveConfig({
