@@ -145,5 +145,7 @@ nexora 原生仅有 `tui.statusLine`（底栏条目，封闭枚举）。
 
 - 未识别的键仍是 `CONFIG_INVALID`；识别但不可用的键是 `CONFIG_UNSUPPORTED_KEY`，错误只带键名（来自本文的封闭词表，不含值、路径、用户命名的服务器名）。
 - 别名与规范字段同时出现必须一致，否则 `CONFIG_INVALID`（沿用既有规则）。
+- `schemaVersion` 升到 4：3 → 4 是恒等的内存迁移，只声明本文的键集合（有效配置与 hash 不变）；1/2/3 的文件仍可读。
+- 已知不一致（仅标注，未改）：Codex 中 `on-failure` 只是 `on-request` 的 serde alias（二者同义），nexora 分别映射为 `on-risk` / `always`；两者都比 Codex 更严，后续是否统一由 leader 决定。
 - 安全不变量不变：项目层禁止字段、权限只能收紧、consent 字段剥离、provider/凭据/MCP 仅用户层。
 - 对账方式：`test/application/config/codex-compat.test.ts` 内置本文 108 键清单，断言每个键要么被 schema 接受（经别名/映射），要么落入 `CONFIG_UNSUPPORTED_KEY` 词表；上游新增键会在复核时暴露为差集。

@@ -10,7 +10,7 @@
  * replace before it can be enabled (ADR-0016).
  */
 
-export const currentConfigSchemaVersion = 3;
+export const currentConfigSchemaVersion = 4;
 
 export interface ConfigMigration {
   readonly from: number;
@@ -22,7 +22,8 @@ export interface ConfigMigration {
 
 /**
  * 1 → 2 adds the optional `mcp` block. 2 → 3 replaces the `provider` +
- * `modelName` pair with `model: { provider, id }` and adds `providers`.
+ * `modelName` pair with `model: { provider, id }` and adds `providers`. 3 → 4
+ * only declares the Codex-compatible key set (docs/CODEX_CONFIG_ALIGNMENT.md).
  */
 export const configMigrations: readonly ConfigMigration[] = Object.freeze([
   Object.freeze({
@@ -50,6 +51,17 @@ export const configMigrations: readonly ConfigMigration[] = Object.freeze([
         ...(modelName === undefined ? {} : { modelName }),
       };
     },
+  }),
+  Object.freeze({
+    from: 3,
+    to: 4,
+    describe: "declare the Codex-compatible key set",
+    // Identity mapping: the Codex spellings (`model` as a string,
+    // `model_provider`, `mcp_servers`, ...) are additions to the accepted key
+    // set and fold onto existing fields at parse time. A version 3 document is
+    // already valid version 4 content; only the declared set of keys changes
+    // (仅声明新键集合). Nothing is rewritten and nothing is written to disk.
+    migrate: (document: Readonly<Record<string, unknown>>): Record<string, unknown> => ({ ...document }),
   }),
 ]);
 
