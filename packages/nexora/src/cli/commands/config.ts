@@ -64,6 +64,8 @@ export async function runConfigCommand(args: readonly string[], io: CommandIo, c
         allowMcpNetwork: configuration.allowMcpNetwork,
         workspaceRoot: configuration.workspaceRoot, configRevision: configuration.revision,
         origins: configuration.origins, project: configuration.files.projectIdentity,
+        // The selected profile and who chose it; absent when none was selected.
+        ...(configuration.profile === undefined ? {} : { profile: configuration.profile }),
         // Which syntax each present layer was read from ("jsonc" or "toml"); the
         // project identity's configPath already names the exact file that is trusted.
         configFormats: configuration.files.formats ?? {},

@@ -71,8 +71,8 @@ describe("Codex config.toml inventory", () => {
     expect(codexConfigTomlKeys).toHaveLength(108);
     expect(new Set(codexConfigTomlKeys).size).toBe(108);
     const handled = new Set(codexHandledTopLevelKeys);
-    expect(handled.size).toBe(9);
-    expect(codexUnsupportedTopLevelKeys.size).toBe(99);
+    expect(handled.size).toBe(11);
+    expect(codexUnsupportedTopLevelKeys.size).toBe(97);
     for (const key of handled) expect(codexUnsupportedTopLevelKeys.has(key)).toBe(false);
     const classified = new Set([...handled, ...codexUnsupportedTopLevelKeys]);
     expect([...classified].sort()).toEqual([...codexConfigTomlKeys].sort());
@@ -105,7 +105,7 @@ describe("Codex config.toml inventory", () => {
       expect(isReportableUnsupportedKey(key)).toBe(false);
       expect(new ConfigError("CONFIG_UNSUPPORTED_KEY", key).key).toBeUndefined();
     }
-    expect(new ConfigError("CONFIG_INVALID", "profiles").key).toBeUndefined();
+    expect(new ConfigError("CONFIG_INVALID", "features").key).toBeUndefined();
     expect(configFailureMessage(new ConfigError("CONFIG_UNSUPPORTED_KEY", secret))).toBe("CONFIG_UNSUPPORTED_KEY");
     expect(configFailureMessage(Object.assign(new ConfigError("CONFIG_UNSUPPORTED_KEY"), { key: secret }))).toBe("CONFIG_UNSUPPORTED_KEY");
   });
@@ -388,7 +388,8 @@ describe("compatibility with existing layered behaviour", () => {
   });
 
   it("refuses the keys Codex itself strips from project config rather than ignoring them", () => {
-    for (const key of ["openai_base_url", "chatgpt_base_url", "model_providers", "notify", "profile", "profiles", "otel"]) {
+    // `profile` / `profiles` are on Codex's denylist too, but nexora implements them (ADR-0046).
+    for (const key of ["openai_base_url", "chatgpt_base_url", "model_providers", "notify", "otel"]) {
       expect(codeOf(() => parseConfigPatch({ [key]: secret })), key).toBe("CONFIG_UNSUPPORTED_KEY");
     }
   });

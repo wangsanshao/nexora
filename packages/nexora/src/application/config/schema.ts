@@ -163,7 +163,24 @@ export interface ConfigPatch {
   readonly providers?: ProviderRegistry;
   /** Presentation preferences; no effect on what runs. */
   readonly tui?: ConfigTui;
+  /**
+   * Name of the profile to apply (ADR-0046). Selection only: it never enters the
+   * effective config. The project layer may not select one.
+   */
+  readonly profile?: string;
+  /** Named partial configs, expanded inside the layer that defines them (ADR-0046). */
+  readonly profiles?: ConfigProfiles;
 }
+
+/**
+ * A profile body: any top-level field except profile selection itself, so a
+ * profile can neither nest nor choose another profile. `mcp_servers` is kept
+ * unfolded (the other aliases are folded) so the resolver can reject it by name
+ * even when every server in it is disabled.
+ */
+export type ConfigProfileBody = Omit<ConfigPatch, "profile" | "profiles"> & { readonly mcp_servers?: CodexMcpServersTable };
+
+export type ConfigProfiles = Readonly<Record<string, ConfigProfileBody>>;
 
 export interface EffectiveConfig {
   readonly provider: ConfigProvider;
@@ -725,6 +742,70 @@ const fields: Readonly<Record<string, Definition>> = {
   tui: { type: "custom", jsonSchema: tuiJsonSchema, parse: parseTuiField },
 };
 
+const maxProfiles = 16;
+const profileNamePattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/u;
+
+export function isProfileName(value: unknown): value is string {
+  return typeof value === "string" && profileNamePattern.test(value)
+    && value !== "constructor" && value !== "prototype";
+}
+
+function parseProfileNameField(value: unknown): string {
+  if (!isProfileName(value)) throw new ConfigError();
+  return value;
+}
+
+/**
+ * A profile body is parsed with the same field table, alias folds and cross
+ * limits as the document itself. Keys outside that table (including `profile`
+ * and `profiles`, so nesting) are rejected by the table; the layer rules
+ * (what a profile may not set, what the project layer may not set) are the
+ * resolver's, because only it knows the layer.
+ */
+function parseProfileBody(value: unknown): ConfigProfileBody {
+  rejectUnsupportedTopLevelKeys(value);
+  const parsed = parseValue(value, { type: "object", properties: fields }) as Record<string, unknown>;
+  const { mcp_servers: mcpServers, ...rest } = parsed;
+  const body = foldCodexAliases(rest);
+  checkCrossLimits(body as ConfigPatch);
+  return (mcpServers === undefined ? body : { ...body, mcp_servers: mcpServers }) as ConfigProfileBody;
+}
+
+function parseProfilesField(value: unknown): ConfigProfiles {
+  const record = requireRecord(value);
+  const names = Object.keys(record).sort();
+  if (names.length > maxProfiles) throw new ConfigError();
+  const profiles: Record<string, ConfigProfileBody> = {};
+  for (const name of names) {
+    if (!isProfileName(name)) throw new ConfigError();
+    profiles[name] = parseProfileBody(record[name]);
+  }
+  return freeze(profiles);
+}
+
+const profileNameJsonPattern = "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$";
+
+/** Selection and definition keys; kept apart from `fields` because a profile body is `fields`. */
+const profileFields: Readonly<Record<string, Definition>> = {
+  profile: {
+    type: "custom",
+    jsonSchema: { type: "string", minLength: 1, maxLength: 32, pattern: profileNameJsonPattern },
+    parse: parseProfileNameField,
+  },
+  profiles: {
+    type: "custom",
+    jsonSchema: {
+      type: "object",
+      maxProperties: maxProfiles,
+      propertyNames: { pattern: profileNameJsonPattern },
+      additionalProperties: toJsonSchema({ type: "object", properties: fields }),
+    },
+    parse: parseProfilesField,
+  },
+};
+
+const documentFields: Readonly<Record<string, Definition>> = { ...fields, ...profileFields };
+
 function toJsonSchema(definition: Definition): JsonValue {
   if (definition.type === "custom") return definition.jsonSchema;
   if (definition.type !== "object") return { ...definition } as JsonValue;
@@ -736,13 +817,13 @@ function toJsonSchema(definition: Definition): JsonValue {
 }
 
 export const configSchema = freeze({
-  ...toJsonSchema({ type: "object", properties: { schemaVersion: { type: "integer", const: currentConfigSchemaVersion }, ...fields } }) as Record<string, JsonValue>,
+  ...toJsonSchema({ type: "object", properties: { schemaVersion: { type: "integer", const: currentConfigSchemaVersion }, ...documentFields } }) as Record<string, JsonValue>,
   required: ["schemaVersion"],
 });
 
 export function parseConfigPatch(value: unknown): ConfigPatch {
   rejectUnsupportedTopLevelKeys(value);
-  const parsed = parseValue(value, { type: "object", properties: fields }) as Record<string, unknown>;
+  const parsed = parseValue(value, { type: "object", properties: documentFields }) as Record<string, unknown>;
   const patch = foldCodexAliases(parsed) as ConfigPatch;
   checkCrossLimits(patch);
   return freeze(patch);
@@ -868,7 +949,7 @@ export function parseConfigDocument(value: unknown): ConfigPatch {
   rejectUnsupportedTopLevelKeys(migrated);
   const document = parseValue(migrated, {
     type: "object",
-    properties: { schemaVersion: { type: "integer", const: currentConfigSchemaVersion }, ...fields },
+    properties: { schemaVersion: { type: "integer", const: currentConfigSchemaVersion }, ...documentFields },
   }) as Record<string, unknown>;
   if (document.schemaVersion !== currentConfigSchemaVersion) throw new ConfigError();
   delete document.schemaVersion;

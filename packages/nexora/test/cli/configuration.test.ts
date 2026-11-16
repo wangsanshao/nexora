@@ -210,7 +210,7 @@ describe("provider configuration and invocation-only consent", () => {
   it("refuses recognised Codex keys it cannot honour instead of ignoring them, from any file", () => {
     const options = fixture();
     for (const patch of [
-      { profiles: { fast: { model: "x" } } },
+      { features: { fast: true } },
       { approval_policy: "never" },
       { projects: { "/work": { trust_level: "trusted" } } },
       { mcp_servers: { alpha: { command: "node", oauth: { client_id: "x" } } } },
@@ -246,7 +246,7 @@ describe("provider configuration and invocation-only consent", () => {
   });
 
   it("reports an unsupported Codex key by name only", () => {
-    expect(configFailureMessage(new ConfigError("CONFIG_UNSUPPORTED_KEY", "profiles"))).toBe("CONFIG_UNSUPPORTED_KEY key=profiles");
+    expect(configFailureMessage(new ConfigError("CONFIG_UNSUPPORTED_KEY", "features"))).toBe("CONFIG_UNSUPPORTED_KEY key=features");
     expect(configFailureMessage(new ConfigError("CONFIG_UNSUPPORTED_KEY", "tui.theme"))).toBe("CONFIG_UNSUPPORTED_KEY key=tui.theme");
     expect(configFailureMessage(new ConfigError("CONFIG_UNSUPPORTED_KEY", "secret-model-fixture"))).toBe("CONFIG_UNSUPPORTED_KEY");
     expect(configFailureMessage(new ConfigError("CONFIG_UNSUPPORTED_KEY"))).toBe("CONFIG_UNSUPPORTED_KEY");

@@ -113,6 +113,41 @@ describe("doctor/config/auth commands", () => {
     expect(conflict.stderr()).toContain("CONFIG_INVALID");
   });
 
+  it("reports the selected profile, who chose it, and where each value came from", async () => {
+    const home = stateRoot();
+    const workspace = stateRoot();
+    mkdirSync(path.join(home, ".nexora"), { mode: 0o700 });
+    const userFile = path.join(home, ".nexora", "config.toml");
+    writeFileSync(userFile, [
+      'profile = "fast"', "", "[modelParameters]", "temperature = 0.2", "",
+      "[profiles.fast.modelParameters]", "temperature = 0.7", "",
+    ].join("\n"), { mode: 0o600 });
+    const configuration = { homeDirectory: home, environment: {} };
+    const selected = createIo();
+    expect(await runCli(["config", "--workspace", workspace], selected.io, "0.0.0", { configuration })).toBe(0);
+    const report = parseSingleLine(selected.stdout());
+    expect(report).toMatchObject({
+      profile: { name: "fast", source: "user", layers: ["user"] },
+      modelParameters: { temperature: 0.7 },
+      origins: { "modelParameters.temperature": { layer: "user", profile: "fast" } },
+    });
+    expect(report).not.toHaveProperty("profiles");
+    writeFileSync(userFile, "[modelParameters]\ntemperature = 0.2\n\n[profiles.fast.modelParameters]\ntemperature = 0.7\n");
+    const none = createIo();
+    expect(await runCli(["config", "--workspace", workspace], none.io, "0.0.0", { configuration })).toBe(0);
+    const unselected = parseSingleLine(none.stdout());
+    expect(unselected).not.toHaveProperty("profile");
+    expect(unselected).toMatchObject({ modelParameters: { temperature: 0.2 } });
+    // The revision follows the expanded values, so selecting changes it and renaming does not.
+    expect(unselected.configRevision).not.toBe(report.configRevision);
+    writeFileSync(userFile, 'profile = "missing"\n\n[profiles.fast.modelParameters]\ntemperature = 0.7\n');
+    const unknown = createIo();
+    expect(await runCli(["config", "--workspace", workspace], unknown.io, "0.0.0", { configuration })).toBe(2);
+    expect(unknown.stdout()).toBe("");
+    expect(unknown.stderr()).toContain("CONFIG_INVALID");
+    expect(unknown.stderr()).not.toContain("missing");
+  });
+
   it("rejects invalid environment configuration even when a CLI override could mask it", async () => {
     const home = stateRoot();
     const workspace = stateRoot();

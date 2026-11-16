@@ -2,7 +2,7 @@
 
 ## 状态
 
-Accepted（设计先行；实现与验证见“验证”一节）
+Accepted（已实现；本地 macOS `pnpm check` 通过）
 
 ## 背景
 
@@ -88,6 +88,8 @@ user 基础值 → user 的 profiles.<选中> → project 基础值 → project 
 未采用。与 ADR-0016 一致：不静默忽略，项目层写 `profile` 报 `CONFIG_POLICY_VIOLATION`。
 
 ## 后果
+
+- 与 ADR-0016 的关系：ADR-0016 / `CODEX_CONFIG_ALIGNMENT.md` 曾把 `profile(s)` 列为“Codex 项目层静默剔除、nexora 报 `CONFIG_UNSUPPORTED_KEY`”的键。本 ADR 之后，`profile` / `profiles` 属于已支持键：项目层可以定义 `profiles`，但写 `profile` 报 `CONFIG_POLICY_VIOLATION`；ADR-0016 其余内容（信任、禁止字段、只能收紧）不变。
 
 - 新增到 `fields` 表的可覆盖字段自动成为 profile 可用字段；不应该被 profile 覆盖的新字段（尤其是新的基础设施类字段）必须加入“profile 禁止键”列表（`application/config/profiles.ts`），并更新本文。新增的项目层禁止字段同样自动覆盖项目 profile，因为 profile 走同一条项目检查。
 - `ResolvedConfig.origins` 的值多一个可选字段；只读 `.layer` 的消费者不受影响。

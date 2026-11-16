@@ -69,6 +69,8 @@ nexora 更严，且**不静默剔除**（见 ADR-0016）：项目层禁止 `prov
 | `tui` | `Tui` | ✓ | 别名映射（子集） | 仅 `status_line` ↔ `statusLine`；其余子键 `需新增能力`，见 §5 |
 | `approvals_reviewer` | `user`(默认)/`auto_review` | ✓ | 已支持（仅 `user`） | `user` 即 nexora 唯一行为，接受且不产生状态；`auto_review` 报 `CONFIG_UNSUPPORTED_KEY` |
 | `web_search` | `disabled`/`cached`(默认)/`indexed`/`live` | ✓ | 已支持（仅 `disabled`） | nexora 无 web search，等价 `disabled`；其余值报 `CONFIG_UNSUPPORTED_KEY` |
+| `profile` | string | ✗ | 已支持（ADR-0046） | 选择 `profiles` 里的一项；user/environment/cli 可选，**项目层写入报 `CONFIG_POLICY_VIOLATION`**；不进有效配置。见 §3.5 |
+| `profiles` | `map<name, ConfigProfile>` | ✗ | 已支持（ADR-0046） | 仅 user 与项目层可定义；每项是“部分配置”，在定义它的层内作为一次预合并。见 §3.5 |
 | `model_max_output_tokens`（**不是当前 Codex 键**） | — | — | 不适用 | 全仓库源码检索 0 命中（`gh search code`），ConfigToml 中不存在；leader 调研中的该键来自旧文档。nexora 对应的是 `modelParameters.max_output_tokens`（已有），不新增别名 |
 
 ### 3.2 语义冲突
@@ -79,7 +81,7 @@ nexora 更严，且**不静默剔除**（见 ADR-0016）：项目层禁止 `prov
 | `approval_policy = "never"` | 见 §1 |
 | `sandbox_workspace_write.*`（`writable_roots`/`network_access`/`exclude_tmpdir_env_var`/`exclude_slash_tmp`） | nexora 无 OS 沙箱与可写根配置；`network_access` 语义与 nexora `network_access` 别名不同，见 §1。整个键 `需新增能力`/冲突 |
 
-### 3.3 需新增能力（识别并报 `CONFIG_UNSUPPORTED_KEY`，共 66 个顶层键 + 子键）
+### 3.3 需新增能力（识别并报 `CONFIG_UNSUPPORTED_KEY`，顶层键共 64 个 + 子键）
 
 分组按依赖/工作量排序，供 leader 派发：
 
@@ -101,8 +103,8 @@ nexora 更严，且**不静默剔除**（见 ADR-0016）：项目层禁止 `prov
 **F. 持久化与可观测（中）**
 `history`（`persistence = save-all/none`、`max_bytes`）、`log_dir`、`sqlite_home`、`otel`、`analytics`、`feedback`、`notify`（外部命令，**须仅用户层**）、`file_opener`、`hide_agent_reasoning`、`show_raw_agent_reasoning`、`background_terminal_max_timeout`、`thread_unload_delay_secs`。
 
-**G. 配置结构与功能开关（大；profile 分层是跨层机制）**
-`profile` / `profiles`（命名配置叠加，Codex 项目层禁止）、`features`（217 项注册表，待核）、`tools`、`tool_suggest`、`code_mode`、`agents`、`goals`、`memories`、`skills`、`hooks`、`plugins`、`marketplaces`、`apps`、`windows`。
+**G. 配置结构与功能开关（大）**
+（`profile` / `profiles` 已由 ADR-0046 实现，见 §3.5）`features`（217 项注册表，待核）、`tools`、`tool_suggest`、`code_mode`、`agents`、`goals`、`memories`、`skills`、`hooks`、`plugins`、`marketplaces`、`apps`、`windows`。
 
 **H. MCP 增强（大；OAuth 在 ADR-0044 明确未实现）**
 `mcp_enterprise_managed_auth`、`mcp_oauth_credentials_store`、`mcp_oauth_callback_port`、`mcp_oauth_callback_url`、`mcp_optional_startup_grace_ms`；`mcp_servers.<id>.*` 的增强子键见 §4。
@@ -114,6 +116,21 @@ nexora 更严，且**不静默剔除**（见 ADR-0016）：项目层禁止 `prov
 `daybreak`、`browser_use`、`computer_use`、`forced_chatgpt_workspace_id`、`forced_login_method`、`cli_auth_credentials_store`、`js_repl_node_path`、`js_repl_node_module_dirs`、`personality`、`chatgpt_base_url`、`apps_mcp_product_sku`、`responses`、`responses_api_metadata`、`orchestrator`、`cloud`、`audio`、`experimental_realtime_ws_base_url`、`experimental_realtime_webrtc_call_base_url`、`experimental_realtime_ws_model`、`realtime`、`experimental_realtime_ws_backend_prompt`、`experimental_realtime_ws_startup_context`、`experimental_realtime_start_instructions`、`experimental_thread_store_endpoint`、`experimental_thread_store`、`suppress_unstable_features_warning`、`ghost_snapshot`、`check_for_update_on_startup`、`desktop`、`notice`、`experimental_use_unified_exec_tool`。
 
 > 开放问题（leader 决策）：对“不适用”键，当前选择“识别并报 `CONFIG_UNSUPPORTED_KEY`”（把 Codex 配置整份拷过来会失败但原因明确）。若希望“拷贝即用”，可改为对这一组 accept-and-drop，但那是对 spec“不得静默忽略”的有意例外。
+
+### 3.5 `profile` / `profiles`（ADR-0046）
+
+Codex 依据：`config/src/profile_toml.rs`（`ConfigProfile`，`deny_unknown_fields`，是 `ConfigToml` 的子集，无 `mcp_servers`/`model_providers`/`projects`/`profile(s)`）；项目层 denylist 静默剔除 `profile`/`profiles`（`loader/mod.rs:88-103`）；该提交里配置文件内的 `profile = "x"` 已被标为遗留并拒绝（`core/src/config/mod.rs:3612`），现行做法是 `--profile x` 叠加 `x.config.toml`（user 层叠加）。
+
+| 方面 | nexora 行为 |
+|---|---|
+| 位置 | 层内预合并，不是新层：user 基础 → user profile → project 基础 → project profile → environment → cli → turn |
+| 选择 | `resolveConfig({ profileOverride })`（CLI `--profile` / `-c profile=`，由 cli-align 接入）＞ cli/environment patch 的 `profile` ＞ user 层 `profile`；名字在 user/project 的 `profiles` 里各自查找，都没有 → `CONFIG_INVALID` |
+| 项目层 | 可定义 `profiles`，**不可选择**（`profile` → `CONFIG_POLICY_VIOLATION`）；profile 内的项目层禁止字段（`provider`、对象 `model`、`model_provider` 等）无论是否选中都 `CONFIG_POLICY_VIOLATION`；选中的项目 profile 与项目基础值各自受“权限只能收紧”约束。比 Codex 的静默剔除更严 |
+| 可用键 | 当前顶层字段表（含 Codex 别名，`profile`/`profiles` 除外）；`stateDir`、`providers`、`mcp`、`mcp_servers`、`allowModelNetwork`、`allowMcpNetwork`、`network_access` 在 profile 内一律 `CONFIG_POLICY_VIOLATION`；Codex 的其余不支持键 → `CONFIG_UNSUPPORTED_KEY`；嵌套 `profile(s)`、未知键 → `CONFIG_INVALID` |
+| 上限 | 名字 `^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`；至多 16 个 profile；其余沿用 128 KiB / 32 层 / 4096 节点 |
+| 有效配置 | `profile`/`profiles` 不进 `EffectiveConfig`；revision 是展开后有效值的 hash；`origins[key]` 为 `{layer, profile?}`；`ResolvedConfig.profile = {name, source, layers}`，`nexora config` 输出 `profile` |
+| 与 `projects` | 无交互：profile 不参与信任，信任仍绑定内容 hash（ADR-0016） |
+| schemaVersion | 不升版（新增可选键） |
 
 ## 4. `mcp_servers` → `mcp.servers`
 
@@ -145,7 +162,7 @@ nexora 原生仅有 `tui.statusLine`（底栏条目，封闭枚举）。
 
 - 未识别的键仍是 `CONFIG_INVALID`；识别但不可用的键是 `CONFIG_UNSUPPORTED_KEY`，错误只带键名（来自本文的封闭词表，不含值、路径、用户命名的服务器名）。
 - 别名与规范字段同时出现必须一致，否则 `CONFIG_INVALID`（沿用既有规则）。
-- `schemaVersion` 升到 4：3 → 4 是恒等的内存迁移，只声明本文的键集合（有效配置与 hash 不变）；1/2/3 的文件仍可读。
+- `schemaVersion` 升到 4：3 → 4 是恒等的内存迁移，只声明本文的键集合（有效配置与 hash 不变）；1/2/3 的文件仍可读。`profile`/`profiles`（§3.5）是新增可选键，没有升版。
 - 已知不一致（仅标注，未改）：Codex 中 `on-failure` 只是 `on-request` 的 serde alias（二者同义），nexora 分别映射为 `on-risk` / `always`；两者都比 Codex 更严，后续是否统一由 leader 决定。
 - 安全不变量不变：项目层禁止字段、权限只能收紧、consent 字段剥离、provider/凭据/MCP 仅用户层。
 - 对账方式：`test/application/config/codex-compat.test.ts` 内置本文 108 键清单，断言每个键要么被 schema 接受（经别名/映射），要么落入 `CONFIG_UNSUPPORTED_KEY` 词表；上游新增键会在复核时暴露为差集。

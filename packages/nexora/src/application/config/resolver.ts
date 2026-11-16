@@ -4,6 +4,7 @@ import type { JsonValue } from "../../domain/json-value.js";
 import { samplingStepId, threadId, toolCallId, turnId } from "../../domain/model.js";
 import { decidePolicy, type PermissionProfile, type PolicySideEffect } from "../../domain/policy.js";
 import { defaultModelRetryPolicy } from "../agent/model-request-retry.js";
+import { planConfigSteps, type SelectedProfile } from "./profiles.js";
 import { ConfigError, mapPolicyAliases, parseConfigPatch, stripInvocationConsent, type ConfigPatch, type EffectiveConfig } from "./schema.js";
 
 export type ConfigLayer = "defaults" | "user" | "project" | "environment" | "cli" | "turn";
@@ -15,12 +16,25 @@ export interface ResolveConfigOptions {
   readonly environment?: ConfigPatch;
   readonly cli?: ConfigPatch;
   readonly turn?: ConfigPatch;
+  /**
+   * Profile chosen outside any document (the CLI's `--profile` / `-c profile=...`).
+   * Wins over a `profile` key in any layer. See ADR-0046.
+   */
+  readonly profileOverride?: string;
+}
+
+/** Where a value came from; `profile` is set when it came from `profiles.<name>` of that layer. */
+export interface ConfigOrigin {
+  readonly layer: ConfigLayer;
+  readonly profile?: string;
 }
 
 export interface ResolvedConfig {
   readonly config: EffectiveConfig;
-  readonly origins: Readonly<Record<string, { readonly layer: ConfigLayer }>>;
+  readonly origins: Readonly<Record<string, ConfigOrigin>>;
   readonly revision: string;
+  /** Present only when a profile was selected. */
+  readonly profile?: SelectedProfile;
 }
 
 export function createDefaultConfig(options: { readonly stateDir: string; readonly modelName?: string }): EffectiveConfig {
@@ -38,17 +52,16 @@ export function createDefaultConfig(options: { readonly stateDir: string; readon
 
 export function resolveConfig(options: ResolveConfigOptions): ResolvedConfig {
   let config = requireEffectiveConfig(options.defaults);
-  const origins: Record<string, { layer: ConfigLayer }> = {};
+  const origins: Record<string, ConfigOrigin> = {};
   // Each half of the selection is attributed separately: a layer that only
   // switches the provider must not look like it also chose the model id, or the
   // "explicit model required" rule would stop firing.
-  let providerLayer: ConfigLayer | undefined;
-  let modelNameLayer: ConfigLayer | undefined;
-  setOrigins(config, "defaults", origins);
-  for (const layer of ["user", "project", "environment", "cli", "turn"] as const) {
-    const value = options[layer];
-    if (value === undefined) continue;
-    const raw = parseConfigPatch(value);
+  let providerOrigin: ConfigOrigin | undefined;
+  let modelNameOrigin: ConfigOrigin | undefined;
+  setOrigins(config, { layer: "defaults" }, origins);
+  const plan = planConfigSteps(options);
+  for (const step of plan.steps) {
+    const { layer, patch: raw } = step;
     // MCP servers spawn processes, provider endpoints decide where requests go,
     // and the project must not choose either by being opened. Network consent
     // is the same class: a project config can never grant it, trusted or not.
@@ -59,6 +72,8 @@ export function resolveConfig(options: ResolveConfigOptions): ResolvedConfig {
         || raw.network_access !== undefined)) {
       throw new ConfigError("CONFIG_POLICY_VIOLATION");
     }
+    // An unselected project profile only had to pass the project-layer rules above.
+    if (step.validateOnly === true) continue;
     // A Turn may switch model; it may not redefine where that model lives, and
     // it never carries consent (a mid-conversation prompt is not a consenting
     // operator action).
@@ -88,12 +103,13 @@ export function resolveConfig(options: ResolveConfigOptions): ResolvedConfig {
         ? { provider: providerAlias ?? legacyProvider, id: patch.modelName ?? currentModel.id }
         : currentModel
     );
+    const origin: ConfigOrigin = step.profile === undefined ? { layer } : { layer, profile: step.profile };
     if (patch.model !== undefined) {
-      providerLayer = layer;
-      modelNameLayer = layer;
+      providerOrigin = origin;
+      modelNameOrigin = origin;
     } else {
-      if (patch.provider !== undefined || providerAlias !== undefined) providerLayer = layer;
-      if (patch.modelName !== undefined) modelNameLayer = layer;
+      if (patch.provider !== undefined || providerAlias !== undefined) providerOrigin = origin;
+      if (patch.modelName !== undefined) modelNameOrigin = origin;
     }
     const next = requireEffectiveConfig({
       ...config,
@@ -105,15 +121,20 @@ export function resolveConfig(options: ResolveConfigOptions): ResolvedConfig {
     });
     if (layer === "project") assertProjectPolicy(config, next);
     config = next;
-    setOrigins(patch, layer, origins);
+    setOrigins(patch, origin, origins);
   }
   const normalized = normalizeModelSelection(config);
   // `provider`/`modelName` are projections of `model`; keep each half's origin.
-  if (providerLayer !== undefined) origins.provider = { layer: providerLayer };
-  if (modelNameLayer !== undefined) origins.modelName = { layer: modelNameLayer };
-  if (providerLayer !== undefined) origins["model.provider"] = { layer: providerLayer };
-  if (modelNameLayer !== undefined) origins["model.id"] = { layer: modelNameLayer };
-  return freeze({ config: normalized, origins, revision: hashCanonicalJson(normalized as unknown as JsonValue) });
+  if (providerOrigin !== undefined) origins.provider = providerOrigin;
+  if (modelNameOrigin !== undefined) origins.modelName = modelNameOrigin;
+  if (providerOrigin !== undefined) origins["model.provider"] = providerOrigin;
+  if (modelNameOrigin !== undefined) origins["model.id"] = modelNameOrigin;
+  return freeze({
+    config: normalized,
+    origins,
+    revision: hashCanonicalJson(normalized as unknown as JsonValue),
+    ...(plan.profile === undefined ? {} : { profile: plan.profile }),
+  });
 }
 
 /**
@@ -171,12 +192,12 @@ function assertProjectPolicy(baseline: EffectiveConfig, project: EffectiveConfig
   }
 }
 
-function setOrigins(patch: ConfigPatch, layer: ConfigLayer, origins: Record<string, { layer: ConfigLayer }>): void {
+function setOrigins(patch: ConfigPatch, origin: ConfigOrigin, origins: Record<string, ConfigOrigin>): void {
   for (const [key, value] of Object.entries(patch)) {
     if (typeof value === "object" && value !== null) {
-      for (const leaf of Object.keys(value)) origins[`${key}.${leaf}`] = { layer };
+      for (const leaf of Object.keys(value)) origins[`${key}.${leaf}`] = origin;
     } else {
-      origins[key] = { layer };
+      origins[key] = origin;
     }
   }
 }

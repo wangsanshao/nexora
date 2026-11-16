@@ -21,6 +21,8 @@ export const codexHandledTopLevelKeys: readonly string[] = Object.freeze([
   "tui",
   "approvals_reviewer",
   "web_search",
+  "profile",
+  "profiles",
 ]);
 
 /** Recognised, rejected: nexora lacks the capability, or the semantics conflict. */
@@ -47,7 +49,7 @@ const unsupportedTopLevel = [
   "history", "log_dir", "sqlite_home", "otel", "analytics", "feedback", "notify", "file_opener",
   "hide_agent_reasoning", "show_raw_agent_reasoning", "background_terminal_max_timeout", "thread_unload_delay_secs",
   // G. configuration structure and feature switches
-  "profile", "profiles", "features", "tools", "tool_suggest", "code_mode", "agents", "goals", "memories",
+  "features", "tools", "tool_suggest", "code_mode", "agents", "goals", "memories",
   "skills", "hooks", "plugins", "marketplaces", "apps", "windows",
   // H. MCP enhancements
   "mcp_enterprise_managed_auth", "mcp_oauth_credentials_store", "mcp_oauth_callback_port",
