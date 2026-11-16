@@ -12,6 +12,8 @@ Accepted
 
 版本处理：`application/config/migrations.ts` 提供前向迁移规划与内存应用。版本 2 增加了可选的 `mcp` 块，其余字段语义不变，因此 1 → 2 是一步只重述版本的迁移；版本 1 的文件仍可读，并在内存中迁移后按版本 2 校验。迁移不写盘。`CONFIG_SCHEMA_UNSUPPORTED` 与 `CONFIG_INVALID` 在错误码上分离。
 
+`config.toml`（与 Codex 同形的 TOML 配置）作为第二种磁盘格式并行支持，见下文“TOML 配置文件”一节：`adapters/config/toml.ts` 是零依赖的严格 TOML 1.0 解析器，发现、trust 与 `nexora config` 对两种格式使用同一套安全不变量。
+
 ## 背景
 
 配置同时承担三件互相冲突的事：给用户一个可编辑的持久层、让项目能声明自己的偏好、又不让一个不受信任的仓库改变凭据、存储位置或权限。早期实现只有 defaults + 环境变量和少量 CLI flag，没有文件层，也没有"这个值从哪来"的可解释性。
@@ -38,6 +40,15 @@ Accepted
 - 项目层禁止 `provider` 与 `stateDir`，权限只能收紧；`never` 按真实 policy 的拒绝语义比较，不视为免审批。
 - `trust.json` 写入使用独占锁、备份、同目录同步与原子替换；回滚无法确认时保留锁和证据并 fail closed，不自动 stale takeover。
 - 读取使用只读 fd、复核 inode/size/mtime/ctime，拒绝 symlink 与不安全类型；用户文件与 trust 在 POSIX 校验私有权限与 ownership。Windows 只做路径/类型检查，不宣称 ACL 证据。
+
+### TOML 配置文件
+
+- 用户层 `~/.nexora/config.toml` 与项目层 `<workspace>/.nexora/config.toml` 与 `config.jsonc` 地位相同：同样的目录/文件位置、只读 fd、inode/size/mtime/ctime 复核、拒绝 symlink 与多硬链接、用户层私有权限、128 KiB 上限、非法 UTF-8 拒绝，项目层仍不搜索父目录。
+- **同一层同时存在 `config.jsonc` 与 `config.toml` 是配置错误**（`CONFIG_INVALID`），不择一、不合并：静默选择会让操作者看不到的文件隐藏或夹带设置。两层可以各用不同格式。
+- TOML 没有 `schemaVersion`（与 Codex 一致）。加载时缺省视为当前版本并在内存中注入；文件显式写了 `schemaVersion` 时原样交给 `parseConfigDocument`，按既有规则处理（旧版本内存迁移、更高版本 `CONFIG_SCHEMA_UNSUPPORTED`、非整数/非正数 `CONFIG_INVALID`）。TOML 文档先解析成与 JSONC 同形的纯数据，再走同一个 `parseConfigDocument`，因此未知字段、秘密字段、项目层禁止字段与“权限只能收紧”的规则对两种格式完全一致。
+- 解析器 `parseToml(text)`（文档）与 `parseTomlValue(text)`（单个值，供 `-c key=value`）：bare/quoted/dotted key、基本/字面字符串（含多行与行尾续行）、十进制/十六进制/八进制/二进制整数（含 `_`）、浮点（含 `inf`/`nan`）、布尔、混合嵌套数组、表、内联表、表数组；日期时间只做合法性校验并返回原文字符串。拒绝重复键、重复/冲突的表定义（含 dotted key 与 header 互相扩展、内联表与静态数组被封闭）、`__proto__`/`constructor`/`prototype` 键、控制字符、孤立代理项、BOM。上限与 JSONC 同级：128 KiB（UTF-8 字节）、32 层、4096 节点、单字符串 64 KiB。所有失败收敛为固定的 `CONFIG_INVALID`，不回显路径或内容。
+- 有意偏离“完整 TOML”：超出 JS 安全整数范围的整数一律拒绝（不静默丢精度）；溢出为无穷的浮点字面量拒绝（显式 `inf` 允许，但后续 schema 校验会拒绝非有限数）；不接受 TOML 1.1 的放宽（内联表换行、`\e`、省略秒）。
+- Trust 对 TOML 同样生效：`trust.json` 的 `configPath` 必须恰好等于 `<root>/.nexora/config.jsonc` 或 `<root>/.nexora/config.toml`，hash 绑定该文件的原始字节与 realpath。信任不跨格式迁移——把 `config.jsonc` 换成内容等价的 `config.toml` 会使信任失效，需要重新授权。`nexora config trust --hash` 对 TOML 项目文件可用，`nexora config` 的 `project.configPath` 指明受信文件，`configFormats` 报告每层实际读取的格式。
 
 ### 版本错误与文档错误分离
 
@@ -71,6 +82,14 @@ Accepted
 
 未采用。MCP server 要么启动本地进程、要么把仓库内容发到网络上；允许项目声明它，等于"克隆一个仓库就跑任意命令"。`mcp` 只允许出现在用户层，项目层出现即 `CONFIG_POLICY_VIOLATION`，即使该项目已被信任。
 
+### 同层 JSONC 与 TOML 并存时择一
+
+未采用。优先某一种格式会让另一个文件悄悄失效（或在被信任的项目里夹带内容），而合并两个文件会让一次加载的有效配置不再对应任何一份可审阅的文档。
+
+### 为 TOML 引入第三方解析依赖
+
+未采用。配置解析器是信任边界的一部分，需要与 JSONC 同级的上限、重复键与危险键规则，并保持 ADR-0044 之后的运行时依赖 allowlist 不变；自行实现的严格子集经官方 spec 形态用例覆盖。
+
 ### 用路径而不是内容 hash 绑定信任
 
 未采用。路径相同内容可被替换，信任必须绑定用户实际查看过的字节。
@@ -87,6 +106,8 @@ Accepted
 - 迁移写盘能力尚未启用；需要时先补备份/原子替换/回滚实现与测试。
 - 项目配置的每次修改都需要重新 trust，这是刻意的摩擦。
 - Windows 的权限证据弱于 POSIX，文档与 doctor 不宣称对等。
+- 同一层不能再同时保留 `config.jsonc` 与 `config.toml`；迁移格式时必须先移走旧文件。
+- 自行实现的 TOML 解析器由 `toml.test.ts` 的有效/无效用例集守护；新增 TOML 语法行为必须同时增加用例。
 
 ## 验证
 
@@ -96,6 +117,11 @@ Accepted
 4. `test/cli-commands.test.ts`：v4 文件 → exit 2 + `CONFIG_SCHEMA_UNSUPPORTED` 且文件未被改写；v1 文件迁移后按 `schemaVersion: 3` 报告，磁盘内容保持不变。
 5. `test/cli/configuration.test.ts`、`test/cli/doctor.test.ts`：origin/trust 报告与未信任项目告警；用户层 `mcp` 生效且 `config read` 不含命令、URL 或值；项目层 `mcp` 即使已信任也拒绝。
 6. `test/cli/mcp.test.ts`：用户配置里的 server 会被启动；HTTP server 仍需 `--allow-mcp-network`；`--mcp-config` 完全覆盖用户层；`exec --fake` 不启动任何配置的 server。
+
+7. `test/adapters/config/toml.test.ts`：TOML 1.0 有效/无效用例（键、字符串、数字、日期时间、数组、表、内联表、表数组、重复/冲突定义、危险键、控制字符、上限）与 `parseTomlValue`。
+8. `test/adapters/config/config-files.test.ts`（TOML 一节）：无 `schemaVersion` 加载、显式版本规则、双格式冲突、混合格式、symlink/多硬链接/非常规文件/权限/路径替换拒绝、错误不回显内容。
+9. `test/adapters/config/trust-store.test.ts`（TOML 一节）：TOML 项目授权、内容变化（含空白）后失效、跨格式不继承、`configPath` 白名单、symlink/权限拒绝、撤销。
+10. `test/cli-commands.test.ts`：`nexora config` 报告 TOML 来源、`config trust` 对 TOML 项目生效、双格式冲突 exit 2。
 
 ## 复审条件
 

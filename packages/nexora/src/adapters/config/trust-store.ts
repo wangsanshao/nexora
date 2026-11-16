@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, rmdirSync, unlinkSync, writeSync, type Stats } from "node:fs";
 import path from "node:path";
 
-import { parseConfigDocument } from "../../application/config/schema.js";
 import { renameStrict, syncDirectoryStrict, syncFileStrict, type DurabilitySyncHooks } from "../persistence/durability-sync.js";
 import {
   assertConfigDirectory,
@@ -10,14 +9,15 @@ import {
   configFileError,
   configurationHome,
   maximumConfigFileBytes,
+  parseConfigLayer,
   parseTrustDocument,
   projectConfigIdentity,
   readConfigFile,
+  readConfigLayer,
   type ConfigFileOptions,
   type ProjectConfigIdentity,
   type TrustDocument,
 } from "./config-files.js";
-import { parseJsonc } from "./jsonc.js";
 
 export interface TrustStoreOptions extends ConfigFileOptions {
   readonly durability?: DurabilitySyncHooks;
@@ -208,10 +208,10 @@ export function trustProjectConfig(options: TrustProjectConfigOptions): ProjectC
     if (workspace === configurationHome(options.homeDirectory)) throw configFileError();
     const verifyProject = (): ProjectConfigIdentity => {
       if (canonicalWorkspace(options.workspaceRoot) !== workspace) throw configFileError();
-      const snapshot = readConfigFile(workspace, "config.jsonc", false);
-      if (snapshot === null) throw configFileError();
-      parseConfigDocument(parseJsonc(snapshot.text));
-      const checked = projectConfigIdentity(workspace, snapshot);
+      const file = readConfigLayer(workspace, false);
+      if (file === null) throw configFileError();
+      parseConfigLayer(file);
+      const checked = projectConfigIdentity(workspace, file);
       if (checked.hash !== options.expectedHash) throw configFileError();
       return checked;
     };

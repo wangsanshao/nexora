@@ -80,6 +80,39 @@ describe("doctor/config/auth commands", () => {
     expect(parseSingleLine(revoke.stdout()).trust).toBe("revoked");
   });
 
+  it("reads, reports and trusts TOML config files, and rejects a layer that has both formats", async () => {
+    const home = stateRoot();
+    const workspace = stateRoot();
+    mkdirSync(path.join(home, ".nexora"), { mode: 0o700 });
+    writeFileSync(path.join(home, ".nexora", "config.toml"), "[modelParameters]\ntemperature = 0.2\n", { mode: 0o600 });
+    mkdirSync(path.join(workspace, ".nexora"), { mode: 0o755 });
+    const projectFile = path.join(workspace, ".nexora", "config.toml");
+    writeFileSync(projectFile, "[retryPolicy]\nmaxAttempts = 2\n", { mode: 0o644 });
+    const configuration = { homeDirectory: home, environment: {} };
+    const read = createIo();
+    expect(await runCli(["config", "--workspace", workspace], read.io, "0.0.0", { configuration })).toBe(0);
+    const before = parseSingleLine(read.stdout());
+    expect(before).toMatchObject({ trust: "untrusted", configFormats: { user: "toml", project: "toml" }, modelParameters: { temperature: 0.2 } });
+    expect((before.project as { configPath: string }).configPath).toMatch(/\.nexora[\\/]config\.toml$/u);
+    expect((before.origins as Record<string, unknown>)["retryPolicy.maxAttempts"]).toEqual({ layer: "defaults" });
+    const hash = (before.project as { hash: string }).hash;
+    const trusted = createIo();
+    expect(await runCli(["config", "trust", "--workspace", workspace, "--hash", hash], trusted.io, "0.0.0", { configuration })).toBe(0);
+    expect(parseSingleLine(trusted.stdout()).trust).toBe("trusted");
+    const applied = createIo();
+    expect(await runCli(["config", "--workspace", workspace], applied.io, "0.0.0", { configuration })).toBe(0);
+    expect(parseSingleLine(applied.stdout())).toMatchObject({ trust: "trusted", origins: { "retryPolicy.maxAttempts": { layer: "project" } } });
+    writeFileSync(projectFile, "[retryPolicy]\nmaxAttempts = 3\n");
+    const changed = createIo();
+    expect(await runCli(["config", "--workspace", workspace], changed.io, "0.0.0", { configuration })).toBe(0);
+    expect(parseSingleLine(changed.stdout()).trust).toBe("untrusted");
+    writeFileSync(path.join(workspace, ".nexora", "config.jsonc"), '{"schemaVersion":1}', { mode: 0o644 });
+    const conflict = createIo();
+    expect(await runCli(["config", "--workspace", workspace], conflict.io, "0.0.0", { configuration })).toBe(2);
+    expect(conflict.stdout()).toBe("");
+    expect(conflict.stderr()).toContain("CONFIG_INVALID");
+  });
+
   it("rejects invalid environment configuration even when a CLI override could mask it", async () => {
     const home = stateRoot();
     const workspace = stateRoot();

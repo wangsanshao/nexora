@@ -78,7 +78,7 @@ describe("content-bound project trust", () => {
       expect(() => trustProjectConfig({ homeDirectory: options.homeDirectory, workspaceRoot, expectedHash })).toThrow(ConfigError);
       expect(readdirSync(directory)).toEqual(["config.jsonc"]);
       expect(loadConfigFiles({ homeDirectory: options.homeDirectory, workspaceRoot })).toEqual({
-        user: { stateDir: "user-state" }, projectIdentity: null, trust: "absent",
+        user: { stateDir: "user-state" }, projectIdentity: null, trust: "absent", formats: { user: "jsonc" },
       });
     }
   });
@@ -360,5 +360,119 @@ describe("content-bound project trust", () => {
     } } })).toThrow(ConfigError);
     expect(readFileSync(path.join(outside, "trust.json"), "utf8")).toBe("outside-marker");
     expect(existsSync(path.join(displaced, "trust.lock"))).toBe(true);
+  });
+});
+
+describe("content-bound trust for config.toml", () => {
+  function tomlFixture(): ReturnType<typeof fixture> {
+    const options = fixture();
+    rmSync(options.project);
+    const project = path.join(options.workspaceRoot, ".nexora", "config.toml");
+    writeFileSync(project, 'modelName = "project"\n', { mode: 0o644 });
+    return { ...options, project };
+  }
+
+  it("trusts the TOML bytes at the realpath config.toml path", () => {
+    const options = tomlFixture();
+    const identity = loadConfigFiles(options).projectIdentity!;
+    expect(identity.configPath).toBe(path.join(realpathSync(options.workspaceRoot), ".nexora", "config.toml"));
+    expect(loadConfigFiles(options).trust).toBe("untrusted");
+    expect(trustProjectConfig({ ...options, expectedHash: identity.hash })).toEqual(identity);
+    expect(loadConfigFiles(options).trust).toBe("trusted");
+    expect(JSON.parse(readFileSync(options.trust, "utf8"))).toEqual({ schemaVersion: 1, entries: [identity] });
+    expect(readFileSync(options.trust, "utf8")).not.toContain("modelName");
+  });
+
+  it("matches the hash of the raw file bytes", () => {
+    const options = tomlFixture();
+    const expected = createHash("sha256").update(readFileSync(options.project)).digest("hex");
+    expect(loadConfigFiles(options).projectIdentity!.hash).toBe(expected);
+  });
+
+  it("invalidates trust after any content change, including whitespace, and allows retrust", () => {
+    const options = tomlFixture();
+    trust(options);
+    writeFileSync(options.project, 'modelName = "project"\n\n');
+    expect(loadConfigFiles(options).trust).toBe("untrusted");
+    writeFileSync(options.project, 'modelName = "other"\n');
+    expect(loadConfigFiles(options).trust).toBe("untrusted");
+    trust(options);
+    expect(loadConfigFiles(options).trust).toBe("trusted");
+    expect(JSON.parse(readFileSync(options.trust, "utf8")).entries).toHaveLength(1);
+  });
+
+  it("does not carry trust across formats even when the settings are equivalent", () => {
+    const options = fixture();
+    trust(options);
+    expect(loadConfigFiles(options).trust).toBe("trusted");
+    rmSync(options.project);
+    writeFileSync(path.join(options.workspaceRoot, ".nexora", "config.toml"), 'modelName = "project"\n', { mode: 0o644 });
+    expect(loadConfigFiles(options).trust).toBe("untrusted");
+    const hash = loadConfigFiles(options).projectIdentity!.hash;
+    trustProjectConfig({ ...options, expectedHash: hash });
+    expect(loadConfigFiles(options).trust).toBe("trusted");
+    expect(JSON.parse(readFileSync(options.trust, "utf8")).entries).toHaveLength(1);
+  });
+
+  it("rejects a wrong hash, an invalid TOML file and a layer with both formats before writing", () => {
+    const options = tomlFixture();
+    expect(() => trustProjectConfig({ ...options, expectedHash: "0".repeat(64) })).toThrow(ConfigError);
+    const hash = loadConfigFiles(options).projectIdentity!.hash;
+    writeFileSync(options.project, "modelName = \n");
+    expect(() => trustProjectConfig({ ...options, expectedHash: hash })).toThrow(ConfigError);
+    writeFileSync(options.project, 'modelName = "project"\n');
+    writeFileSync(path.join(options.workspaceRoot, ".nexora", "config.jsonc"), '{"schemaVersion":1}', { mode: 0o644 });
+    expect(() => trustProjectConfig({ ...options, expectedHash: hash })).toThrow(ConfigError);
+    expect(() => loadConfigFiles(options)).toThrow(ConfigError);
+    expect(existsSync(path.dirname(options.trust))).toBe(false);
+  });
+
+  it("refuses to trust a symlinked or world-writable-directory config.toml", () => {
+    const options = tomlFixture();
+    const hash = loadConfigFiles(options).projectIdentity!.hash;
+    const target = path.join(options.workspaceRoot, "target.toml");
+    renameSync(options.project, target);
+    symlinkSync(target, options.project);
+    expect(() => trustProjectConfig({ ...options, expectedHash: hash })).toThrow(ConfigError);
+    expect(existsSync(path.dirname(options.trust))).toBe(false);
+    if (process.platform !== "win32") {
+      rmSync(options.project);
+      renameSync(target, options.project);
+      chmodSync(path.dirname(options.project), 0o777);
+      expect(() => trustProjectConfig({ ...options, expectedHash: hash })).toThrow(ConfigError);
+    }
+  });
+
+  it("rejects trust entries pointing at other file names or other roots", () => {
+    const options = tomlFixture();
+    const identity = loadConfigFiles(options).projectIdentity!;
+    for (const configPath of [
+      path.join(identity.workspaceRoot, ".nexora", "config.yaml"),
+      path.join(identity.workspaceRoot, "config.toml"),
+      path.join(identity.workspaceRoot, ".nexora", "..", "config.toml"),
+      path.join(identity.workspaceRoot, ".nexora", "config.toml", "x"),
+    ]) {
+      writeTrust(options, JSON.stringify({ schemaVersion: 1, entries: [{ ...identity, configPath }] }));
+      expect(() => loadConfigFiles(options)).toThrow(ConfigError);
+    }
+    writeTrust(options, JSON.stringify({ schemaVersion: 1, entries: [identity] }));
+    expect(loadConfigFiles(options).trust).toBe("trusted");
+  });
+
+  it("revokes trust for a TOML project", () => {
+    const options = tomlFixture();
+    trust(options);
+    revokeProjectConfig(options);
+    expect(loadConfigFiles(options).trust).toBe("untrusted");
+    expect(JSON.parse(readFileSync(options.trust, "utf8"))).toEqual({ schemaVersion: 1, entries: [] });
+  });
+
+  it("refuses to register a user config.toml as project trust", () => {
+    const options = tomlFixture();
+    mkdirSync(path.join(options.homeDirectory, ".nexora"), { mode: 0o700 });
+    writeFileSync(path.join(options.homeDirectory, ".nexora", "config.toml"), 'modelName = "user"\n', { mode: 0o600 });
+    const expectedHash = createHash("sha256").update(readFileSync(path.join(options.homeDirectory, ".nexora", "config.toml"))).digest("hex");
+    expect(() => trustProjectConfig({ homeDirectory: options.homeDirectory, workspaceRoot: options.homeDirectory, expectedHash })).toThrow(ConfigError);
+    expect(readdirSync(path.join(options.homeDirectory, ".nexora"))).toEqual(["config.toml"]);
   });
 });

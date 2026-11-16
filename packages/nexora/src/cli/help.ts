@@ -20,7 +20,7 @@ const optionsSection = `Options:
   --allow-mcp-network  Permit MCP servers reached over HTTP(S) (or persist network_access: true in the user config)`;
 
 const configSection = `Config:
-  The user config (~/.nexora/config.jsonc) may persist invocation consent
+  The user config (~/.nexora/config.jsonc or config.toml) may persist invocation consent
   (allowModelNetwork, allowMcpNetwork / network_access) and the Codex-named
   policy aliases (sandbox_mode for permissionProfile, approval_policy for
   approvalMode). A project config never grants network consent.`;

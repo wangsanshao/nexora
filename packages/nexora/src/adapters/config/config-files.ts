@@ -3,12 +3,23 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpat
 import { homedir } from "node:os";
 import path from "node:path";
 
+import { currentConfigSchemaVersion } from "../../application/config/migrations.js";
 import { ConfigError, parseConfigDocument, type ConfigPatch } from "../../application/config/schema.js";
 import { assertSafeStatePath } from "../persistence/state-directory.js";
 import { parseJsonc } from "./jsonc.js";
+import { parseToml } from "./toml.js";
 
 export const maximumConfigFileBytes = 128 * 1024;
 export const maximumTrustEntries = 1024;
+
+/** A layer is stored as exactly one of these files; both at once is a configuration error. */
+export const configFileNames = ["config.jsonc", "config.toml"] as const;
+export type ConfigFileName = (typeof configFileNames)[number];
+export type ConfigFileFormat = "jsonc" | "toml";
+
+export function configFileFormat(name: ConfigFileName): ConfigFileFormat {
+  return name === "config.toml" ? "toml" : "jsonc";
+}
 
 export interface ProjectConfigIdentity {
   readonly workspaceRoot: string;
@@ -26,6 +37,8 @@ export interface LoadedConfigFiles {
   readonly project?: ConfigPatch;
   readonly projectIdentity: ProjectConfigIdentity | null;
   readonly trust: "absent" | "untrusted" | "trusted";
+  /** Which file format each present layer was read from; absent layers are omitted. */
+  readonly formats?: { readonly user?: ConfigFileFormat; readonly project?: ConfigFileFormat };
 }
 
 export interface TrustDocument {
@@ -36,6 +49,11 @@ export interface TrustDocument {
 export interface ConfigFileSnapshot {
   readonly bytes: Buffer;
   readonly text: string;
+}
+
+export interface ConfigLayerFile {
+  readonly name: ConfigFileName;
+  readonly snapshot: ConfigFileSnapshot;
 }
 
 export function configFileError(): ConfigError {
@@ -108,7 +126,7 @@ function optionalStat(filePath: string): Stats | null {
 export function readConfigFile(root: string, name: string, privateFile: boolean): ConfigFileSnapshot | null {
   let fd: number | undefined;
   try {
-    if (!["config.jsonc", "trust.json", "trust.json.bak"].includes(name)) throw configFileError();
+    if (!["config.jsonc", "config.toml", "trust.json", "trust.json.bak"].includes(name)) throw configFileError();
     const rootBefore = assertConfigDirectory(root, false);
     const directory = path.join(root, ".nexora");
     if (!optionalStat(directory)) return null;
@@ -157,11 +175,38 @@ export function readConfigFile(root: string, name: string, privateFile: boolean)
   }
 }
 
-export function projectConfigIdentity(root: string, snapshot: ConfigFileSnapshot): ProjectConfigIdentity {
+/**
+ * Reads the single configuration file of a layer. Having both formats side by
+ * side is rejected rather than resolved: silently preferring one would let a
+ * stray file hide (or smuggle in) settings the operator is not looking at.
+ */
+export function readConfigLayer(root: string, privateFile: boolean): ConfigLayerFile | null {
+  const found: ConfigLayerFile[] = [];
+  for (const name of configFileNames) {
+    const snapshot = readConfigFile(root, name, privateFile);
+    if (snapshot !== null) found.push({ name, snapshot });
+  }
+  if (found.length > 1) throw configFileError();
+  return found[0] ?? null;
+}
+
+/** Parses a layer file in its own syntax and hands it to the shared schema entry point. */
+export function parseConfigLayer(file: ConfigLayerFile): ConfigPatch {
+  if (file.name === "config.jsonc") return parseConfigDocument(parseJsonc(file.snapshot.text));
+  const document = parseToml(file.snapshot.text);
+  // Codex-style TOML has no schemaVersion; a missing one means "current".
+  // An explicit value goes through the normal version rules untouched.
+  if (!record(document)) throw configFileError();
+  return parseConfigDocument(Object.hasOwn(document, "schemaVersion")
+    ? document
+    : { schemaVersion: currentConfigSchemaVersion, ...document });
+}
+
+export function projectConfigIdentity(root: string, file: ConfigLayerFile): ProjectConfigIdentity {
   return {
     workspaceRoot: root,
-    configPath: path.join(root, ".nexora", "config.jsonc"),
-    hash: createHash("sha256").update(snapshot.bytes).digest("hex"),
+    configPath: path.join(root, ".nexora", file.name),
+    hash: createHash("sha256").update(file.snapshot.bytes).digest("hex"),
   };
 }
 
@@ -188,7 +233,7 @@ export function parseTrustDocument(snapshot: ConfigFileSnapshot | null): TrustDo
       const configPath = entry["configPath"];
       const hash = entry["hash"];
       if (typeof root !== "string" || root.length > 4096 || /[\u0000-\u001f]/u.test(root) || !path.isAbsolute(root) ||
-        path.resolve(root) !== root || configPath !== path.join(root, ".nexora", "config.jsonc") ||
+        path.resolve(root) !== root || typeof configPath !== "string" || !configFileNames.some((name) => configPath === path.join(root, ".nexora", name)) ||
         typeof hash !== "string" || !/^[0-9a-f]{64}$/u.test(hash) || roots.has(root)) throw configFileError();
       roots.add(root);
       entries.push({ workspaceRoot: root, configPath, hash });
@@ -216,12 +261,12 @@ export function loadConfigFiles(options: ConfigFileOptions): LoadedConfigFiles {
     const home = configurationHome(options.homeDirectory);
     const workspace = canonicalWorkspace(options.workspaceRoot);
     assertTrustUnlocked(home);
-    const userFile = readConfigFile(home, "config.jsonc", true);
-    const projectFile = workspace === home ? null : readConfigFile(workspace, "config.jsonc", false);
+    const userFile = readConfigLayer(home, true);
+    const projectFile = workspace === home ? null : readConfigLayer(workspace, false);
     const trustDocument = parseTrustDocument(readConfigFile(home, "trust.json", true));
     assertTrustUnlocked(home);
-    const user = userFile === null ? undefined : parseConfigDocument(parseJsonc(userFile.text));
-    const project = projectFile === null ? undefined : parseConfigDocument(parseJsonc(projectFile.text));
+    const user = userFile === null ? undefined : parseConfigLayer(userFile);
+    const project = projectFile === null ? undefined : parseConfigLayer(projectFile);
     const projectIdentity = projectFile === null ? null : projectConfigIdentity(workspace, projectFile);
     const trusted = projectIdentity !== null && trustDocument.entries.some((entry) =>
       entry.workspaceRoot === projectIdentity.workspaceRoot && entry.configPath === projectIdentity.configPath &&
@@ -231,6 +276,12 @@ export function loadConfigFiles(options: ConfigFileOptions): LoadedConfigFiles {
       ...(project === undefined ? {} : { project }),
       projectIdentity,
       trust: projectIdentity === null ? "absent" : trusted ? "trusted" : "untrusted",
+      ...(userFile === null && projectFile === null ? {} : {
+        formats: {
+          ...(userFile === null ? {} : { user: configFileFormat(userFile.name) }),
+          ...(projectFile === null ? {} : { project: configFileFormat(projectFile.name) }),
+        },
+      }),
     };
   } catch (error) {
     // An unsupported schema version is a version fact, not a malformed file:

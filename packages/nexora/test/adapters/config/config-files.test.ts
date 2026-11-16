@@ -79,12 +79,12 @@ describe("read-only layered configuration files", () => {
     const file = config(homeDirectory, JSON.stringify({ schemaVersion: 1, ...patch }), true);
     const before = statSync(file).mtimeMs;
     expect(loadConfigFiles({ homeDirectory, workspaceRoot: homeDirectory })).toEqual({
-      user: patch, projectIdentity: null, trust: "absent",
+      user: patch, projectIdentity: null, trust: "absent", formats: { user: "jsonc" },
     });
     const alias = path.join(path.dirname(homeDirectory), "workspace-home-alias");
     symlinkSync(homeDirectory, alias, "dir");
     expect(loadConfigFiles({ homeDirectory, workspaceRoot: alias })).toEqual({
-      user: patch, projectIdentity: null, trust: "absent",
+      user: patch, projectIdentity: null, trust: "absent", formats: { user: "jsonc" },
     });
     expect(statSync(file).mtimeMs).toBe(before);
     expect(readdirSync(path.dirname(file))).toEqual(["config.jsonc"]);
@@ -215,6 +215,177 @@ describe("read-only layered configuration files", () => {
       checks += 1;
       return checks === 2 ? Object.assign(stat, { mtimeMs: stat.mtimeMs + 1 }) : stat;
     }) as typeof fstatSync);
+    expectSafeError(() => loadConfigFiles(options));
+  });
+});
+
+function tomlConfig(root: string, content: string | Buffer, privateFile = false): string {
+  mkdirSync(path.join(root, ".nexora"), { mode: privateFile ? 0o700 : 0o755, recursive: true });
+  const file = path.join(root, ".nexora", "config.toml");
+  writeFileSync(file, content, { mode: privateFile ? 0o600 : 0o644 });
+  return file;
+}
+
+describe("TOML configuration files", () => {
+  it("loads user and project config.toml without a schemaVersion and without rewriting files", () => {
+    const options = fixture();
+    const user = tomlConfig(options.homeDirectory, '# user\nmodelName = "user"\nstateDir = "user-state"\n', true);
+    const project = tomlConfig(options.workspaceRoot, "[modelParameters]\ntemperature = 0.5\n");
+    const before = [statSync(user), statSync(project)];
+    const loaded = loadConfigFiles(options);
+    expect(loaded.user).toEqual({ modelName: "user", stateDir: "user-state" });
+    expect(loaded.project).toEqual({ modelParameters: { temperature: 0.5 } });
+    expect(loaded.trust).toBe("untrusted");
+    expect(loaded.formats).toEqual({ user: "toml", project: "toml" });
+    const root = realpathSync(options.workspaceRoot);
+    expect(loaded.projectIdentity).toMatchObject({ workspaceRoot: root, configPath: path.join(root, ".nexora", "config.toml") });
+    expect(loaded.projectIdentity!.hash).toMatch(/^[0-9a-f]{64}$/u);
+    expect([statSync(user).mtimeMs, statSync(project).mtimeMs]).toEqual(before.map((stat) => stat.mtimeMs));
+    expect(readdirSync(path.join(options.homeDirectory, ".nexora"))).toEqual(["config.toml"]);
+  });
+
+  it("mixes formats across layers", () => {
+    const options = fixture();
+    config(options.homeDirectory, '{"schemaVersion":1,"modelName":"user"}', true);
+    tomlConfig(options.workspaceRoot, 'modelName = "project"\n');
+    const loaded = loadConfigFiles(options);
+    expect(loaded.user).toEqual({ modelName: "user" });
+    expect(loaded.project).toEqual({ modelName: "project" });
+    expect(loaded.formats).toEqual({ user: "jsonc", project: "toml" });
+  });
+
+  it("treats an explicit current schemaVersion like an injected one and applies version errors otherwise", () => {
+    const options = fixture();
+    tomlConfig(options.workspaceRoot, 'schemaVersion = 3\nmodelName = "project"\n');
+    expect(loadConfigFiles(options).project).toEqual({ modelName: "project" });
+    tomlConfig(options.workspaceRoot, 'schemaVersion = 99\nmodelName = "project"\n');
+    try {
+      loadConfigFiles(options);
+      expect.fail("configuration should be rejected");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ConfigError);
+      expect((error as ConfigError).code).toBe("CONFIG_SCHEMA_UNSUPPORTED");
+    }
+    for (const version of ["0", '"3"', "-1", "true"]) {
+      tomlConfig(options.workspaceRoot, `schemaVersion = ${version}\n`);
+      expectSafeError(() => loadConfigFiles(options));
+    }
+  });
+
+  it("migrates an explicit older version in memory, like JSONC", () => {
+    const options = fixture();
+    tomlConfig(options.workspaceRoot, 'schemaVersion = 1\nmodelName = "project"\n');
+    expect(loadConfigFiles(options).project).toEqual({ modelName: "project" });
+  });
+
+  it("applies the same unknown-field and layer policy as JSONC", () => {
+    const options = fixture();
+    tomlConfig(options.workspaceRoot, "unknownField = true\n");
+    expectSafeError(() => loadConfigFiles(options));
+    tomlConfig(options.workspaceRoot, 'modelName = "x"\n[modelParameters]\ntemperature = "hot"\n');
+    expectSafeError(() => loadConfigFiles(options));
+  });
+
+  it("rejects a layer that has both config.jsonc and config.toml", () => {
+    const options = fixture();
+    config(options.workspaceRoot, '{"schemaVersion":1}');
+    tomlConfig(options.workspaceRoot, 'modelName = "project"\n');
+    expectSafeError(() => loadConfigFiles(options));
+    rmSync(path.join(options.workspaceRoot, ".nexora"), { recursive: true });
+    config(options.homeDirectory, '{"schemaVersion":1}', true);
+    tomlConfig(options.homeDirectory, 'modelName = "user"\n', true);
+    expectSafeError(() => loadConfigFiles(options));
+    // HOME used as the workspace still has one user layer, so the conflict applies there too.
+    expectSafeError(() => loadConfigFiles({ ...options, workspaceRoot: options.homeDirectory }));
+  });
+
+  it("does not search ancestors for config.toml", () => {
+    const options = fixture();
+    tomlConfig(path.dirname(options.workspaceRoot), 'modelName = "ancestor"\n');
+    expect(loadConfigFiles(options)).toEqual({ projectIdentity: null, trust: "absent" });
+  });
+
+  it.each([
+    "a = ",
+    'a = 1\na = 2\n',
+    "[a]\n[a]\n",
+    "__proto__ = 1\n",
+    'modelName = "x" trailing-secret-content',
+    '"modelName = unterminated-secret-content',
+    "[[modelParameters]]\n",
+  ])("fails closed with a sanitized error for invalid TOML %j", (text) => {
+    const options = fixture();
+    tomlConfig(options.workspaceRoot, text);
+    expectSafeError(() => loadConfigFiles(options));
+  });
+
+  it("rejects a TOML root that is not a table by construction and oversized or non-UTF8 files", () => {
+    const options = fixture();
+    tomlConfig(options.workspaceRoot, Buffer.from([0x61, 0x20, 0x3d, 0x20, 0x22, 0xc0, 0xaf, 0x22]));
+    expectSafeError(() => loadConfigFiles(options));
+    tomlConfig(options.workspaceRoot, Buffer.alloc(maximumConfigFileBytes + 1, 0x20));
+    expectSafeError(() => loadConfigFiles(options));
+    tomlConfig(options.workspaceRoot, `# ${"x".repeat(maximumConfigFileBytes)}\n`);
+    expectSafeError(() => loadConfigFiles(options));
+  });
+
+  it("rejects symlinked, multiply-linked and non-regular config.toml files", () => {
+    const options = fixture();
+    const external = tomlConfig(options.homeDirectory, 'modelName = "user"\n', true);
+    mkdirSync(path.join(options.workspaceRoot, ".nexora"), { mode: 0o755 });
+    const project = path.join(options.workspaceRoot, ".nexora", "config.toml");
+    symlinkSync(external, project);
+    expectSafeError(() => loadConfigFiles(options));
+    rmSync(project);
+    writeFileSync(project, 'modelName = "project"\n', { mode: 0o644 });
+    linkSync(project, path.join(options.workspaceRoot, "other"));
+    expectSafeError(() => loadConfigFiles(options));
+    rmSync(path.join(options.workspaceRoot, "other"));
+    rmSync(project);
+    mkdirSync(project);
+    expectSafeError(() => loadConfigFiles(options));
+    rmSync(project, { recursive: true });
+    rmSync(path.join(options.workspaceRoot, ".nexora"), { recursive: true });
+    symlinkSync(path.dirname(external), path.join(options.workspaceRoot, ".nexora"), "dir");
+    expectSafeError(() => loadConfigFiles(options));
+  });
+
+  it("rejects a dangling config.toml symlink without following it", () => {
+    const options = fixture();
+    mkdirSync(path.join(options.workspaceRoot, ".nexora"), { mode: 0o755 });
+    symlinkSync(path.join(options.workspaceRoot, "missing"), path.join(options.workspaceRoot, ".nexora", "config.toml"));
+    expectSafeError(() => loadConfigFiles(options));
+  });
+
+  it.skipIf(process.platform === "win32")("requires private permissions for the user config.toml and rejects world-writable project files", () => {
+    const options = fixture();
+    const user = tomlConfig(options.homeDirectory, 'modelName = "user"\n', true);
+    chmodSync(user, 0o644);
+    expectSafeError(() => loadConfigFiles(options));
+    chmodSync(user, 0o600);
+    expect(loadConfigFiles(options).user).toEqual({ modelName: "user" });
+    chmodSync(path.dirname(user), 0o755);
+    expectSafeError(() => loadConfigFiles(options));
+    chmodSync(path.dirname(user), 0o700);
+    const project = tomlConfig(options.workspaceRoot, 'modelName = "project"\n');
+    chmodSync(project, 0o666);
+    expectSafeError(() => loadConfigFiles(options));
+  });
+
+  it("rejects path replacement while config.toml is being read", async () => {
+    const options = fixture();
+    const project = tomlConfig(options.workspaceRoot, 'modelName = "project"\n');
+    const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
+    let replaced = false;
+    vi.mocked(readSync).mockImplementation(((...args: Parameters<typeof readSync>) => {
+      const result = actual.readSync(...args);
+      if (!replaced) {
+        replaced = true;
+        renameSync(project, `${project}.old`);
+        writeFileSync(project, 'modelName = "project"\n', { mode: 0o644 });
+      }
+      return result;
+    }) as typeof readSync);
     expectSafeError(() => loadConfigFiles(options));
   });
 });
