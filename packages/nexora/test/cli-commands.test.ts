@@ -163,6 +163,9 @@ describe("doctor/config/auth commands", () => {
     const schema = createIo();
     expect(await runCli(["config", "schema"], schema.io, "0.0.0")).toBe(0);
     expect(JSON.parse(schema.stdout())).toMatchObject({ additionalProperties: false, required: ["schemaVersion"] });
+    expect(JSON.parse(schema.stdout())).toMatchObject({
+      properties: { commands: { additionalProperties: false, properties: { codexPrompts: { type: "boolean" } } } },
+    });
     const home = stateRoot();
     const workspace = stateRoot();
     const configuration = { homeDirectory: home, environment: { NEXORA_MODEL: "not-a-scripted-model" } };

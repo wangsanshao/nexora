@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, type Stats } from "node:fs";
+import { lstatSync, realpathSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
 import { ConfigError, currentConfigSchemaVersion, parseConfigDocument, type ConfigPatch } from "../../application/config/schema.js";
+import { decodeStrictUtf8, optionalStat, readCheckedFile, sameIdentity } from "../fs/bounded-file.js";
 import { assertSafeStatePath } from "../persistence/state-directory.js";
 import { parseJsonc } from "./jsonc.js";
 import { parseToml } from "./toml.js";
@@ -115,27 +116,8 @@ function assertPermissions(stat: Stats, privatePath: boolean): void {
   }
 }
 
-function sameIdentity(left: Stats, right: Stats): boolean {
-  return left.dev === right.dev && left.ino === right.ino;
-}
-
-function sameFile(left: Stats, right: Stats): boolean {
-  return sameIdentity(left, right) && left.size === right.size && left.mtimeMs === right.mtimeMs &&
-    left.ctimeMs === right.ctimeMs && left.mode === right.mode && left.uid === right.uid && left.nlink === right.nlink;
-}
-
-function optionalStat(filePath: string): Stats | null {
-  try {
-    return lstatSync(filePath);
-  } catch (error) {
-    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return null;
-    throw error;
-  }
-}
-
 /** Reads only a direct child of .nexora, with a bounded descriptor and path revalidation. */
 export function readConfigFile(root: string, name: string, privateFile: boolean): ConfigFileSnapshot | null {
-  let fd: number | undefined;
   try {
     if (!["config.jsonc", "config.toml", "trust.json", "trust.json.bak"].includes(name)) throw configFileError();
     const rootBefore = assertConfigDirectory(root, false);
@@ -145,44 +127,19 @@ export function readConfigFile(root: string, name: string, privateFile: boolean)
     const filePath = path.join(directory, name);
     const before = optionalStat(filePath);
     if (!before) return null;
-    const assertFile = (stat: Stats): void => {
+    const bytes = readCheckedFile(filePath, before, (stat) => {
       if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > maximumConfigFileBytes) {
         throw configFileError();
       }
       assertPermissions(stat, privateFile);
-    };
-    assertFile(before);
-    fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-    const opened = fstatSync(fd);
-    assertFile(opened);
-    if (!sameFile(before, opened)) throw configFileError();
-    const buffer = Buffer.alloc(opened.size + 1);
-    let count = 0;
-    while (count < buffer.length) {
-      const read = readSync(fd, buffer, count, buffer.length - count, count);
-      if (read === 0) break;
-      count += read;
-    }
-    const after = fstatSync(fd);
-    assertFile(after);
-    if (count !== opened.size || !sameFile(opened, after) || !sameFile(after, lstatSync(filePath)) ||
-      !sameIdentity(directoryBefore, assertConfigDirectory(directory, privateFile)) ||
+    });
+    if (!sameIdentity(directoryBefore, assertConfigDirectory(directory, privateFile)) ||
       !sameIdentity(rootBefore, assertConfigDirectory(root, false))) {
       throw configFileError();
     }
-    const bytes = buffer.subarray(0, count);
-    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-    return { bytes, text };
+    return { bytes, text: decodeStrictUtf8(bytes) };
   } catch {
     throw configFileError();
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        throw configFileError();
-      }
-    }
   }
 }
 

@@ -372,6 +372,28 @@ describe("provider configuration and invocation-only consent", () => {
     expect(readdirSync(options.workspaceRoot)).toEqual([]);
   });
 
+  it("reads commands.codexPrompts from the user config, reports it, and refuses it from a trusted project", async () => {
+    const options = fixture();
+    expect(read(options).config.commands).toBeUndefined();
+
+    writeConfig(options.homeDirectory, { commands: { codexPrompts: false } }, true);
+    const configuration = read(options);
+    expect(configuration.config.commands).toEqual({ codexPrompts: false });
+    expect(configuration.origins["commands.codexPrompts"]).toEqual({ layer: "user" });
+    let stdout = "";
+    const io = { stdout: { write(text: string) { stdout += text; return true; } }, stderr: { write() { return true; } } };
+    expect(await runConfigCommand(["read"], io, options.workspaceRoot, options)).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({ commands: { codexPrompts: false }, origins: { "commands.codexPrompts": { layer: "user" } } });
+
+    // A project may not set it, so reading fails whether or not the project is trusted.
+    writeConfig(options.workspaceRoot, { commands: { codexPrompts: true } });
+    expect(() => read(options)).toThrow(expect.objectContaining({ code: "CONFIG_POLICY_VIOLATION" }));
+    const identity = loadConfigFiles({ workspaceRoot: options.workspaceRoot, homeDirectory: options.homeDirectory }).projectIdentity!;
+    trustProjectConfig({ workspaceRoot: options.workspaceRoot, expectedHash: identity.hash, homeDirectory: options.homeDirectory });
+    expect(() => read(options)).toThrow(expect.objectContaining({ code: "CONFIG_POLICY_VIOLATION" }));
+    expect(configFailureMessage(new ConfigError("CONFIG_POLICY_VIOLATION"))).toBe("CONFIG_POLICY_VIOLATION");
+  });
+
   it("reads MCP servers from the user config and reports them without values", async () => {
     const options = fixture();
     writeConfig(options.homeDirectory, {

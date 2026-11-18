@@ -60,6 +60,8 @@ const layerOrder = ["user", "project", "environment", "cli", "turn"] as const;
  */
 const profileForbiddenKeys: readonly string[] = [
   "stateDir", "providers", "mcp", "mcp_servers", "allowModelNetwork", "allowMcpNetwork", "network_access",
+  // Which directories are read as commands belongs to the installation, like stateDir.
+  "commands",
 ];
 
 export function planConfigSteps(input: ProfilePlanInput): ConfigPlan {
