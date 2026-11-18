@@ -1,5 +1,5 @@
 import path from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 
 import { openProductionThreadProjection } from "../adapters/persistence/production-thread-storage.js";
 import type { SqliteProjectionStore } from "../adapters/persistence/sqlite-projection-store.js";
@@ -86,6 +86,8 @@ export async function surfaceOptions(
     stateRoot: parsed.stateRoot,
     workspaceRoot: parsed.workspaceRoot,
     cwd: parsed.cwd,
+    // User-layer rules are read from `<home>/.nexora/AGENTS.md` (ADR-0051).
+    homeDirectory: options.configuration?.homeDirectory ?? homedir(),
     ...(options.logger ? { logger: options.logger } : {}),
     ...(options.telemetry ? { telemetry: options.telemetry } : {}),
     ...runtime,

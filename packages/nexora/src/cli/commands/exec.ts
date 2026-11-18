@@ -1,5 +1,5 @@
 import path from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 
 import { ImageFileError, readImageFiles, type ReadImageFile } from "../../adapters/images/node-image-file-reader.js";
 import type { McpToolSource } from "../../adapters/mcp/stdio-mcp-tool-source.js";
@@ -232,6 +232,8 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
       stateRoot,
       threadId: thread,
       workspaceRoot,
+      // User-layer rules are read from `<home>/.nexora/AGENTS.md` (ADR-0051).
+      homeDirectory: runOptions.configuration?.homeDirectory ?? homedir(),
       ...(options ? { cwd: options.cwd } : {}),
       provider: createFakeExecProvider(options ? prompt : "prompt.txt", options?.scriptedToolCall ?? null),
       tools: registry,
