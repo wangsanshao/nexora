@@ -4,7 +4,7 @@
 
 Accepted
 
-阶段 7 前五批（stdio、Streamable HTTP、client-side 校验、取消与握手重试、SSE 断流恢复）在本地 macOS 验收通过后接受。catalog revision（跨 invocation 刷新）与 OAuth 仍未实现。
+阶段 7 前五批（stdio、Streamable HTTP、client-side 校验、取消与握手重试、SSE 断流恢复）在本地 macOS 验收通过后接受。OAuth 仍未实现，设计见 [ADR-0048](./ADR-0048-mcp-oauth-authorization.md)（Proposed）。
 
 ## 实施状态
 
@@ -146,7 +146,7 @@ Streamable HTTP 允许服务器用 `text/event-stream` 承载响应。流在结�
 
 ## 复审条件
 
-- 需要 OAuth、跨 invocation 的会话复用或 mTLS；或需要把 SSE 恢复失败即时暴露给调用方。
+- 需要 OAuth（见 ADR-0048）以外的认证、跨 invocation 的会话复用或 mTLS；或需要把 SSE 恢复失败即时暴露给调用方。
 - 需要把 HTTP 允许的 loopback 规则扩展到远程或企业网关。
 - 需要校验 `format` 或业务级约束（当前只做 2020-12 结构校验）。
 - 需要 reconnect、catalog 变更检测或 MCP doctor；或需要在调用阶段也重试（必须先证明重复执行可检测）。

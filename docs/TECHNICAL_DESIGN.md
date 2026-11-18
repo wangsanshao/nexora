@@ -1174,6 +1174,7 @@ built-in defaults
 - 只有启动握手可重试（一次）；工具调用失败后该 server 在本次 invocation 内不再连接，避免重复副作用。
 - HTTP 响应流中断时用 `Last-Event-ID` 续读（有界重试），续读只重放事件、不重发请求体。
 - catalog 每个 invocation 重新列举；工具 revision 由名字与 `inputSchema` 派生，server 级 `catalogRevision` 汇总暴露契约。
+- HTTP 传输的 OAuth 授权（设计见 ADR-0048，Proposed，实现中）：依据 MCP Authorization 规范 2025-11-25，仅适用于 HTTP，stdio 凭据走环境变量；使用 SDK 的 `OAuthClientProvider`，授权码 + PKCE(S256)，授权与 token 请求必带 `resource`。登录与运行分离：`nexora mcp login/logout <server>` 交互完成授权并把 token 写入 `~/.nexora/mcp-oauth/<key>.json`（目录 0700、文件 0600、跨进程文件锁），exec/tui/app-server 只用已保存 token 并自动 refresh，缺失或失败报 `mcp_auth_required`，Turn 中途绝不打开浏览器；403 `insufficient_scope` 最多 step-up 重试 2 次，失败报 `mcp_scope_insufficient`，其余失败报 `mcp_oauth_failed`。OAuth 请求沿用 `boundedFetch` 约束，授权服务器仅 `https:` 或 loopback `http:`，`--allow-mcp-network` 覆盖授权服务器 host；`auth` 配置只允许用户层与 `--mcp-config`。本期不做 Client ID Metadata Document 与 `client_credentials`/`private_key_jwt`。注意：token 文件是对 §14.2「不提供明文持久化」的有范围例外，需在 ADR-0048 接受时同步修订。
 
 ### 15.2 Skills
 
