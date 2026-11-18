@@ -91,7 +91,7 @@ describe("streamable HTTP MCP transport", () => {
     try {
       expect(source.tools.map((tool) => tool.name)).toEqual(["mcp__remote__lookup"]);
       expect(source.servers).toEqual([{
-        name: "remote", readOnly: true, toolCount: 1, skippedCount: 0,
+        name: "remote", readOnly: true, status: "connected", authStatus: "none", toolCount: 1, skippedCount: 0,
         catalogRevision: expect.stringMatching(/^[0-9a-f]{16}$/) as unknown as string,
       }]);
 

@@ -8,9 +8,10 @@ import {
   ToolExecutionCancelledError,
   ToolExecutionFailedError,
 } from "../../application/tools/tool-execution-envelope.js";
-import { mcpLimits, type McpConfig, type McpServerConfig } from "../../application/tools/mcp-config.js";
+import { mcpLimits, type McpAuthStatus, type McpConfig, type McpServerConfig } from "../../application/tools/mcp-config.js";
 import type { ToolDefinition } from "../../application/tools/tool-registry.js";
 import { boundedFetch } from "./bounded-fetch.js";
+import { mcpAuthStatus } from "./oauth/mcp-auth-status.js";
 import { McpOAuthError, McpOAuthStoreError, type McpOAuthErrorCode } from "./oauth/oauth-errors.js";
 import { McpOAuthStore } from "./oauth/oauth-store.js";
 import { assertOAuthReady, createOAuthHttpTransport, isOAuthServer } from "./oauth/oauth-transport.js";
@@ -36,6 +37,16 @@ export class McpStartError extends Error {
 export interface McpServerSummary {
   readonly name: string;
   readonly readOnly: boolean;
+  /**
+   * `connected` when the server opened and its catalog was snapshotted, or
+   * `failed` when it did not. A failed server contributed no tools, but it no
+   * longer fails the whole invocation unless every server failed.
+   */
+  readonly status: "connected" | "failed";
+  /** Fixed failure code; present only when `status` is `failed`. */
+  readonly errorCode?: McpStartErrorCode;
+  /** OAuth servers report their login state; stdio servers report `none`. */
+  readonly authStatus: McpAuthStatus;
   /** Tools exposed after the allowlist, schema and size checks. */
   readonly toolCount: number;
   /** Tools the server offered that were not exposed. */
@@ -44,8 +55,9 @@ export interface McpServerSummary {
    * Hash of the exposed tool contracts. Equal revisions across invocations mean
    * the same tools with the same schemas; a change is visible after comparing
    * two runs and invalidates approvals recorded against the old contracts.
+   * Absent for a failed server, which has no catalog.
    */
-  readonly catalogRevision: string;
+  readonly catalogRevision?: string;
 }
 
 export interface McpToolSource {
@@ -336,46 +348,48 @@ export async function openMcpTools(config: McpConfig, options: OpenMcpToolSource
     await Promise.allSettled(clients.map((client) => client.close()));
   };
 
+  let firstFailure: McpStartError | null = null;
+
   try {
     for (const server of config.servers) {
       if (options.signal?.aborted) throw new McpStartError("mcp_server_unavailable");
-      let listed: Array<Record<string, unknown>> | null = null;
-      let classify: OAuthClassifier | undefined;
-      if (isOAuthServer(server)) {
-        // No saved login means no request at all: not even discovery.
-        try {
-          assertOAuthReady(server, oauth.store, oauth.allowNetwork);
-        } catch (error) {
-          throw error instanceof McpOAuthError ? new McpStartError(error.code, server.name, error.cause) : error;
-        }
-      }
-      // Only the handshake is retried: it performs no side effect, unlike a tool
-      // call. Two attempts cover a transient spawn or connection failure.
-      for (let attempt = 1; attempt <= 2 && listed === null; attempt += 1) {
-        const client = new Client({ name: "nexora", version: options.version }, { capabilities: {} });
-        const built = transportFor(server, server.timeoutMs, oauth);
-        const transport = built.transport;
-        classify = built.classify;
-        clients.push(client);
-        try {
-          await withTimeout(client.connect(transport), startTimeoutMs, () => {
-            void client.close().catch(() => undefined);
-          });
-          const deadline = AbortSignal.timeout(startTimeoutMs);
-          listed = await withTimeout(listAllTools(client, deadline, server.timeoutMs), startTimeoutMs, () => {
-            void client.close().catch(() => undefined);
-          });
-        } catch (error) {
-          await client.close().catch(() => undefined);
-          // An authorisation problem will not fix itself in 200 ms.
-          const authFailure = classify?.(error);
-          if (authFailure !== undefined) throw new McpStartError(authFailure.code, server.name, authFailure.cause);
-          if (attempt === 2) throw new McpStartError("mcp_tools_unavailable");
-          await delay(200);
-        }
-      }
-      if (listed === null) throw new McpStartError("mcp_tools_unavailable");
       try {
+        let listed: Array<Record<string, unknown>> | null = null;
+        let classify: OAuthClassifier | undefined;
+        if (isOAuthServer(server)) {
+          // No saved login means no request at all: not even discovery.
+          try {
+            assertOAuthReady(server, oauth.store, oauth.allowNetwork);
+          } catch (error) {
+            throw error instanceof McpOAuthError ? new McpStartError(error.code, server.name, error.cause) : error;
+          }
+        }
+        // Only the handshake is retried: it performs no side effect, unlike a tool
+        // call. Two attempts cover a transient spawn or connection failure.
+        for (let attempt = 1; attempt <= 2 && listed === null; attempt += 1) {
+          const client = new Client({ name: "nexora", version: options.version }, { capabilities: {} });
+          const built = transportFor(server, server.timeoutMs, oauth);
+          const transport = built.transport;
+          classify = built.classify;
+          clients.push(client);
+          try {
+            await withTimeout(client.connect(transport), startTimeoutMs, () => {
+              void client.close().catch(() => undefined);
+            });
+            const deadline = AbortSignal.timeout(startTimeoutMs);
+            listed = await withTimeout(listAllTools(client, deadline, server.timeoutMs), startTimeoutMs, () => {
+              void client.close().catch(() => undefined);
+            });
+          } catch (error) {
+            await client.close().catch(() => undefined);
+            // An authorisation problem will not fix itself in 200 ms.
+            const authFailure = classify?.(error);
+            if (authFailure !== undefined) throw new McpStartError(authFailure.code, server.name, authFailure.cause);
+            if (attempt === 2) throw new McpStartError("mcp_tools_unavailable");
+            await delay(200);
+          }
+        }
+        if (listed === null) throw new McpStartError("mcp_tools_unavailable");
         let accepted = 0;
         let skipped = 0;
         const contracts: string[][] = [];
@@ -395,19 +409,41 @@ export async function openMcpTools(config: McpConfig, options: OpenMcpToolSource
         servers.push(Object.freeze({
           name: server.name,
           readOnly: server.readOnly,
+          status: "connected",
+          authStatus: mcpAuthStatus(server, oauth.store),
           toolCount: accepted,
           skippedCount: skipped,
           // Sorted so a server that reorders its catalog reports the same
           // revision; only a changed contract set counts as a change.
           catalogRevision: shortHash(contracts.sort((left, right) => left[0]!.localeCompare(right[0]!))),
         }));
-      } catch {
-        throw new McpStartError("mcp_tools_unavailable");
+      } catch (error) {
+        // One server's failure no longer fails the whole invocation: record it
+        // and carry on to the next, so a single broken server cannot keep the
+        // rest of the TUI/exec from starting.
+        const failure = error instanceof McpStartError ? error : new McpStartError("mcp_server_unavailable");
+        if (firstFailure === null) firstFailure = failure;
+        servers.push(Object.freeze({
+          name: server.name,
+          readOnly: server.readOnly,
+          status: "failed",
+          errorCode: failure.code,
+          authStatus: mcpAuthStatus(server, oauth.store),
+          toolCount: 0,
+          skippedCount: 0,
+        }));
       }
     }
   } catch (error) {
     await closeAll();
     throw error instanceof McpStartError ? error : new McpStartError("mcp_server_unavailable");
+  }
+
+  // The original whole-invocation semantics only survive when nothing opened:
+  // every configured server failed, so the caller still gets an exit-1 failure.
+  if (config.servers.length > 0 && servers.every((server) => server.status === "failed")) {
+    await closeAll();
+    throw firstFailure ?? new McpStartError("mcp_tools_unavailable");
   }
 
   return {

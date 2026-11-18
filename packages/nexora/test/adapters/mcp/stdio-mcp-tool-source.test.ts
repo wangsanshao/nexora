@@ -63,7 +63,7 @@ describe("stdio MCP tool source", () => {
         "mcp__fake__huge", "mcp__fake__sleep",
       ]);
       expect(source.servers).toEqual([{
-        name: "fake", readOnly: true, toolCount: 6, skippedCount: 1,
+        name: "fake", readOnly: true, status: "connected", authStatus: "none", toolCount: 6, skippedCount: 1,
         catalogRevision: expect.stringMatching(/^[0-9a-f]{16}$/) as unknown as string,
       }]);
       const echo = source.tools.find((tool) => tool.name === "mcp__fake__echo")!;
@@ -92,7 +92,7 @@ describe("stdio MCP tool source", () => {
     try {
       expect(source.tools.map((tool) => tool.name).sort()).toEqual(["mcp__fake__count", "mcp__fake__echo"]);
       expect(source.servers).toEqual([{
-        name: "fake", readOnly: true, toolCount: 2, skippedCount: 5,
+        name: "fake", readOnly: true, status: "connected", authStatus: "none", toolCount: 2, skippedCount: 5,
         catalogRevision: expect.stringMatching(/^[0-9a-f]{16}$/) as unknown as string,
       }]);
     } finally {
@@ -178,6 +178,32 @@ describe("stdio MCP tool source", () => {
     expect(error).toBeInstanceOf(McpStartError);
     expect((error as McpStartError).code).toBe("mcp_tools_unavailable");
     expect((error as McpStartError).message).not.toContain("nexora-mcp-fixture-does-not-exist");
+  }, 20_000);
+
+  it("degrades one failed server instead of failing the whole invocation", async () => {
+    const mixed = parseMcpConfig({
+      schemaVersion: 1,
+      servers: [
+        { name: "good", command: process.execPath, args: [fixture], readOnly: true, timeoutMs: 5_000 },
+        { name: "missing", command: "nexora-mcp-fixture-does-not-exist", timeoutMs: 2_000 },
+      ],
+    });
+    const source = await openMcpTools(mixed, { version: "test", startTimeoutMs: 5_000 });
+    try {
+      expect(source.tools.map((tool) => tool.name)).toContain("mcp__good__echo");
+      expect(source.servers).toEqual([
+        {
+          name: "good", readOnly: true, status: "connected", authStatus: "none", toolCount: 6, skippedCount: 1,
+          catalogRevision: expect.stringMatching(/^[0-9a-f]{16}$/) as unknown as string,
+        },
+        {
+          name: "missing", readOnly: false, status: "failed", errorCode: "mcp_tools_unavailable",
+          authStatus: "none", toolCount: 0, skippedCount: 0,
+        },
+      ]);
+    } finally {
+      await source.close();
+    }
   }, 20_000);
 
   it("retries only the handshake, then serves the catalog from the second spawn", async () => {

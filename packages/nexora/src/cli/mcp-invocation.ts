@@ -50,8 +50,17 @@ export async function openInvocationMcp(
     });
     // One record per server: comparing two invocations' records shows a changed
     // catalog, and the revision is what approvals were bound to. `server` is not
-    // a telemetry attribute key, so it stays in the local log.
+    // a telemetry attribute key, so it stays in the local log. A failed server
+    // only logs its name, fixed code and tool count: never a path or a secret.
     for (const server of source.servers) {
+      if (server.status === "failed") {
+        runOptions.logger?.info("mcp.server.failed", {
+          server: server.name,
+          errorCode: server.errorCode,
+          toolCount: server.toolCount,
+        });
+        continue;
+      }
       runOptions.logger?.info("mcp.server.catalog", {
         server: server.name,
         toolCount: server.toolCount,

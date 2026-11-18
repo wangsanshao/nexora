@@ -78,7 +78,7 @@ describe("MCP catalog across invocations", () => {
         }],
       }), { version: "test", startTimeoutMs: 5_000 });
       try {
-        return source.servers[0]!.catalogRevision;
+        return source.servers[0]!.catalogRevision!;
       } finally {
         await source.close();
       }
