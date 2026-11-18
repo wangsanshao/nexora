@@ -62,7 +62,11 @@ export function assertOAuthReady(server: McpOAuthHttpServerConfig, store: McpOAu
 }
 
 export function createOAuthHttpTransport(server: McpOAuthHttpServerConfig, options: OAuthHttpTransportOptions): OAuthHttpTransport {
+  // The provider needs the guarded fetch and the guarded fetch needs the provider
+  // (401 handling); the hook only runs on a request, after both exist.
+  let provider: NexoraOAuthProvider | undefined;
   const guarded = createMcpOAuthFetch({
+    refreshRejectedToken: (token) => provider!.refreshRejectedToken(token),
     serverName: server.name,
     serverUrl: server.url,
     headers: server.headers,
@@ -70,7 +74,7 @@ export function createOAuthHttpTransport(server: McpOAuthHttpServerConfig, optio
     allowNetwork: options.allowNetwork,
     ...(options.baseFetch === undefined ? {} : { base: options.baseFetch }),
   });
-  const provider = new NexoraOAuthProvider({
+  provider = new NexoraOAuthProvider({
     store: options.store,
     serverKey: deriveMcpOAuthKey(server.name, server.url),
     serverName: server.name,

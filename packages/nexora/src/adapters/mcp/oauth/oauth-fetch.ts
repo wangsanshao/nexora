@@ -14,7 +14,12 @@
  * - any other origin (authorization server, registration endpoint, resource
  *   metadata host) needs the per-invocation `--allow-mcp-network` consent and
  *   must be https, or http on a loopback host;
- * - repeated 403 `insufficient_scope` answers stop after two step-up retries.
+ * - repeated 403 `insufficient_scope` answers stop after two step-up retries;
+ * - a 401 for a request that carried a bearer token is handled here (when
+ *   `refreshRejectedToken` is given) instead of by the SDK: the refresh runs
+ *   under the credential store lock, the request is retried once with the
+ *   resulting token, and a second 401 is `mcp_auth_required`. The SDK never
+ *   sees that 401, so it never starts its own unlocked refresh.
  */
 
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
@@ -45,6 +50,11 @@ export interface CreateMcpOAuthFetchOptions {
   readonly timeoutMs: number;
   /** `--allow-mcp-network`: consent to reach hosts other than the server's own. */
   readonly allowNetwork: boolean;
+  /**
+   * Called with the access token the server rejected (401); resolves to the
+   * token to retry with. Runtime (non-interactive) only; `mcp login` has no token to refresh.
+   */
+  readonly refreshRejectedToken?: (rejectedAccessToken: string) => Promise<string>;
   /** Replaces the bounded fetch; tests only. */
   readonly base?: FetchLike;
 }
@@ -77,8 +87,21 @@ export function createMcpOAuthFetch(options: CreateMcpOAuthFetchOptions): { read
       if (/^\s*bearer\s/i.test(headers.get("authorization") ?? "")) throw failed();
     }
 
-    const response = await base(input, { ...init, headers });
+    let response = await base(input, { ...init, headers });
     if (!sameOrigin) return response;
+
+    const rejected = response.status === 401 ? /^\s*bearer\s+(\S+)\s*$/i.exec(headers.get("authorization") ?? "")?.[1] : undefined;
+    if (rejected !== undefined && options.refreshRejectedToken !== undefined) {
+      await response.body?.cancel();
+      const fresh = await options.refreshRejectedToken(rejected);
+      const retryHeaders = new Headers(headers);
+      retryHeaders.set("authorization", `Bearer ${fresh}`);
+      response = await base(input, { ...init, headers: retryHeaders });
+      if (response.status === 401) {
+        await response.body?.cancel();
+        throw new McpOAuthError("mcp_auth_required", options.serverName);
+      }
+    }
 
     if (response.status === 403 && /\berror="?insufficient_scope\b/i.test(response.headers.get("www-authenticate") ?? "")) {
       state.scopeInsufficientSeen = true;

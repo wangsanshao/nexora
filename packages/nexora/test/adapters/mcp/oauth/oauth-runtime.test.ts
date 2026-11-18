@@ -229,6 +229,21 @@ describe("refresh", () => {
   });
 });
 
+/** Runs `count` real processes that each open the server and call one tool against the shared store. */
+function runWorkers(world: FakeOAuthWorld, directory: string, count: number): Promise<Array<{ code: number | null; stdout: string; stderr: string }>> {
+  const worker = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures/mcp-oauth-runtime-worker.mjs");
+  return Promise.all(Array.from({ length: count }, () => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+    const child = spawn(process.execPath, [worker, world.mcpUrl, directory], { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
+    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+  })));
+}
+
+const workerSuccess = JSON.stringify({ ok: true, output: { content: [{ type: "text", text: "lookup:k" }] } });
+
 describe("concurrent refresh", () => {
   it("two openings in one process spend the rotating refresh token once", async () => {
     const { world, store, key } = await setup({ refreshDelayMs: 150 });
@@ -243,15 +258,7 @@ describe("concurrent refresh", () => {
   it("two processes refreshing at once do not invalidate each other's rotated token", async () => {
     const { world, store, key, directory } = await setup({ refreshDelayMs: 300 });
     await expireAccessToken(store, key);
-    const worker = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures/mcp-oauth-runtime-worker.mjs");
-    const runs = await Promise.all([0, 1].map(() => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
-      const child = spawn(process.execPath, [worker, world.mcpUrl, directory], { stdio: ["ignore", "pipe", "pipe"] });
-      let stdout = "";
-      let stderr = "";
-      child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
-      child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
-      child.on("close", (code) => resolve({ code, stdout, stderr }));
-    })));
+    const runs = await runWorkers(world, directory, 2);
     expect(runs.map((run) => run.stdout.trim()), runs.map((run) => run.stderr).join("\n"))
       .toEqual(Array(2).fill(JSON.stringify({ ok: true, output: { content: [{ type: "text", text: "lookup:k" }] } })));
     expect(world.tokenRequests("refresh_token")).toHaveLength(1);
@@ -261,6 +268,30 @@ describe("concurrent refresh", () => {
     expect(world.mcpRequestsWithToken(stored.accessToken).length).toBeGreaterThan(0);
     expect(store.loginState(key)).toBe("authenticated");
   }, 60_000);
+
+  it("two processes whose token is rejected with 401 do not spend the rotating refresh token twice", async () => {
+    // The access token is still valid by the clock, so the expiry path (which
+    // holds the file lock) is not taken: the server answers 401 instead and the
+    // SDK refreshes from the transport.
+    const { world, store, key, directory } = await setup({ refreshDelayMs: 300 });
+    world.revokeAccessTokens();
+    const runs = await runWorkers(world, directory, 2);
+    expect(runs.map((run) => run.stdout.trim()), runs.map((run) => run.stderr).join("\n")).toEqual(Array(2).fill(workerSuccess));
+    expect(world.refreshReuseDetected).toBe(0);
+    expect(world.tokenRequests("refresh_token")).toHaveLength(1);
+    expect(store.loginState(key)).toBe("authenticated");
+    expect(world.mcpRequestsWithToken(store.read(key)!.tokens!.accessToken).length).toBeGreaterThan(0);
+  }, 60_000);
+
+  it("two openings in one process whose token is rejected with 401 refresh once", async () => {
+    const { world, store, key } = await setup({ refreshDelayMs: 150 });
+    world.revokeAccessTokens();
+    const sources = await Promise.all([open(world, store), open(world, store)]);
+    expect(await Promise.all(sources.map((source) => call(source)))).toHaveLength(2);
+    expect(world.refreshReuseDetected).toBe(0);
+    expect(world.tokenRequests("refresh_token")).toHaveLength(1);
+    expect(store.loginState(key)).toBe("authenticated");
+  });
 });
 
 describe("scope step-up", () => {

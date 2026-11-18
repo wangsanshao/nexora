@@ -224,12 +224,43 @@ export class NexoraOAuthProvider implements OAuthClientProvider {
   }
 
   async #refreshLocked(): Promise<OAuthTokens | undefined> {
+    const after = await this.#refreshUnderLock((current) => !isMcpOAuthTokenExpired(current));
+    if (after === undefined || isMcpOAuthTokenExpired(after)) return undefined;
+    this.#observedRefresh = { token: after.refreshToken };
+    return toSdkTokens(after);
+  }
+
+  /**
+   * The resource server answered 401 to a request that carried `rejectedAccessToken`
+   * (the clock said it was still valid: revoked, or clock skew). Refreshes under
+   * the same store lock as an expiry-triggered refresh, so concurrent processes
+   * cannot spend one rotating refresh token twice. Inside the lock the store is
+   * read again: if another process already replaced the rejected token with one
+   * that is still valid, that token is returned and no refresh request is made.
+   * Resolves to the access token to retry with; fails with the usual fixed
+   * errors (`mcp_auth_required` when there is nothing to refresh with, or the
+   * authorization server refuses). Non-interactive providers only.
+   */
+  async refreshRejectedToken(rejectedAccessToken: string): Promise<string> {
+    if (this.#options.interactive) throw this.#authRequired();
+    const after = await this.#refreshUnderLock((current) => current.accessToken !== rejectedAccessToken && !isMcpOAuthTokenExpired(current));
+    if (after === undefined || after.accessToken === rejectedAccessToken || isMcpOAuthTokenExpired(after)) throw this.#authRequired();
+    this.#observedRefresh = { token: after.refreshToken };
+    return after.accessToken;
+  }
+
+  /**
+   * Takes the store lock, re-reads the record and, unless `alreadyRefreshed`
+   * says another process got there first, runs the SDK's `auth()` inside it.
+   * Returns the tokens as stored afterwards.
+   */
+  async #refreshUnderLock(alreadyRefreshed: (current: McpOAuthStoredTokens) => boolean): Promise<McpOAuthStoredTokens | undefined> {
     const { store, serverKey, serverUrl, fetch } = this.#options;
     try {
       await store.withLock(serverKey, async () => {
         // Another process may have refreshed while we waited for the lock.
         const current = this.#read()?.tokens;
-        if (current === undefined || !isMcpOAuthTokenExpired(current) || current.refreshToken === undefined) return;
+        if (current === undefined || current.refreshToken === undefined || alreadyRefreshed(current)) return;
         const result = await refreshOwner.run(this, () => auth(this, { serverUrl, ...(fetch === undefined ? {} : { fetchFn: fetch }) }));
         if (result !== "AUTHORIZED") throw this.#authRequired();
       });
@@ -240,10 +271,7 @@ export class NexoraOAuthProvider implements OAuthClientProvider {
       if (error instanceof OAuthError) throw this.#authRequired();
       throw this.#failed();
     }
-    const after = this.#read()?.tokens;
-    if (after === undefined || isMcpOAuthTokenExpired(after)) return undefined;
-    this.#observedRefresh = { token: after.refreshToken };
-    return toSdkTokens(after);
+    return this.#read()?.tokens;
   }
 
   async saveTokens(tokens: OAuthTokens): Promise<void> {
