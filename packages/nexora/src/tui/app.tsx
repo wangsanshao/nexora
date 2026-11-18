@@ -17,6 +17,7 @@ import {
 import type { TuiStatusItem } from "../application/config/schema.js";
 import type { TuiEntry } from "./transcript.js";
 import type { TuiSessionView } from "./session.js";
+import { completeSlashCommand, formatSlashRows, moveSlashIndex, slashSuggestions } from "./slash-commands.js";
 import { createTheme, diffTone, runningFrame, type TuiTheme, type TuiTone } from "./theme.js";
 
 /** Semantic tones map onto terminal colours Ink/chalk actually know. */
@@ -99,6 +100,14 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const frame = useRef(0);
   frame.current += 1;
   const picker = view.picker;
+  // Highlight and Esc-dismissal belong to one composer text; any edit resets both.
+  const [slashState, setSlashState] = useState<{ readonly text: string; readonly index: number; readonly dismissed: boolean }>(
+    { text: "", index: 0, dismissed: false },
+  );
+  const modalOpen = view.modelPicker !== null || picker !== null || view.approval !== null;
+  const slashCurrent = slashState.text === composer ? slashState : { text: composer, index: 0, dismissed: false };
+  const suggestions = modalOpen || slashCurrent.dismissed ? [] : slashSuggestions(composer);
+  const slashIndex = Math.min(slashCurrent.index, Math.max(0, suggestions.length - 1));
 
   useEffect(() => session.onChange(() => setView(session.view())), [session]);
 
@@ -163,9 +172,30 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       void session.openPicker();
       return;
     }
+    const selectedCommand = suggestions[slashIndex];
+    if (selectedCommand !== undefined) {
+      if (key.downArrow || key.upArrow) {
+        setSlashState({ text: composer, index: moveSlashIndex(slashIndex, key.downArrow ? 1 : -1, suggestions.length), dismissed: false });
+        return;
+      }
+      if (key.escape) {
+        setSlashState({ text: composer, index: slashIndex, dismissed: true });
+        return;
+      }
+      if (key.tab) {
+        setComposer(completeSlashCommand(selectedCommand));
+        return;
+      }
+    }
     if (key.return || input.includes("\r") || input.includes("\n")) {
       // A paste can arrive as one chunk that ends with a newline.
       const head = input.split(/[\r\n]/, 1)[0] ?? "";
+      // A half-typed command is completed, never submitted as a prompt; a
+      // command typed in full falls through and runs.
+      if (selectedCommand !== undefined && head === "" && composer !== selectedCommand.name) {
+        setComposer(completeSlashCommand(selectedCommand));
+        return;
+      }
       const text = `${composer}${head}`.trim();
       // Slash commands are handled before submission so a mistyped model name
       // never reaches the model as a prompt.
@@ -208,7 +238,6 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   useEffect(() => { onReady?.(); }, [onReady]);
 
   const usageBar = formatUsageBar(view.usage);
-  const modalOpen = view.modelPicker !== null || picker !== null || view.approval !== null;
   // Modal states own the footer; otherwise the configured items come first and
   // the key hints follow, so discoverability does not depend on the order.
   const modalStatus = view.modelPicker !== null
@@ -320,6 +349,16 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
             : `> ${composer}${modalOpen ? "" : "▌"}`}
         </Text>
       </Box>
+      {suggestions.length === 0 ? null : (
+        <Box flexDirection="column">
+          {formatSlashRows(suggestions, slashIndex, columns).map((row, index) => (
+            <Text key={suggestions[index]!.name} bold={index === slashIndex}
+              {...paint(theme, index === slashIndex ? theme.tone.header : theme.tone.chrome)}>
+              {row}
+            </Text>
+          ))}
+        </Box>
+      )}
       {view.attachments.length === 0 ? null : (
         <Text {...paint(theme, "warning")}>
           {truncateToColumns(

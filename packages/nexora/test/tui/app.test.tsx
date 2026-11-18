@@ -82,6 +82,13 @@ class FakeSession implements TuiSessionPort {
   interrupts = 0;
   closed = false;
   readonly attached: string[] = [];
+  readonly modelCommands: string[] = [];
+
+  applyModelCommand(text: string): boolean {
+    if (!text.startsWith("/model")) return false;
+    this.modelCommands.push(text);
+    return true;
+  }
 
   constructor(view: TuiSessionView) {
     this.#view = view;
@@ -608,6 +615,162 @@ describe("TuiApp", () => {
       const frame = stripAnsi(renderTerminal(view, 100).stdout.frames.at(-1) ?? "");
       expect(frame).not.toContain("Ask nexora to do anything");
       expect(frame).not.toContain("▌");
+    });
+  });
+  describe("slash command candidates", () => {
+    const down = "\u001b[B";
+    const up = "\u001b[A";
+
+    it("opens on a slash, filters by prefix and hides when nothing matches", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/");
+      await flush();
+      let frame = app.lastFrame() ?? "";
+      expect(frame).toContain("> /model");
+      expect(frame).toContain("  /attach");
+      expect(frame).toContain("  /detach");
+      expect(frame).not.toContain("\u001b[");
+
+      app.stdin.write("d");
+      await flush();
+      frame = app.lastFrame() ?? "";
+      expect(frame).toContain("> /detach");
+      expect(frame).not.toContain("attach an image");
+
+      app.stdin.write("x");
+      await flush();
+      frame = app.lastFrame() ?? "";
+      expect(frame).not.toContain("clear attached images");
+      expect(frame).toContain("> /dx");
+      app.unmount();
+    });
+
+    it("moves the highlight with the arrow keys and completes with Tab", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/");
+      await flush();
+      app.stdin.write(down);
+      await flush();
+      expect(app.lastFrame()).toContain("> /attach");
+      app.stdin.write(up);
+      await flush();
+      expect(app.lastFrame()).toContain("> /model");
+
+      app.stdin.write(down);
+      await flush();
+      app.stdin.write("\t");
+      await flush();
+      expect(app.lastFrame()).toContain("> /attach ▌");
+      expect(app.lastFrame()).not.toContain("clear attached images");
+      expect(session.submissions).toEqual([]);
+      app.unmount();
+    });
+
+    it("completes with Enter instead of submitting a half-typed command", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/at");
+      await flush();
+      app.stdin.write("\r");
+      await flush();
+      expect(session.submissions).toEqual([]);
+      expect(app.lastFrame()).toContain("> /attach ▌");
+
+      app.stdin.write("pic.png\r");
+      await flush();
+      expect(session.attached).toEqual(["pic.png"]);
+      app.unmount();
+    });
+
+    it("completes /model with a trailing space and still runs the full command", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/mo");
+      await flush();
+      app.stdin.write("\t");
+      await flush();
+      expect(app.lastFrame()).toContain("> /model ▌");
+      app.stdin.write("gpt\r");
+      await flush();
+      expect(session.modelCommands).toEqual(["/model gpt"]);
+      expect(session.submissions).toEqual([]);
+      app.unmount();
+    });
+
+    it("runs a fully typed command on Enter", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/detach");
+      await flush();
+      session.attachImages(["a.png"]);
+      await flush();
+      app.stdin.write("\r");
+      await flush();
+      expect(session.attached).toEqual([]);
+      expect(session.submissions).toEqual([]);
+      app.unmount();
+    });
+
+    it("closes on Esc but keeps the input, and reopens after an edit", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/a");
+      await flush();
+      expect(app.lastFrame()).toContain("> /attach");
+      app.stdin.write("\u001b");
+      await flush();
+      expect(app.lastFrame()).not.toContain("attach an image");
+      expect(app.lastFrame()).toContain("> /a▌");
+
+      app.stdin.write("t");
+      await flush();
+      expect(app.lastFrame()).toContain("attach an image");
+      app.unmount();
+    });
+
+    it("stays hidden while a modal owns the keyboard", async () => {
+      const picker = renderTerminal(baseView({ picker: { items: [], index: 0 } }), 80);
+      picker.stdin.feed("/");
+      await flush();
+      expect(stripAnsi(picker.stdout.lastFrame())).not.toContain("attach an image");
+      picker.instance.unmount();
+
+      const model = renderTerminal(baseView({ modelPicker: { items: [], index: 0 } }), 80);
+      model.stdin.feed("/");
+      await flush();
+      expect(stripAnsi(model.stdout.lastFrame())).not.toContain("attach an image");
+      model.instance.unmount();
+
+      const approval = new FakeSession(baseView({ running: true, status: "awaitingApproval" }));
+      const app = render(<TuiApp session={approval} onExit={() => undefined} />);
+      approval.requestApproval({
+        approvalId: "a", toolName: "read_file", risk: "read", purpose: null,
+        title: "approval · read_file (read)", target: null, argumentsHash: "sha256:x",
+      });
+      app.stdin.write("/");
+      await flush();
+      expect(app.lastFrame()).not.toContain("attach an image");
+      app.unmount();
+    });
+
+    it("keeps candidate rows inside the terminal width", async () => {
+      for (const columns of [20, 40, 80]) {
+        const { instance, stdout, stdin } = renderTerminal(baseView(), columns);
+        stdin.feed("/");
+        await flush();
+        const frame = stripAnsi(stdout.lastFrame());
+        expect(frame).toContain("> /model");
+        for (const line of frame.split("\n")) expect(displayWidth(line)).toBeLessThanOrEqual(columns);
+        instance.unmount();
+      }
     });
   });
 });
