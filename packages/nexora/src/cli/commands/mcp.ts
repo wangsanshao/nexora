@@ -1,5 +1,5 @@
-import { deriveMcpOAuthKey, McpOAuthStore } from "../../adapters/mcp/oauth/oauth-store.js";
-import { isOAuthServer } from "../../adapters/mcp/oauth/oauth-transport.js";
+import { mcpAuthStatus } from "../../adapters/mcp/oauth/mcp-auth-status.js";
+import { McpOAuthStore } from "../../adapters/mcp/oauth/oauth-store.js";
 import { McpConfigError, summarizeMcpServers } from "../../application/tools/mcp-config.js";
 import { readMcpConfigDocument } from "../mcp-invocation.js";
 import { runMcpLogin, runMcpLogout, type McpAuthContext } from "./mcp-login.js";
@@ -63,10 +63,7 @@ export async function runMcpCommand(args: readonly string[], io: CommandIo, cont
     version: 0,
     type: "mcp_status",
     schemaVersion: config.schemaVersion,
-    servers: summarizeMcpServers(config.servers, (server) => {
-      if (!isOAuthServer(server)) return "none";
-      return store.loginState(deriveMcpOAuthKey(server.name, server.url));
-    }),
+    servers: summarizeMcpServers(config.servers, (server) => mcpAuthStatus(server, store)),
   })}\n`);
   return 0;
 }
