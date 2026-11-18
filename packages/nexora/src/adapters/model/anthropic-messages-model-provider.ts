@@ -17,6 +17,7 @@ import {
   type ModelUsage,
   type ResolvedModel,
 } from "../../ports/model-provider.js";
+import { fragmentWireRole } from "./fragment-roles.js";
 import { sanitizeProviderCode } from "./openai-responses-error.js";
 import { assertNoResponsesOnlyParameters } from "./responses-only-parameters.js";
 
@@ -331,8 +332,8 @@ export function buildMessagesRequest(model: string, request: ModelRequest, capab
   };
 
   for (const fragment of snapshot.context.fragments) {
-    if (fragment.role === "system") system.push(fragment.content);
-    else messages.push({ role: fragment.role, content: [{ type: "text", text: fragment.content }] });
+    if (fragmentWireRole(fragment) === "system") system.push(fragment.content);
+    else messages.push({ role: "user", content: [{ type: "text", text: fragment.content }] });
   }
 
   for (const item of request.input) {

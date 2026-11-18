@@ -49,12 +49,13 @@ import { ModelProviderError, parseResolvedModel, type ModelProvider, type ModelR
 import { copyImageInputs } from "../agent/image-input.js";
 import { imageInputsFitBudget, type UserImage } from "../../domain/image-input.js";
 import { HeuristicTokenEstimator } from "../../adapters/model/heuristic-token-estimator.js";
-import { compactionSummaryFragmentKey } from "../../domain/compaction.js";
+import { COMPACTION_SUMMARY_FRAGMENT_PRIORITY, compactionSummaryFragmentKey } from "../../domain/compaction.js";
 import type { IdSource } from "../../ports/id-source.js";
 import { nullLogger, type Logger } from "../../ports/logger.js";
 import { nullTelemetry, type Telemetry, type TelemetrySpan } from "../../ports/telemetry.js";
 import type { CommittedCommandResult } from "../actor/thread-actor.js";
 import type { AgentStreamDelta } from "../agent/stream-delta.js";
+import { RUNTIME_STEP_SNAPSHOT_LIMITS } from "./step-snapshot-limits.js";
 
 export interface AgentClientOptions {
   readonly stateRoot: string;
@@ -665,7 +666,7 @@ export class AgentClient {
       recordIds: this.#ids.recordIds,
       internalCommandIds: this.#ids.internalCommandIds,
       stepSnapshotMaterialSource: (request) => this.#material(request),
-      stepSnapshotLimits: stepSnapshotLimits,
+      stepSnapshotLimits: RUNTIME_STEP_SNAPSHOT_LIMITS,
       ...(this.#budget ? { contextBudget: this.#budget } : {}),
       imageInputBudget: {
         limits: { ...this.#requestLimits, maxImageStringBytes: this.#requestLimits.inputJson.maxStringBytes },
@@ -681,6 +682,20 @@ export class AgentClient {
     });
   }
 
+  /**
+   * Synchronous StepSnapshot material, called once per Step by the actor.
+   *
+   * Attach point for Turn-level context (ADR-0050, G3, not implemented here):
+   * the future ContextAssembler resolves rules/skills/commands asynchronously at
+   * the start of `runTurn` (before `#ensureThread`), freezes the result in a
+   * per-Turn field, and this method only merges that frozen list into
+   * `context.fragments` next to the compaction summary. It must never do I/O:
+   * every Step of a Turn has to see identical fragments. Ordering and the
+   * priority bands are applied later by `captureStepSnapshot`, and fragment and
+   * tool-spec size is charged by the actor's context budget, so a producer only
+   * has to supply `{ key, role: "system", priority, content, contentHash }` and
+   * stay below `RUNTIME_STEP_SNAPSHOT_LIMITS`.
+   */
   #material(request: Parameters<ThreadActorOptions["stepSnapshotMaterialSource"]>[0]) {
     const active = this.#turnModel ?? this.#model;
     const checkpoint = request.state.checkpoints.at(-1);
@@ -714,7 +729,7 @@ export class AgentClient {
         windowId: `window-${request.stepId}`,
         itemIds: items.map(({ id }) => id),
         fragments: checkpoint?.summary ? [{
-          key: compactionSummaryFragmentKey(checkpoint.checkpointId), role: "system" as const, priority: 0,
+          key: compactionSummaryFragmentKey(checkpoint.checkpointId), role: "system" as const, priority: COMPACTION_SUMMARY_FRAGMENT_PRIORITY,
           content: checkpoint.summary.text, contentHash: checkpoint.summary.sha256,
         }] : [],
         estimatedTokens: 0,
@@ -791,16 +806,3 @@ export function isOpaqueStateReplayable(item: ModelItem, model: ResolvedModel): 
     && item.provider === model.provider
     && item.compatibilityKey === model.opaqueStateCompatibilityKey;
 }
-
-const stepSnapshotLimits: ThreadActorOptions["stepSnapshotLimits"] = {
-  maxTools: 8,
-  maxContextItems: 64,
-  maxContextFragments: 8,
-  maxFragmentBytes: 4_096,
-  maxTotalFragmentBytes: 8_192,
-  maxParametersBytes: 1_024,
-  maxToolSchemaBytes: 4_096,
-  maxTotalToolSchemaBytes: 8_192,
-  maxEstimatedTokens: 100_000,
-  jsonValue: { maxDepth: 12, maxArrayItems: 64, maxObjectEntries: 64, maxStringBytes: 4_096, maxNodes: 512, maxTotalBytes: 8_192 },
-};

@@ -77,7 +77,7 @@ interface StepSnapshot {
 }
 ```
 
-`CapturedToolSpec` 保存本 Step 实际发送给模型的有界 JSON Schema；`CapturedContextFragment` 保存已经规范化、排序并受单项上限保护的指令/上下文内容及其 `contentHash`。`context.itemIds` 必须是经过当前 provider/`opaqueStateCompatibilityKey` 兼容性过滤后真正进入 request 的有序、request-visible IDs；不兼容 opaque canonical item 未来仍保留，但在捕获本次 request-visible context 时排除。`consumedSteerItemIds` 与 `fragments` 是数组，`compactionCheckpointId` 显式为 `string | null`。`ModelRequest.input` 必须与 `itemIds` 完全同序匹配。
+`CapturedToolSpec` 保存本 Step 实际发送给模型的有界 JSON Schema；`CapturedContextFragment` 保存受单项与总量上限保护的指令/上下文内容及其 `contentHash`；fragment 在捕获时由 `captureStepSnapshot` 按 priority 升序、同级按 key 排序（ADR-0050），已落盘的 Snapshot 不再重排。`key`、`role`、`priority` 与数组顺序目前不在任何哈希内（只有 `contentHash`），是否纳入 `contextHash` 的评估见 ADR-0050。`context.itemIds` 必须是经过当前 provider/`opaqueStateCompatibilityKey` 兼容性过滤后真正进入 request 的有序、request-visible IDs；不兼容 opaque canonical item 未来仍保留，但在捕获本次 request-visible context 时排除。`consumedSteerItemIds` 与 `fragments` 是数组，`compactionCheckpointId` 显式为 `string | null`。`ModelRequest.input` 必须与 `itemIds` 完全同序匹配。
 
 ModelRequest 构造只能使用 Snapshot 内的 visible specs、captured fragments，以及由 `itemIds` 引用的不可变 canonical ModelItem；不得再次读取“最新”的配置、策略、项目指令或 registry。
 

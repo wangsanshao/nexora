@@ -1,4 +1,30 @@
+import { DomainRecordError } from "../../domain/model.js";
 import type { TokenEstimator } from "../../ports/token-estimator.js";
+
+/**
+ * Stable machine codes for a Step that cannot be sampled within the window.
+ * `context_window_exceeded` matches the code a Provider rejection maps to.
+ */
+export type ContextBudgetFailureCode = "context_window_exceeded" | "context_overhead_exceeded";
+
+export const contextBudgetFailureMessages: Readonly<Record<ContextBudgetFailureCode, string>> = Object.freeze({
+  context_window_exceeded: "The conversation does not fit the model context window",
+  context_overhead_exceeded: "Standing instructions and tool definitions alone do not fit the model context window",
+});
+
+/**
+ * Fail-closed budget failure. Fragments and tool specs are never truncated or
+ * dropped to make a request fit; the Step is refused with this code instead.
+ */
+export class ContextBudgetError extends DomainRecordError {
+  readonly code: ContextBudgetFailureCode;
+  constructor(code: ContextBudgetFailureCode, message: string = code) {
+    super(message);
+    this.name = "ContextBudgetError";
+    this.code = code;
+  }
+}
+
 
 /** Window and estimator configuration for automatic pre-turn compaction. */
 export interface ThreadContextBudgetPolicy extends ContextWindowBudget {

@@ -225,7 +225,7 @@ describe("OpenAI Chat Completions adapter", () => {
     }), chatCapabilities);
 
     expect(params["messages"]).toEqual([
-      { role: "developer", content: "Keep changes focused." },
+      { role: "system", content: "Keep changes focused." },
       { role: "user", content: "List the files" },
       {
         role: "assistant",
@@ -253,7 +253,7 @@ describe("OpenAI Chat Completions adapter", () => {
   it("merges response text into the assistant message that carries the tool calls", () => {
     const params = buildChatRequest("deepseek-chat", toolRoundFixture(), chatCapabilities);
     expect(params["messages"]).toEqual([
-      { role: "developer", content: "Keep changes focused." },
+      { role: "system", content: "Keep changes focused." },
       { role: "user", content: "List the files" },
       {
         role: "assistant",
@@ -273,7 +273,7 @@ describe("OpenAI Chat Completions adapter", () => {
       ],
     }), chatCapabilities);
     expect(params["messages"]).toEqual([
-      { role: "developer", content: "Keep changes focused." },
+      { role: "system", content: "Keep changes focused." },
       { role: "user", content: "Hi" },
       { role: "assistant", content: "Hello" },
       { role: "user", content: "Again" },

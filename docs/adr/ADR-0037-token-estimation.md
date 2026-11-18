@@ -18,7 +18,7 @@ ContextManager 在请求前需要判断是否接近模型窗口，但 Provider �
 
 - 请求前值命名并建模为 `estimatedTokens`，只用于预算、reserve 和 compaction 决策。
 - 请求后值为 Provider `usage`，独立保存，不能被本地 estimate 覆盖。
-- 所有请求前预算还必须预留 output、tool specs、pending tool outputs 和 Provider overhead。
+- 所有请求前预算还必须预留 output、tool specs、pending tool outputs 和 Provider overhead。其中 context fragment 与 tool specs 自 ADR-0050 起由 `estimateFragments`/`estimateToolSpecs` 计入压缩触发估算；output reserve 仍由 `reserveOutputTokens` 配置，pending tool outputs 与 Provider overhead 仍靠软阈值与 Provider context-limit 兜底。
 - 未知模型/encoding 的 UTF-8 byte 值只作为 heuristic，不宣称是任意 tokenizer 的上界；它必须配合额外 safety factor、较低软阈值和输入硬上限。接近阈值时提前 compact 或 fail closed，并保留 Provider context-limit 错误处理。
 - Model metadata 明确 encoding 且实际利用率需要时，才启用受控 exact tokenizer adapter。
 - 首版不把 `tiktoken` 作为 runtime dependency；阶段 4 若需要 exact preflight，优先复审纯 JS 定向 encoding 方案。

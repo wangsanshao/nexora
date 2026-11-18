@@ -8,6 +8,7 @@ import {
 } from "../../domain/model.js";
 import {
   assertStepSnapshotMatchesThreadState,
+  orderContextFragments,
   parseStepSnapshot,
   parseStoredStepSnapshot,
   type StepSnapshot,
@@ -66,7 +67,8 @@ export function captureStepSnapshot(
         windowId: material.context.windowId,
         itemIds: material.context.itemIds,
         consumedSteerItemIds: request.state.pendingSteers.map(({ itemId }) => itemId),
-        fragments: material.context.fragments,
+        // The single place fragment order is decided; materials may list them in any order.
+        fragments: orderContextFragments(material.context.fragments),
         estimatedTokens: material.context.estimatedTokens,
         compactionCheckpointId: material.context.compactionCheckpointId,
       },

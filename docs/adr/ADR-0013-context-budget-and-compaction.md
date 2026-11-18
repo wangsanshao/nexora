@@ -63,8 +63,8 @@ interface CompactionSummary {
 
 **激活与注入**
 
-- snapshot 除 `context.itemIds === retainedItemIds` 外，还必须包含一个 `context.fragments` 条目：`kind: "compaction_summary"`、`checkpointId`、`contentHash === summary.sha256`；缺失或不匹配时 capture 与 replay 都 fail closed。
-- summary 以 `context.fragments[0]`（`role: "system"`、`priority: 0`、`key: compaction_summary:<checkpointId>`）随 snapshot 进入 `ModelRequest`；Provider adapter 负责把它序列化为首条 system 消息。摘要受 `maxContextFragments` / `maxFragmentBytes` / `maxTotalFragmentBytes` 约束，不占用 `ModelItem` 身份，也不改变 tool_call/output 配对。
+- snapshot 除 `context.itemIds === retainedItemIds` 外，还必须包含一个 summary fragment：以 key `compaction_summary:<checkpointId>` 识别（实现中 fragment 没有 `kind`/`checkpointId` 字段，`assertExactKeys` 只允许 `key/role/priority/content/contentHash`）、`role: "system"`、`contentHash === summary.sha256`；缺失或不匹配时 capture 与 replay 都 fail closed。
+- summary 作为 `context.fragments` 中的一项（`role: "system"`、`key: compaction_summary:<checkpointId>`、`priority: 1000`，早期记录为 `0`）随 snapshot 进入 `ModelRequest`；fragment 按 priority 升序、同级按 key 排序（ADR-0050），因此常驻规则（priority < 1000）排在 summary 之前，summary 不再必然是 `fragments[0]`；Provider adapter 把 system fragment 序列化为 system 消息（Chat/Messages 的 role 映射见 ADR-0050）。常驻 fragment 与工具规格的估算计入压缩触发与目标（ADR-0050），固定开销本身超出窗口时以 `context_overhead_exceeded` fail closed。摘要受 `maxContextFragments` / `maxFragmentBytes` / `maxTotalFragmentBytes` 约束，不占用 `ModelItem` 身份，也不改变 tool_call/output 配对。
 - 恢复时只使用已持久化的摘要文本，**绝不重新生成**；摘要无法重新生成是确定性 replay 的前提。
 
 ### Checkpoint 载荷：引用式
