@@ -207,13 +207,21 @@ export async function runMcpLogin(args: readonly string[], io: CommandIo, contex
   // A port from the command line wins over `auth.callbackPort`; without either the system picks one.
   const callbackPort = parsed.callbackPort ?? server.auth.callbackPort ?? 0;
   let listener: CallbackServer | undefined;
+  let authorizationState: string | undefined;
   let succeeded = false;
   try {
     // The redirect URI has to be known before the client is registered, and the
     // registration must name exactly the URI the authorization request and the
     // code exchange use. So the port is fixed first and kept for the whole flow.
     try {
-      listener = await startCallbackServer({ port: callbackPort, timeoutMs: context.overrides?.timeoutMs ?? mcpLoginTimeoutMs });
+      // The listener only settles for the `state` of the authorization URL this
+      // login printed; it is read from that URL, not from the provider, so the
+      // listener and the provider's own check stay independent.
+      listener = await startCallbackServer({
+        port: callbackPort,
+        timeoutMs: context.overrides?.timeoutMs ?? mcpLoginTimeoutMs,
+        expectedState: () => authorizationState,
+      });
     } catch (error) {
       return fail(io, error instanceof CallbackListenError ? `mcp_login_${error.reason}` : "mcp_login_listen_failed");
     }
@@ -241,6 +249,7 @@ export async function runMcpLogin(args: readonly string[], io: CommandIo, contex
       fetch: guarded.fetch,
       onAuthorizationUrl: async (url) => {
         authorizationShown = true;
+        authorizationState = url.searchParams.get("state") ?? undefined;
         io.stderr.write(`Open this URL in a browser to authorize ${server.name}:\n${url.href}\n`);
         try {
           await browser?.(url.href);

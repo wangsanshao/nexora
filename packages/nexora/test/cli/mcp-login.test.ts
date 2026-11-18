@@ -245,15 +245,52 @@ describe("mcp login", () => {
     expect((await run(env, loginArgs(env), browser)).code).toBe(0);
   });
 
-  it("rejects a callback whose state does not match, saves nothing and never contacts the token endpoint", async () => {
+  it("a callback with the wrong state does not fail the login: it waits and ends by timeout, saving nothing", async () => {
     const env = await setup();
-    const result = await run(env, loginArgs(env), approve((params) => params.set("state", "not-the-state")));
+    const result = await run(env, loginArgs(env), approve((params) => params.set("state", "not-the-state")), { mcpLogin: { timeoutMs: 400 } });
     expect(result.code).toBe(1);
-    expect(result.stderr.trimEnd().split("\n").at(-1)).toBe("mcp_oauth_failed");
+    expect(result.stderr.trimEnd().split("\n").at(-1)).toBe("mcp_oauth_failed (mcp_login_timeout)");
     expect(env.world.tokenRequests()).toHaveLength(0);
     expect(env.store.read(env.key)).toBeUndefined();
     expect(result.stdout).toBe("");
     expect(await statusOf(env)).toBe("needs-login");
+  });
+
+  it("a wrong state followed by the real callback still completes the login", async () => {
+    const env = await setup();
+    const browser: Browser = async (url) => {
+      const port = redirectPort(url);
+      const wrong = await fetch(`http://127.0.0.1:${port}/callback?state=intruder&code=stolen`);
+      expect(wrong.status).toBe(404);
+      await approve()(url);
+    };
+    const result = await run(env, loginArgs(env), browser);
+    expect(result.code).toBe(0);
+    expect(env.world.tokenRequests("authorization_code")).toHaveLength(1);
+    expect(await statusOf(env)).toBe("authenticated");
+  });
+
+  it("a flood of wrong states leaks nothing and does not stop the real callback", async () => {
+    const env = await setup();
+    const reference: { body?: string } = {};
+    const browser: Browser = async (url) => {
+      const port = redirectPort(url);
+      reference.body = await (await fetch(`http://127.0.0.1:${port}/nope`)).text();
+      const answers: Array<{ status: number; body: string }> = [];
+      for (let batch = 0; batch < 5; batch += 1) {
+        answers.push(...await Promise.all(Array.from({ length: 20 }, (_, index) =>
+          fetch(`http://127.0.0.1:${port}/callback?state=FLOOD-STATE-${batch}-${index}&code=FLOOD-CODE-${index}&error=FLOOD-ERR`)
+            .then(async (answer) => ({ status: answer.status, body: await answer.text() })))));
+      }
+      for (const answer of answers) expect(answer).toEqual({ status: 404, body: reference.body });
+      await approve()(url);
+    };
+    const result = await run(env, loginArgs(env), browser);
+    expect(result.code).toBe(0);
+    expect(reference.body).toBe("Not found\n");
+    for (const text of [result.stdout, result.stderr]) expect(text).not.toMatch(/FLOOD/);
+    for (const file of files(env.home)) expect(readFileSync(file, "utf8")).not.toMatch(/FLOOD/);
+    expect(env.world.tokenRequests("authorization_code")).toHaveLength(1);
   });
 
   it("rejects a callback without a code", async () => {
@@ -283,7 +320,7 @@ describe("mcp login", () => {
     const env = await setup();
     await loginThroughSdk(env.world, env.store, { redirectUrl: "http://127.0.0.1:41001/callback" });
     const before = env.store.read(env.key)!;
-    const result = await run(env, loginArgs(env), approve((params) => params.set("state", "wrong")));
+    const result = await run(env, loginArgs(env), approve((params) => params.set("state", "wrong")), { mcpLogin: { timeoutMs: 400 } });
     expect(result.code).toBe(1);
     const after = env.store.read(env.key)!;
     expect(after.tokens).toEqual(before.tokens);
@@ -514,7 +551,7 @@ describe("mcp login", () => {
 
   it("keeps every secret out of stdout, stderr and logs when the login fails", async () => {
     const env = await setup({ logLevel: true });
-    const result = await run(env, loginArgs(env), approve((params) => params.set("state", "wrong")));
+    const result = await run(env, loginArgs(env), approve((params) => params.set("state", "wrong")), { mcpLogin: { timeoutMs: 400 } });
     expect(result.code).toBe(1);
     const state = result.url!.searchParams.get("state")!;
     for (const text of [result.stdout, result.stderr.replace(result.url!.href, "")]) expect(text).not.toContain(state);

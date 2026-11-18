@@ -5,10 +5,14 @@
  * - Bound to 127.0.0.1 only; connections that do not come from loopback are
  *   dropped, and the `Host` header must name exactly this listener (a page on
  *   another origin cannot reach it through DNS rebinding).
- * - Only `GET /callback?...state=...` is served. Every other request gets the
- *   same bare 404, so a probe learns nothing about what is behind the port.
- * - The first such request is the only one ever processed: the listener closes
- *   as soon as it has answered, whatever the query says.
+ * - Only `GET /callback?...state=<expected>` is served. The expected state is
+ *   supplied by the caller and compared in constant time. Every other request,
+ *   including one with a wrong state, gets the same bare 404 and settles
+ *   nothing, so a local process cannot end the login by guessing and a probe
+ *   learns nothing about what is behind the port. The caller still validates
+ *   the state itself (second line of defence).
+ * - The first matching request is the only one ever processed: the listener
+ *   closes as soon as it has answered, whatever else the query says.
  * - The answer is a fixed page. No query parameter (code, state, error, error
  *   description) is ever echoed, and the outcome is not revealed to the browser.
  * - The whole listener has a deadline; it never waits forever.
@@ -18,6 +22,7 @@
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { AddressInfo } from "node:net";
 
 export type CallbackOutcome =
@@ -41,6 +46,11 @@ export interface CallbackServerOptions {
   /** `0` asks the operating system for a free port. */
   readonly port: number;
   readonly timeoutMs: number;
+  /**
+   * The `state` of the authorization request this login is waiting for, chosen
+   * by the caller. Until it returns a non-empty string nothing can match.
+   */
+  readonly expectedState: () => string | undefined;
 }
 
 export interface CallbackServer {
@@ -66,6 +76,13 @@ const securityHeaders = {
 
 function isLoopbackAddress(address: string | undefined): boolean {
   return address !== undefined && (address === "::1" || address.startsWith("127.") || address.startsWith("::ffff:127."));
+}
+
+/** Constant-time equality; both sides are hashed so the lengths never differ. */
+function sameState(expected: string | undefined, received: string | null): boolean {
+  if (expected === undefined || expected.length === 0 || received === null || received.length === 0) return false;
+  const digest = (value: string): Buffer => createHash("sha256").update(value).digest();
+  return timingSafeEqual(digest(expected), digest(received));
 }
 
 function notFound(response: ServerResponse): void {
@@ -97,9 +114,8 @@ export async function startCallbackServer(options: CallbackServerOptions): Promi
     const queryStart = target.indexOf("?");
     const pathname = queryStart === -1 ? target : target.slice(0, queryStart);
     const params = new URLSearchParams(queryStart === -1 ? "" : target.slice(queryStart + 1));
-    const state = params.get("state");
     if (handled || request.method !== "GET" || request.headers.host !== expectedHost || pathname !== callbackPath
-      || state === null || state.length === 0) {
+      || !sameState(options.expectedState(), params.get("state"))) {
       notFound(response);
       return;
     }
