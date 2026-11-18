@@ -23,10 +23,26 @@ export interface McpStdioServerConfig extends McpServerBaseConfig {
   readonly env: Readonly<Record<string, string>>;
 }
 
+/**
+ * OAuth 2.1 authorization for a Streamable HTTP server (MCP Authorization
+ * 2025-11-25). Nothing secret lives here: tokens are kept in the credential
+ * store (`adapters/mcp/oauth`) and never in configuration. `clientId` names a
+ * pre-registered public client; without it the client registers dynamically.
+ */
+export interface McpOAuthConfig {
+  readonly type: "oauth";
+  readonly clientId?: string;
+  readonly scope?: string;
+  /** Fixed loopback port for the login callback; absent means an ephemeral port. */
+  readonly callbackPort?: number;
+}
+
 export interface McpHttpServerConfig extends McpServerBaseConfig {
   readonly kind: "http";
   readonly url: string;
   readonly headers: Readonly<Record<string, string>>;
+  /** Only user configuration and `--mcp-config` can carry this; project layers cannot declare `mcp` at all. */
+  readonly auth?: McpOAuthConfig;
 }
 
 export type McpServerConfig = McpStdioServerConfig | McpHttpServerConfig;
@@ -46,6 +62,10 @@ export const mcpLimits = Object.freeze({
   maxUrlChars: 2_048,
   maxHeaders: 16,
   maxHeaderValueChars: 2_048,
+  maxClientIdChars: 256,
+  maxScopeChars: 512,
+  minCallbackPort: 1_024,
+  maxCallbackPort: 65_535,
   maxToolAllowlist: 64,
   maxConfigBytes: 65_536,
   minTimeoutMs: 1_000,
@@ -129,6 +149,42 @@ function parseHeaders(value: unknown): Readonly<Record<string, string>> {
   return Object.freeze(parsed);
 }
 
+/** RFC 6749 scope-token: printable ASCII without space, quote or backslash. */
+const scopePattern = /^[\x21\x23-\x5B\x5D-\x7E]+(?: [\x21\x23-\x5B\x5D-\x7E]+)*$/;
+const clientIdPattern = /^[\x21-\x7E]+$/;
+
+function parseAuth(value: unknown, headers: Readonly<Record<string, string>>): McpOAuthConfig {
+  const auth = plainObject(value);
+  exactKeys(auth, ["type", "clientId", "scope", "callbackPort"]);
+  if (auth["type"] !== "oauth") invalid();
+  // A static Authorization header would silently compete with the OAuth token.
+  if (Object.keys(headers).some((name) => name.toLowerCase() === "authorization")) invalid();
+
+  let clientId: string | undefined;
+  if (auth["clientId"] !== undefined) {
+    clientId = boundedString(auth["clientId"], mcpLimits.maxClientIdChars);
+    if (!clientIdPattern.test(clientId)) invalid();
+  }
+  let scope: string | undefined;
+  if (auth["scope"] !== undefined) {
+    scope = boundedString(auth["scope"], mcpLimits.maxScopeChars);
+    if (!scopePattern.test(scope)) invalid();
+  }
+  let callbackPort: number | undefined;
+  if (auth["callbackPort"] !== undefined) {
+    const port = auth["callbackPort"];
+    if (typeof port !== "number" || !Number.isSafeInteger(port)
+      || port < mcpLimits.minCallbackPort || port > mcpLimits.maxCallbackPort) invalid();
+    callbackPort = port;
+  }
+  return Object.freeze({
+    type: "oauth" as const,
+    ...(clientId === undefined ? {} : { clientId }),
+    ...(scope === undefined ? {} : { scope }),
+    ...(callbackPort === undefined ? {} : { callbackPort }),
+  });
+}
+
 function parseToolAllowlist(value: unknown): readonly string[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value) || value.length === 0) invalid();
@@ -197,13 +253,16 @@ function parseServer(raw: unknown, names: Set<string>): McpServerConfig {
     });
   }
 
-  exactKeys(server, ["kind", "name", "url", "headers", "readOnly", "timeoutMs", "tools"]);
+  exactKeys(server, ["kind", "name", "url", "headers", "auth", "readOnly", "timeoutMs", "tools"]);
   const url = assertEndpoint(boundedString(server["url"], mcpLimits.maxUrlChars));
+  const headers = parseHeaders(server["headers"]);
+  const auth = server["auth"] === undefined ? undefined : parseAuth(server["auth"], headers);
   return Object.freeze({
     kind: "http" as const,
     name,
     url,
-    headers: parseHeaders(server["headers"]),
+    headers,
+    ...(auth === undefined ? {} : { auth }),
     readOnly,
     timeoutMs,
     ...(tools === undefined ? {} : { tools }),
@@ -234,7 +293,18 @@ export function hasNetworkTransport(config: McpConfig): boolean {
  * allowlist and the *names* of environment variables and headers. Command lines,
  * URLs and every value stay hidden because they routinely carry credentials.
  */
-export function summarizeMcpServers(servers: readonly McpServerConfig[]): readonly Record<string, unknown>[] {
+export type McpAuthStatus = "none" | "needs-login" | "authenticated";
+
+/**
+ * `authStatus` is supplied by callers that may look at the credential store
+ * (`mcp status`); without it an OAuth server reports only that it uses OAuth
+ * (and the non-secret `clientId`/`scope` it was configured with).
+ * Tokens are never an input here, only the resulting status word.
+ */
+export function summarizeMcpServers(
+  servers: readonly McpServerConfig[],
+  authStatus?: (server: McpHttpServerConfig) => McpAuthStatus,
+): readonly Record<string, unknown>[] {
   return servers.map((server) => ({
     name: server.name,
     kind: server.kind,
@@ -242,9 +312,22 @@ export function summarizeMcpServers(servers: readonly McpServerConfig[]): readon
     timeoutMs: server.timeoutMs,
     tools: server.tools ?? "all",
     ...(server.kind === "http"
-      ? { headerNames: Object.keys(server.headers) }
+      ? {
+        headerNames: Object.keys(server.headers),
+        ...(server.auth === undefined ? {} : {
+          auth: "oauth",
+          ...(server.auth.clientId === undefined ? {} : { clientId: server.auth.clientId }),
+          ...(server.auth.scope === undefined ? {} : { scope: server.auth.scope }),
+        }),
+        ...(authStatus === undefined ? {} : { authStatus: authStatus(server) }),
+      }
       : { argumentCount: server.args.length, environmentNames: Object.keys(server.env) }),
   }));
+}
+
+/** True when the configuration needs the credential store (any OAuth server). */
+export function hasOAuthServer(config: McpConfig): boolean {
+  return config.servers.some((server) => server.kind === "http" && server.auth !== undefined);
 }
 
 /** Reads the explicit config file with a byte cap before parsing. */

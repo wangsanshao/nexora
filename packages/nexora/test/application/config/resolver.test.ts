@@ -180,6 +180,19 @@ describe("six-layer configuration resolver", () => {
     }
   });
 
+  it("accepts MCP oauth auth from the user layer and rejects it from project and turn layers", () => {
+    const mcp = parseConfigPatch({ mcp: { servers: [{ name: "remote", url: "https://mcp.example.com/mcp", auth: { type: "oauth", clientId: "cli" } }] } }).mcp!;
+    const user = resolveConfig({ defaults, user: { mcp } });
+    expect(user.config.mcp?.servers[0]).toMatchObject({ auth: { type: "oauth", clientId: "cli" } });
+    for (const layers of [{ project: { mcp } }, { turn: { mcp } }]) {
+      expect(() => resolveConfig({ defaults, ...layers }))
+        .toThrow(expect.objectContaining({ code: "CONFIG_POLICY_VIOLATION" }));
+    }
+    // Conflicting static Authorization header is rejected where the layer is parsed.
+    expect(() => parseConfigPatch({ mcp: { servers: [{ name: "remote", url: "https://mcp.example.com/mcp", headers: { Authorization: "Bearer x" }, auth: { type: "oauth" } }] } }))
+      .toThrow(expect.objectContaining({ code: "CONFIG_INVALID" }));
+  });
+
   it("projects model into provider/modelName and lets a Turn switch only the model", () => {
     const user = resolveConfig({ defaults, user: { model: { provider: "openai", id: "gpt-5.1" } } });
     expect(user.config).toMatchObject({ provider: "openai", modelName: "gpt-5.1", model: { provider: "openai", id: "gpt-5.1" } });

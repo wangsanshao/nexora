@@ -245,6 +245,17 @@ const mcpServerJsonSchema: JsonValue = {
     env: { type: "object", maxProperties: 32, additionalProperties: { type: "string", maxLength: 2_048 } },
     url: { type: "string", maxLength: 2_048 },
     headers: { type: "object", maxProperties: 16, additionalProperties: { type: "string", maxLength: 2_048 } },
+    auth: {
+      type: "object",
+      additionalProperties: false,
+      required: ["type"],
+      properties: {
+        type: { type: "string", enum: ["oauth"] },
+        clientId: { type: "string", minLength: 1, maxLength: 256 },
+        scope: { type: "string", minLength: 1, maxLength: 512 },
+        callbackPort: { type: "integer", minimum: 1_024, maximum: 65_535 },
+      },
+    },
     readOnly: { type: "boolean" },
     timeoutMs: { type: "integer", minimum: 1_000, maximum: 120_000 },
     tools: { type: "array", maxItems: 64, items: { type: "string" } },

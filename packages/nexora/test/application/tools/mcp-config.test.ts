@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { McpConfigError, hasNetworkTransport, parseMcpConfig } from "../../../src/application/tools/mcp-config.js";
+import { McpConfigError, hasNetworkTransport, parseMcpConfig, summarizeMcpServers } from "../../../src/application/tools/mcp-config.js";
 
 const valid = {
   schemaVersion: 1,
@@ -121,5 +121,68 @@ describe("MCP configuration", () => {
   it("bounds the timeout", () => {
     expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ name: "a", command: "node", timeoutMs: 10 }] }))).toBe("mcp_config_invalid");
     expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ name: "a", command: "node", timeoutMs: 120_001 }] }))).toBe("mcp_config_invalid");
+  });
+
+  describe("oauth auth block", () => {
+    const remote = { name: "remote", url: "https://mcp.example.com/mcp" };
+
+    it("accepts a closed auth block on an HTTP server and freezes it", () => {
+      const config = parseMcpConfig({
+        schemaVersion: 1,
+        servers: [{ ...remote, auth: { type: "oauth", clientId: "nexora-cli", scope: "read write", callbackPort: 8123 } }],
+      });
+      const server = config.servers[0]!;
+      expect(server).toMatchObject({ kind: "http", auth: { type: "oauth", clientId: "nexora-cli", scope: "read write", callbackPort: 8123 } });
+      expect(Object.isFrozen((server as { auth: object }).auth)).toBe(true);
+      // Re-parsing a normalised document (layered config does this) is a no-op.
+      expect(parseMcpConfig(JSON.parse(JSON.stringify(config)))).toEqual(config);
+      expect(parseMcpConfig({ schemaVersion: 1, servers: [{ ...remote, auth: { type: "oauth" } }] }).servers[0])
+        .toMatchObject({ auth: { type: "oauth" } });
+    });
+
+    it("rejects unknown keys, other types and out-of-range values", () => {
+      for (const auth of [
+        { type: "basic" }, {}, { type: "oauth", clientSecret: "x" }, { type: "oauth", clientId: "" },
+        { type: "oauth", clientId: "has space" }, { type: "oauth", scope: "a  b" }, { type: "oauth", scope: "a\"b" },
+        { type: "oauth", callbackPort: 80 }, { type: "oauth", callbackPort: 70_000 }, { type: "oauth", callbackPort: 8123.5 },
+        "oauth", null, [],
+      ]) {
+        expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ ...remote, auth }] }))).toBe("mcp_config_invalid");
+      }
+    });
+
+    it("rejects auth together with an Authorization header, whatever its case", () => {
+      for (const name of ["Authorization", "authorization", "AUTHORIZATION"]) {
+        expect(code(() => parseMcpConfig({
+          schemaVersion: 1,
+          servers: [{ ...remote, headers: { [name]: "Bearer static" }, auth: { type: "oauth" } }],
+        }))).toBe("mcp_config_invalid");
+      }
+      // Other headers are fine.
+      expect(parseMcpConfig({
+        schemaVersion: 1,
+        servers: [{ ...remote, headers: { "X-Team": "a" }, auth: { type: "oauth" } }],
+      }).servers).toHaveLength(1);
+    });
+
+    it("does not allow auth on a stdio server", () => {
+      expect(code(() => parseMcpConfig({
+        schemaVersion: 1,
+        servers: [{ name: "local", command: "node", auth: { type: "oauth" } }],
+      }))).toBe("mcp_config_invalid");
+    });
+
+    it("summarises auth without any secret and only reports a status the caller computed", () => {
+      const config = parseMcpConfig({
+        schemaVersion: 1,
+        servers: [{ ...remote, auth: { type: "oauth", clientId: "nexora-cli", scope: "read" } }, { name: "plain", url: "https://p.example.com/mcp" }],
+      });
+      expect(summarizeMcpServers(config.servers)[0]).toEqual({
+        name: "remote", kind: "http", readOnly: false, timeoutMs: 30_000, tools: "all",
+        headerNames: [], auth: "oauth", clientId: "nexora-cli", scope: "read",
+      });
+      const withStatus = summarizeMcpServers(config.servers, (server) => server.auth === undefined ? "none" : "needs-login");
+      expect(withStatus.map((entry) => entry["authStatus"])).toEqual(["needs-login", "none"]);
+    });
   });
 });
