@@ -303,7 +303,7 @@ export type McpAuthStatus = "none" | "needs-login" | "authenticated";
  */
 export function summarizeMcpServers(
   servers: readonly McpServerConfig[],
-  authStatus?: (server: McpHttpServerConfig) => McpAuthStatus,
+  authStatus?: (server: McpServerConfig) => McpAuthStatus,
 ): readonly Record<string, unknown>[] {
   return servers.map((server) => ({
     name: server.name,
@@ -319,9 +319,9 @@ export function summarizeMcpServers(
           ...(server.auth.clientId === undefined ? {} : { clientId: server.auth.clientId }),
           ...(server.auth.scope === undefined ? {} : { scope: server.auth.scope }),
         }),
-        ...(authStatus === undefined ? {} : { authStatus: authStatus(server) }),
       }
       : { argumentCount: server.args.length, environmentNames: Object.keys(server.env) }),
+    ...(authStatus === undefined ? {} : { authStatus: authStatus(server) }),
   }));
 }
 

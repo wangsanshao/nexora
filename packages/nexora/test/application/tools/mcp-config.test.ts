@@ -181,7 +181,7 @@ describe("MCP configuration", () => {
         name: "remote", kind: "http", readOnly: false, timeoutMs: 30_000, tools: "all",
         headerNames: [], auth: "oauth", clientId: "nexora-cli", scope: "read",
       });
-      const withStatus = summarizeMcpServers(config.servers, (server) => server.auth === undefined ? "none" : "needs-login");
+      const withStatus = summarizeMcpServers(config.servers, (server) => server.kind === "http" && server.auth !== undefined ? "needs-login" : "none");
       expect(withStatus.map((entry) => entry["authStatus"])).toEqual(["needs-login", "none"]);
     });
   });
