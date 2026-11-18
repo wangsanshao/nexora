@@ -4,7 +4,7 @@
 
 Accepted
 
-阶段 7 前五批（stdio、Streamable HTTP、client-side 校验、取消与握手重试、SSE 断流恢复）在本地 macOS 验收通过后接受。OAuth 仍未实现，设计见 [ADR-0048](./ADR-0048-mcp-oauth-authorization.md)（Proposed）。
+阶段 7 前五批（stdio、Streamable HTTP、client-side 校验、取消与握手重试、SSE 断流恢复）在本地 macOS 验收通过后接受。OAuth 不在这五批内，由 [ADR-0048](./ADR-0048-mcp-oauth-authorization.md) 承接：它已在 loopback 假服务器上实现并通过测试（`nexora mcp login/logout`、运行时自动 refresh），但真实授权服务器与真实浏览器流程尚未验证，ADR-0048 仍为 Proposed。
 
 ## 实施状态
 
@@ -23,6 +23,7 @@ Accepted
 - 启动握手失败会再试一次（间隔 200 ms，共两次）；工具调用失败不会重试，并让该 server 在本次 invocation 内保持不可用。
 - Turn 的 signal 直接传给 `callTool`：取消时 SDK 发送 `notifications/cancelled`，客户端侧映射为 `mcp_request_cancelled`，server 不被标记为故障。
 - SSE 断流用 `Last-Event-ID` 恢复：重连走同源 GET，重放的响应交给原来那次调用，绝不重发请求。重连预算固定为 2 次、250 ms 起、倍增、单次上限 1 s。
+- OAuth（ADR-0048）：HTTP server 可带 `auth: { "type": "oauth" }`，此时传输使用 OAuth provider 与 guarded fetch，并多出 `mcp status` 的 `authStatus`、`mcp login/logout` 与三个固定错误码；上面“不重发请求”对 401 刷新后重试与 403 step-up 重试有 ADR-0048 规定的有范围例外。真实授权服务器未验证。
 
 ## 背景
 

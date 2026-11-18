@@ -116,8 +116,8 @@ nexora 更严，且**不静默剔除**（见 ADR-0016）：项目层禁止 `prov
 **G. 配置结构与功能开关（大）**
 （`profile` / `profiles` 已由 ADR-0046 实现，见 §3.5）`features`（217 项注册表，待核）、`tools`、`tool_suggest`、`code_mode`、`agents`、`goals`、`memories`、`skills`、`hooks`、`plugins`、`marketplaces`、`apps`、`windows`。
 
-**H. MCP 增强（大；OAuth 设计见 ADR-0048（Proposed，实现中））**
-`mcp_enterprise_managed_auth`、`mcp_oauth_credentials_store`、`mcp_oauth_callback_port`、`mcp_oauth_callback_url`、`mcp_optional_startup_grace_ms`；`mcp_servers.<id>.*` 的增强子键见 §4。
+**H. MCP 增强（大；OAuth 见 ADR-0048（Proposed：已在 loopback 假服务器上实现并通过测试，真实环境未验证））**
+`mcp_enterprise_managed_auth`、`mcp_oauth_credentials_store`、`mcp_oauth_callback_port`、`mcp_oauth_callback_url`、`mcp_optional_startup_grace_ms`；`mcp_servers.<id>.*` 的增强子键见 §4。注意：ADR-0048 实现的是 Nexora 自己的 `mcp.servers[].auth: { type: "oauth", clientId?, scope?, callbackPort? }`（只允许用户层与 `--mcp-config`），**不是**对上面这些 Codex 键的兼容：它们仍属“需新增能力”，不被识别（`packages/nexora/src/application/config/codex-compat.ts:60-61`）。
 
 **I. TUI**：`disable_paste_burst`（旧回退键）及 `tui.*`，见 §5。
 
