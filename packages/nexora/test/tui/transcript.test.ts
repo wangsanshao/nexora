@@ -8,7 +8,7 @@ import { AgentClient, type AgentClientOptions } from "../../src/application/clie
 import { createFakeReadFileTool } from "../../src/application/tools/fake-tools.js";
 import { ToolRegistry } from "../../src/application/tools/tool-registry.js";
 import { threadId, type ThreadState } from "../../src/domain/model.js";
-import { buildTranscript } from "../../src/tui/transcript.js";
+import { buildTranscript, toolStatusSymbol, toolVerb } from "../../src/tui/transcript.js";
 import type { ModelProvider, ModelRequest, ModelStreamEvent, ResolvedModel } from "../../src/ports/model-provider.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "../adapters/persistence/test-state-directory-hooks.js";
 import { JPEG_IMAGE, PNG_IMAGE, WEBP_IMAGE } from "../fixtures/image-input-fixture.js";
@@ -103,12 +103,12 @@ describe("buildTranscript", () => {
     const state = await completedTurnState();
     const entries = buildTranscript(state);
 
-    expect(entries.map((entry) => entry.kind)).toEqual(["user", "tool_call", "tool_output", "agent"]);
+    expect(entries.map((entry) => entry.kind)).toEqual(["user", "tool_call", "agent"]);
     expect(entries[0]?.text).toBe("read the prompt");
-    expect(entries[1]).toMatchObject({ kind: "tool_call", title: "read_file" });
+    expect(entries[1]).toMatchObject({ kind: "tool_call", title: "read_file", status: "ok", summary: "prompt.txt" });
     expect(entries[1]?.details).toBeUndefined();
-    expect(entries[2]).toMatchObject({ kind: "tool_output", title: "ok" });
-    expect(entries[3]?.text).toBe("final answer");
+    expect(entries[1]?.outputLines).toEqual(["hello from file"]);
+    expect(entries[2]?.text).toBe("final answer");
   }, 30_000);
 
   it.each([
@@ -129,7 +129,7 @@ describe("buildTranscript", () => {
       expect((await client.runTurn(prompt, { images: images.map((content) => ({ content })) })).status).toBe("completed");
       const state = client.snapshot()!;
       const entries = buildTranscript(state);
-      expect(entries.map((entry) => entry.kind)).toEqual(["user", "tool_call", "tool_output", "agent"]);
+      expect(entries.map((entry) => entry.kind)).toEqual(["user", "tool_call", "agent"]);
       expect(entries[0]).toEqual({ id: state.modelItems[0]!.id, kind: "user", title: "user", text: prompt, details: [placeholder] });
       const serialized = JSON.stringify(entries);
       expect(serialized).not.toContain(stateRoot);
@@ -151,6 +151,25 @@ describe("buildTranscript", () => {
     expect(truncated[0]?.text).toBe("read…");
 
     const newest = buildTranscript(state, { maxEntries: 2 });
-    expect(newest.map((entry) => entry.kind)).toEqual(["tool_output", "agent"]);
+    expect(newest.map((entry) => entry.kind)).toEqual(["tool_call", "agent"]);
   }, 30_000);
+});
+
+describe("tool status glyphs and verbs", () => {
+  it("maps each paired status to its glyph", () => {
+    expect(toolStatusSymbol("ok")).toBe("✓");
+    expect(toolStatusSymbol("error")).toBe("✗");
+    expect(toolStatusSymbol("cancelled")).toBe("⊘");
+    expect(toolStatusSymbol("denied")).toBe("⊘");
+    expect(toolStatusSymbol("uncertain")).toBe("⊘");
+    expect(toolStatusSymbol("unknown_tool")).toBe("?");
+    expect(toolStatusSymbol(undefined)).toBe("◌");
+  });
+
+  it("chooses Called/Calling, or Ran/Running for command tools", () => {
+    expect(toolVerb(undefined, false)).toBe("Calling");
+    expect(toolVerb("ok", false)).toBe("Called");
+    expect(toolVerb(undefined, true)).toBe("Running");
+    expect(toolVerb("error", true)).toBe("Ran");
+  });
 });

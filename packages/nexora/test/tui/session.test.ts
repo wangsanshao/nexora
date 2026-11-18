@@ -295,7 +295,8 @@ describe("TuiSession", () => {
 
       const call = session.view().entries.find((entry) => entry.kind === "tool_call");
       expect(call?.title).toBe("apply_patch");
-      expect(call?.details).toEqual(["a.txt", "- world", "+ nexora"]);
+      expect(call?.summary).toBe("1 file (+1 -1)");
+      expect(call?.details).toEqual(["a.txt (+1 -1)", "- world", "+ nexora"]);
       // Windows patch execution needs the ACL/durability path the CLI tests also skip;
       // the card itself is platform-independent.
       if (process.platform !== "win32") {

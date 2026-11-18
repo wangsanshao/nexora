@@ -43,7 +43,6 @@ describe("TUI theme capabilities", () => {
       agent: "plain",
       reasoning: "muted",
       tool_call: "warning",
-      tool_output: "muted",
       notice: "danger",
       approval: "warning",
     });
@@ -58,6 +57,8 @@ describe("TUI theme capabilities", () => {
     expect(diffTone("+++ b/file")).toBe("muted");
     expect(diffTone("--- a/file")).toBe("muted");
     expect(diffTone(" context")).toBe("muted");
+    expect(diffTone("src/a.ts (+2 -2)")).toBe("accent");
+    expect(diffTone("⋮")).toBe("muted");
   });
 
   it("advances the spinner frame without a timer", () => {

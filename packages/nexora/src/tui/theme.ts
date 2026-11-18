@@ -27,7 +27,6 @@ const tones: TuiTheme["tone"] = Object.freeze({
   agent: "plain",
   reasoning: "muted",
   tool_call: "warning",
-  tool_output: "muted",
   header: "accent",
   chrome: "muted",
   notice: "danger",
@@ -39,7 +38,6 @@ const bold: TuiTheme["bold"] = Object.freeze({
   agent: false,
   reasoning: false,
   tool_call: true,
-  tool_output: false,
 });
 
 /**
@@ -69,10 +67,13 @@ export function createTheme(
 }
 
 /** Diff lines carry their own sign, so colour only reinforces it. */
+const fileHeaderPattern = / \(\+\d+ -\d+\)$/;
+
 export function diffTone(line: string): TuiTone {
   if (line.startsWith("+") && !line.startsWith("+++")) return "success";
   if (line.startsWith("-") && !line.startsWith("---")) return "danger";
   if (line.startsWith("@@")) return "accent";
+  if (fileHeaderPattern.test(line)) return "accent";
   return "muted";
 }
 
