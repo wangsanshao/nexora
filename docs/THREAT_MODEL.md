@@ -110,6 +110,7 @@ Nexora 主进程 ──► 模型 Provider（显式网络与数据出站边界�
 | TM-14 | Provider 或网络泄露未经授权数据 | 只发送构建当前有界 context 所需内容；live smoke 显式凭据与数据出站确认；日志不记录 request body；网络能力与 host process 隔离问题分开陈述 | fake SSE 为默认；受保护 live smoke 审计 |
 | TM-15 | 未来 native helper 缺失、版本不兼容或能力不足时静默回退 host | 显式请求 native isolation 时必须 fail closed；能力握手失败不得执行；backend 身份纳入 canonical intent 和审批 | helper absent/version mismatch/capability mismatch 测试 |
 | TM-16 | 恶意工具输出反向注入下一次模型请求 | 工具输出视为不可信数据；配对、截断、脱敏并保留来源；不能把输出中的权限声明解释为 policy | 注入 fixture；超长输出与 call/output pairing 测试 |
+| TM-17 | 本地命令文件冒充用户指令或借展开越权 | 命令展开结果只是一条普通 user 消息，不进入 policy/approval/sandbox/配置；无 `` !`cmd` ``、无 `@file`、frontmatter 的 `allowed-tools`/`model` 等键被忽略且类型里没有承载字段；只读 user 与 compat 两层，项目层不读取（ADR-0049）；文件有界、属主与权限检查、符号链接受限、使用时重读；命令名/参数/正文不进日志与遥测 | `test/application/commands`：boundary、policy-invariance、no-exec、privacy；`test/adapters/commands` 文件系统安全；PTY 验收 |
 
 ## 6. Fail-closed 条件
 
