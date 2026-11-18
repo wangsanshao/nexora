@@ -17,6 +17,7 @@ import {
   type ModelUsage,
   type ResolvedModel,
 } from "../../ports/model-provider.js";
+import { fragmentWireRole } from "./fragment-roles.js";
 import { readRetryAfterMs, sanitizeProviderCode } from "./openai-responses-error.js";
 import { assertNoResponsesOnlyParameters } from "./responses-only-parameters.js";
 
@@ -312,7 +313,7 @@ export function buildChatRequest(model: string, request: ModelRequest, capabilit
   const providerKey = snapshot.model.opaqueStateCompatibilityKey;
   const messages: JsonValue[] = [];
   for (const fragment of snapshot.context.fragments) {
-    messages.push({ role: fragment.role, content: fragment.content });
+    messages.push({ role: fragmentWireRole(fragment), content: fragment.content });
   }
   // A response that carried both text and tool calls must leave as a single
   // assistant message. Splitting it into a text turn followed by a tool-call
