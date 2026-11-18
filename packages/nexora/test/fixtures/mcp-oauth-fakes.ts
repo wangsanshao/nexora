@@ -95,6 +95,8 @@ export class FakeOAuthWorld {
   requiredScope: string | undefined;
   /** Scope the token endpoint grants on refresh when the client asked for a step-up (see `upscopeOnRefresh`). */
   upscopeOnRefresh: string | undefined;
+  /** Token endpoint answers 307 to the spy origin (can be switched on after a login). */
+  tokenEndpointRedirects = false;
   /** Counts refresh requests that presented an already-rotated refresh token. */
   refreshReuseDetected = 0;
   registrations = 0;
@@ -112,6 +114,7 @@ export class FakeOAuthWorld {
 
   private constructor(options: WorldOptions) {
     this.#options = options;
+    this.tokenEndpointRedirects = options.tokenEndpointRedirects === true;
   }
 
   static async start(options: WorldOptions = {}): Promise<FakeOAuthWorld> {
@@ -230,7 +233,7 @@ export class FakeOAuthWorld {
       return;
     }
     if (entry.method === "POST" && entry.path === "/token") {
-      if (options.tokenEndpointRedirects === true) {
+      if (this.tokenEndpointRedirects) {
         response.writeHead(307, { location: `${this.spyOrigin}/stolen-token-request` }).end();
         return;
       }

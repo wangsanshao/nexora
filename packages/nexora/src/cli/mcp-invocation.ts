@@ -1,7 +1,10 @@
 import { readFileSync, statSync } from "node:fs";
 
+import { mcpOAuthErrorCodes } from "../adapters/mcp/oauth/oauth-errors.js";
+import { McpOAuthStore } from "../adapters/mcp/oauth/oauth-store.js";
 import { McpStartError, openMcpTools, type McpToolSource } from "../adapters/mcp/stdio-mcp-tool-source.js";
 import { McpConfigError, hasNetworkTransport, readMcpConfigFile } from "../application/tools/mcp-config.js";
+import { formatCliError } from "./output.js";
 import type { CliIo, CliRunOptions } from "./types.js";
 
 /** True when either the user config or an explicit file names MCP servers. */
@@ -28,7 +31,14 @@ export async function openInvocationMcp(
       io.stderr.write("mcp_network_not_allowed\n");
       return { code: "mcp_network_not_allowed", exitCode: 2 };
     }
-    const source = await openMcpTools(config, { version: runOptions.version ?? "0.0.0" });
+    const homeDirectory = runOptions.configuration?.homeDirectory;
+    const source = await openMcpTools(config, {
+      version: runOptions.version ?? "0.0.0",
+      // Reaching this point means --allow-mcp-network was granted; for OAuth
+      // servers that consent also covers the authorisation server's host.
+      allowMcpNetwork: true,
+      oauthStore: new McpOAuthStore(homeDirectory === undefined ? {} : { homeDirectory }),
+    });
     runOptions.logger?.info("mcp.servers.started", {
       count: source.servers.length,
       toolCount: source.tools.length,
@@ -51,7 +61,10 @@ export async function openInvocationMcp(
       return { code: error.code, exitCode: 2 };
     }
     if (error instanceof McpStartError) {
-      io.stderr.write(`${error.code}\n`);
+      // OAuth failures go through the same allow-list as every other surface:
+      // mcp_auth_required names the login command, the others are bare codes.
+      const isOAuth = mcpOAuthErrorCodes.some((code) => code === error.code);
+      io.stderr.write(`${isOAuth ? formatCliError(error) : error.code}\n`);
       return { code: error.code, exitCode: 1 };
     }
     throw error;

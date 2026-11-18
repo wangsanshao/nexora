@@ -1,7 +1,32 @@
 import { ModelProviderError } from "../ports/model-provider.js";
 import type { CliIo, CliRunOptions } from "./types.js";
 
+/** Fixed MCP OAuth codes; the only MCP error text that is safe and useful to print verbatim. */
+const mcpOAuthCodePattern = /^mcp_(?:auth_required|scope_insufficient|oauth_failed)$/;
+const mcpServerNamePattern = /^[a-z][a-z0-9_-]{0,31}$/;
+
+function mcpOAuthFailure(error: unknown): string | undefined {
+  const seen = new Set<unknown>();
+  for (let current = error, depth = 0; current instanceof Error && !seen.has(current) && depth < 4; depth += 1) {
+    seen.add(current);
+    const { code, server } = current as { code?: unknown; server?: unknown };
+    if (typeof code === "string" && mcpOAuthCodePattern.test(code)) {
+      if (code === "mcp_auth_required") {
+        return `mcp_auth_required: run nexora mcp login ${typeof server === "string" && mcpServerNamePattern.test(server) ? server : "<server>"}`;
+      }
+      // A credential-store problem (e.g. insecure permissions) is our own fixed code, so say which.
+      const cause = current.cause as { code?: unknown } | undefined;
+      const storeCode = typeof cause?.code === "string" && /^mcp_oauth_store_[a-z]+$/.test(cause.code) ? cause.code : undefined;
+      return storeCode === undefined ? code : `${code} (${storeCode})`;
+    }
+    current = current.cause;
+  }
+  return undefined;
+}
+
 export function formatCliError(error: unknown): string {
+  const oauthFailure = mcpOAuthFailure(error);
+  if (oauthFailure !== undefined) return oauthFailure;
   if (error instanceof ModelProviderError) {
     const code = "code" in error.failure ? error.failure.code : error.failure.kind;
     return typeof code === "string" && /^(?:credential_(?:missing|unavailable|interaction_required|denied|timeout|invalid|candidate_failure)|model_network_not_allowed|openai_model_required|provider_runtime_unavailable|aborted)$/.test(code)

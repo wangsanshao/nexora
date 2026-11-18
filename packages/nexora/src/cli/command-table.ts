@@ -176,7 +176,7 @@ export const commands: readonly CliCommand[] = Object.freeze([
       usage: [],
       entries: [{ label: "mcp status --config <path>", text: "Inspect configured MCP servers without starting them" }],
     },
-    run: ({ args, io }) => runMcpCommand(args, io),
+    run: ({ args, io, options }) => runMcpCommand(args, io, options.configuration?.homeDirectory),
   },
   {
     name: "auth",
