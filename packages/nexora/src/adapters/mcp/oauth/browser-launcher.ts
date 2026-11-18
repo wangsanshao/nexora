@@ -2,7 +2,8 @@
  * Opens an authorization URL in the user's default browser (`mcp login --open`).
  *
  * The URL is handed to the platform opener as one element of an argument array;
- * no shell is involved and no command line is assembled from strings. Starting
+ * no shell is involved (on Windows too: `rundll32`, not `cmd`) and no command
+ * line is assembled from strings. Starting
  * the browser is best effort: a missing opener or a refused URL is silent here
  * because the login command always prints the URL as well.
  */
@@ -27,12 +28,9 @@ export interface BrowserCommand {
   readonly args: readonly string[];
 }
 
-/** Characters `cmd.exe` treats as operators outside quotes; escaped with `^` so they stay literal. */
-const cmdOperators = /[&|<>()^]/g;
-
 /**
  * The opener for `platform`, or undefined when the URL is not a plain
- * http(s) URL (or cannot be passed to `cmd` without ambiguity).
+ * http(s) URL, or contains whitespace, control characters or a quote.
  */
 export function browserCommand(url: string, platform: NodeJS.Platform): BrowserCommand | undefined {
   let parsed: URL;
@@ -47,9 +45,11 @@ export function browserCommand(url: string, platform: NodeJS.Platform): BrowserC
   if (/[\s\x00-\x1f\x7f"]/.test(href)) return undefined;
   if (platform === "darwin") return { command: "open", args: [href] };
   if (platform === "win32") {
-    // `start` is a cmd built-in. `/V:OFF` disables delayed expansion; the empty
-    // string is the window title that keeps `start` from taking the URL as one.
-    return { command: "cmd", args: ["/d", "/v:off", "/c", "start", "", href.replace(cmdOperators, "^$&")] };
+    // Not `cmd /c start`: cmd expands `%VAR%` inside the URL (the URL comes from
+    // authorization server metadata, so it is untrusted) and no escaping set is
+    // known to be complete. rundll32 is a plain executable: Node starts it with
+    // CreateProcess, no shell parses the argument, and the URL stays literal.
+    return { command: "rundll32", args: ["url.dll,FileProtocolHandler", href] };
   }
   return { command: "xdg-open", args: [href] };
 }

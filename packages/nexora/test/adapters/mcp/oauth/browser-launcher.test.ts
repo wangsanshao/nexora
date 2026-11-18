@@ -9,22 +9,50 @@ describe("browser launcher", () => {
     expect(browserCommand(url, "darwin")).toEqual({ command: "open", args: [url] });
     expect(browserCommand(url, "linux")).toEqual({ command: "xdg-open", args: [url] });
     const windows = browserCommand(url, "win32")!;
-    expect(windows.command).toBe("cmd");
-    expect(windows.args.slice(0, 5)).toEqual(["/d", "/v:off", "/c", "start", ""]);
-    expect(windows.args).toHaveLength(6);
+    expect(windows).toEqual({ command: "rundll32", args: ["url.dll,FileProtocolHandler", url] });
   });
-
   it("passes quotes and spaces on only after the URL parser percent-encoded them", () => {
     const command = browserCommand("https://a.example/\"; rm -rf /", "linux")!;
     expect(command.args).toEqual(["https://a.example/%22;%20rm%20-rf%20/"]);
   });
 
-  it("escapes cmd operators on Windows so a URL cannot add a command", () => {
-    const hostile = "https://auth.example.com/a?x=1&calc.exe|y=(2)<3>^";
+  it("never routes a Windows URL through a command interpreter, so %VAR% and operators stay literal", () => {
+    const hostile = "https://auth.example.com/a?x=%USERPROFILE%&y=%PATH%&calc.exe|z=(2)<3>^!HOME!";
     const windows = browserCommand(hostile, "win32")!;
-    const argument = windows.args[5]!;
-    // Every operator is preceded by the caret escape.
-    expect(argument.replace(/\^[&|<>()^]/g, "")).not.toMatch(/[&|<>()^]/);
+    const parsedHref = new URL(hostile).href;
+    expect(windows.command).toBe("rundll32");
+    expect(windows.command).not.toMatch(/^(cmd|powershell|pwsh)(\.exe)?$/i);
+    expect(windows.args).toEqual(["url.dll,FileProtocolHandler", parsedHref]);
+    // The percent signs reach the opener byte for byte; nothing rewrote or "escaped" them.
+    expect(windows.args[1]).toContain("%USERPROFILE%");
+    expect(windows.args[1]).toContain("%PATH%");
+    // No interpreter switch or shell metacharacter rewriting was added to the URL element.
+    expect(windows.args).not.toContain("/c");
+    expect(windows.args[1]).not.toContain("^%");
+  });
+
+  it("spawns the Windows opener directly with the URL as the last single argument", () => {
+    const calls: Array<{ command: string; args: readonly string[]; options: Record<string, unknown> }> = [];
+    const spawn: BrowserSpawn = (command, args, options) => {
+      calls.push({ command, args, options });
+      return { once: () => undefined, unref: () => undefined };
+    };
+    createSystemBrowserLauncher({ platform: "win32", spawn })("https://auth.example.com/a?x=%PATH%&y=1");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.command).toBe("rundll32");
+    expect(calls[0]!.args).toEqual(["url.dll,FileProtocolHandler", "https://auth.example.com/a?x=%PATH%&y=1"]);
+    expect(calls[0]!.options).not.toHaveProperty("shell");
+  });
+
+  it("refuses whitespace, control characters and quotes on every platform", () => {
+    for (const platform of ["win32", "darwin", "linux"] as const) {
+      for (const bad of ["https://a.example/ b", "https://a.example/\u0001", "https://a.example/\n", "https://a.example/\t"]) {
+        // The URL parser encodes these, so what reaches the opener never contains them.
+        const command = browserCommand(bad, platform);
+        const href = command?.args.at(-1) ?? "";
+        expect(href, `${platform} ${JSON.stringify(bad)}`).not.toMatch(/[\s\x00-\x1f\x7f"]/);
+      }
+    }
   });
 
   it("refuses anything that is not a plain http(s) URL", () => {
