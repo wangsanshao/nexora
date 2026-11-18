@@ -116,7 +116,7 @@ nexora 更严，且**不静默剔除**（见 ADR-0016）：项目层禁止 `prov
 **G. 配置结构与功能开关（大）**
 （`profile` / `profiles` 已由 ADR-0046 实现，见 §3.5）`features`（217 项注册表，待核）、`tools`、`tool_suggest`、`code_mode`、`agents`、`goals`、`memories`、`skills`、`hooks`、`plugins`、`marketplaces`、`apps`、`windows`。
 
-**H. MCP 增强（大；OAuth 在 ADR-0044 明确未实现）**
+**H. MCP 增强（大；OAuth 设计见 ADR-0048（Proposed，实现中））**
 `mcp_enterprise_managed_auth`、`mcp_oauth_credentials_store`、`mcp_oauth_callback_port`、`mcp_oauth_callback_url`、`mcp_optional_startup_grace_ms`；`mcp_servers.<id>.*` 的增强子键见 §4。
 
 **I. TUI**：`disable_paste_burst`（旧回退键）及 `tui.*`，见 §5。
