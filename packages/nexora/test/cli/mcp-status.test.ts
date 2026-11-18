@@ -67,6 +67,7 @@ describe("mcp status", () => {
       tools: ["echo"],
       argumentCount: 1,
       environmentNames: ["SERVICE_TOKEN"],
+      authStatus: "none",
     });
     expect(status.servers[1]).toEqual({
       name: "remote",
@@ -75,6 +76,7 @@ describe("mcp status", () => {
       timeoutMs: 30_000,
       tools: "all",
       headerNames: ["authorization"],
+      authStatus: "none",
     });
 
     const text = result.stdout();

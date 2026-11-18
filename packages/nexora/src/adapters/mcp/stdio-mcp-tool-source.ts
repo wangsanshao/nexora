@@ -1,7 +1,6 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 
 import type { JsonObject, JsonValue } from "../../domain/json-value.js";
 import { hashCanonicalJson } from "../../domain/canonical-hash.js";
@@ -11,17 +10,26 @@ import {
 } from "../../application/tools/tool-execution-envelope.js";
 import { mcpLimits, type McpConfig, type McpServerConfig } from "../../application/tools/mcp-config.js";
 import type { ToolDefinition } from "../../application/tools/tool-registry.js";
+import { boundedFetch } from "./bounded-fetch.js";
+import { McpOAuthError, McpOAuthStoreError, type McpOAuthErrorCode } from "./oauth/oauth-errors.js";
+import { McpOAuthStore } from "./oauth/oauth-store.js";
+import { assertOAuthReady, createOAuthHttpTransport, isOAuthServer } from "./oauth/oauth-transport.js";
 import { createMcpInputValidatorCompiler, type McpInputValidatorCompiler } from "./mcp-input-validator.js";
 
-export type McpStartErrorCode = "mcp_server_unavailable" | "mcp_tools_unavailable";
+export type McpStartErrorCode = "mcp_server_unavailable" | "mcp_tools_unavailable" | McpOAuthErrorCode;
 
 export class McpStartError extends Error {
   readonly code: McpStartErrorCode;
+  /** Configured server name, set for OAuth failures so the CLI can name the login command. */
+  readonly server?: string;
 
-  constructor(code: McpStartErrorCode) {
+  constructor(code: McpStartErrorCode, server?: string, cause?: unknown) {
     super(`MCP server rejected: ${code}`);
     this.name = "McpStartError";
     this.code = code;
+    if (server !== undefined) this.server = server;
+    // Only our own credential-store error (fixed text), never an SDK or server error.
+    if (cause instanceof McpOAuthStoreError) this.cause = cause;
   }
 }
 
@@ -46,21 +54,6 @@ export interface McpToolSource {
   close(): Promise<void>;
 }
 
-/** Bounded fetch for the HTTP transport: no redirects, no ambient credentials. */
-function boundedFetch(timeoutMs: number): FetchLike {
-  return async (url, init) => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error("MCP request timed out")), timeoutMs);
-    timer.unref?.();
-    const signal = init?.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
-    try {
-      return await globalThis.fetch(url, { ...init, signal, redirect: "error", credentials: "omit" });
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-}
-
 /**
  * Reconnection budget for an interrupted SSE stream. Small on purpose: the
  * whole wait happens inside a tool call that already has a timeout, so a
@@ -73,21 +66,34 @@ const streamReconnection = Object.freeze({
   maxReconnectionDelay: 1_000,
 });
 
-function transportFor(server: McpServerConfig, timeoutMs: number): StdioClientTransport | StreamableHTTPClientTransport {
+type OAuthClassifier = (error: unknown) => McpOAuthError | undefined;
+
+function transportFor(
+  server: McpServerConfig,
+  timeoutMs: number,
+  oauth: { readonly store: McpOAuthStore; readonly allowNetwork: boolean },
+): { readonly transport: StdioClientTransport | StreamableHTTPClientTransport; readonly classify?: OAuthClassifier } {
   if (server.kind === "http") {
-    return new StreamableHTTPClientTransport(new URL(server.url), {
-      requestInit: { headers: { ...server.headers }, redirect: "error" },
-      redirectPolicy: "same-origin",
-      fetch: boundedFetch(timeoutMs),
-      reconnectionOptions: streamReconnection,
-    });
+    if (isOAuthServer(server)) {
+      return createOAuthHttpTransport(server, { ...oauth, reconnection: streamReconnection });
+    }
+    return {
+      transport: new StreamableHTTPClientTransport(new URL(server.url), {
+        requestInit: { headers: { ...server.headers }, redirect: "error" },
+        redirectPolicy: "same-origin",
+        fetch: boundedFetch(timeoutMs),
+        reconnectionOptions: streamReconnection,
+      }),
+    };
   }
-  return new StdioClientTransport({
-    command: server.command,
-    args: [...server.args],
-    env: serverEnvironment(server, process.env),
-    stderr: "pipe",
-  });
+  return {
+    transport: new StdioClientTransport({
+      command: server.command,
+      args: [...server.args],
+      env: serverEnvironment(server, process.env),
+      stderr: "pipe",
+    }),
+  };
 }
 
 export interface OpenMcpToolSourceOptions {
@@ -95,6 +101,13 @@ export interface OpenMcpToolSourceOptions {
   readonly signal?: AbortSignal;
   /** Handshake and list budget for one server. */
   readonly startTimeoutMs?: number;
+  /**
+   * Per-invocation `--allow-mcp-network` consent. OAuth servers need it here as
+   * well as at the CLI because it also covers the authorisation server's host.
+   */
+  readonly allowMcpNetwork?: boolean;
+  /** Credential store for OAuth servers; defaults to `~/.nexora/mcp-oauth`. */
+  readonly oauthStore?: McpOAuthStore;
 }
 
 const maxToolsPerServer = 64;
@@ -218,7 +231,8 @@ function buildTool(
   client: Client,
   used: Set<string>,
   compile: McpInputValidatorCompiler,
-  dead: Set<string>,
+  dead: Map<string, McpStartErrorCode>,
+  classify: OAuthClassifier | undefined,
 ): ToolDefinition | null {
   const remoteName = remote["name"];
   const schema = remote["inputSchema"];
@@ -272,8 +286,9 @@ function buildTool(
       if (context.signal.aborted) throw new ToolExecutionCancelledError({ error: { code: "mcp_request_cancelled" } });
       // A server that already failed is not reconnected mid-invocation: a retry
       // could duplicate an effect the first attempt may have performed.
-      if (dead.has(server.name)) {
-        throw new ToolExecutionFailedError("mcp_server_unavailable", { error: { code: "mcp_server_unavailable" } });
+      const deadCode = dead.get(server.name);
+      if (deadCode !== undefined) {
+        throw new ToolExecutionFailedError(deadCode, { error: { code: deadCode } });
       }
       try {
         const result = await client.callTool(
@@ -288,10 +303,14 @@ function buildTool(
       } catch (error) {
         if (error instanceof ToolExecutionFailedError) throw error;
         if (context.signal.aborted) throw new ToolExecutionCancelledError({ error: { code: "mcp_request_cancelled" } });
+        // An expired or revoked login surfaces with its own fixed code; nothing
+        // here ever prompts, because a Turn is not a place to wait for a browser.
+        const authFailure = classify?.(error);
+        const code: McpStartErrorCode = authFailure?.code ?? "mcp_server_unavailable";
         // Transport, timeout or session failure: mark the server dead for the
         // rest of this invocation instead of reconnecting and re-sending.
-        dead.add(server.name);
-        throw new ToolExecutionFailedError("mcp_server_unavailable", { error: { code: "mcp_server_unavailable" } });
+        dead.set(server.name, code);
+        throw new ToolExecutionFailedError(code, { error: { code } });
       }
     },
   };
@@ -307,7 +326,8 @@ export async function openMcpTools(config: McpConfig, options: OpenMcpToolSource
   const startTimeoutMs = options.startTimeoutMs ?? mcpLimits.defaultTimeoutMs;
   const clients: Client[] = [];
   const tools: ToolDefinition[] = [];
-  const dead = new Set<string>();
+  const dead = new Map<string, McpStartErrorCode>();
+  const oauth = { store: options.oauthStore ?? new McpOAuthStore(), allowNetwork: options.allowMcpNetwork === true };
   const compile = createMcpInputValidatorCompiler();
   const servers: McpServerSummary[] = [];
   const usedNames = new Set<string>();
@@ -320,11 +340,22 @@ export async function openMcpTools(config: McpConfig, options: OpenMcpToolSource
     for (const server of config.servers) {
       if (options.signal?.aborted) throw new McpStartError("mcp_server_unavailable");
       let listed: Array<Record<string, unknown>> | null = null;
+      let classify: OAuthClassifier | undefined;
+      if (isOAuthServer(server)) {
+        // No saved login means no request at all: not even discovery.
+        try {
+          assertOAuthReady(server, oauth.store, oauth.allowNetwork);
+        } catch (error) {
+          throw error instanceof McpOAuthError ? new McpStartError(error.code, server.name, error.cause) : error;
+        }
+      }
       // Only the handshake is retried: it performs no side effect, unlike a tool
       // call. Two attempts cover a transient spawn or connection failure.
       for (let attempt = 1; attempt <= 2 && listed === null; attempt += 1) {
         const client = new Client({ name: "nexora", version: options.version }, { capabilities: {} });
-        const transport = transportFor(server, server.timeoutMs);
+        const built = transportFor(server, server.timeoutMs, oauth);
+        const transport = built.transport;
+        classify = built.classify;
         clients.push(client);
         try {
           await withTimeout(client.connect(transport), startTimeoutMs, () => {
@@ -334,8 +365,11 @@ export async function openMcpTools(config: McpConfig, options: OpenMcpToolSource
           listed = await withTimeout(listAllTools(client, deadline, server.timeoutMs), startTimeoutMs, () => {
             void client.close().catch(() => undefined);
           });
-        } catch {
+        } catch (error) {
           await client.close().catch(() => undefined);
+          // An authorisation problem will not fix itself in 200 ms.
+          const authFailure = classify?.(error);
+          if (authFailure !== undefined) throw new McpStartError(authFailure.code, server.name, authFailure.cause);
           if (attempt === 2) throw new McpStartError("mcp_tools_unavailable");
           await delay(200);
         }
@@ -352,7 +386,7 @@ export async function openMcpTools(config: McpConfig, options: OpenMcpToolSource
             skipped += 1;
             continue;
           }
-          const tool = buildTool(server, remote, clients.at(-1)!, usedNames, compile, dead);
+          const tool = buildTool(server, remote, clients.at(-1)!, usedNames, compile, dead, classify);
           if (tool === null) { skipped += 1; continue; }
           tools.push(tool);
           contracts.push([tool.name, tool.revision]);

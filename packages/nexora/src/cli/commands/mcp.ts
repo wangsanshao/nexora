@@ -1,18 +1,29 @@
-import { readFileSync, statSync } from "node:fs";
-
-import { McpConfigError, readMcpConfigFile, summarizeMcpServers } from "../../application/tools/mcp-config.js";
+import { deriveMcpOAuthKey, McpOAuthStore } from "../../adapters/mcp/oauth/oauth-store.js";
+import { isOAuthServer } from "../../adapters/mcp/oauth/oauth-transport.js";
+import { McpConfigError, summarizeMcpServers } from "../../application/tools/mcp-config.js";
+import { readMcpConfigDocument } from "../mcp-invocation.js";
+import { runMcpLogin, runMcpLogout, type McpAuthContext } from "./mcp-login.js";
 import type { CommandIo } from "./shared.js";
 
 /**
- * Prints the configured MCP servers without starting them.
+ * `mcp status | login | logout`. Login and logout live in `mcp-login.ts`.
+ *
+ * Status prints the configured MCP servers without starting them.
  *
  * Status is a read-only inspection: no child process is spawned and no HTTP
  * request is made, so it is safe to run before granting network consent. Only
  * names, kinds, the read-only assertion, timeouts, header names and the allowlist
  * are reported; command lines, environment values, header values and URLs stay
  * hidden because they routinely carry credentials or paths.
+ *
+ * `authStatus` is `none` (no OAuth configured), `needs-login` or
+ * `authenticated`, decided by looking at the local credential file only. The
+ * status never makes a request and never prints a token, a refresh token or any
+ * other credential field; `clientId` and `scope` are configuration, not secrets.
  */
-export async function runMcpCommand(args: readonly string[], io: CommandIo): Promise<number> {
+export async function runMcpCommand(args: readonly string[], io: CommandIo, context: McpAuthContext): Promise<number> {
+  if (args[0] === "login") return runMcpLogin(args.slice(1), io, context);
+  if (args[0] === "logout") return runMcpLogout(args.slice(1), io, context);
   if (args[0] !== "status") {
     io.stderr.write("mcp_unknown_command\n");
     return 2;
@@ -39,22 +50,23 @@ export async function runMcpCommand(args: readonly string[], io: CommandIo): Pro
 
   let config;
   try {
-    config = readMcpConfigFile(configPath, (filePath) => {
-      const stat = statSync(filePath);
-      if (!stat.isFile()) throw new Error("not a regular file");
-      return { size: stat.size, text: readFileSync(filePath, "utf8") };
-    });
+    config = readMcpConfigDocument(configPath);
   } catch (error) {
     io.stderr.write(`${error instanceof McpConfigError ? error.code : "mcp_config_unreadable"}\n`);
     return 2;
   }
 
+  const homeDirectory = context.configuration?.homeDirectory;
+  const store = new McpOAuthStore(homeDirectory === undefined ? {} : { homeDirectory });
   io.stdout.write(`${JSON.stringify({
     protocol: "nexora.public.draft",
     version: 0,
     type: "mcp_status",
     schemaVersion: config.schemaVersion,
-    servers: summarizeMcpServers(config.servers),
+    servers: summarizeMcpServers(config.servers, (server) => {
+      if (!isOAuthServer(server)) return "none";
+      return store.loginState(deriveMcpOAuthKey(server.name, server.url));
+    }),
   })}\n`);
   return 0;
 }
