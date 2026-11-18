@@ -23,6 +23,8 @@ export interface LoginOptions {
   readonly clientId?: string;
   readonly scope?: string;
   readonly headers?: Readonly<Record<string, string>>;
+  /** Defaults to `loginRedirectUrl`. */
+  readonly redirectUrl?: string;
 }
 
 /**
@@ -38,7 +40,7 @@ export async function beginLogin(world: FakeOAuthWorld, store: McpOAuthStore, op
   });
   let authorizationUrl: URL | undefined;
   const provider = new NexoraOAuthProvider({
-    store, serverKey: key, serverName, serverUrl: world.mcpUrl, redirectUrl: loginRedirectUrl,
+    store, serverKey: key, serverName, serverUrl: world.mcpUrl, redirectUrl: options.redirectUrl ?? loginRedirectUrl,
     interactive: true, fetch: guarded.fetch,
     ...(options.clientId === undefined ? {} : { clientId: options.clientId }),
     ...(options.scope === undefined ? {} : { scope: options.scope }),

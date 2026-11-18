@@ -100,6 +100,8 @@ export class FakeOAuthWorld {
   /** Counts refresh requests that presented an already-rotated refresh token. */
   refreshReuseDetected = 0;
   registrations = 0;
+  /** Redirect URIs each dynamically registered client named; `/authorize` refuses any other (RFC 6749 3.1.2.3). */
+  readonly registeredRedirects = new Map<string, readonly string[]>();
 
   readonly #servers: Server[] = [];
   readonly #options: WorldOptions;
@@ -206,13 +208,20 @@ export class FakeOAuthWorld {
     if (entry.method === "POST" && entry.path === "/register") {
       this.registrations += 1;
       const metadata = JSON.parse(entry.body) as Record<string, unknown>;
-      json(response, 201, { ...metadata, client_id: `dcr-client-${this.registrations}`, token_endpoint_auth_method: "none" });
+      const clientId = `dcr-client-${this.registrations}`;
+      this.registeredRedirects.set(clientId, Array.isArray(metadata.redirect_uris) ? metadata.redirect_uris as string[] : []);
+      json(response, 201, { ...metadata, client_id: clientId, token_endpoint_auth_method: "none" });
       return;
     }
     if (entry.method === "GET" && entry.path === "/authorize") {
       const query = entry.query;
       const redirectUri = query.get("redirect_uri") ?? "";
       if (query.get("response_type") !== "code" || query.get("code_challenge_method") !== "S256" || !query.get("code_challenge")) {
+        response.writeHead(400).end();
+        return;
+      }
+      const registered = this.registeredRedirects.get(query.get("client_id") ?? "");
+      if (registered !== undefined && !registered.includes(redirectUri)) {
         response.writeHead(400).end();
         return;
       }

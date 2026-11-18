@@ -33,7 +33,11 @@
  *   `mcp_oauth_failed`.
  * - Client registration priority: configured `clientId`, then a registration
  *   saved by dynamic client registration, otherwise the SDK performs DCR (login
- *   only). No Client ID Metadata Document support.
+ *   only). An interactive provider reuses a saved registration only if it lists
+ *   exactly this provider's `redirectUrl`; any other port registers again.
+ *   No Client ID Metadata Document support.
+ * - interactive=true never reuses saved tokens: a login is always a fresh
+ *   authorization, and a re-login replaces the credentials.
  * - Tokens, codes, verifiers and `state` never appear in errors or logs; this
  *   module does not log.
  */
@@ -93,6 +97,8 @@ export class NexoraOAuthProvider implements OAuthClientProvider {
   #pendingState: string | undefined;
   #codeVerifier: string | undefined;
   #discovery: OAuthDiscoveryState | undefined;
+  /** True once this instance registered the client it is using; see `clientInformation`. */
+  #registeredHere = false;
   /** The refresh token this instance last handed to the SDK; see `invalidateCredentials`. */
   #observedRefresh: { readonly token: string | undefined } | undefined;
 
@@ -185,6 +191,13 @@ export class NexoraOAuthProvider implements OAuthClientProvider {
     const stored = this.#read()?.clientInformation;
     // A runtime that has no registration must not create one on the way.
     if (stored === undefined && !this.#options.interactive) throw this.#authRequired();
+    // A dynamic registration binds exactly the redirect URIs it was made with.
+    // A login on another port must register again instead of reusing a client
+    // whose redirect URI the authorization server would now refuse. (Refresh
+    // never sends a redirect URI, so non-interactive providers keep the client.)
+    if (stored !== undefined && this.#options.interactive && !this.#registeredHere && !isRegisteredFor(stored, this.#redirectUrl)) {
+      return undefined;
+    }
     return stored;
   }
 
@@ -192,16 +205,18 @@ export class NexoraOAuthProvider implements OAuthClientProvider {
     // Configured clients are never overwritten by what a server echoes back.
     if (this.#options.clientId !== undefined) return;
     await this.#mutate((record) => ({ ...record, clientInformation: information }));
+    this.#registeredHere = true;
   }
 
   tokens(): Promise<OAuthTokens | undefined> | OAuthTokens | undefined {
     const stored = this.#read()?.tokens;
     if (stored === undefined) return undefined;
+    // A login always starts a fresh authorization (a re-login replaces the
+    // credentials); it never silently reuses the saved ones.
+    if (this.#options.interactive) return undefined;
     this.#observedRefresh = { token: stored.refreshToken };
     const expired = isMcpOAuthTokenExpired(stored);
     if (!expired) return toSdkTokens(stored);
-    // A login starts a fresh authorization rather than reusing old credentials.
-    if (this.#options.interactive) return undefined;
     // Inside our own refresh the SDK needs the expired record to find the refresh token.
     if (refreshOwner.getStore() === this || this.#options.fetch === undefined) return toSdkTokens(stored);
     if (stored.refreshToken === undefined) return undefined;
@@ -333,6 +348,11 @@ export class NexoraOAuthProvider implements OAuthClientProvider {
       };
     });
   }
+}
+
+function isRegisteredFor(information: OAuthClientInformationMixed, redirectUrl: string): boolean {
+  const uris: unknown = (information as { readonly redirect_uris?: unknown }).redirect_uris;
+  return Array.isArray(uris) && uris.includes(redirectUrl);
 }
 
 function toSdkTokens(stored: McpOAuthStoredTokens): OAuthTokens {
