@@ -9,6 +9,9 @@ import { defineConfig } from "vitest/config";
  */
 export default defineConfig({
   test: {
+    // Frame assertions expect plain text. Git hooks (lint-staged) and some CI
+    // runners export FORCE_COLOR, which would put ANSI codes into every frame.
+    env: { FORCE_COLOR: "0" },
     testTimeout: process.platform === "win32" ? 30_000 : 5_000,
     hookTimeout: process.platform === "win32" ? 30_000 : 10_000,
     // Live checks need a real key and explicit outbound confirmation; they run

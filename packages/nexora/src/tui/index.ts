@@ -20,6 +20,8 @@ export interface RunTuiOptions {
     readonly current: { readonly provider: string; readonly id: string };
     readonly options: readonly TuiModelOption[];
   };
+  /** Startup card content; absent keeps the one-line header. */
+  readonly welcome?: import("./app.js").TuiWelcome;
   readonly stdin?: NodeJS.ReadStream;
   readonly stdout?: NodeJS.WriteStream;
   readonly stderr?: NodeJS.WriteStream;
@@ -67,6 +69,7 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
       ...(options.startupSignal ? { startupSignal: options.startupSignal } : {}),
       ...(options.onReady ? { onReady: options.onReady } : {}),
       ...(options.statusLine ? { statusLine: options.statusLine } : {}),
+      ...(options.welcome ? { welcome: options.welcome } : {}),
     });
   } finally {
     await session.close();

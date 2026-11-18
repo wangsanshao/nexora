@@ -22,5 +22,7 @@ export function formatCliError(error: unknown): string {
 
 export function reportModelNetwork(options: CliRunOptions, io: CliIo): void {
   if (options.resolvedConfig?.config.provider !== "openai") return;
-  io.stderr.write("Model network: explicitly enabled; prompts, history and read workspace content may be sent to OpenAI and incur charges.\nExecution backend: file (read-only)\nOS isolation: unavailable; policy and approval are not an OS sandbox.\n");
+  const target = options.resolvedConfig.config.model?.provider ?? "openai";
+  const name = target === "openai" ? "OpenAI" : target;
+  io.stderr.write(`Model network: explicitly enabled; prompts, history and read workspace content may be sent to ${name} and incur charges.\nExecution backend: file (read-only)\nOS isolation: unavailable; policy and approval are not an OS sandbox.\n`);
 }

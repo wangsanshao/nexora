@@ -1,3 +1,5 @@
+import { homedir } from "node:os";
+
 import type { McpToolSource } from "../../adapters/mcp/stdio-mcp-tool-source.js";
 import { KeychainCredentialSource } from "../../adapters/credentials/keychain-credential-source.js";
 import { SafeCredentialProvider } from "../../adapters/credentials/safe-credential-provider.js";
@@ -6,11 +8,12 @@ import type { ResolvedConfig } from "../../application/config/resolver.js";
 import { builtinProviders, providerKindCapabilities } from "../../application/model/provider-registry.js";
 import { threadId, type ThreadId } from "../../domain/model.js";
 import { InProcessApprovalController } from "../../tui/approval-controller.js";
+import { shortenHome } from "../../tui/banner.js";
 import { runTui } from "../../tui/index.js";
 import type { TuiModelOption } from "../../tui/session.js";
 import { CliInterruptCoordinator } from "../interrupt-coordinator.js";
 import { openInvocationMcp } from "../mcp-invocation.js";
-import { formatCliError, reportModelNetwork } from "../output.js";
+import { formatCliError } from "../output.js";
 import { createCliThreadCatalog, parseSurfaceArgs, surfaceOptions } from "../surface.js";
 import type { CliIo, CliRunOptions } from "../types.js";
 
@@ -103,7 +106,6 @@ export async function runTuiCommand(args: readonly string[], io: CliIo, options:
   const approvals = new InProcessApprovalController();
   const startup = new CliInterruptCoordinator(options.signals, io.stderr, options.shutdownTimeoutMs);
   try {
-    reportModelNetwork(options, io);
     const opened = await openInvocationMcp(options, io);
     if ("code" in opened) return opened.exitCode;
     mcp = opened.source;
@@ -125,6 +127,12 @@ export async function runTuiCommand(args: readonly string[], io: CliIo, options:
       catalog: createCliThreadCatalog(parsed.stateRoot, io, options),
       openThread,
       ...(models === null ? {} : { models }),
+      welcome: {
+        version: options.version ?? "0.0.0",
+        directory: shortenHome(parsed.workspaceRoot, options.configuration?.homeDirectory ?? homedir()),
+        provider: models?.current.provider ?? options.resolvedConfig?.config.provider ?? "scripted",
+        networkModel: options.resolvedConfig?.config.provider === "openai",
+      },
       ...(options.resolvedConfig?.config.tui?.statusLine === undefined
         ? {}
         : { statusLine: options.resolvedConfig.config.tui.statusLine }),

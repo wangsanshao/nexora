@@ -75,7 +75,7 @@ describe("TUI runtime bundle", () => {
       const frame = stripAnsi(stdout.frames.find((candidate) => candidate.includes("nexora")) ?? "");
       expect(frame).toContain("nexora · thread-bundle-1");
       expect(frame).toContain("来自打包运行时");
-      expect(frame).toContain("-".repeat(79));
+      expect(frame).toContain("─".repeat(79));
 
       // Two Ctrl+C presses: idle -> exit 130 (ADR-0019 semantics).
       stdin.feed("\u0003");

@@ -49,13 +49,13 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
   };
 }
 
-function renderTerminal(view: TuiSessionView, columns: number, statusLine?: readonly string[]) {
+function renderTerminal(view: TuiSessionView, columns: number, statusLine?: readonly string[], welcome?: import("../../src/tui/app.js").TuiWelcome) {
   const session = new FakeSession(view);
   const stdout = new FakeStdout(columns);
   const stdin = new FakeStdin();
   const stderr = new FakeStdout(columns);
   const instance = renderInk(
-    <TuiApp session={session} onExit={() => undefined} statusLine={statusLine as never} />,
+    <TuiApp session={session} onExit={() => undefined} statusLine={statusLine as never} {...(welcome === undefined ? {} : { welcome })} />,
     {
     debug: true,
     exitOnCtrlC: false,
@@ -237,7 +237,7 @@ describe("TuiApp", () => {
     expect(frame).toContain("  streaming…");
     expect(frame).toContain("ready · scripted-chat · Enter sends");
     expect(frame).toContain("status: completed · projection: on · durability: none");
-    expect(frame).toContain("OS isolation: unavailable");
+    expect(frame).not.toContain("OS isolation");
     expect(frame).not.toContain("\u001b[");
     app.unmount();
   });
@@ -482,7 +482,7 @@ describe("TuiApp", () => {
     await waitForFrame(() => stdout.frames.length > 0);
 
     const narrow = stdout.lastFrame();
-    expect(narrow).toContain("-".repeat(79));
+    expect(narrow).toContain("─".repeat(79));
     const noticeLine = narrow.split("\n").find((line) => line.startsWith("! ")) ?? "";
     expect(noticeLine.endsWith("…")).toBe(true);
     expect(displayWidth(noticeLine)).toBeLessThanOrEqual(80);
@@ -495,7 +495,7 @@ describe("TuiApp", () => {
     await waitForFrame(() => stdout.frames.length > framesBefore);
     await instance.waitUntilRenderFlush();
     const wide = stdout.lastFrame();
-    expect(wide).toContain("-".repeat(119));
+    expect(wide).toContain("─".repeat(119));
     expect(wide).toContain(`! ${notice}`);
     for (const line of wide.split("\n")) {
       expect(displayWidth(line)).toBeLessThanOrEqual(120);
@@ -558,5 +558,56 @@ describe("TuiApp", () => {
     expect(frame).toContain("scripted-chat · scripted · 20%");
     // The key hints stay last so discoverability does not depend on the order.
     expect(frame).toContain("Enter sends · Ctrl+R resume");
+  });
+
+  describe("startup card and composer", () => {
+    const welcome = { version: "9.9.9", directory: "~/work/nexora", provider: "deepseek", networkModel: true };
+
+    it("shows the logo, session facts and tips while the transcript is empty", () => {
+      const { stdout } = renderTerminal(baseView(), 100, undefined, welcome);
+      const frame = stripAnsi(stdout.frames.at(-1) ?? "");
+      expect(frame).toContain("╭");
+      expect(frame).toContain("███╗");
+      expect(frame).toContain("nexora v9.9.9");
+      expect(frame).toContain("~/work/nexora");
+      expect(frame).toContain("Ctrl+R");
+      expect(frame).not.toContain("nexora · thread-tui-1");
+      for (const line of frame.split("\n")) expect(displayWidth(line)).toBeLessThanOrEqual(100);
+    });
+
+    it("collapses to the one-line header once the conversation starts", () => {
+      const view = baseView({ entries: [{ id: "u1", kind: "user", title: "user", text: "hi" }] });
+      const { stdout } = renderTerminal(view, 100, undefined, welcome);
+      const frame = stripAnsi(stdout.frames.at(-1) ?? "");
+      expect(frame).toContain("nexora · thread-tui-1");
+      expect(frame).not.toContain("███╗");
+    });
+
+    it("uses a smaller logo on a narrow terminal and stays inside the width", () => {
+      const { stdout } = renderTerminal(baseView(), 40, undefined, welcome);
+      const frame = stripAnsi(stdout.frames.at(-1) ?? "");
+      expect(frame).not.toContain("███╗");
+      expect(frame).toContain("█   █ █████ █   █");
+      for (const line of frame.split("\n")) expect(displayWidth(line)).toBeLessThanOrEqual(40);
+    });
+
+    it("keeps the old header when no welcome content is given", () => {
+      const { stdout } = renderTerminal(baseView(), 100);
+      expect(stripAnsi(stdout.frames.at(-1) ?? "")).toContain("nexora · thread-tui-1");
+    });
+
+    it("shows a placeholder when idle and no placeholder once typing", () => {
+      const idle = renderTerminal(baseView(), 100).stdout;
+      expect(stripAnsi(idle.frames.at(-1) ?? "")).toContain("Ask nexora to do anything");
+      const running = renderTerminal(baseView({ running: true }), 100).stdout;
+      expect(stripAnsi(running.frames.at(-1) ?? "")).toContain("working…");
+    });
+
+    it("hides the cursor and placeholder while a modal owns the keyboard", () => {
+      const view = baseView({ approval: { title: "approval · apply_patch (write)", target: "src/a.ts" } as TuiApprovalRequest });
+      const frame = stripAnsi(renderTerminal(view, 100).stdout.frames.at(-1) ?? "");
+      expect(frame).not.toContain("Ask nexora to do anything");
+      expect(frame).not.toContain("▌");
+    });
   });
 });

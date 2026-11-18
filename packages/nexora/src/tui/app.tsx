@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Box, Text, render, useApp, useInput, useStdout } from "ink";
 
+import { buildWelcomeLines } from "./banner.js";
 import { formatUpdatedAt } from "./catalog.js";
 import {
   defaultStatusLine,
@@ -57,8 +58,19 @@ export interface TuiSessionPort {
   onChange(listener: () => void): () => void;
 }
 
+/** What the startup card needs that the session view does not carry. */
+export interface TuiWelcome {
+  readonly version: string;
+  readonly directory: string;
+  readonly provider: string;
+  /** True when prompts and workspace content leave the machine for a model. */
+  readonly networkModel: boolean;
+}
+
 export interface TuiAppProps {
   readonly session: TuiSessionPort;
+  /** Startup card shown while the transcript is empty; absent keeps the one-line header. */
+  readonly welcome?: TuiWelcome;
   readonly onExit: (code: number) => void;
   readonly onReady?: () => void;
   /** Fixed width for deterministic renders; defaults to the live terminal. */
@@ -75,7 +87,7 @@ const entryPrefixes: Readonly<Record<TuiEntry["kind"], string>> = {
   tool_output: "= ",
 };
 
-export function TuiApp({ session, onExit, onReady, columns: fixedColumns, statusLine }: TuiAppProps) {
+export function TuiApp({ session, onExit, onReady, columns: fixedColumns, statusLine, welcome }: TuiAppProps) {
   const { exit } = useApp();
   const { stdout } = useStdout();
   const [view, setView] = useState<TuiSessionView>(() => session.view());
@@ -100,7 +112,20 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   }, [stdout, fixedColumns]);
 
   const columns = fixedColumns ?? terminalColumns;
-  const separator = "-".repeat(separatorWidth(columns));
+  const separator = "─".repeat(separatorWidth(columns));
+  const showWelcome = welcome !== undefined && view.entries.length === 0 && view.notice === null;
+  const welcomeLines = showWelcome
+    ? buildWelcomeLines({
+        version: welcome.version,
+        model: view.model.id,
+        provider: welcome.provider,
+        directory: welcome.directory,
+        thread: view.threadId,
+        networkModel: welcome.networkModel,
+        columns: Math.max(1, Math.min(columns, 76) - 4),
+        ...(stdout?.rows === undefined ? {} : { rows: stdout.rows }),
+      })
+    : null;
   const contextLine = formatContextLine(view.usage, columns);
   const usageLine = formatUsageLine(view.usage, columns);
   const compactionLine = formatCompactionLine(view.usage, columns);
@@ -183,6 +208,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   useEffect(() => { onReady?.(); }, [onReady]);
 
   const usageBar = formatUsageBar(view.usage);
+  const modalOpen = view.modelPicker !== null || picker !== null || view.approval !== null;
   // Modal states own the footer; otherwise the configured items come first and
   // the key hints follow, so discoverability does not depend on the order.
   const modalStatus = view.modelPicker !== null
@@ -207,10 +233,29 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
 
   return (
     <Box flexDirection="column">
-      <Text bold {...paint(theme, theme.tone.header)}>
-        {truncateToColumns(`nexora · ${view.threadId}`, columns)}
-      </Text>
-      <Text {...paint(theme, theme.tone.chrome)}>{separator}</Text>
+      {welcomeLines === null ? (
+        <>
+          <Text bold {...paint(theme, theme.tone.header)}>
+            {truncateToColumns(`nexora · ${view.threadId}`, columns)}
+          </Text>
+          <Text {...paint(theme, theme.tone.chrome)}>{separator}</Text>
+        </>
+      ) : (
+        <Box flexDirection="column" borderStyle="round" paddingX={1} width={Math.min(columns, 76)}
+          {...(theme.color ? { borderColor: toneColors[theme.tone.header] } : {})}>
+          {welcomeLines.logo.map((line, index) => (
+            <Text key={`logo-${index}`} bold {...paint(theme, theme.tone.header)}>{line}</Text>
+          ))}
+          <Text>{" "}</Text>
+          {welcomeLines.info.map((line, index) => (
+            <Text key={`info-${index}`} bold={index === 0}>{line}</Text>
+          ))}
+          <Text>{" "}</Text>
+          {welcomeLines.tips.map((line, index) => (
+            <Text key={`tip-${index}`} {...paint(theme, theme.tone.chrome)}>{line}</Text>
+          ))}
+        </Box>
+      )}
       {view.entries.map((entry) => (
         <Box key={entry.id} flexDirection="column">
           <Text {...paint(theme, theme.tone[entry.kind])} bold={theme.bold[entry.kind]}>
@@ -267,7 +312,14 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           <Text>{"Enter resume · Esc cancel · j/k move"}</Text>
         </Box>
       )}
-      <Text>{`${"> "}${composer}`}</Text>
+      <Box borderStyle="round" paddingX={1} width={Math.max(4, columns)}
+        {...(theme.color ? { borderColor: toneColors[view.approval !== null ? "warning" : view.running ? "muted" : theme.tone.header] } : {})}>
+        <Text>
+          {composer.length === 0 && !modalOpen
+            ? <><Text>{"> "}</Text><Text {...paint(theme, theme.tone.chrome)}>{view.running ? "working…" : "Ask nexora to do anything…"}</Text></>
+            : `> ${composer}${modalOpen ? "" : "▌"}`}
+        </Text>
+      </Box>
       {view.attachments.length === 0 ? null : (
         <Text {...paint(theme, "warning")}>
           {truncateToColumns(
@@ -286,8 +338,6 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       {usageBar === null ? null : <Text {...paint(theme, usageBarTone(view.usage))}>{usageBar}</Text>}
       {usageLine === null ? null : <Text>{usageLine}</Text>}
       {compactionLine === null ? null : <Text>{compactionLine}</Text>}
-      <Text>{truncateToColumns("Execution backend: host (readonly)", columns)}</Text>
-      <Text>{truncateToColumns("OS isolation: unavailable - this is not an OS sandbox", columns)}</Text>
     </Box>
   );
 }
@@ -309,6 +359,7 @@ export interface RenderTuiOptions {
   readonly onReady?: () => void;
   /** Ordered footer items from configuration; absent keeps the default. */
   readonly statusLine?: readonly TuiStatusItem[];
+  readonly welcome?: TuiWelcome;
 }
 
 function resolveColumns(columns: number | undefined): number {
@@ -337,6 +388,7 @@ export async function renderTui(options: RenderTuiOptions): Promise<number> {
         onExit={(code) => (result.code = code)}
         onReady={onReady}
         {...(options.statusLine === undefined ? {} : { statusLine: options.statusLine })}
+        {...(options.welcome === undefined ? {} : { welcome: options.welcome })}
       />,
       {
       exitOnCtrlC: false,

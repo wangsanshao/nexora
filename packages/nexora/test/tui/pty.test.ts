@@ -107,15 +107,17 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
   it("renders at 80 columns, repaints on resize and restores the cursor", async () => {
     const harness = spawnTui(80);
     try {
-      await harness.waitFor((clean) => clean.includes("-".repeat(79)), "the 80-column frame");
-      expect(harness.clean()).toContain("nexora · thread-tui-");
+      await harness.waitFor((clean) => clean.includes("─".repeat(78)), "the 80-column frame");
+      expect(harness.clean()).toContain("nexora v");
+      expect(harness.clean()).toContain("thread-tui-");
+      expect(harness.clean()).toContain("Ask nexora to do anything");
       expect(harness.clean()).toContain("ready · scripted-chat · Enter sends");
       expect(harness.raw()).toContain("\u001b[?25l");
 
       const beforeResize = harness.raw().length;
       harness.term.resize(120, 30);
       await harness.waitFor(
-        () => harness.raw().slice(beforeResize).includes("-".repeat(119)),
+        () => harness.raw().slice(beforeResize).includes("─".repeat(118)),
         "the 120-column frame after resize",
       );
 

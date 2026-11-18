@@ -22,6 +22,8 @@ const entry = path.join(repositoryRoot, "packages", "nexora", "dist", "bin", "ne
 
 const args = process.argv.slice(2);
 if (args[0] === "--") args.shift();
+// `pnpm nexora` with no arguments opens the interactive surface.
+if (args.length === 0) args.push("tui");
 
 if (!existsSync(entry)) {
   console.error("[nexora] the CLI is not built yet: run `pnpm build` or start `pnpm dev` first");
