@@ -682,6 +682,20 @@ export class AgentClient {
     });
   }
 
+  /**
+   * Synchronous StepSnapshot material, called once per Step by the actor.
+   *
+   * Attach point for Turn-level context (ADR-0050, G3, not implemented here):
+   * the future ContextAssembler resolves rules/skills/commands asynchronously at
+   * the start of `runTurn` (before `#ensureThread`), freezes the result in a
+   * per-Turn field, and this method only merges that frozen list into
+   * `context.fragments` next to the compaction summary. It must never do I/O:
+   * every Step of a Turn has to see identical fragments. Ordering and the
+   * priority bands are applied later by `captureStepSnapshot`, and fragment and
+   * tool-spec size is charged by the actor's context budget, so a producer only
+   * has to supply `{ key, role: "system", priority, content, contentHash }` and
+   * stay below `RUNTIME_STEP_SNAPSHOT_LIMITS`.
+   */
   #material(request: Parameters<ThreadActorOptions["stepSnapshotMaterialSource"]>[0]) {
     const active = this.#turnModel ?? this.#model;
     const checkpoint = request.state.checkpoints.at(-1);

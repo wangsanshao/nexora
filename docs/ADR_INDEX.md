@@ -59,6 +59,7 @@
 | [ADR-0043](./adr/ADR-0043-opt-in-otlp-telemetry.md) | 可选 OTLP 遥测导出 | Accepted | 6 | 自带 OTLP/HTTP JSON，无 SDK；复用 otel 属性白名单；默认关闭、有界缓冲、失败隔离、退出最多等 1.5s |
 | [ADR-0044](./adr/ADR-0044-mcp-client-and-dependency-exception.md) | MCP 客户端与运行时依赖例外 | Accepted | 7 | SDK 1.32.2 + ajv 8.20.0；stdio/HTTP、单次 catalog、白名单、readOnly 断言、2020-12 校验、`mcp status`、mcp backend 进入 policy/approval；非只读工具受 durability 限制 |
 | [ADR-0045](./adr/ADR-0045-sdk-provider-transports.md) | SDK 化的多 Provider 传输与配置驱动模型选择 | Accepted | 7/9 | `openai` 与 `@anthropic-ai/sdk` 承担传输，事件映射留在 adapter；三种 kind、per-Turn 解析、`/model` 选择器；依赖政策改为受控依赖集（+65 MB 安装体积）|
+| [ADR-0050](./adr/ADR-0050-context-fragment-control-plane.md) | 上下文 Fragment 控制面（Phase 0） | Proposed | 4 | 运行时 snapshot 上限单一来源并在 storage v1 内上调（单记录 ≤ ~513 KiB）；fragment 与工具规格计入压缩预算、超限 fail closed；priority 升序 + key 稳定排序（仅捕获时）；Chat/Messages adapter 显式映射 fragment role；hash 不动，仅记录结论 |
 
 ## 阶段 2 当前实施状态
 
