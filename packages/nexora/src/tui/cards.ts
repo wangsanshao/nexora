@@ -12,46 +12,116 @@ const defaultLimits: Required<ToolCardLimits> = {
   maxArgumentsChars: 32_768,
 };
 
+export interface ToolArgumentSummary {
+  /** One-line argument summary; empty means the surface shows only the tool name. */
+  readonly summary: string;
+  /** True when the tool is command-like, so the verb reads Ran/Running instead of Called/Calling. */
+  readonly command: boolean;
+}
+
+const emptySummary: ToolArgumentSummary = Object.freeze({ summary: "", command: false });
+
 /**
  * Builds the body lines of a tool card from committed tool arguments.
  *
  * Cards are local-surface only: they are derived from `ThreadState`, never
  * from protocol payloads, and never enter `jsonl/v1`. Output is bounded in
  * files, lines and characters so a large patch cannot grow a frame without
- * limit.
+ * limit. Only `apply_patch` produces a body: it is a unified-style diff
+ * preview, while command text and other arguments surface as the one-line
+ * summary built by `summarizeToolArguments`.
  */
 export function buildToolCard(toolName: string, argumentsJson: string, limits: ToolCardLimits = {}): readonly string[] {
   const resolved = { ...defaultLimits, ...withoutUndefined(limits) };
-  if (argumentsJson.length > resolved.maxArgumentsChars) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(argumentsJson);
-  } catch {
-    return [];
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return [];
-  const args = parsed as Record<string, unknown>;
-
+  const args = parseArguments(argumentsJson, resolved.maxArgumentsChars);
+  if (args === null) return [];
   const changes = Array.isArray(args["changes"]) ? args["changes"] : null;
-  if (changes && (toolName === "apply_patch" || changes.length > 0)) {
+  if (changes && changes.length > 0) {
     return patchCard(changes, resolved);
-  }
-  if (typeof args["command"] === "string") {
-    return commandCard(args["command"], args["args"], resolved);
-  }
-  if (typeof args["program"] === "string") {
-    return commandCard(args["program"], args["args"], resolved);
   }
   return [];
 }
 
+/**
+ * Extracts the one-line argument summary rendered next to the tool name, plus
+ * a command flag that selects the verb (Ran/Running vs Called/Calling).
+ */
+export function summarizeToolArguments(toolName: string, argumentsJson: string): ToolArgumentSummary {
+  const args = parseArguments(argumentsJson, defaultLimits.maxArgumentsChars);
+  if (args === null) return emptySummary;
+
+  const command = typeof args["command"] === "string" ? args["command"]
+    : typeof args["program"] === "string" ? args["program"] : null;
+  if (command !== null) {
+    return { summary: commandText(command, args), command: true };
+  }
+
+  if (toolName === "read_file" || toolName === "list_files") {
+    return typeof args["path"] === "string"
+      ? { summary: clip(sanitize(args["path"]), defaultLimits.maxLineChars), command: false }
+      : emptySummary;
+  }
+  if (toolName === "search_text") {
+    const query = args["query"];
+    const pattern = args["pattern"];
+    if (typeof query === "string" && query.length > 0) {
+      return { summary: clip(sanitize(query), defaultLimits.maxLineChars), command: false };
+    }
+    if (typeof pattern === "string" && pattern.length > 0) {
+      return { summary: clip(sanitize(pattern), defaultLimits.maxLineChars), command: false };
+    }
+    return emptySummary;
+  }
+  if (toolName === "apply_patch") {
+    const changes = Array.isArray(args["changes"]) ? args["changes"] : [];
+    let added = 0;
+    let removed = 0;
+    for (const change of changes) {
+      if (typeof change !== "object" || change === null || Array.isArray(change)) continue;
+      const record = change as Record<string, unknown>;
+      added += countLines(record["replace"]);
+      removed += countLines(record["find"]);
+    }
+    const fileLabel = changes.length === 1 ? "1 file" : `${changes.length} files`;
+    return { summary: `${fileLabel} (+${added} -${removed})`, command: false };
+  }
+  if (toolName.startsWith("mcp__")) {
+    return { summary: mcpSummary(args), command: false };
+  }
+  return emptySummary;
+}
+
+function parseArguments(argumentsJson: string, maxChars: number): Record<string, unknown> | null {
+  if (argumentsJson.length > maxChars) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(argumentsJson);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  return parsed as Record<string, unknown>;
+}
+
+/**
+ * Unified-style diff preview: a file header (`path (+N -M)`) followed by `-`/
+ * `+` lines, with a `⋮` separator between files. The header carries its own
+ * insertion/deletion counts so the line is self-describing even without colour.
+ */
 function patchCard(changes: readonly unknown[], limits: Required<ToolCardLimits>): readonly string[] {
   const lines: string[] = [];
+  let fileIndex = 0;
   for (const change of changes.slice(0, limits.maxChanges)) {
     if (typeof change !== "object" || change === null || Array.isArray(change)) continue;
     const record = change as Record<string, unknown>;
     const relativePath = record["relativePath"] ?? record["path"];
-    if (typeof relativePath === "string") lines.push(clip(sanitize(relativePath), limits.maxLineChars));
+    const removed = countLines(record["find"]);
+    const added = countLines(record["replace"]);
+    if (fileIndex > 0) lines.push("⋮");
+    fileIndex += 1;
+    if (typeof relativePath === "string") {
+      lines.push(`${clip(sanitize(relativePath), limits.maxLineChars)} (+${added} -${removed})`);
+    }
     appendDiffSide(lines, record["find"], "-", limits);
     appendDiffSide(lines, record["replace"], "+", limits);
   }
@@ -77,14 +147,39 @@ function appendDiffSide(
   }
 }
 
-function commandCard(command: string, args: unknown, limits: Required<ToolCardLimits>): readonly string[] {
+function commandText(command: string, args: Record<string, unknown>): string {
   const parts = [command];
-  if (Array.isArray(args)) {
-    for (const value of args) {
+  const argArray = Array.isArray(args["args"]) ? args["args"] : Array.isArray(args["argv"]) ? args["argv"] : null;
+  if (argArray !== null) {
+    for (const value of argArray) {
       if (typeof value === "string") parts.push(value);
     }
   }
-  return [`$ ${clip(sanitize(parts.join(" ")), limits.maxLineChars)}`];
+  return clip(sanitize(parts.join(" ")), defaultLimits.maxLineChars);
+}
+
+/** First string argument, else the first argument rendered as `key=value`. */
+function mcpSummary(args: Record<string, unknown>): string {
+  for (const value of Object.values(args)) {
+    if (typeof value === "string" && value.length > 0) return clip(sanitize(value), defaultLimits.maxLineChars);
+  }
+  const first = Object.entries(args)[0];
+  if (first === undefined) return "";
+  const [key, value] = first;
+  return clip(sanitize(`${key}=${scalarText(value)}`), defaultLimits.maxLineChars);
+}
+
+function scalarText(value: unknown): string {
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function countLines(value: unknown): number {
+  return typeof value === "string" ? splitLines(value).length : 0;
 }
 
 function splitLines(text: string): readonly string[] {
