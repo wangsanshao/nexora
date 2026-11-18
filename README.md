@@ -131,6 +131,7 @@ nexora exec --provider openai --model <id> --allow-model-network --mcp-config ./
 - TUI 底栏可组合：用户配置里用 `tui.statusLine` 指定顺序，可选 `run-state`、`model`、`provider`、`context-used`、`context-window-size`、`used-tokens`、`input-tokens`、`output-tokens`、`status`、`durability`、`projection`、`thread-id`。未配置时保持原来的 `run-state` + `model`；未知或重复的字段名直接报错，不会静默消失。
 - TUI 有语义化配色：用户/助手/工具/错误各有色与粗体，上下文压力用 `▰▱` 条显示，运行中有 spinner，diff 行按 `+`/`-` 着色。`NO_COLOR`、`TERM=dumb` 或非 TTY 时自动退化为纯文本，颜色不是唯一信息载体。
 - TUI 里用 `/model` 打开选择器，`/model <id>` 或 `/model @provider <id>` 直接切换；切换从下一个 Turn 生效，状态栏会显示当前模型。
+- 自定义命令：把 markdown 文件放进 `~/.nexora/commands/`（子目录变成 `:` 命名空间，如 `opsx/propose.md` 即 `/opsx:propose`）或沿用 `~/.codex/prompts/*.md`，在输入框键入 `/` 即可在候选里看到（`[user]`/`[codex]` 标注来源）。选中后按参数展开，作为**一条普通用户消息**发给模型；它不改变权限、审批或沙箱，也不支持 `` !`cmd` ``、`@file` 或 `allowed-tools`。模板可用 `$ARGUMENTS`、`$1`…`$9`；**没有占位符时参数会追加在末尾**（`ARGUMENTS: ...`）。`/help` 列出命令与来源，`nexora commands list|show <name>` 只读查看。不想读 Codex 目录：用户配置里设 `"commands": { "codexPrompts": false }`（项目配置不允许）。项目目录里的命令暂不读取。详见 ADR-0049。
 
 ## 遥测（opt-in）
 

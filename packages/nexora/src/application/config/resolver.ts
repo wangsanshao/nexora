@@ -72,6 +72,8 @@ export function resolveConfig(options: ResolveConfigOptions): ResolvedConfig {
         || raw.model !== undefined || raw.providers !== undefined || raw.model_provider !== undefined
         || raw.allowModelNetwork !== undefined || raw.allowMcpNetwork !== undefined
         || raw.network_access !== undefined
+        // Which directories nexora reads for custom commands is the user's choice (ADR-0049).
+        || raw.commands !== undefined
         // Billing tier (priority/flex) is an account-level choice, not a repository's.
         || raw.modelParameters?.service_tier !== undefined)) {
       throw new ConfigError("CONFIG_POLICY_VIOLATION");

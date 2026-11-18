@@ -707,6 +707,38 @@ describe("TuiSession model switching", () => {
     }
   }, 30_000);
 
+  it("matches /model and /provider by their exact first word", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false, models });
+    try {
+      for (const text of ["/modelfoo", "/modelfoo bar", "/models", "/providerx", "/provider2 a", "/Model gpt", "/mod"]) {
+        expect(session.applyModelCommand(text), text).toBe(false);
+      }
+      expect(session.view().notice).toBeNull();
+      expect(session.view().model).toEqual(models.current);
+
+      expect(session.applyModelCommand("/provider")).toBe(true);
+      expect(session.view().notice).toContain("gateway");
+      expect(session.applyModelCommand("/provider extra")).toBe(true);
+      expect(session.view().notice).toBe("Usage: /provider");
+      expect(session.applyModelCommand("  /model  ")).toBe(true);
+      expect(session.view().modelPicker).not.toBeNull();
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("shows a notice on request", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false, models });
+    try {
+      session.notify("hello there");
+      expect(session.view().notice).toBe("hello there");
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
   it("treats non-command text as a prompt", async () => {
     const client = await openClient(tempRoot());
     const session = new TuiSession(client, { projection: false, models });

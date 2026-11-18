@@ -125,6 +125,19 @@ export const tuiStatusItems = Object.freeze([
 
 export type TuiStatusItem = (typeof tuiStatusItems)[number];
 
+/**
+ * Custom command settings (ADR-0049). User layer only: which directories nexora
+ * reads is a property of the installation, so a project config carrying this
+ * key is a policy violation, trusted or not.
+ */
+export interface ConfigCommands {
+  /**
+   * Read `~/.codex/prompts/*.md` as custom commands. Absent means on; set
+   * `false` to stop nexora from reading another tool's directory.
+   */
+  readonly codexPrompts?: boolean;
+}
+
 export interface ConfigTui {
   /** Ordered footer items; absent means the default list. */
   readonly statusLine?: readonly TuiStatusItem[];
@@ -190,6 +203,8 @@ export interface ConfigPatch {
   readonly providers?: ProviderRegistry;
   /** Presentation preferences; no effect on what runs. */
   readonly tui?: ConfigTui;
+  /** Custom command discovery; user layer only, see ADR-0049. */
+  readonly commands?: ConfigCommands;
   /**
    * Name of the profile to apply (ADR-0046). Selection only: it never enters the
    * effective config. The project layer may not select one.
@@ -222,6 +237,7 @@ export interface EffectiveConfig {
   readonly model?: ConfigModelSelection;
   readonly providers?: ProviderRegistry;
   readonly tui?: ConfigTui;
+  readonly commands?: ConfigCommands;
 }
 
 type Definition =
@@ -532,6 +548,23 @@ function parseTuiField(value: unknown): ConfigTui {
   return items === undefined ? freeze({}) : freeze({ statusLine: items });
 }
 
+const commandsJsonSchema: JsonValue = {
+  type: "object",
+  additionalProperties: false,
+  properties: { codexPrompts: { type: "boolean" } },
+};
+
+function parseCommandsField(value: unknown): ConfigCommands {
+  const record = requireRecord(value);
+  for (const key of Object.keys(record)) {
+    if (key !== "codexPrompts") throw new ConfigError();
+  }
+  const codexPrompts = record["codexPrompts"];
+  if (codexPrompts === undefined) return freeze({});
+  if (typeof codexPrompts !== "boolean") throw new ConfigError();
+  return freeze({ codexPrompts });
+}
+
 function parseMcpField(value: unknown): McpConfig {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new ConfigError();
   const record = value as Record<string, unknown>;
@@ -812,6 +845,7 @@ const fields: Readonly<Record<string, Definition>> = {
   },
   providers: { type: "custom", jsonSchema: providersJsonSchema, parse: parseProvidersField },
   tui: { type: "custom", jsonSchema: tuiJsonSchema, parse: parseTuiField },
+  commands: { type: "custom", jsonSchema: commandsJsonSchema, parse: parseCommandsField },
 };
 
 const maxProfiles = 16;

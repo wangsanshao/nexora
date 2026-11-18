@@ -18,7 +18,18 @@ import {
 import type { TuiStatusItem } from "../application/config/schema.js";
 import { toolStatusSymbol, toolVerb, type TuiEntry } from "./transcript.js";
 import type { TuiSessionView } from "./session.js";
-import { completeSlashCommand, formatSlashRows, moveSlashIndex, slashSuggestions } from "./slash-commands.js";
+import {
+  completeSlashCommand,
+  formatSlashFooter,
+  formatSlashRows,
+  looksLikePath,
+  moveSlashIndex,
+  parseSlashInput,
+  slashCommands,
+  slashSuggestions,
+  slashViewport,
+  type SlashCommand,
+} from "./slash-commands.js";
 import { createTheme, diffTone, runningFrame, type TuiTheme, type TuiTone } from "./theme.js";
 
 /** Semantic tones map onto terminal colours Ink/chalk actually know. */
@@ -53,6 +64,16 @@ export interface TuiSessionPort {
   closeModelPicker?(): void;
   confirmModelPicker?(): boolean | void;
   applyModelCommand?(text: string): boolean;
+  /** Shows a one-line notice; optional so read-only render fakes stay small. */
+  notify?(message: string): void;
+  /** Built-in plus custom commands for completion; absent means the built-ins only. */
+  slashCommands?(): readonly SlashCommand[];
+  /** Rescans the custom command directories; cheap when nothing changed. */
+  refreshCommands?(): void;
+  openHelp?(): void;
+  closeHelp?(): void;
+  /** `sent`: expanded and submitted; `rejected`: refused with a notice; `unknown`: not a custom command. */
+  runCommand?(text: string): "sent" | "rejected" | "unknown";
   /** Optional so read-only render fakes do not need attachments. */
   attachImages?(paths: readonly string[]): boolean | void;
   detachImages?(): void;
@@ -126,12 +147,20 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const [slashState, setSlashState] = useState<{ readonly text: string; readonly index: number; readonly dismissed: boolean }>(
     { text: "", index: 0, dismissed: false },
   );
-  const modalOpen = view.modelPicker !== null || picker !== null || view.approval !== null;
+  const modalOpen = view.modelPicker !== null || picker !== null || view.approval !== null || view.help !== null;
   const slashCurrent = slashState.text === composer ? slashState : { text: composer, index: 0, dismissed: false };
-  const suggestions = modalOpen || slashCurrent.dismissed ? [] : slashSuggestions(composer);
+  const suggestions = modalOpen || slashCurrent.dismissed
+    ? []
+    : slashSuggestions(composer, session.slashCommands?.() ?? slashCommands);
   const slashIndex = Math.min(slashCurrent.index, Math.max(0, suggestions.length - 1));
 
   useEffect(() => session.onChange(() => setView(session.view())), [session]);
+
+  // A new `/` is the moment the list is wanted; picking up files added since the
+  // last look costs one rate-limited directory scan.
+  useEffect(() => {
+    if (composer === "/") session.refreshCommands?.();
+  }, [composer, session]);
 
   useEffect(() => {
     if (fixedColumns !== undefined || !stdout?.on) return;
@@ -178,6 +207,10 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       else if (key.escape) session.closeModelPicker?.();
       return;
     }
+    if (view.help !== null) {
+      if (key.escape || key.return || input.includes("\r") || input === "q") session.closeHelp?.();
+      return;
+    }
     if (picker) {
       if (input === "j" || key.downArrow) session.movePicker(1);
       else if (input === "k" || key.upArrow) session.movePicker(-1);
@@ -219,24 +252,65 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
         return;
       }
       const text = `${composer}${head}`.trim();
-      // Slash commands are handled before submission so a mistyped model name
-      // never reaches the model as a prompt.
-      if (session.applyModelCommand?.(text) === true) {
-        setComposer("");
-        return;
-      }
-      if (text === "/detach") {
-        setComposer("");
-        session.detachImages?.();
-        return;
-      }
-      if (text.startsWith("/attach ")) {
-        const target = text.slice("/attach ".length).trim();
-        if (target.length > 0) {
-          setComposer("");
-          session.attachImages?.([target]);
+      // A rejected command keeps what was typed, including a pasted chunk that
+      // arrived together with its Enter.
+      const keepInput = (message: string): void => {
+        if (head.length > 0) setComposer(`${composer}${head}`);
+        session.notify?.(message);
+      };
+      // Slash commands are dispatched on their exact first word before
+      // submission, so a mistyped command never reaches the model as a prompt.
+      const slash = parseSlashInput(text);
+      if (slash !== null) {
+        if (slash.name === "/model" || slash.name === "/provider") {
+          if (session.applyModelCommand?.(text) === true) setComposer("");
+          else keepInput("Model switching is unavailable");
+          return;
         }
-        return;
+        if (slash.name === "/detach") {
+          if (slash.rest.length > 0) {
+            keepInput("Usage: /detach");
+            return;
+          }
+          setComposer("");
+          session.detachImages?.();
+          return;
+        }
+        if (slash.name === "/attach") {
+          if (slash.rest.length === 0) {
+            keepInput("Usage: /attach <path>");
+            return;
+          }
+          setComposer("");
+          session.attachImages?.([slash.rest]);
+          return;
+        }
+        if (slash.name === "/help") {
+          if (slash.rest.length > 0) {
+            keepInput("Usage: /help");
+            return;
+          }
+          setComposer("");
+          session.openHelp?.();
+          return;
+        }
+        // A custom command expands into an ordinary user message. When it can
+        // not run the input stays so it can be corrected; nothing is sent.
+        const outcome = session.runCommand?.(text) ?? "unknown";
+        if (outcome === "sent") {
+          setComposer("");
+          return;
+        }
+        if (outcome === "rejected") {
+          if (head.length > 0) setComposer(`${composer}${head}`);
+          return;
+        }
+        // Not ours: a path stays a prompt, anything else is a typo. The input
+        // is kept so it can be corrected, and nothing is sent.
+        if (!looksLikePath(slash.name)) {
+          keepInput(`Unknown command ${slash.name.slice(0, 40)}`);
+          return;
+        }
       }
       // An image-only Turn is valid; empty text without attachments is not.
       if ((text.length === 0 && view.attachments.length === 0) || view.running) return;
@@ -262,7 +336,9 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const usageBar = formatUsageBar(view.usage);
   // Modal states own the footer; otherwise the configured items come first and
   // the key hints follow, so discoverability does not depend on the order.
-  const modalStatus = view.modelPicker !== null
+  const modalStatus = view.help !== null
+    ? "help · Enter or Esc closes"
+    : view.modelPicker !== null
     ? "model picker · Enter switches the next Turn"
     : picker !== null
       ? "resume picker · Enter selects"
@@ -279,7 +355,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     threadId: view.threadId,
     usage: view.usage,
   });
-  const statusHint = view.running ? "Ctrl+C interrupts" : "Enter sends · Ctrl+R resume · /model · /attach <path>";
+  const statusHint = view.running ? "Ctrl+C interrupts" : "Enter sends · Ctrl+R resume · /model · /attach <path> · /help";
   const statusLineText = modalStatus ?? [...statusItems, statusHint].join(" · ");
 
   return (
@@ -374,6 +450,17 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           <Text {...paint(theme, theme.tone.chrome)}>{"Enter switch · Esc cancel · j/k move"}</Text>
         </Box>
       )}
+      {view.help === null ? null : (
+        <Box flexDirection="column">
+          {view.help.map((line, index) => (
+            <Text key={`help-${index}`} bold={index === 0 || /^[A-Z][A-Za-z ]+$/u.test(line)}
+              {...paint(theme, /^[A-Z][A-Za-z ]+$/u.test(line) ? theme.tone.header : "plain")}>
+              {truncateToColumns(line, columns)}
+            </Text>
+          ))}
+          <Text {...paint(theme, theme.tone.chrome)}>{"Enter or Esc closes"}</Text>
+        </Box>
+      )}
       {picker === null ? null : (
         <Box flexDirection="column">
           <Text>{`resume · ${picker.items.length} thread(s)`}</Text>
@@ -398,12 +485,18 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       </Box>
       {suggestions.length === 0 ? null : (
         <Box flexDirection="column">
-          {formatSlashRows(suggestions, slashIndex, columns).map((row, index) => (
-            <Text key={suggestions[index]!.name} bold={index === slashIndex}
-              {...paint(theme, index === slashIndex ? theme.tone.header : theme.tone.chrome)}>
-              {row}
-            </Text>
-          ))}
+          {formatSlashRows(suggestions, slashIndex, columns).map((row, index) => {
+            const absolute = slashViewport(suggestions.length, slashIndex).start + index;
+            return (
+              <Text key={suggestions[absolute]!.name} bold={absolute === slashIndex}
+                {...paint(theme, absolute === slashIndex ? theme.tone.header : theme.tone.chrome)}>
+                {row}
+              </Text>
+            );
+          })}
+          {formatSlashFooter(suggestions.length, slashIndex, columns) === null ? null : (
+            <Text {...paint(theme, theme.tone.chrome)}>{formatSlashFooter(suggestions.length, slashIndex, columns)}</Text>
+          )}
         </Box>
       )}
       {view.attachments.length === 0 ? null : (

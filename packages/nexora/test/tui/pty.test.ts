@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { spawn as spawnPty, type IPty } from "node-pty";
 import { describe, expect, it } from "vitest";
 
+import { installCodexPromptSamples } from "../fixtures/command-home.js";
 import { stripAnsi } from "./render-harness.js";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -34,7 +35,7 @@ interface PtyHarness {
  * non-interactive and then never paints frames or subscribes to resize, even
  * when the streams are TTYs.
  */
-function spawnTui(columns: number, configured = false): PtyHarness {
+function spawnTui(columns: number, configured = false, prepare?: (home: string) => void): PtyHarness {
   const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-pty-"));
   if (configured) {
     mkdirSync(path.join(stateRoot, ".nexora"), { mode: 0o700 });
@@ -43,6 +44,7 @@ function spawnTui(columns: number, configured = false): PtyHarness {
       contextBudget: { contextWindowTokens: 64_000 },
     }), { mode: 0o600 });
   }
+  prepare?.(stateRoot);
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined) env[key] = value;
@@ -149,6 +151,74 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
       const records = SegmentedThreadJournal.readRecords(decodeURIComponent(directories[0]!) as never, harness.stateRoot);
       const step = records.find((record) => record.payload.type === "samplingStep.started")!;
       expect(step.payload.type === "samplingStep.started" && step.payload.snapshot.model.parameters).toEqual({ temperature: 0.37 });
+    } finally {
+      harness.dispose();
+    }
+  }, 60_000);
+
+  it("lists a Codex prompt as a candidate and sends its expansion, with the arguments appended", async () => {
+    const harness = spawnTui(100, false, (home) => {
+      const prompts = path.join(home, ".codex", "prompts");
+      mkdirSync(prompts, { recursive: true, mode: 0o755 });
+      installCodexPromptSamples(prompts);
+    });
+    try {
+      await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
+
+      harness.term.write("/opsx-pro");
+      await harness.waitFor(
+        (clean) => /\/opsx-propose\s+\[codex\]\s+Propose a new change/u.test(clean),
+        "the Codex candidate with its source tag",
+      );
+      // The files' own `argument-hint: command arguments` is not shown.
+      expect(harness.clean()).not.toContain("command arguments");
+
+      // Tab completes the name. Keys are sent one at a time, as typed: a single
+      // chunk is a paste, and a pasted Tab is text, not a completion.
+      harness.term.write("\t");
+      await harness.waitFor((clean) => clean.includes("> /opsx-propose▌"), "the completed name");
+      harness.term.write(" add dark mode");
+      await harness.waitFor((clean) => clean.includes("> /opsx-propose add dark mode"), "the typed command line");
+      harness.term.write("\r");
+      await harness.waitFor((clean) => /opsx-propose expanded \d+\.\d KiB/u.test(clean), "the expansion notice");
+      await harness.waitFor((clean) => clean.includes("status: completed"), "the completed Turn");
+      // The scripted model echoes the first characters of what it was sent.
+      expect(harness.clean()).toContain("Echo: Propose a new change - create the change");
+
+      harness.term.write("\u0003");
+      expect((await harness.exited).exitCode).toBe(130);
+
+      const { SegmentedThreadJournal } = await import("../../src/adapters/persistence/segmented-thread-journal.js");
+      const directories = readdirSync(path.join(harness.stateRoot, "threads"));
+      expect(directories).toHaveLength(1);
+      const records = SegmentedThreadJournal.readRecords(decodeURIComponent(directories[0]!) as never, harness.stateRoot);
+      const steer = records.map((record) => record.payload).find((payload) => payload.type === "turn.steerQueued");
+      const text = JSON.stringify(steer);
+      // The whole sample went out as one user message, with the arguments after it.
+      expect(text).toContain("Propose a new change - create the change and generate all artifacts in one step.");
+      expect(text).toContain("ARGUMENTS: add dark mode");
+    } finally {
+      harness.dispose();
+    }
+  }, 60_000);
+
+  it("keeps an unknown slash command in the composer and sends nothing", async () => {
+    const harness = spawnTui(100);
+    try {
+      await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
+      harness.term.write("/nosuchcommand hello\r");
+      await harness.waitFor((clean) => clean.includes("! Unknown command /nosuchcommand"), "the unknown-command notice");
+      expect(harness.clean()).toContain("> /nosuchcommand hello");
+      expect(harness.clean()).not.toContain("Echo:");
+      harness.term.write("\u0003");
+      expect((await harness.exited).exitCode).toBe(130);
+      // No Turn was started: whatever the journal holds, it has no user message.
+      const root = path.join(harness.stateRoot, "threads");
+      const { SegmentedThreadJournal } = await import("../../src/adapters/persistence/segmented-thread-journal.js");
+      for (const directory of existsSync(root) ? readdirSync(root) : []) {
+        const records = SegmentedThreadJournal.readRecords(decodeURIComponent(directory) as never, harness.stateRoot);
+        expect(records.some((record) => record.payload.type === "turn.steerQueued")).toBe(false);
+      }
     } finally {
       harness.dispose();
     }

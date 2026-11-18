@@ -56,6 +56,7 @@ describe("command table", () => {
       config: "none",
       protocol: "none",
       mcp: "none",
+      commands: "none",
       auth: "none",
     });
   });

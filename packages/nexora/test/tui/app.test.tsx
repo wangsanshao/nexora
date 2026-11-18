@@ -45,6 +45,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     durabilityTier: "none",
     usage: baseUsage(),
     attachments: [],
+    help: null,
     ...overrides,
   };
 }
@@ -85,9 +86,15 @@ class FakeSession implements TuiSessionPort {
   readonly modelCommands: string[] = [];
 
   applyModelCommand(text: string): boolean {
+    // Deliberately a prefix test: the app must route by exact first word on its own.
     if (!text.startsWith("/model")) return false;
     this.modelCommands.push(text);
     return true;
+  }
+
+  notify(message: string): void {
+    this.#view = { ...this.#view, notice: message };
+    this.#notify();
   }
 
   constructor(view: TuiSessionView) {
@@ -685,6 +692,7 @@ describe("TuiApp", () => {
       expect(frame).toContain("> /model");
       expect(frame).toContain("  /attach");
       expect(frame).toContain("  /detach");
+      expect(frame).toContain("  /help");
       expect(frame).not.toContain("\u001b[");
 
       app.stdin.write("d");
@@ -770,6 +778,71 @@ describe("TuiApp", () => {
       expect(session.attached).toEqual([]);
       expect(session.submissions).toEqual([]);
       app.unmount();
+    });
+
+    it("does not route /modelfoo or /attached to the built-in commands", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      for (const text of ["/modelfoo", "/attached x.png", "/detaches"]) {
+        app.stdin.write(`${text}\u001b`);
+        await flush();
+        app.stdin.write("\r");
+        await flush();
+        expect(app.lastFrame()).toContain(`! Unknown command ${text.split(" ")[0]}`);
+        // The text is still in the composer to be corrected.
+        expect(app.lastFrame()).toContain(`> ${text}▌`);
+        for (let index = 0; index < text.length; index += 1) app.stdin.write("\u007f");
+        await flush();
+      }
+      expect(session.modelCommands).toEqual([]);
+      expect(session.attached).toEqual([]);
+      expect(session.submissions).toEqual([]);
+      app.unmount();
+    });
+
+    it("keeps an unknown slash command in the composer and does not send it", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/nosuch some text\r");
+      await flush();
+      expect(session.submissions).toEqual([]);
+      expect(app.lastFrame()).toContain("! Unknown command /nosuch");
+      expect(app.lastFrame()).toContain("> /nosuch some text▌");
+      app.unmount();
+    });
+
+    it("still sends slash-prefixed paths as prompts", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/usr/bin/env why is this here\r");
+      await flush();
+      expect(session.submissions).toEqual(["/usr/bin/env why is this here"]);
+      app.unmount();
+    });
+
+    it("explains /attach without a path and /detach with one, keeping the input", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/attach\u001b");
+      await flush();
+      app.stdin.write("\r");
+      await flush();
+      expect(app.lastFrame()).toContain("! Usage: /attach <path>");
+      expect(session.attached).toEqual([]);
+      expect(session.submissions).toEqual([]);
+      app.unmount();
+
+      const second = new FakeSession(baseView());
+      const other = render(<TuiApp session={second} onExit={() => undefined} />);
+      other.stdin.write("/detach now\r");
+      await flush();
+      expect(other.lastFrame()).toContain("! Usage: /detach");
+      expect(second.submissions).toEqual([]);
+      other.unmount();
     });
 
     it("closes on Esc but keeps the input, and reopens after an edit", async () => {

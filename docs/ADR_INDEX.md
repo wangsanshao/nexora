@@ -60,6 +60,7 @@
 | [ADR-0044](./adr/ADR-0044-mcp-client-and-dependency-exception.md) | MCP 客户端与运行时依赖例外 | Accepted | 7 | SDK 1.32.2 + ajv 8.20.0；stdio/HTTP、单次 catalog、白名单、readOnly 断言、2020-12 校验、`mcp status`、mcp backend 进入 policy/approval；非只读工具受 durability 限制 |
 | [ADR-0045](./adr/ADR-0045-sdk-provider-transports.md) | SDK 化的多 Provider 传输与配置驱动模型选择 | Accepted | 7/9 | `openai` 与 `@anthropic-ai/sdk` 承担传输，事件映射留在 adapter；三种 kind、per-Turn 解析、`/model` 选择器；依赖政策改为受控依赖集（+65 MB 安装体积）|
 | [ADR-0048](./adr/ADR-0048-mcp-oauth-authorization.md) | MCP OAuth 授权（Streamable HTTP） | Proposed | 7 | 已在 loopback 假服务器上实现并通过测试，**真实授权服务器/浏览器未验证**（验收清单见 ADR 内「真实环境验收清单」）；仅 HTTP；SDK `OAuthClientProvider`，授权码 + PKCE(S256)；`mcp login/logout` 与运行时分离（运行时只用已保存 token，缺失报 `mcp_auth_required`，不开浏览器；`logout` 仅清本地凭据、不撤销 token）；token 存 `0600` 文件 + 跨进程锁；`resource` 必带；不做 CIMD / client_credentials |
+| [ADR-0049](./adr/ADR-0049-custom-commands.md) | 自定义命令（本地 markdown，展开为一条用户消息） | Proposed | 9 | user（`~/.nexora/commands`）与 compat（`~/.codex/prompts`，默认开，`commands.codexPrompts` 可关，项目层禁止）；命令只是文本，不改 permission/approval/sandbox，无 shell/文件内联；无占位符时追加 `ARGUMENTS:`；项目层、`origin` 与 exec/app-server 留后续阶段（ADR-0048 已被未合入分支占用） |
 | [ADR-0050](./adr/ADR-0050-context-fragment-control-plane.md) | 上下文 Fragment 控制面（Phase 0） | Proposed | 4 | 运行时 snapshot 上限单一来源并在 storage v1 内上调（单记录 ≤ ~513 KiB）；fragment 与工具规格计入压缩预算、超限 fail closed；priority 升序 + key 稳定排序（仅捕获时）；Chat/Messages adapter 显式映射 fragment role；hash 不动，仅记录结论 |
 
 ## 阶段 2 当前实施状态

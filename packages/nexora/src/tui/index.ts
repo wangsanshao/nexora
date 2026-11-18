@@ -1,5 +1,7 @@
 import type { AgentClient } from "../application/client/agent-client.js";
+import type { CommandRuntime } from "../application/commands/invoke.js";
 import type { ThreadId } from "../domain/model.js";
+import type { Logger } from "../ports/logger.js";
 import type { TuiApprovalController } from "./approval-controller.js";
 import type { ThreadCatalog } from "./catalog.js";
 import { TuiSession, type TuiModelOption } from "./session.js";
@@ -20,6 +22,12 @@ export interface RunTuiOptions {
     readonly current: { readonly provider: string; readonly id: string };
     readonly options: readonly TuiModelOption[];
   };
+  /** Custom commands (ADR-0049); absent means only the built-in commands. */
+  readonly commands?: CommandRuntime;
+  /** Whether `~/.codex/prompts` is read, reported by `/help`. */
+  readonly codexPrompts?: boolean;
+  /** Receives that a command ran, its source and size; never its name, arguments or text. */
+  readonly logger?: Logger;
   /** Startup card content; absent keeps the one-line header. */
   readonly welcome?: import("./app.js").TuiWelcome;
   readonly stdin?: NodeJS.ReadStream;
@@ -63,6 +71,9 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     ...(options.catalog ? { catalog: options.catalog } : {}),
     ...(options.openThread ? { openThread: options.openThread } : {}),
     ...(options.models ? { models: options.models } : {}),
+    ...(options.commands ? { commands: options.commands } : {}),
+    ...(options.codexPrompts === undefined ? {} : { codexPrompts: options.codexPrompts }),
+    ...(options.logger ? { logger: options.logger } : {}),
   });
   try {
     return await app.renderTui({ session, stdin, stdout, stderr,
