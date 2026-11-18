@@ -649,7 +649,7 @@ queued → preparing → sampling
 - MCP policy/approval。
 - output cap、cancel、故障隔离（不重连）与握手重试。
 - MCP doctor/status。
-- MCP OAuth（ADR-0048，Proposed，实现中）：HTTP 传输的授权码 + PKCE 授权，`nexora mcp login/logout <server>` 与运行时分离，token 文件 + 跨进程锁，固定码 `mcp_auth_required` / `mcp_scope_insufficient` / `mcp_oauth_failed`；`client_credentials`/`private_key_jwt` 与 Client ID Metadata Document 列为后续阶段。
+- MCP OAuth（ADR-0048，Proposed）：**已在 loopback 假服务器上实现并通过测试，真实授权服务器与真实浏览器流程未验证**。HTTP 传输的授权码 + PKCE 授权，`nexora mcp login/logout <server>` 与运行时分离（`logout` 仅清除本地凭据，不撤销 token），token 文件 + 跨进程锁，固定码 `mcp_auth_required` / `mcp_scope_insufficient` / `mcp_oauth_failed`；`client_credentials`/`private_key_jwt` 与 Client ID Metadata Document 列为后续阶段。接受（Accepted）前需完成 ADR-0048「真实环境验收清单」并修订 ADR-0017 / TECHNICAL_DESIGN §14.2。
 > 第二十八批「配置 v3 与 ProviderRegistry」已落地（2026-11-05）：配置契约升到 `schemaVersion: 3`，新增 `model: {provider, id}` 与 `providers`（kind/baseUrl/credential/models/discovery）；2 → 3 迁移把 `provider` + `modelName` 折叠成 `model`，残缺的一半保留不丢。`provider`/`modelName` 保留为 `model` 的投影，既有消费者零改动；origin 按选择的两半分别归属，`openai_model_required` 规则仍然有效。`providers` 只允许用户层，项目层即 `CONFIG_POLICY_VIOLATION`，`turn` 层只允许 `model`。新增 `application/model/provider-registry.ts`：按 kind 给能力预设，模型描述符只能收窄；未实现的 kind 报 `provider_kind_unavailable`，未知 provider 报 `provider_unknown`，不会静默退回 OpenAI。`config read` 不打印 baseUrl。
 >
 > 本批本地验收（macOS，2026-11-05）：类型检查、v3 校验与幂等重解析、2 → 3 迁移、origin 归属、项目/turn 层拒绝、registry 解析与能力收窄、运行期 kind/unknown 错误码、`config read` 脱敏、完整 `pnpm check`（144 文件，1777 passed）与 `verify:pack` 通过。per-Turn 解析、chat/anthropic 适配器与 TUI 选择器仍未实现。
