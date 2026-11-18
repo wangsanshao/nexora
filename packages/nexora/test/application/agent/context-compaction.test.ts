@@ -16,6 +16,8 @@ const unitEstimator: TokenEstimator = {
   estimateText: () => 0,
   estimateItem: () => 1,
   estimateItems: (items) => items.length,
+  estimateFragments: () => 0,
+  estimateToolSpecs: () => 0,
 };
 
 function ids(items: readonly ModelItem[]): readonly string[] {

@@ -52,6 +52,7 @@ import {
   type ThreadCommandSubmission,
 } from "./thread-command.js";
 import {
+  ContextBudgetError,
   assertContextBudgetPolicy,
   decideContextBudget,
   type ThreadContextBudgetPolicy,
@@ -949,8 +950,19 @@ export class ThreadActor {
     if (!policy) return { request, material };
     const previousSummary = request.state.checkpoints.find((checkpoint) =>
       checkpoint.checkpointId === material.context.compactionCheckpointId)?.summary ?? null;
-    const estimatedBefore = policy.estimator.estimateItems(windowItems) + (previousSummary?.estimatedTokens ?? 0);
+    // Standing fragments and tool specs ride along on every request and are
+    // never compacted, so they are a fixed cost on both sides of a compaction.
+    // The previous summary is counted separately through its own estimate.
+    const previousSummaryKey = compactionSummaryFragmentKey(material.context.compactionCheckpointId ?? "");
+    const priorFragments = material.context.fragments.filter((fragment) => fragment.key !== previousSummaryKey);
+    const fixedTokens = policy.estimator.estimateFragments(priorFragments)
+      + policy.estimator.estimateToolSpecs(material.tools.visibleSpecs);
+    const estimatedBefore = policy.estimator.estimateItems(windowItems) + (previousSummary?.estimatedTokens ?? 0) + fixedTokens;
     const decision = decideContextBudget({ estimatedTokens: estimatedBefore, budget: policy });
+    if (fixedTokens > decision.availableTokens) {
+      // No amount of compaction can make this Step fit; refuse before writing a checkpoint.
+      throw new ContextBudgetError("context_overhead_exceeded");
+    }
     const withEstimate: StepSnapshotMaterial = {
       ...material,
       context: { ...material.context, estimatedTokens: estimatedBefore },
@@ -966,7 +978,8 @@ export class ThreadActor {
     );
     const plan = planContextCompaction({
       items: windowItems,
-      targetTokens,
+      // The target covers the whole request; only the conversation part can shrink.
+      targetTokens: Math.max(1, targetTokens - fixedTokens),
       estimator: policy.estimator,
       keepLatestItems: policy.keepLatestItems ?? 2,
       requiredItemIds: [
@@ -978,17 +991,15 @@ export class ThreadActor {
     });
     if (!plan) {
       if (decision.outcome === "exceeded") {
-        throw new DomainRecordError("context_window_exceeded");
+        throw new ContextBudgetError("context_window_exceeded");
       }
       return { request, material: withEstimate };
     }
-    if (plan.estimatedTokens > decision.availableTokens) {
-      throw new DomainRecordError("context_window_exceeded");
+    if (plan.estimatedTokens + fixedTokens > decision.availableTokens) {
+      throw new ContextBudgetError("context_window_exceeded");
     }
     const summary = await this.#summarizeDroppedItems(policy, windowItems, plan, previousSummary);
-    const priorFragments = withEstimate.context.fragments.filter((fragment) =>
-      fragment.key !== compactionSummaryFragmentKey(material.context.compactionCheckpointId ?? ""));
-    let estimatedAfter = plan.estimatedTokens + (summary?.estimatedTokens ?? 0);
+    let estimatedAfter = plan.estimatedTokens + (summary?.estimatedTokens ?? 0) + fixedTokens;
     const summaryFits =
       summary === null ||
       (estimatedAfter <= decision.availableTokens &&
@@ -999,7 +1010,7 @@ export class ThreadActor {
           this.#stepSnapshotLimits.maxTotalFragmentBytes);
     const effectiveSummary = summaryFits ? summary : null;
     if (!summaryFits) {
-      estimatedAfter = plan.estimatedTokens;
+      estimatedAfter = plan.estimatedTokens + fixedTokens;
     }
     const turnStepCount = request.state.samplingSteps.filter((step) => step.turnId === request.turnId).length;
     const checkpoint = createCompactionCheckpoint({

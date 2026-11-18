@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AgentClient, isOpaqueStateReplayable, type AgentClientOptions } from "../../../src/application/client/agent-client.js";
+import { createFakeEchoTool } from "../../../src/application/tools/fake-tools.js";
 import { ToolRegistry } from "../../../src/application/tools/tool-registry.js";
 import { HeuristicTokenEstimator } from "../../../src/adapters/model/heuristic-token-estimator.js";
 import { modelItemId, samplingStepId, threadId, turnId } from "../../../src/domain/model.js";
@@ -770,6 +771,53 @@ describe("AgentClient", () => {
     } finally {
       await client.close();
     }
+  }, 30_000);
+});
+
+describe("AgentClient context budget (ADR-0050)", () => {
+  it("fails a Turn with a fixed code, and no provider call, when tool specs alone exceed the window", async () => {
+    const stateRoot = tempRoot();
+    const seen: ModelRequest[] = [];
+    const provider: ModelProvider = {
+      ...textProvider("never sampled", seen),
+      async resolveModel() { return { ...resolvedModel, capabilities: { ...resolvedModel.capabilities, toolCalls: true } }; },
+    };
+    const tools = new ToolRegistry();
+    tools.register(createFakeEchoTool());
+    const client = await AgentClient.open({
+      ...options(stateRoot, provider),
+      tools,
+      // A 40-token window cannot hold even one tool definition.
+      contextBudget: { contextWindowTokens: 40, estimator: new HeuristicTokenEstimator() },
+    });
+    try {
+      const result = await client.runTurn("hello");
+      expect(result.status).toBe("failed");
+      expect(result.failure?.code).toBe("context_overhead_exceeded");
+      expect(seen).toHaveLength(0);
+      expect(client.snapshot()!.checkpoints).toHaveLength(0);
+    } finally { await client.close(); }
+  }, 30_000);
+
+  it("samples normally when the same tool specs fit the window", async () => {
+    const stateRoot = tempRoot();
+    const seen: ModelRequest[] = [];
+    const provider: ModelProvider = {
+      ...textProvider("ok", seen),
+      async resolveModel() { return { ...resolvedModel, capabilities: { ...resolvedModel.capabilities, toolCalls: true } }; },
+    };
+    const tools = new ToolRegistry();
+    tools.register(createFakeEchoTool());
+    const client = await AgentClient.open({
+      ...options(stateRoot, provider), tools,
+      contextBudget: { contextWindowTokens: 100_000, estimator: new HeuristicTokenEstimator() },
+    });
+    try {
+      expect((await client.runTurn("hello")).status).toBe("completed");
+      expect(seen[0]!.snapshot.context.estimatedTokens).toBeGreaterThan(
+        new HeuristicTokenEstimator().estimateToolSpecs(seen[0]!.snapshot.tools.visibleSpecs) - 1,
+      );
+    } finally { await client.close(); }
   }, 30_000);
 });
 

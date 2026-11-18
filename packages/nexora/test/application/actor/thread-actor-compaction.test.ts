@@ -17,6 +17,8 @@ import {
   threadId,
   turnId,
 } from "../../../src/domain/model.js";
+import { ContextBudgetError } from "../../../src/application/agent/context-budget.js";
+import { hashText } from "../../../src/domain/canonical-hash.js";
 import { STORED_STEP_SNAPSHOT_LIMITS } from "../../../src/domain/step-snapshot.js";
 import type { ThreadRecord } from "../../../src/domain/records.js";
 import type { TokenEstimator } from "../../../src/ports/token-estimator.js";
@@ -40,6 +42,8 @@ const estimator: TokenEstimator = {
   estimateText: () => 0,
   estimateItem: () => 100,
   estimateItems: (items) => items.length * 100,
+  estimateFragments: () => 0,
+  estimateToolSpecs: () => 0,
 };
 
 const materialSource: StepSnapshotMaterialSource = ({ state, stepId }) => ({
@@ -187,6 +191,82 @@ async function runTurn(actor: ThreadActor): Promise<void> {
     },
   });
   await actor.waitForTurnTask();
+}
+
+/** Fragments cost 100 tokens each and tool specs 50, so fixed overhead is easy to size. */
+const overheadEstimator: TokenEstimator = {
+  ...estimator,
+  estimateFragments: (fragments) => fragments.length * 100,
+  estimateToolSpecs: (specs) => specs.length * 50,
+};
+
+function overheadMaterialSource(fragmentCount: number, toolCount: number): StepSnapshotMaterialSource {
+  return (request) => {
+    const base = materialSource(request);
+    const specs = Array.from({ length: toolCount }, (_, index) => ({
+      name: `tool_${index}`, description: "d", inputSchema: { type: "object" },
+    }));
+    return {
+      ...base,
+      model: { ...base.model, capabilities: { ...base.model.capabilities, toolCalls: toolCount > 0 } },
+      tools: {
+        catalogRevision: "tools-1",
+        visibleSpecsHash: hashCanonicalJson(specs),
+        entries: specs.map(({ name }) => ({ name, revision: "r1" })),
+        visibleSpecs: specs,
+      },
+      context: {
+        ...base.context,
+        fragments: Array.from({ length: fragmentCount }, (_, index) => ({
+          key: `rule:${index}`, role: "system" as const, priority: index, content: `rule ${index}`, contentHash: hashText(`rule ${index}`),
+        })),
+      },
+    };
+  };
+}
+
+/** Runs the two-step Turn and returns what the first startSamplingStep that rejected threw. */
+async function runTurnCapturingFirstError(actor: ThreadActor): Promise<unknown> {
+  let captured: unknown = null;
+  await actor.startTurnTask(TURN_ID, CORRELATION, {
+    run: async ({ startSamplingStep, completeSamplingStep, commandSink }: TurnTaskContext) => {
+      try { await startSamplingStep(STEP_ONE, 1); } catch (error) {
+        captured = error;
+        return { type: "failed", failure: { code: "done", message: "fixture complete" } };
+      }
+      for (const index of [1, 2]) {
+        await commandSink.submit({
+          commandId: commandId(`append-reply-${index}`), causationId: null, correlationId: CORRELATION,
+          command: { type: "modelItem.append", item: {
+            itemType: "assistant_message", itemId: modelItemId(`assistant-${index}`), threadId: THREAD_ID,
+            turnId: TURN_ID, stepId: STEP_ONE, text: `reply ${index}`,
+          } },
+        });
+      }
+      await completeSamplingStep(STEP_ONE, null, null);
+      try { await startSamplingStep(STEP_TWO, 2); } catch (error) { captured = error; }
+      return { type: "failed", failure: { code: "done", message: "fixture complete" } };
+    },
+  });
+  await actor.waitForTurnTask();
+  return captured;
+}
+
+function createOverheadActor(
+  journal: ThreadJournal, window: number, source: StepSnapshotMaterialSource, keepLatestItems?: number,
+): ThreadActor {
+  return new ThreadActor({
+    threadId: THREAD_ID, mailboxCapacity: 16, completedResultCapacity: 16, journal,
+    clock: new FakeClock("2026-01-01T00:00:00.000Z"),
+    recordIds: new DeterministicIdSource("record", 1),
+    internalCommandIds: new DeterministicIdSource("internal-command", 1),
+    stepSnapshotMaterialSource: source, stepSnapshotLimits: STORED_STEP_SNAPSHOT_LIMITS,
+    maxPendingSteerItems: 4, maxPendingSteerBytes: 1024, maxSteerItemBytes: 256,
+    contextBudget: {
+      estimator: overheadEstimator, contextWindowTokens: window, reserveOutputTokens: 0, compactAtRatio: 0.8,
+      ...(keepLatestItems === undefined ? {} : { keepLatestItems }),
+    },
+  });
 }
 
 /** Same window, but the model changes between step 1 and step 2. */
@@ -362,6 +442,70 @@ describe("ThreadActor pre-turn compaction", () => {
     expect(actor.state()?.turns.at(-1)?.status).toBe("failed");
     expect(actor.state()?.samplingSteps).toHaveLength(1);
     await actor.stop();
+  });
+
+  describe("fragments and tool specs count toward the budget (ADR-0050)", () => {
+    it("triggers compaction that the conversation alone would not need", async () => {
+      // Step 2 window: 4 items = 400 tokens, soft threshold 800 of 1000.
+      const plain = new InMemoryThreadJournal(THREAD_ID);
+      const plainActor = createOverheadActor(plain, 1_000, overheadMaterialSource(0, 0));
+      await prepareTurn(plainActor);
+      await runTurn(plainActor);
+      expect(plain.readAll().some((record) => record.payload.type === "context.compacted")).toBe(false);
+      await plainActor.stop();
+
+      // 5 fragments (500) + 4 tool specs (200) push the same window to 1100 > 1000.
+      const loaded = new InMemoryThreadJournal(THREAD_ID);
+      const loadedActor = createOverheadActor(loaded, 1_000, overheadMaterialSource(5, 4));
+      await prepareTurn(loadedActor);
+      await runTurn(loadedActor);
+      expect(loaded.readAll().some((record) => record.payload.type === "context.compacted")).toBe(true);
+      await loadedActor.stop();
+    });
+
+    it("keeps every standing fragment untouched across a compaction and records the fixed overhead", async () => {
+      const journal = new InMemoryThreadJournal(THREAD_ID);
+      // Step 2: 400 + 300 = 700 > 640 (80% of 800) compacts; step 1 (500) does not.
+      const actor = createOverheadActor(journal, 800, overheadMaterialSource(3, 0));
+      await prepareTurn(actor);
+      await runTurn(actor);
+      const checkpoint = actor.state()!.checkpoints[0]!;
+      const snapshot = actor.state()!.samplingSteps[1]!.snapshot;
+      expect(snapshot.context.fragments.map(({ key }) => key)).toEqual(["rule:0", "rule:1", "rule:2"]);
+      // 3 x 100 fragments count on both sides; the dropped items are the only thing that shrinks.
+      expect(checkpoint.tokenAccounting.estimatedTokensBefore).toBe(400 + 300);
+      expect(checkpoint.tokenAccounting.estimatedTokensAfter).toBe(200 + 300);
+      expect(snapshot.context.estimatedTokens).toBe(checkpoint.tokenAccounting.estimatedTokensAfter);
+      await actor.stop();
+    });
+
+    it.each([
+      ["fragments", overheadMaterialSource(12, 0)],
+      ["tool specs", overheadMaterialSource(0, 24)],
+      ["fragments and tool specs together", overheadMaterialSource(6, 12)],
+    ])("fails closed with a fixed code when %s alone exceed the window", async (_name, source) => {
+      const journal = new InMemoryThreadJournal(THREAD_ID);
+      const actor = createOverheadActor(journal, 1_000, source);
+      await prepareTurn(actor);
+      const error = await runTurnCapturingFirstError(actor);
+      expect(error).toBeInstanceOf(ContextBudgetError);
+      expect(error).toMatchObject({ code: "context_overhead_exceeded" });
+      // Nothing was silently truncated or compacted away to make it fit.
+      expect(journal.readAll().some((record) => record.payload.type === "context.compacted")).toBe(false);
+      expect(actor.state()?.samplingSteps).toHaveLength(0);
+      await actor.stop();
+    });
+
+    it("keeps context_window_exceeded for a conversation that cannot fit even with the overhead", async () => {
+      const journal = new InMemoryThreadJournal(THREAD_ID);
+      // Step 2: 4 items (400) + 3 fragments (300) = 700 > 650, and keeping all 4 latest items leaves nothing to drop.
+      const actor = createOverheadActor(journal, 650, overheadMaterialSource(3, 0), 4);
+      await prepareTurn(actor);
+      const error = await runTurnCapturingFirstError(actor);
+      expect(error).toBeInstanceOf(ContextBudgetError);
+      expect(error).toMatchObject({ code: "context_window_exceeded" });
+      await actor.stop();
+    });
   });
 
   it("never uses a checkpoint whose barrier failed", async () => {

@@ -1,5 +1,5 @@
 import type { ModelItem } from "../../domain/model.js";
-import type { TokenEstimator } from "../../ports/token-estimator.js";
+import type { EstimableFragment, EstimableToolSpec, TokenEstimator } from "../../ports/token-estimator.js";
 
 export interface HeuristicTokenEstimatorOptions {
   /**
@@ -16,6 +16,8 @@ export interface HeuristicTokenEstimatorOptions {
 const defaultBytesPerToken = 3;
 const defaultItemOverheadTokens = 4;
 const defaultToolCallOverheadTokens = 8;
+/** Fixed framing per tool definition (type/function wrapper, strictness flags). */
+const toolSpecOverheadTokens = 12;
 
 /**
  * Deterministic byte heuristic for unknown tokenizer encodings (ADR-0037). It
@@ -58,6 +60,24 @@ export class HeuristicTokenEstimator implements TokenEstimator {
       }
     })();
     return saturatingAdd(body, this.#itemOverheadTokens);
+  }
+
+  estimateFragments(fragments: readonly EstimableFragment[]): number {
+    let total = 0;
+    for (const fragment of fragments) {
+      total = saturatingAdd(total, saturatingAdd(this.estimateText(fragment.content), this.#itemOverheadTokens));
+    }
+    return total;
+  }
+
+  estimateToolSpecs(specs: readonly EstimableToolSpec[]): number {
+    let total = 0;
+    for (const spec of specs) {
+      const body = this.estimateText(spec.name) + this.estimateText(spec.description)
+        + this.estimateText(JSON.stringify(spec.inputSchema));
+      total = saturatingAdd(total, saturatingAdd(body, toolSpecOverheadTokens));
+    }
+    return total;
   }
 
   estimateItems(items: readonly ModelItem[]): number {

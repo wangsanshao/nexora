@@ -70,4 +70,28 @@ describe("HeuristicTokenEstimator", () => {
     expect(() => new HeuristicTokenEstimator({ itemOverheadTokens: -1 })).toThrow(RangeError);
     expect(() => new HeuristicTokenEstimator({ toolCallOverheadTokens: 1.5 })).toThrow(RangeError);
   });
+
+  it("estimates fragments like conversation text plus per-item framing", () => {
+    const estimator = new HeuristicTokenEstimator({ bytesPerToken: 4, itemOverheadTokens: 3 });
+    expect(estimator.estimateFragments([])).toBe(0);
+    expect(estimator.estimateFragments([{ content: "abcdefgh" }])).toBe(estimator.estimateText("abcdefgh") + 3);
+    expect(estimator.estimateFragments([{ content: "abcd" }, { content: "世界" }]))
+      .toBe(estimator.estimateText("abcd") + estimator.estimateText("世界") + 6);
+  });
+
+  it("estimates tool specs from name, description and the serialized schema", () => {
+    const estimator = new HeuristicTokenEstimator();
+    const schema = { type: "object", properties: { path: { type: "string" } } };
+    const one = estimator.estimateToolSpecs([{ name: "read_file", description: "Read a file", inputSchema: schema }]);
+    expect(one).toBeGreaterThanOrEqual(
+      estimator.estimateText("read_file") + estimator.estimateText("Read a file") + estimator.estimateText(JSON.stringify(schema)),
+    );
+    expect(estimator.estimateToolSpecs([])).toBe(0);
+    const bigger = estimator.estimateToolSpecs([{ name: "read_file", description: "Read a file", inputSchema: { ...schema, description: "x".repeat(3_000) } }]);
+    expect(bigger).toBeGreaterThan(one + 900);
+    expect(estimator.estimateToolSpecs([
+      { name: "a", description: "", inputSchema: {} },
+      { name: "b", description: "", inputSchema: {} },
+    ])).toBe(2 * estimator.estimateToolSpecs([{ name: "a", description: "", inputSchema: {} }]));
+  });
 });

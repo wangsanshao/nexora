@@ -7,6 +7,8 @@ const estimator: TokenEstimator = {
   estimateText: () => 0,
   estimateItem: () => 0,
   estimateItems: () => 0,
+  estimateFragments: () => 0,
+  estimateToolSpecs: () => 0,
 };
 
 describe("assertContextBudgetPolicy", () => {
