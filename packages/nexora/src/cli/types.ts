@@ -1,6 +1,7 @@
 import type { ResolvedConfig } from "../application/config/resolver.js";
 import type { Logger } from "../ports/logger.js";
 import type { Telemetry } from "../ports/telemetry.js";
+import type { McpLoginOverrides } from "./commands/mcp-login.js";
 import type { CliConfigurationOptions } from "./configuration.js";
 import type { CliSignalSource } from "./interrupt-coordinator.js";
 import type { ProviderRuntimeOverrides } from "./provider-runtime.js";
@@ -33,6 +34,8 @@ export interface CliRunOptions {
   readonly mcpConfigPath?: string;
   /** Per-invocation consent for MCP servers reached over the network. */
   readonly allowMcpNetwork?: boolean;
+  /** Internal composition seam for offline tests of `mcp login` (timeout, browser launcher). */
+  readonly mcpLogin?: McpLoginOverrides;
   /** Set by the invocation wrapper for MCP client identity. */
   readonly version?: string;
   /** SQLite projection is rebuildable; disabling it keeps the journal-only path. */

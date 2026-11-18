@@ -170,13 +170,23 @@ export const commands: readonly CliCommand[] = Object.freeze([
   {
     name: "mcp",
     config: { phase: "none" },
-    // `mcp status --config <path>` names an MCP document, not a configuration override.
+    // `mcp status|login|logout --config <path>` names an MCP document, not a configuration override.
     ownFlags: ["--config"],
     help: {
       usage: [],
-      entries: [{ label: "mcp status --config <path>", text: "Inspect configured MCP servers without starting them" }],
+      entries: [
+        { label: "mcp status --config <path>", text: "Inspect configured MCP servers without starting them" },
+        { label: "mcp login", text: "Authorize an OAuth MCP server <server> --allow-mcp-network [--config <path>] [--open] [--callback-port <n>]" },
+        { label: "mcp logout", text: "Clear the saved OAuth credentials of <server> [--config <path>] (local only; nothing is revoked)" },
+      ],
     },
-    run: ({ args, io, options }) => runMcpCommand(args, io, options.configuration?.homeDirectory),
+    run: ({ args, io, options, version }) => runMcpCommand(args, io, {
+      version,
+      ...(options.configuration === undefined ? {} : { configuration: options.configuration }),
+      ...(options.signals === undefined ? {} : { signals: options.signals }),
+      ...(options.shutdownTimeoutMs === undefined ? {} : { shutdownTimeoutMs: options.shutdownTimeoutMs }),
+      ...(options.mcpLogin === undefined ? {} : { overrides: options.mcpLogin }),
+    }),
   },
   {
     name: "auth",

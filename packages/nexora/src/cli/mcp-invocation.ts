@@ -3,13 +3,22 @@ import { readFileSync, statSync } from "node:fs";
 import { mcpOAuthErrorCodes } from "../adapters/mcp/oauth/oauth-errors.js";
 import { McpOAuthStore } from "../adapters/mcp/oauth/oauth-store.js";
 import { McpStartError, openMcpTools, type McpToolSource } from "../adapters/mcp/stdio-mcp-tool-source.js";
-import { McpConfigError, hasNetworkTransport, readMcpConfigFile } from "../application/tools/mcp-config.js";
+import { McpConfigError, hasNetworkTransport, readMcpConfigFile, type McpConfig } from "../application/tools/mcp-config.js";
 import { formatCliError } from "./output.js";
 import type { CliIo, CliRunOptions } from "./types.js";
 
 /** True when either the user config or an explicit file names MCP servers. */
 export function hasConfiguredMcp(runOptions: CliRunOptions): boolean {
   return runOptions.mcpConfigPath !== undefined || runOptions.resolvedConfig?.config.mcp !== undefined;
+}
+
+/** The one reader for an explicit MCP document (`--mcp-config`, `mcp status/login/logout --config`). */
+export function readMcpConfigDocument(filePath: string): McpConfig {
+  return readMcpConfigFile(filePath, (file) => {
+    const stat = statSync(file);
+    if (!stat.isFile()) throw new Error("not a regular file");
+    return { size: stat.size, text: readFileSync(file, "utf8") };
+  });
 }
 
 export async function openInvocationMcp(
@@ -22,11 +31,7 @@ export async function openInvocationMcp(
   try {
     // The explicit document wins: a per-invocation file replaces the user
     // layer instead of being merged into it, so what runs is what it says.
-    const config = explicitPath === undefined ? layered! : readMcpConfigFile(explicitPath, (filePath) => {
-      const stat = statSync(filePath);
-      if (!stat.isFile()) throw new Error("not a regular file");
-      return { size: stat.size, text: readFileSync(filePath, "utf8") };
-    });
+    const config = explicitPath === undefined ? layered! : readMcpConfigDocument(explicitPath);
     if (hasNetworkTransport(config) && runOptions.allowMcpNetwork !== true) {
       io.stderr.write("mcp_network_not_allowed\n");
       return { code: "mcp_network_not_allowed", exitCode: 2 };
