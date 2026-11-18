@@ -17,7 +17,7 @@ import {
 import type { TuiStatusItem } from "../application/config/schema.js";
 import type { TuiEntry } from "./transcript.js";
 import type { TuiSessionView } from "./session.js";
-import { completeSlashCommand, formatSlashRows, moveSlashIndex, slashSuggestions } from "./slash-commands.js";
+import { completeSlashCommand, formatSlashRows, looksLikePath, moveSlashIndex, parseSlashInput, slashSuggestions } from "./slash-commands.js";
 import { createTheme, diffTone, runningFrame, type TuiTheme, type TuiTone } from "./theme.js";
 
 /** Semantic tones map onto terminal colours Ink/chalk actually know. */
@@ -52,6 +52,8 @@ export interface TuiSessionPort {
   closeModelPicker?(): void;
   confirmModelPicker?(): boolean | void;
   applyModelCommand?(text: string): boolean;
+  /** Shows a one-line notice; optional so read-only render fakes stay small. */
+  notify?(message: string): void;
   /** Optional so read-only render fakes do not need attachments. */
   attachImages?(paths: readonly string[]): boolean | void;
   detachImages?(): void;
@@ -197,24 +199,45 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
         return;
       }
       const text = `${composer}${head}`.trim();
-      // Slash commands are handled before submission so a mistyped model name
-      // never reaches the model as a prompt.
-      if (session.applyModelCommand?.(text) === true) {
-        setComposer("");
-        return;
-      }
-      if (text === "/detach") {
-        setComposer("");
-        session.detachImages?.();
-        return;
-      }
-      if (text.startsWith("/attach ")) {
-        const target = text.slice("/attach ".length).trim();
-        if (target.length > 0) {
-          setComposer("");
-          session.attachImages?.([target]);
+      // A rejected command keeps what was typed, including a pasted chunk that
+      // arrived together with its Enter.
+      const keepInput = (message: string): void => {
+        if (head.length > 0) setComposer(`${composer}${head}`);
+        session.notify?.(message);
+      };
+      // Slash commands are dispatched on their exact first word before
+      // submission, so a mistyped command never reaches the model as a prompt.
+      const slash = parseSlashInput(text);
+      if (slash !== null) {
+        if (slash.name === "/model" || slash.name === "/provider") {
+          if (session.applyModelCommand?.(text) === true) setComposer("");
+          else keepInput("Model switching is unavailable");
+          return;
         }
-        return;
+        if (slash.name === "/detach") {
+          if (slash.rest.length > 0) {
+            keepInput("Usage: /detach");
+            return;
+          }
+          setComposer("");
+          session.detachImages?.();
+          return;
+        }
+        if (slash.name === "/attach") {
+          if (slash.rest.length === 0) {
+            keepInput("Usage: /attach <path>");
+            return;
+          }
+          setComposer("");
+          session.attachImages?.([slash.rest]);
+          return;
+        }
+        // Not ours: a path stays a prompt, anything else is a typo. The input
+        // is kept so it can be corrected, and nothing is sent.
+        if (!looksLikePath(slash.name)) {
+          keepInput(`Unknown command ${slash.name.slice(0, 40)}`);
+          return;
+        }
       }
       // An image-only Turn is valid; empty text without attachments is not.
       if ((text.length === 0 && view.attachments.length === 0) || view.running) return;

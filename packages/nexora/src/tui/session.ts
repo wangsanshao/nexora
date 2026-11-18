@@ -392,18 +392,33 @@ export class TuiSession {
     return true;
   }
 
+  /** Shows a one-line notice in the footer area. */
+  notify(message: string): void {
+    if (this.#closed) return;
+    this.#notice = message;
+    this.#notify();
+  }
+
   /**
-   * `/model <id>` and `/model @provider <id>`. Returns false when the text is
-   * not a model command, so the caller can submit it as a prompt.
+   * `/model`, `/model <id>`, `/model @provider <id>` and `/provider`. The first
+   * word must be exactly `/model` or `/provider`; `/modelfoo` is some other
+   * command. Returns false when the text is not a model command, so the caller
+   * can treat it as something else.
    */
   applyModelCommand(text: string): boolean {
     const trimmed = text.trim();
-    if (!trimmed.startsWith("/model") && !trimmed.startsWith("/provider")) return false;
-    if (trimmed === "/model" || trimmed === "/model ") {
+    const word = /^\S+/u.exec(trimmed)?.[0];
+    if (word !== "/model" && word !== "/provider") return false;
+    if (trimmed === "/model") {
       this.openModelPicker();
       return true;
     }
-    if (trimmed === "/provider") {
+    if (word === "/provider") {
+      if (trimmed !== "/provider") {
+        this.#notice = "Usage: /provider";
+        this.#notify();
+        return true;
+      }
       this.#notice = (this.#options.models?.options ?? [])
         .map((option) => `${option.provider} (${option.kind})`)
         .join(", ") || "No providers configured";

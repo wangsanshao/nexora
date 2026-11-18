@@ -16,6 +16,30 @@ export interface SlashCommand {
   readonly takesArgument: boolean;
 }
 
+/**
+ * The first word of slash-prefixed composer text, and what follows it.
+ *
+ * Dispatch is by this exact word, never by prefix: `/modelfoo` is not `/model`,
+ * and `/attached` is not `/attach`. Null when the text does not start with `/`.
+ */
+export function parseSlashInput(text: string): { readonly name: string; readonly rest: string } | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("/")) return null;
+  const match = /^(\S+)(?:\s+([\s\S]*))?$/u.exec(trimmed);
+  return match === null ? null : { name: match[1]!, rest: match[2] ?? "" };
+}
+
+/**
+ * `/usr/bin/x` and `/tmp/a.log` are paths, not commands: a second slash in the
+ * first word keeps the text an ordinary prompt instead of an unknown command.
+ */
+export function looksLikePath(name: string): boolean {
+  return name.indexOf("/", 1) !== -1;
+}
+
+/** Commands the surface handles itself; custom commands can never take these names. */
+export const builtinSlashNames: readonly string[] = Object.freeze(["/model", "/provider", "/attach", "/detach"]);
+
 export const slashCommands: readonly SlashCommand[] = Object.freeze([
   { name: "/model", description: "switch the model for the next Turn", takesArgument: true },
   { name: "/attach", description: "attach an image: /attach <path>", takesArgument: true },

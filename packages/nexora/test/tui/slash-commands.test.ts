@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  builtinSlashNames,
   completeSlashCommand,
   formatSlashRows,
+  looksLikePath,
   moveSlashIndex,
+  parseSlashInput,
   slashCommands,
   slashSuggestions,
   type SlashCommand,
@@ -74,5 +77,39 @@ describe("formatSlashRows", () => {
         expect(displayWidth(row)).toBeLessThanOrEqual(columns);
       }
     }
+  });
+});
+
+describe("parseSlashInput", () => {
+  it.each([
+    ["/model", { name: "/model", rest: "" }],
+    ["  /model  gpt  ", { name: "/model", rest: "gpt" }],
+    ["/model\tgpt", { name: "/model", rest: "gpt" }],
+    ["/modelfoo bar", { name: "/modelfoo", rest: "bar" }],
+    ["/attach a b.png", { name: "/attach", rest: "a b.png" }],
+    ["/", { name: "/", rest: "" }],
+    ["/a\nb", { name: "/a", rest: "b" }],
+  ])("%j", (text, expected) => {
+    expect(parseSlashInput(text)).toEqual(expected);
+  });
+
+  it.each(["", "model", "hello /model", "\\/model"])("%j is not slash input", (text) => {
+    expect(parseSlashInput(text)).toBeNull();
+  });
+});
+
+describe("looksLikePath", () => {
+  it("treats a second slash in the first word as a path", () => {
+    expect(looksLikePath("/usr/bin/env")).toBe(true);
+    expect(looksLikePath("/tmp/")).toBe(true);
+    expect(looksLikePath("/model")).toBe(false);
+    expect(looksLikePath("/opsx:propose")).toBe(false);
+  });
+});
+
+describe("builtinSlashNames", () => {
+  it("names every command the surface dispatches itself", () => {
+    for (const command of slashCommands) expect(builtinSlashNames).toContain(command.name);
+    expect(builtinSlashNames).toContain("/provider");
   });
 });
