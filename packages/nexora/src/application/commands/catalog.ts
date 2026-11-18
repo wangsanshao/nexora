@@ -31,7 +31,6 @@ export type CommandDiagnosticCode =
   | "shadowed_by_layer"
   | "invalid_name"
   | "not_markdown"
-  | "hidden_or_backup"
   | "not_regular_file"
   | "symlink_directory"
   | "unsafe_file"
