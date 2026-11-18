@@ -12,6 +12,7 @@ import { InProcessApprovalController } from "../../tui/approval-controller.js";
 import { shortenHome } from "../../tui/banner.js";
 import { builtinSlashNames } from "../../tui/slash-commands.js";
 import { runTui } from "../../tui/index.js";
+import type { TuiMcpServerSummary } from "../../tui/mcp-panel.js";
 import type { TuiModelOption } from "../../tui/session.js";
 import { CliInterruptCoordinator } from "../interrupt-coordinator.js";
 import { openInvocationMcp } from "../mcp-invocation.js";
@@ -120,6 +121,14 @@ export async function runTuiCommand(args: readonly string[], io: CliIo, options:
     startup.throwIfInterrupted();
     const credentialStatus = tuiCredentialStatus(options);
     const models = buildTuiModels(options.resolvedConfig, (provider) => credentialStatus(provider));
+    const mcpServers: readonly TuiMcpServerSummary[] = (mcp?.servers ?? []).map((server) => ({
+      name: server.name,
+      status: server.status,
+      ...(server.errorCode === undefined ? {} : { errorCode: server.errorCode }),
+      toolCount: server.toolCount,
+      readOnly: server.readOnly,
+      authStatus: server.authStatus,
+    }));
     // User and Codex-prompt commands only; a repository contributes none (ADR-0049).
     // The Codex directory is read unless the user layer turned it off.
     const codexPrompts = options.resolvedConfig?.config.commands?.codexPrompts !== false;
@@ -131,6 +140,7 @@ export async function runTuiCommand(args: readonly string[], io: CliIo, options:
     return await runTui({
       commands,
       codexPrompts,
+      mcpServers,
       ...(options.logger ? { logger: options.logger } : {}),
       startupSignal: startup.signal,
       onReady: () => startup.dispose(),

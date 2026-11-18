@@ -202,6 +202,30 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
     }
   }, 60_000);
 
+  it("opens the /mcp panel over a configured server", async () => {
+    const fixture = path.resolve(packageRoot, "test", "fixtures", "fake-mcp-server.mjs");
+    const harness = spawnTui(100, false, (home) => {
+      mkdirSync(path.join(home, ".nexora"), { mode: 0o700 });
+      writeFileSync(path.join(home, ".nexora", "config.jsonc"), JSON.stringify({
+        schemaVersion: 1,
+        mcp: { servers: [{ name: "fake", command: process.execPath, args: [fixture], readOnly: true, timeoutMs: 5_000 }] },
+      }), { mode: 0o600 });
+    });
+    try {
+      await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
+
+      harness.term.write("/mcp\r");
+      await harness.waitFor((clean) => clean.includes("• fake: connected"), "the /mcp panel");
+      expect(harness.clean()).toContain("mcp · 1 server(s)");
+      expect(harness.clean()).toContain("(6 tools)");
+
+      harness.term.write("\u0003");
+      expect((await harness.exited).exitCode).toBe(130);
+    } finally {
+      harness.dispose();
+    }
+  }, 60_000);
+
   it("keeps an unknown slash command in the composer and sends nothing", async () => {
     const harness = spawnTui(100);
     try {

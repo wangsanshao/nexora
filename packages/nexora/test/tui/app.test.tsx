@@ -5,6 +5,7 @@ import { render as renderInk } from "ink";
 
 import { renderTui, TuiApp, type TuiSessionPort } from "../../src/tui/app.js";
 import type { TuiSessionView } from "../../src/tui/session.js";
+import type { TuiMcpServerSummary } from "../../src/tui/mcp-panel.js";
 import type { TuiApprovalRequest } from "../../src/tui/approval-controller.js";
 import type { TuiThreadSummary } from "../../src/tui/catalog.js";
 import type { TuiEntry } from "../../src/tui/transcript.js";
@@ -46,6 +47,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     usage: baseUsage(),
     attachments: [],
     help: null,
+    mcpPanel: null,
     ...overrides,
   };
 }
@@ -84,6 +86,17 @@ class FakeSession implements TuiSessionPort {
   closed = false;
   readonly attached: string[] = [];
   readonly modelCommands: string[] = [];
+  mcpServers: readonly TuiMcpServerSummary[] = [];
+
+  openMcpPanel(): void {
+    this.#view = { ...this.#view, mcpPanel: this.mcpServers };
+    this.#notify();
+  }
+
+  closeMcpPanel(): void {
+    this.#view = { ...this.#view, mcpPanel: null };
+    this.#notify();
+  }
 
   applyModelCommand(text: string): boolean {
     // Deliberately a prefix test: the app must route by exact first word on its own.
@@ -898,6 +911,70 @@ describe("TuiApp", () => {
         for (const line of frame.split("\n")) expect(displayWidth(line)).toBeLessThanOrEqual(columns);
         instance.unmount();
       }
+    });
+  });
+
+  describe("mcp panel", () => {
+    const mcpServers: TuiMcpServerSummary[] = [
+      { name: "files", status: "connected", toolCount: 3, readOnly: true, authStatus: "none" },
+      { name: "gh", status: "failed", errorCode: "mcp_tools_unavailable", toolCount: 0, readOnly: false, authStatus: "none" },
+      { name: "remote", status: "failed", errorCode: "mcp_auth_required", toolCount: 0, readOnly: false, authStatus: "needs-login" },
+      { name: "oauth", status: "connected", toolCount: 1, readOnly: false, authStatus: "authenticated" },
+    ];
+
+    it("renders each server's status word, tool count and annotations without colour", () => {
+      const session = new FakeSession(baseView({ mcpPanel: mcpServers }));
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+      const frame = app.lastFrame() ?? "";
+      expect(frame).toContain("mcp · 4 server(s)");
+      expect(frame).toContain("• files: connected (3 tools) · read-only");
+      expect(frame).toContain("• gh: failed (0 tools) · mcp_tools_unavailable");
+      expect(frame).toContain("• remote: needs-login (0 tools) · mcp_auth_required");
+      expect(frame).toContain("• oauth: connected (1 tool) · auth: authenticated");
+      expect(frame).toContain("Esc closes");
+      expect(frame).not.toContain("\u001b[");
+      app.unmount();
+    });
+
+    it("shows the empty state when no server is configured", () => {
+      const session = new FakeSession(baseView({ mcpPanel: [] }));
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+      const frame = app.lastFrame() ?? "";
+      expect(frame).toContain("mcp · 0 server(s)");
+      expect(frame).toContain("No MCP servers configured.");
+      app.unmount();
+    });
+
+    it("opens the panel with /mcp and closes it with Esc", async () => {
+      const session = new FakeSession(baseView());
+      session.mcpServers = mcpServers;
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/mcp\r");
+      await flush();
+      expect(app.lastFrame()).toContain("mcp · 4 server(s)");
+      expect(app.lastFrame()).toContain("• files: connected (3 tools)");
+      expect(session.submissions).toEqual([]);
+
+      app.stdin.write("\u001b");
+      await flush();
+      expect(app.lastFrame()).not.toContain("• files: connected");
+      expect(app.lastFrame()).toContain("Enter sends");
+      app.unmount();
+    });
+
+    it("truncates panel rows by display width on a narrow terminal", async () => {
+      const { instance, stdout } = renderTerminal(baseView({ mcpPanel: mcpServers }), 30);
+      await instance.waitUntilRenderFlush();
+      await waitForFrame(() => stdout.frames.length > 0);
+      const frame = stripAnsi(stdout.lastFrame());
+      expect(frame).toContain("• files: connected");
+      for (const line of frame.split("\n")) {
+        expect(displayWidth(line)).toBeLessThanOrEqual(30);
+      }
+      instance.unmount();
+      await instance.waitUntilExit();
+      instance.cleanup();
     });
   });
 });

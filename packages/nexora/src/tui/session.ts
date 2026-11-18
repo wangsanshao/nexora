@@ -12,6 +12,7 @@ import { InProcessTransport } from "../transports/in-process/in-process-transpor
 import type { TuiApprovalController, TuiApprovalRequest } from "./approval-controller.js";
 import type { ThreadCatalog, TuiThreadSummary } from "./catalog.js";
 import { buildHelpLines } from "./help.js";
+import type { TuiMcpServerSummary } from "./mcp-panel.js";
 import { buildSlashTable, slashCommands, type SlashCommand } from "./slash-commands.js";
 import { buildUsageView, type TuiUsageView } from "./status.js";
 import { buildTranscript, type TuiEntry } from "./transcript.js";
@@ -38,6 +39,8 @@ export interface TuiSessionView {
   readonly attachments: readonly string[];
   /** `/help` panel lines; null when closed. */
   readonly help: readonly string[] | null;
+  /** `/mcp` panel snapshot; null when closed, an empty array is "no servers". */
+  readonly mcpPanel: readonly TuiMcpServerSummary[] | null;
 }
 
 export interface TuiPickerState {
@@ -97,6 +100,8 @@ export interface TuiSessionOptions {
   readonly commands?: CommandRuntime;
   /** `commands.codexPrompts`, only so `/help` can say whether that directory is read. */
   readonly codexPrompts?: boolean;
+  /** Snapshot of the MCP servers opened for this invocation, for `/mcp`. */
+  readonly mcpServers?: readonly TuiMcpServerSummary[];
   /** Operational log; receives only that a command ran, its source and its size. */
   readonly logger?: Logger;
   /** Test seam: replaces bounded file reads for `/attach`. */
@@ -210,6 +215,8 @@ export class TuiSession {
   #modelPicker: TuiModelPickerState | null = null;
   #modelSelection: { readonly provider: string; readonly id: string } | null = null;
   #help: readonly string[] | null = null;
+  readonly #mcpServers: readonly TuiMcpServerSummary[];
+  #mcpPanel: readonly TuiMcpServerSummary[] | null = null;
   /**
    * True from the moment a submit starts until its Turn ends. It covers the gap
    * before the Turn exists, so a second submit in that gap is refused; it is not
@@ -226,6 +233,7 @@ export class TuiSession {
     this.#client = client;
     this.#transport = new InProcessTransport(client);
     this.#options = options;
+    this.#mcpServers = options.mcpServers ?? [];
     this.#readImages = options.readImages ?? defaultReadImages;
     this.#deltaScheduler = options.deltaScheduler ?? createTimerScheduler(options.notifyIntervalMs ?? defaultNotifyIntervalMs);
     this.#approvalUnsubscribe = this.#options.approval?.onChange(() => this.#notify()) ?? null;
@@ -272,6 +280,7 @@ export class TuiSession {
       usage: buildUsageView(state, this.#client.contextWindow, this.model.id),
       attachments: this.#attachments.map((attachment) => attachment.name),
       help: this.#help,
+      mcpPanel: this.#mcpPanel,
     };
   }
 
@@ -350,6 +359,20 @@ export class TuiSession {
   closeHelp(): void {
     if (this.#help === null) return;
     this.#help = null;
+    this.#notify();
+  }
+
+  /** Opens the read-only `/mcp` panel on the invocation's server snapshot. */
+  openMcpPanel(): void {
+    if (this.#closed) return;
+    this.#mcpPanel = this.#mcpServers;
+    this.#notice = null;
+    this.#notify();
+  }
+
+  closeMcpPanel(): void {
+    if (this.#mcpPanel === null) return;
+    this.#mcpPanel = null;
     this.#notify();
   }
 

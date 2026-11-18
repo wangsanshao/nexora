@@ -14,6 +14,7 @@ import { HeuristicTokenEstimator } from "../../src/adapters/model/heuristic-toke
 import { createScriptedChatProvider } from "../../src/cli/scripted-chat-provider.js";
 import { threadId } from "../../src/domain/model.js";
 import { InProcessApprovalController } from "../../src/tui/approval-controller.js";
+import type { TuiMcpServerSummary } from "../../src/tui/mcp-panel.js";
 import { TuiSession, type TuiDeltaScheduler } from "../../src/tui/session.js";
 import type { ModelProvider, ModelRequest, ModelStreamEvent, ResolvedModel } from "../../src/ports/model-provider.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "../adapters/persistence/test-state-directory-hooks.js";
@@ -417,6 +418,35 @@ describe("TuiSession", () => {
       expect(session.view().notice).toBe("Thread listing is unavailable");
       await expect(session.resume(threadId("thread-any"))).resolves.toBe(false);
       expect(session.view().notice).toBe("Resuming is unavailable");
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("opens and closes the read-only /mcp panel snapshot", async () => {
+    const client = await openClient(tempRoot());
+    const mcpServers: readonly TuiMcpServerSummary[] = [
+      { name: "files", status: "connected", toolCount: 2, readOnly: true, authStatus: "none" },
+      { name: "remote", status: "failed", errorCode: "mcp_auth_required", toolCount: 0, readOnly: false, authStatus: "needs-login" },
+    ];
+    const session = new TuiSession(client, { projection: false, mcpServers });
+    try {
+      expect(session.view().mcpPanel).toBeNull();
+      session.openMcpPanel();
+      expect(session.view().mcpPanel).toEqual(mcpServers);
+      session.closeMcpPanel();
+      expect(session.view().mcpPanel).toBeNull();
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("opens an empty /mcp panel when no server snapshot was supplied", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false });
+    try {
+      session.openMcpPanel();
+      expect(session.view().mcpPanel).toEqual([]);
     } finally {
       await session.close();
     }

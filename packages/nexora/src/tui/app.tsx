@@ -30,6 +30,7 @@ import {
   slashViewport,
   type SlashCommand,
 } from "./slash-commands.js";
+import { mcpPanelRow, mcpStatusTone } from "./mcp-panel.js";
 import { createTheme, diffTone, runningFrame, type TuiTheme, type TuiTone } from "./theme.js";
 
 /** Semantic tones map onto terminal colours Ink/chalk actually know. */
@@ -72,6 +73,9 @@ export interface TuiSessionPort {
   refreshCommands?(): void;
   openHelp?(): void;
   closeHelp?(): void;
+  /** Read-only `/mcp` panel; optional so read-only render fakes stay small. */
+  openMcpPanel?(): void;
+  closeMcpPanel?(): void;
   /** `sent`: expanded and submitted; `rejected`: refused with a notice; `unknown`: not a custom command. */
   runCommand?(text: string): "sent" | "rejected" | "unknown";
   /** Optional so read-only render fakes do not need attachments. */
@@ -147,7 +151,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const [slashState, setSlashState] = useState<{ readonly text: string; readonly index: number; readonly dismissed: boolean }>(
     { text: "", index: 0, dismissed: false },
   );
-  const modalOpen = view.modelPicker !== null || picker !== null || view.approval !== null || view.help !== null;
+  const modalOpen = view.modelPicker !== null || picker !== null || view.approval !== null || view.help !== null || view.mcpPanel !== null;
   const slashCurrent = slashState.text === composer ? slashState : { text: composer, index: 0, dismissed: false };
   const suggestions = modalOpen || slashCurrent.dismissed
     ? []
@@ -209,6 +213,11 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     }
     if (view.help !== null) {
       if (key.escape || key.return || input.includes("\r") || input === "q") session.closeHelp?.();
+      return;
+    }
+    if (view.mcpPanel !== null) {
+      // Read-only: only Esc closes, nothing here is selectable.
+      if (key.escape) session.closeMcpPanel?.();
       return;
     }
     if (picker) {
@@ -294,6 +303,15 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           session.openHelp?.();
           return;
         }
+        if (slash.name === "/mcp") {
+          if (slash.rest.length > 0) {
+            keepInput("Usage: /mcp");
+            return;
+          }
+          setComposer("");
+          session.openMcpPanel?.();
+          return;
+        }
         // A custom command expands into an ordinary user message. When it can
         // not run the input stays so it can be corrected; nothing is sent.
         const outcome = session.runCommand?.(text) ?? "unknown";
@@ -338,6 +356,8 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   // the key hints follow, so discoverability does not depend on the order.
   const modalStatus = view.help !== null
     ? "help · Enter or Esc closes"
+    : view.mcpPanel !== null
+    ? "mcp · Esc closes"
     : view.modelPicker !== null
     ? "model picker · Enter switches the next Turn"
     : picker !== null
@@ -459,6 +479,27 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
             </Text>
           ))}
           <Text {...paint(theme, theme.tone.chrome)}>{"Enter or Esc closes"}</Text>
+        </Box>
+      )}
+      {view.mcpPanel === null ? null : (
+        <Box flexDirection="column">
+          <Text bold {...paint(theme, theme.tone.header)}>{`mcp · ${view.mcpPanel.length} server(s)`}</Text>
+          {view.mcpPanel.length === 0 ? (
+            <Text>{"No MCP servers configured."}</Text>
+          ) : (
+            view.mcpPanel.map((server) => {
+              const row = mcpPanelRow(server);
+              const suffixBudget = Math.max(0, columns - displayWidth(row.prefix) - displayWidth(row.status));
+              return (
+                <Text key={server.name}>
+                  {row.prefix}
+                  <Text {...paint(theme, mcpStatusTone(row.status))}>{row.status}</Text>
+                  <Text {...paint(theme, "muted")}>{truncateToColumns(row.suffix, suffixBudget)}</Text>
+                </Text>
+              );
+            })
+          )}
+          <Text {...paint(theme, theme.tone.chrome)}>{"Esc closes"}</Text>
         </Box>
       )}
       {picker === null ? null : (
