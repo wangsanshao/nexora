@@ -4,7 +4,8 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { runCli, type CliIo } from "../../src/cli/run-cli.js";
+import type { CliIo } from "../../src/cli/run-cli.js";
+import { runCli } from "../fixtures/isolated-cli.js";
 
 const roots: string[] = [];
 
@@ -109,7 +110,7 @@ function home(): Configuration {
 function writeUserConfig(configuration: Configuration, patch: object): void {
   writeFileSync(
     path.join(configuration.configuration.homeDirectory, ".nexora", "config.jsonc"),
-    JSON.stringify({ schemaVersion: 2, ...patch }),
+    JSON.stringify({ schemaVersion: 1, ...patch }),
     { mode: 0o600 },
   );
 }

@@ -119,7 +119,7 @@ describe("read-only layered configuration files", () => {
 
   it("reports an unsupported schema version with a fixed code and no version echo", () => {
     const options = fixture();
-    config(options.workspaceRoot, '{"schemaVersion":5}');
+    config(options.workspaceRoot, '{"schemaVersion":2}');
     try {
       loadConfigFiles(options);
       expect.fail("configuration should be rejected");
@@ -262,7 +262,7 @@ describe("TOML configuration files", () => {
 
   it("treats an explicit current schemaVersion like an injected one and applies version errors otherwise", () => {
     const options = fixture();
-    tomlConfig(options.workspaceRoot, 'schemaVersion = 3\nmodelName = "project"\n');
+    tomlConfig(options.workspaceRoot, 'schemaVersion = 1\nmodelName = "project"\n');
     expect(loadConfigFiles(options).project).toEqual({ modelName: "project" });
     tomlConfig(options.workspaceRoot, 'schemaVersion = 99\nmodelName = "project"\n');
     try {
@@ -272,7 +272,7 @@ describe("TOML configuration files", () => {
       expect(error).toBeInstanceOf(ConfigError);
       expect((error as ConfigError).code).toBe("CONFIG_SCHEMA_UNSUPPORTED");
     }
-    for (const version of ["0", '"3"', "-1", "true"]) {
+    for (const version of ["0", '"1"', "-1", "true"]) {
       tomlConfig(options.workspaceRoot, `schemaVersion = ${version}\n`);
       expectSafeError(() => loadConfigFiles(options));
     }
@@ -401,8 +401,8 @@ describe("error code boundary of loadConfigFiles", () => {
   // so the test fabricates the error instead of importing the code.
   function failWith(code: string, layer: "user" | "project"): ReturnType<typeof fixture> {
     const options = fixture();
-    if (layer === "user") config(options.homeDirectory, '{"schemaVersion":3}', true);
-    else config(options.workspaceRoot, '{"schemaVersion":3}');
+    if (layer === "user") config(options.homeDirectory, '{"schemaVersion":1}', true);
+    else config(options.workspaceRoot, '{"schemaVersion":1}');
     vi.mocked(parseConfigDocument).mockImplementation((() => { throw new ConfigError(code as never); }) as typeof parseConfigDocument);
     return options;
   }
@@ -431,7 +431,7 @@ describe("error code boundary of loadConfigFiles", () => {
 
   it("collapses non-ConfigError failures", () => {
     const options = fixture();
-    config(options.homeDirectory, '{"schemaVersion":3}', true);
+    config(options.homeDirectory, '{"schemaVersion":1}', true);
     vi.mocked(parseConfigDocument).mockImplementation((() => { throw Object.assign(new Error("secret"), { code: "CONFIG_UNSUPPORTED_KEY" }); }) as typeof parseConfigDocument);
     expectSafeError(() => loadConfigFiles(options));
   });

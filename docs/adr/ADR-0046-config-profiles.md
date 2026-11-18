@@ -48,7 +48,7 @@ user 基础值 → user 的 profiles.<选中> → project 基础值 → project 
 - 部分配置（profile body）的键集合 = 当前顶层字段集合（`fields` 表，包括以后新增的行）去掉 `profile` / `profiles`，值用同一套解析器、同一套别名折叠、同一套交叉限制校验。因此新增的、可覆盖的字段自动对 profile 生效，不需要再登记一次。
 - profile 里出现 Codex 的“认得但不支持”键 → `CONFIG_UNSUPPORTED_KEY`（沿用封闭词表，只报键名）；profile 里嵌套 `profile` / `profiles` → `CONFIG_INVALID`；nexora 不认识的键 → `CONFIG_INVALID`。
 - `profile` / `profiles` 从 `codex-compat.ts` 的“认得但不支持”词表移到“已支持”词表（对账：9 + 99 = 108 变为 11 + 97 = 108）。
-- 不升 `schemaVersion`：两个键都是新增可选键，旧文档不含它们；有效配置的形状与 revision 的计算方式不变。较旧的 nexora 读到使用这两个键的文件会得到 `CONFIG_UNSUPPORTED_KEY key=profile(s)`，信息是准确的。
+- `schemaVersion` 不升版：项目尚未发布，配置格式只有 v1（ADR-0016），`profile`/`profiles` 直接并入 v1；两个键都是新增可选键，有效配置的形状与 revision 的计算方式不变。
 
 ### 安全不变量
 

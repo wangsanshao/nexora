@@ -3,8 +3,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpat
 import { homedir } from "node:os";
 import path from "node:path";
 
-import { currentConfigSchemaVersion } from "../../application/config/migrations.js";
-import { ConfigError, parseConfigDocument, type ConfigPatch } from "../../application/config/schema.js";
+import { ConfigError, currentConfigSchemaVersion, parseConfigDocument, type ConfigPatch } from "../../application/config/schema.js";
 import { assertSafeStatePath } from "../persistence/state-directory.js";
 import { parseJsonc } from "./jsonc.js";
 import { parseToml } from "./toml.js";

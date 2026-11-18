@@ -1,6 +1,5 @@
 import { trustProjectConfig, revokeProjectConfig } from "../../adapters/config/trust-store.js";
-import { configSchema } from "../../application/config/schema.js";
-import { currentConfigSchemaVersion } from "../../application/config/migrations.js";
+import { configSchema, currentConfigSchemaVersion } from "../../application/config/schema.js";
 import { summarizeMcpServers } from "../../application/tools/mcp-config.js";
 import { summarizeProviderRegistry } from "../../application/model/provider-registry.js";
 import { readCliConfiguration, configFailureMessage, type CliConfigurationOptions } from "../configuration.js";

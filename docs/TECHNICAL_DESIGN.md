@@ -1117,7 +1117,7 @@ built-in defaults
 阶段 6 已实现的安全基线（2026-11-04）：
 
 - 用户文件为 `~/.nexora/config.jsonc`，项目文件为显式 workspace 根的 `.nexora/config.jsonc`，不搜索父目录。HOME 本身作为 workspace 时，同一文件只承担用户配置角色。
-- 磁盘文档要求 `schemaVersion`（当前 `4`，`1`/`2`/`3` 在内存中迁移）；字段为 `provider`（兼容别名）、`stateDir`、`modelName`（兼容别名）、`modelParameters`（含 `reasoning`、`text.verbosity`、`service_tier`，ADR-0047）、`retryPolicy`、`contextBudget`（`compactAtRatio` 与 `compactAtTokens` 互斥）、`permissionProfile`、`approvalMode`、`mcp`（仅用户层）、`model`、`providers`（仅用户层）。
+- 磁盘文档要求 `schemaVersion`（当前唯一版本 `1`，发布前不升版、不迁移）；字段为 `provider`（兼容别名）、`stateDir`、`modelName`（兼容别名）、`modelParameters`（含 `reasoning`、`text.verbosity`、`service_tier`，ADR-0047）、`retryPolicy`、`contextBudget`（`compactAtRatio` 与 `compactAtTokens` 互斥）、`permissionProfile`、`approvalMode`、`mcp`（仅用户层）、`model`、`providers`（仅用户层）。
 - `model: {provider, id}` 是模型选择的正式表达；resolver 将其归一化为 `provider`/`modelName` 投影，并按选择的两半分别记录 origin。
 - `ProviderRegistry` 把选择解析成 kind、baseUrl、capability 预设与模型预算；描述符只能收窄 kind 能力，未实现的 kind 在运行期报 `provider_kind_unavailable`。项目还禁止 `provider` 与 `stateDir`；权限只可收紧，`never` 按真实 policy 的拒绝语义比较，不视为免审批。
 - 解析有 128 KiB、32 层、4096 节点及字符串上限；支持 JSONC 注释和尾逗号，重复键、危险键、非法 UTF-8、未知字段及秘密字段拒绝。每层先校验，再按叶覆盖；来源逐叶保留，revision 对有效值计算 canonical hash。`stateDir` 相对路径按 invocation cwd 解释。
@@ -1127,8 +1127,8 @@ built-in defaults
 - 环境层首批支持 `NEXORA_STATE_DIR`、`NEXORA_PROVIDER`、`NEXORA_MODEL`；CLI 提供 state-dir/provider/model/temperature/max-output-tokens/retry-attempts/context-window-tokens 覆盖。内部 per-turn 仅允许 modelParameters/retryPolicy，不改变模型身份、存储、权限或公开协议。
 - Thread 创建 revision 不变；新采样使用 invocation/per-turn 的有效 revision，旧 journal 不重写。既有 provider-specific runtime 参数在安全 turn 覆写时保留，不因文件 schema 子集而被拒绝。
 - schema 与运行校验同源，`config schema` 输出供保存为 `config.schema.json`。
-- 版本处理（ADR-0016）：缺失或非整数 `schemaVersion` 报 `CONFIG_INVALID`；可读但不受支持的整数版本报 `CONFIG_SCHEMA_UNSUPPORTED`，两者在错误码上分离。`application/config/migrations.ts` 只做前向、连续（`from → from+1`）的迁移规划与内存应用，缺口/跳版本/回退一律 unsupported。产品注册表刻意为空——从未发布过 v1 之前的文件格式，不虚构 legacy 迁移。
-- 迁移只在内存发生，不改写磁盘；写盘迁移必须先具备 durable backup、同目录原子替换与失败回滚，且由显式操作触发。项目配置文件永不自动迁移（内容变化会使 trust hash 失效）。
+- 版本处理（ADR-0016）：缺失或非整数 `schemaVersion` 报 `CONFIG_INVALID`；其它整数版本报 `CONFIG_SCHEMA_UNSUPPORTED`，两者在错误码上分离。项目尚未发布，只有 v1，没有迁移注册表；发布前格式变更直接作用于 v1，发布后若必须变更已发布格式才引入 v2 与迁移。
+- 配置文件不会被自动改写；若发布后引入写盘迁移，必须先具备 durable backup、同目录原子替换与失败回滚，且由显式操作触发。项目配置文件永不自动迁移（内容变化会使 trust hash 失效）。
 - CLI/TUI/app-server 共用 `createProviderRuntime` 的 OpenAI/只读工具装配；默认 scripted。OpenAI 必须明确 provider、非默认模型 ID，并在每次 invocation 提供 `--allow-model-network`；配置、环境、trust 与凭据存在不能代替出站许可。生产使用固定官方 Responses endpoint，内部 loopback 测试 seam 不属于用户配置。
 - 模型许可与凭据预检在 storage 前执行；运行期每请求重新解析凭据。任务、历史及工具读取的仓库内容可能出站并计费，stderr 明示该边界。OpenAI 只提供 read/list/search，拒绝 patch/scripted-call 选项，不放宽工具 policy，不宣称 OS sandbox。
 - OpenAI exec 位置参数为任务，plain 输出本轮最终回答，JSONL 仍为纯协议；旧 scripted exec 保留路径预览。`--fake` 将有效 provider/model 覆写为离线模式并重算 revision，显式 fake/OpenAI 冲突报错；无参数继续 help。
@@ -1407,7 +1407,7 @@ TUI 中第一次 Ctrl+C interrupt 当前 Turn；短时间内第二次 Ctrl+C 请
 
 - 顶层 `schemaVersion`，当前只接受 1（ADR-0016）。
 - 未知字段报错；版本错误与文档错误使用不同固定码。
-- 迁移只前向、连续（`from → from+1`），加载时在内存应用；写盘迁移未启用，启用前必须提供 durable backup、原子替换与失败回滚。
+- 配置当前没有迁移；发布后引入迁移时必须前向、连续（`from → from+1`），写盘迁移启用前必须提供 durable backup、原子替换与失败回滚。
 - deprecated key 至少保留一个 minor 周期。
 
 ## 20. 发布与供应链

@@ -19,7 +19,6 @@ import {
   type ProviderModelDescriptor,
   type ProviderRegistry,
 } from "../model/provider-registry.js";
-import { applyConfigMigrations, currentConfigSchemaVersion, planConfigMigration, readConfigSchemaVersion } from "./migrations.js";
 
 export type ConfigErrorCode =
   | "CONFIG_INVALID"
@@ -878,6 +877,14 @@ function toJsonSchema(definition: Definition): JsonValue {
   };
 }
 
+/**
+ * The one on-disk document version. Nexora has not shipped, so there is no
+ * older file to read and no migration chain: the format is edited in place
+ * until the first release, and a later version is introduced only when a
+ * released format has to change (ADR-0016).
+ */
+export const currentConfigSchemaVersion = 1;
+
 export const configSchema = freeze({
   ...toJsonSchema({ type: "object", properties: { schemaVersion: { type: "integer", const: currentConfigSchemaVersion }, ...documentFields } }) as Record<string, JsonValue>,
   required: ["schemaVersion"],
@@ -1050,12 +1057,13 @@ export function parseConfigDocument(value: unknown): ConfigPatch {
   // A missing or non-integer version is a malformed document; a valid but
   // different version is a version we cannot read, and the two must be
   // distinguishable in diagnostics.
-  if (readConfigSchemaVersion(value) === null) throw new ConfigError();
-  const plan = planConfigMigration(value);
-  if (plan.status === "unsupported") throw new ConfigError("CONFIG_SCHEMA_UNSUPPORTED");
-  const migrated = plan.status === "required" ? applyConfigMigrations(value).document : value;
-  rejectUnsupportedTopLevelKeys(migrated);
-  const document = parseValue(migrated, {
+  const version = typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)["schemaVersion"]
+    : undefined;
+  if (typeof version !== "number" || !Number.isSafeInteger(version) || version <= 0) throw new ConfigError();
+  if (version !== currentConfigSchemaVersion) throw new ConfigError("CONFIG_SCHEMA_UNSUPPORTED");
+  rejectUnsupportedTopLevelKeys(value);
+  const document = parseValue(value, {
     type: "object",
     properties: { schemaVersion: { type: "integer", const: currentConfigSchemaVersion }, ...documentFields },
   }) as Record<string, unknown>;

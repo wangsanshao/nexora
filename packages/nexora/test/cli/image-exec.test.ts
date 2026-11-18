@@ -7,7 +7,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { OpenAiResponsesSdkClient } from "../../src/adapters/model/openai-responses-sdk-client.js";
 import { SegmentedThreadJournal } from "../../src/adapters/persistence/segmented-thread-journal.js";
-import { runCli, type CliRunOptions } from "../../src/cli/run-cli.js";
+import type { CliRunOptions } from "../../src/cli/run-cli.js";
+import { runCli } from "../fixtures/isolated-cli.js";
 import { threadId } from "../../src/domain/model.js";
 import { replayThread } from "../../src/domain/reducer.js";
 import { imageInputLimits } from "../../src/domain/image-input.js";

@@ -10,7 +10,7 @@ describe("configuration schema", () => {
       try { parseConfigDocument(value); } catch (error) { expect((error as ConfigError).code).toBe("CONFIG_INVALID"); }
     }
     // A readable-but-unsupported version is distinguishable from a malformed document.
-    for (const value of [{ schemaVersion: 5 }, { schemaVersion: 99 }]) {
+    for (const value of [{ schemaVersion: 2 }, { schemaVersion: 5 }, { schemaVersion: 99 }]) {
       try { parseConfigDocument(value); expect.fail("configuration should be rejected"); }
       catch (error) {
         expect(error).toBeInstanceOf(ConfigError);
@@ -20,7 +20,7 @@ describe("configuration schema", () => {
     }
     expect(() => parseConfigPatch({ schemaVersion: 1 })).toThrow(ConfigError);
     expect(configSchema).toMatchObject({ required: ["schemaVersion"], additionalProperties: false,
-      properties: { schemaVersion: { const: 4 }, modelParameters: { additionalProperties: false } } });
+      properties: { schemaVersion: { const: 1 }, modelParameters: { additionalProperties: false } } });
     expect(Object.isFrozen(configSchema)).toBe(true);
   });
 

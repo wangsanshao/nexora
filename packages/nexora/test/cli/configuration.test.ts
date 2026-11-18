@@ -390,7 +390,7 @@ describe("provider configuration and invocation-only consent", () => {
     const io = { stdout: { write(text: string) { stdout += text; return true; } }, stderr: { write() { return true; } } };
     expect(await runConfigCommand(["read"], io, options.workspaceRoot, options)).toBe(0);
     const report = JSON.parse(stdout) as Record<string, unknown>;
-    expect(report).toMatchObject({ schemaVersion: 4, mcp: { servers: [
+    expect(report).toMatchObject({ schemaVersion: 1, mcp: { servers: [
       { name: "local", kind: "stdio", readOnly: true, environmentNames: ["API_TOKEN"] },
       { name: "remote", kind: "http", readOnly: true, headerNames: ["authorization"] },
     ] } });

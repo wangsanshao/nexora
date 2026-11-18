@@ -29,7 +29,7 @@
 | [ADR-0013](./adr/ADR-0013-context-budget-and-compaction.md) | Context 预算与 Compaction | Accepted | 4 | 六格 contract 通过；head-drop/summarized/mid-turn/model_switch 与 context-limit 映射已实现 |
 | [ADR-0014](./adr/ADR-0014-public-jsonl-and-journal-separation.md) | Public JSONL v1 与 Internal Journal 分离 | Accepted | 4/5 | 六格 contract 通过；独立 `jsonl/v1` 版本空间、allowlist DTO、有界 transport、显式 backpressure fault 与公开 export path |
 | [ADR-0015](./adr/ADR-0015-agent-client-and-app-server.md) | AgentClient 和 stdio app-server | Accepted | 5 | 六格 CI 通过；AgentClient/TUI/headless/app-server 共用同一门面，app-server 首批方法与通知、golden fixture 已落地 |
-| [ADR-0016](./adr/ADR-0016-jsonc-config-and-project-trust.md) | JSONC 配置分层、项目 Trust 与版本迁移 | Accepted | 6 | 六层 JSONC/逐叶 origin/内容绑定 trust；项目不提权；版本错误与文档错误分离，迁移只前向且当前注册表为空 |
+| [ADR-0016](./adr/ADR-0016-jsonc-config-and-project-trust.md) | JSONC 配置分层、项目 Trust 与配置版本 | Accepted | 6 | 六层 JSONC/逐叶 origin/内容绑定 trust；项目不提权；版本错误与文档错误分离；发布前只有 v1、不做迁移 |
 | [ADR-0017](./adr/ADR-0017-credential-storage.md) | 凭据存储与正式 Keychain adapter | Accepted | 0/6 | 注入/env 优先，失败不回退；macOS 走固定 `security` helper + opt-in，无 native 依赖；Linux/Windows 待矩阵验证 |
 | [ADR-0018](./adr/ADR-0018-sqlite-driver-and-worker.md) | SQLite Driver 与 Worker | Accepted | 0/4 | 六格 contract/native clean-install 通过；首选 node:sqlite，未选 native 候选已移除 |
 | [ADR-0019](./adr/ADR-0019-ink-tui.md) | Ink TUI | Accepted | 0/5 | 六格 CJK、无颜色、resize、Ctrl+C contract 通过；阶段 5 骨架已接入 transport，含 usage/context 面板、宽度/resize、delta 帧级合并与 esbuild 自足 bundle |

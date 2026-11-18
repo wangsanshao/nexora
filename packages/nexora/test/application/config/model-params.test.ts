@@ -107,16 +107,16 @@ describe("Codex model-parameter aliases", () => {
     }
   });
 
-  it("folds identically from a schemaVersion 4 document and is idempotent", () => {
+  it("folds identically from a disk document and is idempotent", () => {
     const patch = parseConfigDocument({
-      schemaVersion: 4, model_reasoning_effort: "xhigh", model_verbosity: "low", model_auto_compact_token_limit: 5_000,
+      schemaVersion: 1, model_reasoning_effort: "xhigh", model_verbosity: "low", model_auto_compact_token_limit: 5_000,
     });
     expect(patch).toEqual({
       modelParameters: { reasoning: { effort: "xhigh" }, text: { verbosity: "low" } },
       contextBudget: { compactAtTokens: 5_000 },
     });
     expect(parseConfigPatch(patch)).toEqual(patch);
-    expect(parseConfigDocument({ schemaVersion: 3, model_verbosity: "low" })).toEqual({ modelParameters: { text: { verbosity: "low" } } });
+    expect(parseConfigDocument({ schemaVersion: 1, model_verbosity: "low" })).toEqual({ modelParameters: { text: { verbosity: "low" } } });
   });
 });
 

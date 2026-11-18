@@ -140,7 +140,7 @@ Codex 依据：`config/src/profile_toml.rs`（`ConfigProfile`，`deny_unknown_fi
 | 上限 | 名字 `^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`；至多 16 个 profile；其余沿用 128 KiB / 32 层 / 4096 节点 |
 | 有效配置 | `profile`/`profiles` 不进 `EffectiveConfig`；revision 是展开后有效值的 hash；`origins[key]` 为 `{layer, profile?}`；`ResolvedConfig.profile = {name, source, layers}`，`nexora config` 输出 `profile` |
 | 与 `projects` | 无交互：profile 不参与信任，信任仍绑定内容 hash（ADR-0016） |
-| schemaVersion | 不升版（新增可选键） |
+| schemaVersion | 不升版（发布前只有 v1，格式直接在 v1 上演进） |
 
 ## 4. `mcp_servers` → `mcp.servers`
 
@@ -172,7 +172,7 @@ nexora 原生仅有 `tui.statusLine`（底栏条目，封闭枚举）。
 
 - 未识别的键仍是 `CONFIG_INVALID`；识别但不可用的键是 `CONFIG_UNSUPPORTED_KEY`，错误只带键名（来自本文的封闭词表，不含值、路径、用户命名的服务器名）。
 - 别名与规范字段同时出现必须一致，否则 `CONFIG_INVALID`（沿用既有规则）。
-- `schemaVersion` 升到 4：3 → 4 是恒等的内存迁移，只声明本文的键集合（有效配置与 hash 不变）；1/2/3 的文件仍可读。`profile`/`profiles`（§3.5）是新增可选键，没有升版。
+- `schemaVersion` 固定为 1：项目尚未发布，不保留迁移链；Codex 键集合、`profile`/`profiles`、模型参数等新增内容都直接并入 v1（有效配置与 hash 的计算方式不变）。
 - 已知不一致（仅标注，未改）：Codex 中 `on-failure` 只是 `on-request` 的 serde alias（二者同义），nexora 分别映射为 `on-risk` / `always`；两者都比 Codex 更严，后续是否统一由 leader 决定。
 - 安全不变量不变：项目层禁止字段、权限只能收紧、consent 字段剥离、provider/凭据/MCP 仅用户层。
 - 对账方式：`test/application/config/codex-compat.test.ts` 内置本文 108 键清单，断言每个键要么被 schema 接受（经别名/映射），要么落入 `CONFIG_UNSUPPORTED_KEY` 词表；上游新增键会在复核时暴露为差集。当前 18 个已处理 + 90 个识别但不支持 = 108（profile/profiles 与模型参数落地后；初始为 9 + 99）。

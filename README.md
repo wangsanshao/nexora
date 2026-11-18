@@ -26,7 +26,7 @@ nexora app-server --provider openai --model <模型ID> --allow-model-network --w
 - OpenAI 模式仅提供 `read_file`、`list_files`、`search_text`，仍经过 policy/approval；不开放文件修改、进程或 MCP。文件权限约束不是 OS sandbox。
 - OpenAI `exec` 把位置参数解释为任务，plain 模式输出最终回答，`--jsonl` 只输出协议行。旧 scripted `exec` 保留文件路径预览语义，`exec --fake` 强制离线，不受用户配置的 OpenAI 选择影响。
 - 用户配置位于 `~/.nexora/config.jsonc`；可设置 `provider`、`modelName` 和采样参数，但授权 flag 不持久化。项目不能设置 provider/端点/凭据或提权，未信任的项目配置须先通过 `config read/trust` 检查。
-- 配置文档必须声明 `schemaVersion`（当前为 `3`）：版本号缺失或非法报 `CONFIG_INVALID`，可读但不支持的版本报 `CONFIG_SCHEMA_UNSUPPORTED`（需要升级或迁移）。早期版本的文件（1/2）仍可读，会在内存中按 1 → 2 → 3 迁移。迁移只前向、只在内存发生，不会自动改写你的文件。
+- 配置文档必须声明 `schemaVersion`（当前唯一版本为 `1`；项目尚未发布，发布前格式直接在 v1 上演进，不做版本迁移）：版本号缺失或非法报 `CONFIG_INVALID`，其它版本报 `CONFIG_SCHEMA_UNSUPPORTED`。你的文件不会被自动改写。
 
 macOS 也可以把 key 放进 Keychain，用显式开关启用（默认关闭）：
 
@@ -73,11 +73,11 @@ nexora tui --provider openai --model <模型ID> --allow-model-network --workspac
 nexora exec --provider openai --model <id> --allow-model-network --mcp-config ./mcp.json "用 MCP 工具查找文件"
 ```
 
-也可以写进用户配置 `~/.nexora/config.jsonc`（`schemaVersion: 2`），省掉每次调用都传文件：
+也可以写进用户配置 `~/.nexora/config.jsonc`（`schemaVersion: 1`），省掉每次调用都传文件：
 
 ```jsonc
 {
-  "schemaVersion": 2,
+  "schemaVersion": 1,
   "mcp": {
     "servers": [
       { "name": "fs", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path"], "readOnly": true }
@@ -101,11 +101,11 @@ nexora exec --provider openai --model <id> --allow-model-network --mcp-config ./
 
 ## 多 Provider 配置（进行中）
 
-`schemaVersion: 3` 起用 `model` 选择模型（当前版本为 4，旧版本在内存中迁移），用 `providers` 声明它在哪里：
+用 `model` 选择模型，用 `providers` 声明它在哪里：
 
 ```jsonc
 {
-  "schemaVersion": 4,
+  "schemaVersion": 1,
   "model": { "provider": "openai", "id": "gpt-5.1" },
   "providers": {
     "openai": { "kind": "openai-responses", "baseUrl": "https://api.openai.com/v1",

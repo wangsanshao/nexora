@@ -2,8 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { parseToml } from "../../../src/adapters/config/toml.js";
 import { createDefaultConfig, resolveConfig, type ResolveConfigOptions } from "../../../src/application/config/resolver.js";
-import { ConfigError, configSchema, parseConfigDocument, parseConfigPatch } from "../../../src/application/config/schema.js";
-import { currentConfigSchemaVersion } from "../../../src/application/config/migrations.js";
+import { ConfigError, configSchema, currentConfigSchemaVersion, parseConfigDocument, parseConfigPatch } from "../../../src/application/config/schema.js";
 
 const defaults = createDefaultConfig({ stateDir: "/tmp/nexora-profiles-test" });
 const secret = "secret-fixture-not-for-diagnostics";
@@ -205,7 +204,7 @@ describe("profile schema", () => {
     expect(profilesSchema.additionalProperties.properties).toHaveProperty("modelName");
     expect(profilesSchema.additionalProperties.properties).not.toHaveProperty("profile");
     expect(profilesSchema.additionalProperties.properties).not.toHaveProperty("profiles");
-    expect(currentConfigSchemaVersion).toBe(4);
+    expect(currentConfigSchemaVersion).toBe(1);
   });
 });
 

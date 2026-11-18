@@ -1,4 +1,4 @@
-# ADR-0016：JSONC 配置分层、项目 Trust 与版本迁移
+# ADR-0016：JSONC 配置分层、项目 Trust 与配置版本
 
 ## 状态
 
@@ -8,9 +8,9 @@ Accepted
 
 ## 实施状态
 
-已实现严格 JSONC 文档（当前 `schemaVersion: 4`）、六层合并（defaults/user/trusted project/env/CLI/per-turn）、逐叶 origin 与有效配置 hash；用户文件 `~/.nexora/config.jsonc`、项目文件 `<workspace>/.nexora/config.jsonc`，项目不搜索父目录；项目配置通过内容与 realpath 绑定的显式 hash 信任，变化后重新授权；项目不能设置 provider、`stateDir`、MCP server、凭据、endpoint 或提权。
+已实现严格 JSONC 文档（当前 `schemaVersion: 1`）、六层合并（defaults/user/trusted project/env/CLI/per-turn）、逐叶 origin 与有效配置 hash；用户文件 `~/.nexora/config.jsonc`、项目文件 `<workspace>/.nexora/config.jsonc`，项目不搜索父目录；项目配置通过内容与 realpath 绑定的显式 hash 信任，变化后重新授权；项目不能设置 provider、`stateDir`、MCP server、凭据、endpoint 或提权。
 
-版本处理：`application/config/migrations.ts` 提供前向迁移规划与内存应用。版本 2 增加了可选的 `mcp` 块，其余字段语义不变，因此 1 → 2 是一步只重述版本的迁移；版本 4 声明 Codex 兼容键集合，字段语义同样不变，3 → 4 也是只重述版本的恒等迁移。版本 1/2/3 的文件仍可读，并在内存中依次迁移后按版本 4 校验。迁移不写盘。`CONFIG_SCHEMA_UNSUPPORTED` 与 `CONFIG_INVALID` 在错误码上分离。
+版本处理：项目尚未发布，磁盘文档只有一个版本 `schemaVersion: 1`（常量 `currentConfigSchemaVersion`，在 `application/config/schema.ts`），**不保留迁移机制**。发布前配置格式（含 Codex 兼容键、`profile`/`profiles`、模型参数与压缩阈值等）直接在 v1 上修改，不为内部迭代升版；只有出现“已发布格式必须变更”时才引入 v2，并在那时一并设计迁移。读取时：缺失或非整数版本 → `CONFIG_INVALID`；其他整数版本（无论更旧或更新）→ `CONFIG_SCHEMA_UNSUPPORTED`。不会改写你的文件。`CONFIG_SCHEMA_UNSUPPORTED` 与 `CONFIG_INVALID` 在错误码上分离。
 
 `config.toml`（与 Codex 同形的 TOML 配置）作为第二种磁盘格式并行支持，见下文“TOML 配置文件”一节：`adapters/config/toml.ts` 是零依赖的严格 TOML 1.0 解析器，发现、trust 与 `nexora config` 对两种格式使用同一套安全不变量。
 
@@ -24,7 +24,7 @@ Accepted
 
 ### 严格子集 + 逐层校验
 
-- 磁盘文档必须有正整数 `schemaVersion`，当前为 `4`；版本 1/2/3 的文件在内存中迁移后读入。
+- 磁盘文档必须有正整数 `schemaVersion`，当前唯一版本为 `1`；其它版本报 `CONFIG_SCHEMA_UNSUPPORTED`，不做迁移。
 - 字段是封闭集合：`provider`、`stateDir`、`modelName`、`modelParameters`、`retryPolicy`、`contextBudget`、`permissionProfile`、`approvalMode`、`mcp`、`model`、`providers`、`tui`，外加 Codex `config.toml` 同名别名（见下节）。
 - `tui.statusLine` 只是呈现偏好（底栏字段顺序），允许出现在用户与项目层，不影响任何执行行为；字段名是封闭枚举，拼错即 `CONFIG_INVALID`。
 - `model`（`{provider, id}`）是模型选择的正式表达，`provider`/`modelName` 保留为兼容别名，由 resolver 归一化为其投影。
@@ -57,7 +57,7 @@ Accepted
 
 - 用户层 `~/.nexora/config.toml` 与项目层 `<workspace>/.nexora/config.toml` 与 `config.jsonc` 地位相同：同样的目录/文件位置、只读 fd、inode/size/mtime/ctime 复核、拒绝 symlink 与多硬链接、用户层私有权限、128 KiB 上限、非法 UTF-8 拒绝，项目层仍不搜索父目录。
 - **同一层同时存在 `config.jsonc` 与 `config.toml` 是配置错误**（`CONFIG_INVALID`），不择一、不合并：静默选择会让操作者看不到的文件隐藏或夹带设置。两层可以各用不同格式。
-- TOML 没有 `schemaVersion`（与 Codex 一致）。加载时缺省视为当前版本并在内存中注入；文件显式写了 `schemaVersion` 时原样交给 `parseConfigDocument`，按既有规则处理（旧版本内存迁移、更高版本 `CONFIG_SCHEMA_UNSUPPORTED`、非整数/非正数 `CONFIG_INVALID`）。TOML 文档先解析成与 JSONC 同形的纯数据，再走同一个 `parseConfigDocument`，因此未知字段、秘密字段、项目层禁止字段与“权限只能收紧”的规则对两种格式完全一致。
+- TOML 没有 `schemaVersion`（与 Codex 一致）。加载时缺省视为当前版本并在内存中注入；文件显式写了 `schemaVersion` 时原样交给 `parseConfigDocument`，按既有规则处理（其它整数版本 `CONFIG_SCHEMA_UNSUPPORTED`、非整数/非正数 `CONFIG_INVALID`）。TOML 文档先解析成与 JSONC 同形的纯数据，再走同一个 `parseConfigDocument`，因此未知字段、秘密字段、项目层禁止字段与“权限只能收紧”的规则对两种格式完全一致。
 - 解析器 `parseToml(text)`（文档）与 `parseTomlValue(text)`（单个值，供 `-c key=value`）：bare/quoted/dotted key、基本/字面字符串（含多行与行尾续行）、十进制/十六进制/八进制/二进制整数（含 `_`）、浮点（含 `inf`/`nan`）、布尔、混合嵌套数组、表、内联表、表数组；日期时间只做合法性校验并返回原文字符串。拒绝重复键、重复/冲突的表定义（含 dotted key 与 header 互相扩展、内联表与静态数组被封闭）、`__proto__`/`constructor`/`prototype` 键、控制字符、孤立代理项、BOM。上限与 JSONC 同级：128 KiB（UTF-8 字节）、32 层、4096 节点、单字符串 64 KiB。所有失败收敛为固定的 `CONFIG_INVALID`，不回显路径或内容。
 - 有意偏离“完整 TOML”：超出 JS 安全整数范围的整数一律拒绝（不静默丢精度）；溢出为无穷的浮点字面量拒绝（显式 `inf` 允许，但后续 schema 校验会拒绝非有限数）；不接受 TOML 1.1 的放宽（内联表换行、`\e`、省略秒）。
 - Trust 对 TOML 同样生效：`trust.json` 的 `configPath` 必须恰好等于 `<root>/.nexora/config.jsonc` 或 `<root>/.nexora/config.toml`，hash 绑定该文件的原始字节与 realpath。信任不跨格式迁移——把 `config.jsonc` 换成内容等价的 `config.toml` 会使信任失效，需要重新授权。`nexora config trust --hash` 对 TOML 项目文件可用，`nexora config` 的 `project.configPath` 指明受信文件，`configFormats` 报告每层实际读取的格式。
@@ -72,16 +72,15 @@ Accepted
 ### 版本错误与文档错误分离
 
 - 缺失或非整数 `schemaVersion` → `CONFIG_INVALID`（文档坏了）。
-- 可读但不受支持的整数版本 → `CONFIG_SCHEMA_UNSUPPORTED`（版本不认识，需要升级或迁移）。
+- 可读但不受支持的整数版本 → `CONFIG_SCHEMA_UNSUPPORTED`（版本不认识）。
 - JSONC 语法错误 → `CONFIG_JSONC_INVALID`（仅在直接解析入口可见；文件加载边界统一收敛为 `CONFIG_INVALID`，但版本码例外保留）。
 
-### 迁移只前向、只在内存
+### 发布前只有一个版本，不做迁移
 
-- `ConfigMigration` 必须满足 `from → from + 1`；缺口、跳版本、回退都判为 unsupported，不猜测。
-- 加载时对当前版本做"内存迁移"，不写盘：磁盘文件在用户明确执行写操作前保持不变。
-- 每一步都必须能说明它改了什么。版本 2 只增加可选字段，因此 1 → 2 是恒等映射；版本 2 → 3 把 `provider` + `modelName` 折叠成 `model`，残缺的一半保留原样而不是被丢弃；版本 3 → 4 仅声明新键集合（Codex 同名别名与 `CONFIG_UNSUPPORTED_KEY` 词表），是恒等映射，不改写任何字段、不写盘。
-- 未来的迁移必须同时提供：durable backup、同目录原子替换、迁移后严格校验失败时回滚；三者缺一不得开启写盘迁移。
-- 项目配置文件永不自动迁移：内容变化会使 trust hash 失效，迁移应由用户在重新授权时显式完成。
+- 项目尚未发布，不存在需要兼容的旧用户文件。因此没有迁移注册表、没有内存迁移，也没有写盘迁移；曾经的 1 → 5 版本链已整体折叠为 v1。
+- 发布前对配置格式的改动直接作用于 v1，不升版。早期开发期写出的文件（版本号不是 1）会被拒绝，需要手动把 `schemaVersion` 改成 1 并核对字段。
+- 发布后若必须变更已发布格式：先升到 v2，同时提供前向迁移，并满足 durable backup、同目录原子替换、迁移后严格校验失败回滚三项条件才能启用写盘迁移。
+- 项目配置文件永不自动改写：内容变化会使 trust hash 失效，任何修改应由用户在重新授权时显式完成。
 
 ## 替代方案
 
@@ -91,7 +90,7 @@ Accepted
 
 ### 自动把旧版本文件改写为新版本
 
-未采用。没有 legacy 版本可迁移，而且隐式改写用户文件在失败时无法回滚；写盘迁移必须先具备备份/原子替换/回滚，且应由显式命令触发。
+未采用。尚未发布，没有旧版本可迁移，而且隐式改写用户文件在失败时无法回滚；写盘迁移必须先具备备份/原子替换/回滚，且应由显式命令触发。
 
 ### 项目配置直接生效
 
@@ -119,12 +118,12 @@ Accepted
 
 ## 后果
 
-- 新增字段必须同时更新 schema、文档与迁移策略；旧版本文件不会被静默容忍。
+- 新增字段必须同时更新 schema 与文档；发布前直接改 v1，不升版；版本号不是 1 的文件不会被静默容忍。
 - 新增 Codex 别名必须同时更新 `docs/CODEX_CONFIG_ALIGNMENT.md` 与 `application/config/codex-compat.ts` 的封闭词表；`codex-compat.test.ts` 内置上游 108 键清单做对账，上游新增键会在复核时暴露。
 - 在文件加载边界（`adapters/config/config-files.ts`）只有 `CONFIG_SCHEMA_UNSUPPORTED` 被保留，其它 `ConfigError` 会收敛为通用错误；要让 `CONFIG_UNSUPPORTED_KEY` 对文件用户可见，该边界需同样放行这个码（尚未做，属 TOML 加载器的改动范围）。
-- 版本 2 之后，旧版 Nexora 读到新文件会报 `CONFIG_SCHEMA_UNSUPPORTED` 而不是猜测；版本 1 的文件在新版本上仍可用，但报告按版本 2 输出。
+- 发布后若升版，旧版 Nexora 读到新文件会报 `CONFIG_SCHEMA_UNSUPPORTED` 而不是猜测；发布前不存在这种情况。
 - `config read` 只输出 MCP 服务器的形状（名称、kind、readOnly、timeout、白名单、环境变量与 header 的**名称**），不输出命令行、URL 或任何值。
-- 迁移写盘能力尚未启用；需要时先补备份/原子替换/回滚实现与测试。
+- 没有迁移与写盘迁移能力；发布后需要时先补备份/原子替换/回滚实现与测试。
 - 项目配置的每次修改都需要重新 trust，这是刻意的摩擦。
 - Windows 的权限证据弱于 POSIX，文档与 doctor 不宣称对等。
 - 同一层不能再同时保留 `config.jsonc` 与 `config.toml`；迁移格式时必须先移走旧文件。
@@ -132,10 +131,10 @@ Accepted
 
 ## 验证
 
-1. `test/application/config/schema.test.ts`：版本缺失/非整数 → `CONFIG_INVALID`；`5`/`99` → `CONFIG_SCHEMA_UNSUPPORTED`；未知字段与秘密字段拒绝；`mcp` 块接受合法服务器、拒绝 MCP 文档同样拒绝的形状、可重复解析（分层每次 resolve 都会重解析）。
-2. `test/application/config/migrations.test.ts`：注册表连续且止于当前版本、1 → 2 只重述版本、2 → 3 折叠选择并保留残缺的一半、3 → 4 恒等且不改动输入、1/2/3 均可链式迁移到 4、current/newer/malformed 三态、缺口/跳版本/回退判 unsupported、current 返回副本、不可规划时拒绝应用。
+1. `test/application/config/schema.test.ts`：版本缺失/非整数 → `CONFIG_INVALID`；`2`/`5`/`99` → `CONFIG_SCHEMA_UNSUPPORTED`；未知字段与秘密字段拒绝；`mcp` 块接受合法服务器、拒绝 MCP 文档同样拒绝的形状、可重复解析（分层每次 resolve 都会重解析）。
+2. `test/application/config/schema.test.ts` 的版本用例：只接受 v1，其他整数版本（更旧或更新）一律 `CONFIG_SCHEMA_UNSUPPORTED`；发布的 JSON schema 的 `schemaVersion` 为 `const: 1`。
 3. `test/adapters/config/config-files.test.ts`：分层、trust、权限、symlink、上限、版本码保留与不泄露内容。
-4. `test/cli-commands.test.ts`：v5 文件 → exit 2 + `CONFIG_SCHEMA_UNSUPPORTED` 且文件未被改写；v1 文件迁移后按 `schemaVersion: 4` 报告，磁盘内容保持不变。
+4. `test/cli-commands.test.ts`：v2 文件 → exit 2 + `CONFIG_SCHEMA_UNSUPPORTED` 且文件未被改写；v1 文件按 `schemaVersion: 1` 报告，磁盘内容保持不变。
 5. `test/application/config/codex-compat.test.ts`：108 键全覆盖且无重叠；每个不支持键抛 `CONFIG_UNSUPPORTED_KEY` 且不含值/键名泄露；`approval_policy` 各取值映射与 `never`/`granular` 拒绝；`model`/`model_provider`/`model_context_window` 的映射、冲突与项目层限制；`mcp_servers` 映射、排序稳定、`enabled`/`required`、不可表达字段、与 `mcp` 一致性、项目层拒绝、不冻结调用方输入；`tui.status_line` 别名与不支持的 `tui.*`。
 6. `test/cli/configuration.test.ts`、`test/cli/doctor.test.ts`：origin/trust 报告与未信任项目告警；用户层 `mcp` 生效且 `config read` 不含命令、URL 或值；项目层 `mcp` 即使已信任也拒绝。
 7. `test/cli/mcp.test.ts`：用户配置里的 server 会被启动；HTTP server 仍需 `--allow-mcp-network`；`--mcp-config` 完全覆盖用户层；`exec --fake` 不启动任何配置的 server。
@@ -148,7 +147,7 @@ Accepted
 
 ## 复审条件
 
-- 出现真实的 v1 之前格式，或需要 v2 字段语义变更。
+- 首次发布之后，需要变更已发布的配置格式（此时引入 v2 与迁移）。
 - 需要启用磁盘迁移（必须补充备份、原子替换、回滚与发布矩阵验证）。
 - 项目配置需要增加新的可设置字段，或需要放宽权限收紧规则。
 - Windows ACL 支持进入范围。

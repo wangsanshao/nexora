@@ -48,7 +48,7 @@ token 数与比例是同一阈值的两种写法。把它们互相换算要依�
 
 ### schemaVersion
 
-不升版。别名折叠不改有效配置语义；规范字段是既有对象的新增叶子，未配置时有效配置与其 hash 不变。代价：更旧的 Nexora 读到使用新规范叶子（如 `modelParameters.reasoning`）的 v4 文件会报 `CONFIG_INVALID`，而不是 `CONFIG_SCHEMA_UNSUPPORTED`；使用 Codex 别名的文件则仍得到明确的 `CONFIG_UNSUPPORTED_KEY`。若希望旧版给出“需要升级”的提示，可在合并时统一升到 5（恒等迁移，同 3 → 4），由 leader 与并行任务一并决定。
+不升版：项目尚未发布，配置格式只有 v1（ADR-0016），这些新增叶子直接并入 v1。别名折叠不改有效配置语义；规范字段是既有对象的新增叶子，未配置时有效配置与其 hash 不变。
 
 ## 替代方案
 

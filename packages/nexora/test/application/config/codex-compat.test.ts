@@ -82,7 +82,7 @@ describe("Codex config.toml inventory", () => {
     for (const key of codexUnsupportedTopLevelKeys) {
       for (const parse of [
         () => parseConfigPatch({ [key]: secret }),
-        () => parseConfigDocument({ schemaVersion: 4, [key]: secret }),
+        () => parseConfigDocument({ schemaVersion: 1, [key]: secret }),
       ]) {
         const error = errorOf(parse);
         expect(error.code, key).toBe("CONFIG_UNSUPPORTED_KEY");
@@ -160,7 +160,7 @@ describe("approval_policy and sandbox_mode aliases", () => {
   it("accepts the values that equal nexora's fixed behaviour and drops them", () => {
     const patch = parseConfigPatch({ approvals_reviewer: "user", web_search: "disabled", modelName: "m" });
     expect(patch).toEqual({ modelName: "m" });
-    expect(parseConfigDocument({ schemaVersion: 4, approvals_reviewer: "user", web_search: "disabled" })).toEqual({});
+    expect(parseConfigDocument({ schemaVersion: 1, approvals_reviewer: "user", web_search: "disabled" })).toEqual({});
     for (const [key, values] of [["approvals_reviewer", ["auto_review"]], ["web_search", ["cached", "indexed", "live"]]] as const) {
       for (const value of values) {
         const error = errorOf(() => parseConfigPatch({ [key]: value }));

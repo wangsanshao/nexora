@@ -345,7 +345,7 @@ try {
   // schema version bump but still catches a tarball built from stale output.
   const expectedSchemaVersion = Number(
     /currentConfigSchemaVersion\s*=\s*(\d+)/.exec(
-      await readFile(path.join(packageRoot, "src", "application", "config", "migrations.ts"), "utf8"),
+      await readFile(path.join(packageRoot, "src", "application", "config", "schema.ts"), "utf8"),
     )?.[1],
   );
   assert(Number.isSafeInteger(expectedSchemaVersion), "Could not read the current config schema version");
