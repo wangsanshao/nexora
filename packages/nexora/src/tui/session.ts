@@ -2,12 +2,17 @@ import type { AgentClient } from "../application/client/agent-client.js";
 import type { AgentStreamDelta } from "../application/agent/stream-delta.js";
 import { copyImageInputs } from "../application/agent/image-input.js";
 import { ImageFileError, readImageFiles } from "../adapters/images/node-image-file-reader.js";
+import { emptyCommandCatalog as emptyCatalog } from "../application/commands/catalog.js";
+import type { CommandRuntime } from "../application/commands/invoke.js";
 import type { PublicDraftEvent } from "../application/projection/public-draft-events.js";
 import { threadId as brandedThreadId, type ThreadId, type TurnStatus } from "../domain/model.js";
 import { ModelProviderError } from "../ports/model-provider.js";
+import type { Logger } from "../ports/logger.js";
 import { InProcessTransport } from "../transports/in-process/in-process-transport.js";
 import type { TuiApprovalController, TuiApprovalRequest } from "./approval-controller.js";
 import type { ThreadCatalog, TuiThreadSummary } from "./catalog.js";
+import { buildHelpLines } from "./help.js";
+import { buildSlashTable, slashCommands, type SlashCommand } from "./slash-commands.js";
 import { buildUsageView, type TuiUsageView } from "./status.js";
 import { buildTranscript, type TuiEntry } from "./transcript.js";
 
@@ -31,6 +36,8 @@ export interface TuiSessionView {
   readonly usage: TuiUsageView;
   /** Display names of the images that the next Turn will send. */
   readonly attachments: readonly string[];
+  /** `/help` panel lines; null when closed. */
+  readonly help: readonly string[] | null;
 }
 
 export interface TuiPickerState {
@@ -86,11 +93,21 @@ export interface TuiSessionOptions {
     readonly current: { readonly provider: string; readonly id: string };
     readonly options: readonly TuiModelOption[];
   };
+  /** Custom commands; absent means only the built-in commands exist. */
+  readonly commands?: CommandRuntime;
+  /** `commands.codexPrompts`, only so `/help` can say whether that directory is read. */
+  readonly codexPrompts?: boolean;
+  /** Operational log; receives only that a command ran, its source and its size. */
+  readonly logger?: Logger;
   /** Test seam: replaces bounded file reads for `/attach`. */
   readonly readImages?: (paths: readonly string[]) => readonly { readonly content: Uint8Array }[];
 }
 
 const maxAttachmentNameChars = 64;
+
+function formatBytes(bytes: number): string {
+  return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KiB`;
+}
 
 function defaultReadImages(paths: readonly string[]): readonly { readonly content: Uint8Array }[] {
   const read = readImageFiles(paths, { cwd: process.cwd() });
@@ -192,6 +209,13 @@ export class TuiSession {
   #picker: TuiPickerState | null = null;
   #modelPicker: TuiModelPickerState | null = null;
   #modelSelection: { readonly provider: string; readonly id: string } | null = null;
+  #help: readonly string[] | null = null;
+  /**
+   * True from the moment a submit starts until its Turn ends. It covers the gap
+   * before the Turn exists, so a second submit in that gap is refused; it is not
+   * part of the view, whose `running` keeps meaning "a Turn is active".
+   */
+  #submitting = false;
   readonly #deltaScheduler: TuiDeltaScheduler;
   #flushPending = false;
   readonly #readImages: (paths: readonly string[]) => readonly { readonly content: Uint8Array }[];
@@ -206,6 +230,15 @@ export class TuiSession {
     this.#deltaScheduler = options.deltaScheduler ?? createTimerScheduler(options.notifyIntervalMs ?? defaultNotifyIntervalMs);
     this.#approvalUnsubscribe = this.#options.approval?.onChange(() => this.#notify()) ?? null;
     this.#bindTransport();
+  }
+
+  /**
+   * Whether a Turn is running or being started. The in-flight flag is checked
+   * first and on its own: `view()` reads the Thread, which throws while the
+   * actor is committing, and that is exactly when a submit has just begun.
+   */
+  #busy(): boolean {
+    return this.#submitting || this.view().running;
   }
 
   get threadId(): string {
@@ -238,6 +271,7 @@ export class TuiSession {
       durabilityTier: durability.tier,
       usage: buildUsageView(state, this.#client.contextWindow, this.model.id),
       attachments: this.#attachments.map((attachment) => attachment.name),
+      help: this.#help,
     };
   }
 
@@ -248,16 +282,22 @@ export class TuiSession {
     };
   }
 
-  async submit(text: string): Promise<void> {
+  /**
+   * Starts a Turn with `text`. `notice` is shown while it runs (a command uses
+   * it to say how large its expansion was); a failure replaces it.
+   */
+  async submit(text: string, options: { readonly notice?: string } = {}): Promise<void> {
     if (this.#closed) return;
-    if (this.view().running) {
+    if (this.#busy()) {
       this.#notice = "A Turn is already running";
       this.#notify();
       return;
     }
     const images = this.#attachments.map((attachment) => ({ content: attachment.content }));
     if (text.length === 0 && images.length === 0) return;
-    this.#notice = null;
+    this.#notice = options.notice ?? null;
+    // Set before the first await, so a second submit in the same tick is refused.
+    this.#submitting = true;
     this.#notify();
     try {
       // The selection only takes effect for Turns submitted after it changed.
@@ -275,10 +315,86 @@ export class TuiSession {
     } catch (error) {
       this.#notice = turnFailureNotice(error);
     } finally {
+      this.#submitting = false;
       this.#attachments = [];
       this.#attachmentPaths = [];
       this.#notify();
     }
+  }
+
+  /** The command table for completion: built-ins, then the custom commands found so far. */
+  slashCommands(): readonly SlashCommand[] {
+    const runtime = this.#options.commands;
+    return runtime === undefined ? slashCommands : buildSlashTable(runtime.catalog());
+  }
+
+  /** Rescans the command directories (rate limited) and repaints when something changed. */
+  refreshCommands(): void {
+    const runtime = this.#options.commands;
+    if (this.#closed || runtime === undefined) return;
+    const before = runtime.catalog();
+    if (runtime.refresh() !== before) this.#notify();
+  }
+
+  openHelp(): void {
+    if (this.#closed) return;
+    const runtime = this.#options.commands;
+    this.#help = buildHelpLines({
+      catalog: runtime === undefined ? emptyCatalog : runtime.refresh(),
+      codexPrompts: this.#options.codexPrompts ?? false,
+    });
+    this.#notice = null;
+    this.#notify();
+  }
+
+  closeHelp(): void {
+    if (this.#help === null) return;
+    this.#help = null;
+    this.#notify();
+  }
+
+  /**
+   * Runs `/name args` when `name` is a custom command.
+   *
+   * - `sent`: the expansion was submitted as an ordinary user message;
+   * - `rejected`: the command exists but did not run (bad arguments, too large,
+   *   file no longer safe, a Turn in flight); a notice says why and the caller
+   *   keeps the input;
+   * - `unknown`: not a custom command; the caller decides what that means.
+   *
+   * The expansion is plain text for the model. It changes no setting, grants no
+   * permission and is not seen by the approval or sandbox logic (ADR-0049).
+   */
+  runCommand(text: string): "sent" | "rejected" | "unknown" {
+    const runtime = this.#options.commands;
+    if (this.#closed || runtime === undefined) return "unknown";
+    const result = runtime.invoke(text);
+    if (!result.ok) {
+      if (result.code === "command_not_found") return "unknown";
+      this.#options.logger?.warn("command.rejected", { code: result.code });
+      this.#notice = `Command not run: ${result.code}`;
+      this.#notify();
+      return "rejected";
+    }
+    if (this.#busy()) {
+      this.#notice = "A Turn is already running";
+      this.#notify();
+      return "rejected";
+    }
+    const { expanded } = result;
+    // Counts and the source layer only: not the name, the arguments or the text.
+    this.#options.logger?.info("command.invoked", {
+      commandInvoked: true,
+      commandSource: result.layer,
+      expandedBytes: expanded.expandedBytes,
+    });
+    const extras = [
+      expanded.emptyPlaceholders > 0 ? `${expanded.emptyPlaceholders} empty placeholder${expanded.emptyPlaceholders === 1 ? "" : "s"}` : "",
+      expanded.unusedArguments > 0 ? `${expanded.unusedArguments} unused argument${expanded.unusedArguments === 1 ? "" : "s"}` : "",
+    ].filter((entry) => entry.length > 0);
+    const notice = [`/${result.name} expanded ${formatBytes(expanded.expandedBytes)}`, ...extras].join(" · ");
+    void this.submit(expanded.text, { notice });
+    return "sent";
   }
 
   /**
@@ -287,7 +403,7 @@ export class TuiSession {
    */
   attachImages(paths: readonly string[]): boolean {
     if (this.#closed) return false;
-    if (this.view().running) {
+    if (this.#busy()) {
       this.#notice = "Interrupt the Turn before attaching images";
       this.#notify();
       return false;
@@ -456,7 +572,7 @@ export class TuiSession {
   /** Loads the resume picker rows; refuses while a Turn is running. */
   async openPicker(): Promise<void> {
     if (this.#closed) return;
-    if (this.view().running) {
+    if (this.#busy()) {
       this.#notice = "Interrupt the Turn before resuming another Thread";
       this.#notify();
       return;
@@ -508,7 +624,7 @@ export class TuiSession {
       this.#notify();
       return false;
     }
-    if (this.view().running) {
+    if (this.#busy()) {
       this.#notice = "Interrupt the Turn before resuming another Thread";
       this.#notify();
       return false;

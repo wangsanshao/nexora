@@ -45,6 +45,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     durabilityTier: "none",
     usage: baseUsage(),
     attachments: [],
+    help: null,
     ...overrides,
   };
 }
@@ -637,6 +638,7 @@ describe("TuiApp", () => {
       expect(frame).toContain("> /model");
       expect(frame).toContain("  /attach");
       expect(frame).toContain("  /detach");
+      expect(frame).toContain("  /help");
       expect(frame).not.toContain("\u001b[");
 
       app.stdin.write("d");

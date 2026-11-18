@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 
 import type { McpToolSource } from "../../adapters/mcp/stdio-mcp-tool-source.js";
+import { createFileCommandRuntime } from "../../adapters/commands/file-command-runtime.js";
 import { KeychainCredentialSource } from "../../adapters/credentials/keychain-credential-source.js";
 import { SafeCredentialProvider } from "../../adapters/credentials/safe-credential-provider.js";
 import { AgentClient } from "../../application/client/agent-client.js";
@@ -9,6 +10,7 @@ import { builtinProviders, providerKindCapabilities } from "../../application/mo
 import { threadId, type ThreadId } from "../../domain/model.js";
 import { InProcessApprovalController } from "../../tui/approval-controller.js";
 import { shortenHome } from "../../tui/banner.js";
+import { builtinSlashNames } from "../../tui/slash-commands.js";
 import { runTui } from "../../tui/index.js";
 import type { TuiModelOption } from "../../tui/session.js";
 import { CliInterruptCoordinator } from "../interrupt-coordinator.js";
@@ -118,7 +120,18 @@ export async function runTuiCommand(args: readonly string[], io: CliIo, options:
     startup.throwIfInterrupted();
     const credentialStatus = tuiCredentialStatus(options);
     const models = buildTuiModels(options.resolvedConfig, (provider) => credentialStatus(provider));
+    // User and Codex-prompt commands only; a repository contributes none (ADR-0049).
+    // The Codex directory is read unless the user layer turned it off.
+    const codexPrompts = options.resolvedConfig?.config.commands?.codexPrompts !== false;
+    const commands = createFileCommandRuntime({
+      homeDirectory: options.configuration?.homeDirectory ?? homedir(),
+      codexPrompts,
+      builtinNames: builtinSlashNames.map((name) => name.slice(1)),
+    });
     return await runTui({
+      commands,
+      codexPrompts,
+      ...(options.logger ? { logger: options.logger } : {}),
       startupSignal: startup.signal,
       onReady: () => startup.dispose(),
       client,

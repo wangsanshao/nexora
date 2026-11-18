@@ -1,6 +1,7 @@
 import type { ResolvedConfig } from "../application/config/resolver.js";
 import { runAppServerCommand } from "./commands/app-server.js";
 import { runAuthCommand } from "./commands/auth.js";
+import { runCommandsCommand } from "./commands/commands.js";
 import { runConfigCommand } from "./commands/config.js";
 import { runDoctorCommand } from "./commands/doctor.js";
 import { runExecCommand } from "./commands/exec.js";
@@ -177,6 +178,18 @@ export const commands: readonly CliCommand[] = Object.freeze([
       entries: [{ label: "mcp status --config <path>", text: "Inspect configured MCP servers without starting them" }],
     },
     run: ({ args, io }) => runMcpCommand(args, io),
+  },
+  {
+    name: "commands",
+    config: { phase: "none" },
+    help: {
+      usage: [],
+      entries: [
+        { label: "commands list", text: "List custom commands (~/.nexora/commands, ~/.codex/prompts) with source and skipped files" },
+        { label: "commands show <name>", text: "Print one custom command's template, hidden characters escaped; runs nothing" },
+      ],
+    },
+    run: ({ args, io, options }) => runCommandsCommand(args, io, options),
   },
   {
     name: "auth",
