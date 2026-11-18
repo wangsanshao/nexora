@@ -8,7 +8,7 @@ Proposed
 
 保持 Proposed 而不是 Accepted，原因按本 ADR 自己写的接受条件逐条核对（见「验证」一节的对照表）：
 
-- 门槛 13「至少一次对真实远程 OAuth MCP server 的手工联调记录」**未满足**：没有对任何真实授权服务器、真实浏览器、真实 `open` / `xdg-open` / `cmd start` 做过联调。
+- 门槛 13「至少一次对真实远程 OAuth MCP server 的手工联调记录」**未满足**：没有对任何真实授权服务器、真实浏览器、真实 `open` / `xdg-open` / Windows `rundll32` 做过联调。
 - 接受时必须同步修订 ADR-0017 与 TECHNICAL_DESIGN §14.2 关于“不提供明文文件存储”的表述（见「决策 · 取舍 a」）——**尚未做**。
 - 门槛 5、7、9 只是部分满足（具体缺口见对照表与「未验证清单」）。
 
@@ -128,7 +128,7 @@ ADR-0044 规定工具调用失败不重试、SSE 断流只重放不重发。OAut
 
 - “没有任何请求绕过它”没有穷举式的测试，只有上述行为测试；
 - `credentials: "omit"` 与超时在 OAuth 路径上**没有专属断言**（共享代码 `bounded-fetch.ts` 是被 MCP 传输复用的）；
-- 原稿要求“URL 不得带凭据或 fragment”：`isAllowedAuthorizationUrl` 只检查 userinfo 与协议，**没有检查 fragment**（`oauth-fetch.ts:28-31`）；
+- 原稿要求“URL 不得带凭据或 fragment”：fragment 的缺口已修复，见「已修复的加固项」；
 - `authorization_endpoint`、`token_endpoint`、`registration_endpoint`、授权服务器 URL 逐个校验（`nexora-oauth-provider.ts:304-313`）已实现，已验证的只有 `authorization_endpoint` 为非 loopback `http:` 的情形（`oauth-login-flow.test.ts:145`），token/registration 端点走同一段代码但没有专属测试。
 
 `--allow-mcp-network` 要覆盖授权服务器 host：含 OAuth 的 HTTP server 同样需要该开关，缺失时在发出任何请求（包括对授权服务器的发现请求）之前 exit 2 + `mcp_network_not_allowed`（`mcp-invocation.ts:35`；login 见「登录命令」）。该开关仍是布尔值（`hasNetworkTransport`，`src/application/tools/mcp-config.ts:287`），不列出 host，也不预知授权服务器——授权服务器 host 是运行时由 PRM 发现的，不在配置里。本期因此只做到"同一开关授权所有 OAuth 出站"；`login` 打印完整授权 URL（含 host）供用户确认，**没有单独的 issuer host 提示**；issuer 固定进 token 文件并在运行时校验、或 host allowlist，**未做**（见「后果」与「复审条件」）。
@@ -180,7 +180,7 @@ ADR-0044 规定工具调用失败不重试、SSE 断流只重放不重发。OAut
 
 **包裹点已选定**（原稿的难点）：provider 的 `tokens()` 发现 access token 已过期（含 30 秒余量）且有 refresh token 时，进入 `#refreshLocked`——取锁 → 重新读文件 → 若别的进程已刷新且仍有效就直接采用 → 否则在锁内调用 SDK 的 `auth()`（用 `AsyncLocalStorage` 标记，使 SDK 内部嵌套的 `tokens()` 读到原始过期记录）→ 写回 → 放锁（`oauth/nexora-oauth-provider.ts:211-247`，`withLock` 在 `:229`，`auth()` 在 `:233`）。即**锁包住整个 `auth()` 调用**，并且在**第一个请求发出之前**主动刷新。已验证：`oauth-runtime.test.ts:144`（刷新只发生一次，过期 token 从未到达 MCP server）、`:233`（同进程两次打开只花一次 refresh token）、`:243`（两个真实进程同时遇到过期 token、授权服务器轮换 refresh token：只有 1 次 refresh 请求、无复用检测、两边都成功）。
 
-**这个包裹点不覆盖的路径（限制，据源码阅读，无测试）**：access token 在时钟上未过期，但被服务器以 401 拒绝时（例如被撤销、授权服务器时钟偏差），刷新由 SDK 的传输层直接发起 `auth()`（`streamableHttp.js:336`），SDK 在 `auth.js:354` 里直接调 `refreshAuthorization`，**不经过我们的锁**。该路径能正常工作（`oauth-runtime.test.ts:196`），但两个进程同时走这条路径时，对轮换 refresh token 的授权服务器仍可能互相使对方的 refresh token 作废。缓解只有一项：`invalidateCredentials("tokens")` 在发现磁盘上的 refresh token 已被另一进程轮换时不会清除它（`nexora-oauth-provider.ts:331-340`）。没有多进程测试覆盖这条路径，待核。
+**401 触发的 refresh 也在同一把锁内（已修复）**：access token 在时钟上未过期、却被服务器以 401 拒绝时（被撤销、时钟偏差），原先由 SDK 传输层直接调 `auth()`，刷新在锁外，两个进程同时遇到会互相用掉对方的轮换 refresh token。现在 guarded fetch 自己处理“携带 bearer 的请求得到 401”：调用 provider 的 `refreshRejectedToken()`（仅运行时接线，`mcp login` 不传），它取同一把 `store.withLock`，锁内重新读 store，若 access token 已被别的进程换成另一个仍有效的就直接复用、不发 refresh；否则在锁内跑 SDK 的 `auth()`。随后用新 token 重试一次，再 401 报 `mcp_auth_required`。SDK 看不到这个 401，因此不会发起锁外刷新。`invalidateCredentials("tokens")` 对“磁盘上 refresh token 已被别的进程轮换”不清除的缓解仍保留。已验证：`oauth-runtime.test.ts` 的 “two processes whose token is rejected with 401 do not spend the rotating refresh token twice”（两个真实进程，`refreshReuseDetected` 为 0、refresh 请求恰 1 次）与 “two openings in one process whose token is rejected with 401 refresh once”。多进程用例加载 `dist/`，运行前需 `pnpm build`。
 
 ### 日志与泄露面
 
@@ -218,16 +218,17 @@ token、授权码、`code_verifier`、`client_secret` 不进入：日志（ADR-0
 **回调监听**（`oauth/login-callback-server.ts`）
 
 - 只绑 `127.0.0.1`，`exclusive`（`:121`）；非 loopback 来源的连接直接销毁（`:91-94`）；`Host` 头必须恰好是 `127.0.0.1:<port>`（防 DNS rebinding，`:101`）。
-- 只接受 `GET /callback` 且带非空 `state` 的请求，其余一律同一个裸 404，不泄露端口后面是什么（`:96-105`）。
-- **只处理第一个合法请求**：处理后立即停止接受新连接并关闭（`:106-110`），之后的请求无法改变结果；回给浏览器的是固定页面，**不回显任何参数**，也不透露成功与否（`:57`、`:109`），并带 `no-store`/CSP 等头（`:59-65`）；头与请求超时 10 秒（`:114-115`）；整体有 deadline（`:127-130`）。
-- 已验证：`login-callback-server.test.ts:50-129`（只绑 127.0.0.1、同一裸 404、只处理首个请求且页面不回显、第二个请求不能替换结果、超时、`close()` 释放端口、忙端口报 `port_in_use` 且不泄露系统错误）、`mcp-login.test.ts:234`、`:248`（`state` 不匹配：不保存、不碰 token 端点）、`:259`、`:266`（`access_denied` 映射为固定码、不回显描述）。
-- 副作用（见「后果」）：首个合法请求即使 `state` 错误也会终结本次登录（失败）。
+- 只接受 `GET /callback` 且 `state` 与本次登录期望值**常量时间相等**的请求（期望值由调用方经 `expectedState` 传入，监听自己不生成；`mcp-login.ts` 取自它打印的授权 URL 的 `state`）。其余一律同一个裸 404（含 `state` 错误、缺失或期望值尚未确定），不结算、不关闭监听，继续等待真正的回调直到超时，不泄露端口后面是什么。
+- **只处理第一个匹配的请求**：处理后立即停止接受新连接并关闭（`login-callback-server.ts`），之后的请求无法改变结果；回给浏览器的是固定页面，**不回显任何参数**，也不透露成功与否（`:57`、`:109`），并带 `no-store`/CSP 等头（`:59-65`）；头与请求超时 10 秒（`:114-115`）；整体有 deadline（`:127-130`）。
+- 已验证：`login-callback-server.test.ts:50-129`（只绑 127.0.0.1、同一裸 404、只处理首个请求且页面不回显、第二个请求不能替换结果、超时、`close()` 释放端口、忙端口报 `port_in_use` 且不泄露系统错误）、`mcp-login.test.ts`（错 `state`：不再失败，而是继续等待并以 `mcp_login_timeout` 结束，不保存、不碰 token 端点；错 `state` 后正确回调仍可完成；错 `state` 洪泛不泄露）、`:259`、`:266`（`access_denied` 映射为固定码、不回显描述）。
+- `NexoraOAuthProvider.consumeAuthorizationResponse` 仍校验 `state`（一次性、常量时间），作为第二道防线；两处各自判断，互不依赖对方的错误码。
+- 已修复（原缺陷：首个形态合法的回调即使 `state` 错误也会终结登录，本机任何进程可使登录失败）：见「已修复的加固项」。
 
 **浏览器启动**（`oauth/browser-launcher.ts`）
 
 - 命令行的 URL 作为参数数组的一个元素传给 `spawn`，**不拼接命令行字符串**；macOS `open`、Linux `xdg-open`（`:48`、`:54`）；只接受 `http(s)` URL，含空白、控制字符或引号的拒绝（`:44-47`）；`detached`、`stdio: "ignore"`、`unref`，错误被吞掉（`:62-76`）。
-- Windows 经 `cmd /d /v:off /c start "" <url>`（`:49-52`）：`cmd.exe` 本身是 shell，所以**此处并不是“不经 shell”**，仅靠对 `& | < > ( ) ^` 加 `^` 转义来保证 URL 不会变成额外命令。`%VAR%` 展开**不在转义范围内**，是否会被 `cmd` 展开、能否借此向授权页泄露环境变量，**未验证**（见「未验证清单」）。
-- **可注入**：`McpLoginOverrides.browser`（`mcp-login.ts:41-45`、`:231`）让测试替换启动器；没有对应的命令行开关。已验证（mock spawn）：`browser-launcher.test.ts:8-64`、`mcp-login.test.ts:448`（`--open` 才调用启动器、URL 作为一个值、启动器失败不致命、不给 `--open` 绝不调用）。**从未真实拉起过任何浏览器。**
+- Windows 经 `rundll32 url.dll,FileProtocolHandler <url>`，由 `spawn` 直接启动，**不经 `cmd`、不设 `shell`**，所以 `%VAR%`、`& | < > ( ) ^ !` 都不会被任何解释器处理，URL 原样交给系统协议处理器。URL 先经 `new URL` 规范化、必须是 http/https，序列化结果含空白、控制字符或引号即拒绝。已修复（原实现经 `cmd /d /v:off /c start`，转义集不含 `%`，URL 里的 `%VAR%` 会被展开）：见「已修复的加固项」。**Windows 实机仍未验证。**
+- **可注入**：`McpLoginOverrides.browser`（`mcp-login.ts:41-45`、`:231`）让测试替换启动器；没有对应的命令行开关。已验证（mock spawn）：`browser-launcher.test.ts`（含 Windows 参数形状与 `%` 的处理）、`mcp-login.test.ts:448`（`--open` 才调用启动器、URL 作为一个值、启动器失败不致命、不给 `--open` 绝不调用）。**从未真实拉起过任何浏览器。**
 
 **失败与取消时的凭据**
 
@@ -260,7 +261,7 @@ token、授权码、`code_verifier`、`client_secret` 不进入：日志（ADR-0
 
 - 授权 URL 的 `authorization_endpoint` 来自 PRM/AS 元数据，即由 MCP server 的运营方决定；默认不替用户启动任何外部程序，用户看到 host 后再自己决定。
 - 对 SSH、容器、CI 友好：这些环境里没有可用浏览器，自动打开只会静默失败。
-- 避免引入"拉起子进程"这条路径的默认暴露面。`--open` 时的实现细节见「登录命令 · 浏览器启动」：固定的系统 opener、参数数组、只打开通过校验的 URL；Windows 经 `cmd` 是个例外，见上。
+- 避免引入"拉起子进程"这条路径的默认暴露面。`--open` 时的实现细节见「登录命令 · 浏览器启动」：固定的系统 opener、参数数组、只打开通过校验的 URL；Windows 用 `rundll32` 直接启动，也不经 shell。
 - 代价：多一步复制粘贴。**授权 URL 不含 `code_verifier`、token 或授权码，但含本次一次性的 `state`**（原稿写“授权 URL 不含秘密”过于绝对）：打印在 stderr，不写入日志文件；所以 stderr 并非完全无秘密——这个 `state` 只在这次尝试内有效、一次性，泄露后的危害是别人可以用它构造一个能让本次登录失败的回调（见「后果」）。
 
 #### c) `callbackPort` 默认随机，可配置固定值
@@ -326,9 +327,9 @@ README 的原则是不把凭据写进配置文件或命令参数。本方案如�
 - **失败/取消时从内存快照恢复旧凭据，存在被覆盖的小窗口**：login 期间另一个进程同时登录或刷新 token，会在 login 失败的 `finally` 里被快照覆盖（`mcp-login.ts:151-158`、`:314`）。快照恢复本身是原子写，但不是对另一个进程的写做合并。
 - **固定回调端口 + DCR 时换端口会重新注册**：每次换端口都在授权服务器上留下一个孤儿客户端；`logout` 删除整个本地文件（含 `clientInformation`），下一次 `login` 也会再注册一个。本地没有清理手段，需要用户在授权服务器侧清理。
 - **运行时无法区分网络故障与撤销**：SDK 把刷新被拒（`invalid_grant`）与授权服务器不可达都归为需要重新授权，运行时统一报 `mcp_auth_required`（`nexora-oauth-provider.ts:240`，`oauth-runtime.test.ts:167`、`:185`）。网络暂时不通时用户会被提示“请重新 login”，而重新 login 并不能解决问题。两者在本地凭据上的结果也不同：被拒的 `invalid_grant` 会清除本地 token，不可达则保留。SDK 对 `invalid_client`/`unauthorized_client` 还会清除 token、client 与发现结果（`auth.js:190-193`，据源码，无测试）。
-- **文件锁是咨询锁**：属主进程死亡，或锁龄超过 5 分钟（即使属主还活着），锁会被打破；打破有已承认的小竞争窗口；取锁超时 30 秒报 `mcp_oauth_failed`；**NFS 与网络盘不保证 `O_EXCL` 语义**，未验证；**Windows 不校验 POSIX 权限位**，也不设置 ACL。锁只包住过期触发的 refresh，401 触发的 refresh 在锁外（见「并发刷新与文件锁」）。
+- **文件锁是咨询锁**：属主进程死亡，或锁龄超过 5 分钟（即使属主还活着），锁会被打破；打破有已承认的小竞争窗口；取锁超时 30 秒报 `mcp_oauth_failed`；**NFS 与网络盘不保证 `O_EXCL` 语义**，未验证；**Windows 不校验 POSIX 权限位**，也不设置 ACL。过期触发与 401 触发的 refresh 都在锁内（见「并发刷新与文件锁」）。
 - **`mcp status` 对不安全凭据文件显示 `needs-login` 而不是报错**，与运行时报 `mcp_oauth_failed (mcp_oauth_store_insecure)` 不一致。
-- 本机其它进程可以向回调端口发一个带任意非空 `state` 的 `GET /callback`，使本次登录以失败告终（只处理首个合法请求，`login-callback-server.ts:101-110`）。这是登录的可用性问题，不泄露凭据，也不会让伪造回调换到 token（`state` 不匹配不会请求 token 端点，已验证 `mcp-login.test.ts:248`）；固定端口时端口可预测，风险略高。
+- 回调监听只对与本次期望值相同的 `state` 结算，本机其它进程发错误 `state` 只会得到裸 404、不能终结登录（已修复，见「已修复的加固项」）。剩余风险：已知 `state` 的一方（它出现在打印到 stderr 的授权 URL 里）仍可抢先发出匹配的回调，使本次登录以其提供的 `code` 失败；这要求能读到 stderr，且伪造的 `code` 换不到 token。
 - 运行时授权服务器 host 由 PRM 动态发现，来自 MCP server 运营方；`--allow-mcp-network` 仍是一个布尔同意，不列出 host，也没有 host 固定。恶意或被攻陷的 MCP server 可以把客户端指向其选定的授权服务器（规范对此依赖 https 与用户在授权页看到的 host）。本期缓解是 `login` 把完整授权 URL 打印给用户、`resource` 绑定与 PRM 一致性检查、不跟随重定向、bearer 不发往其它 origin；更强的固定/allowlist 待核。
 - 401/403 后的请求重发是对 ADR-0044"不重发"的收窄例外，依赖"授权层在执行前拒绝"这一假设；若某服务器违背它，会出现重复副作用，目前没有可检测手段。
 - SDK 的 PKCE 检查比规范宽松、transport 的 step-up 保护不限次数——两处都由我们自己补强（`nexora-oauth-provider.ts:300-302`、`oauth-fetch.ts:83-89`），说明我们在依赖 SDK 行为的同时仍承担规范合规责任；SDK 升级需重新核对（尤其是 `auth.js` 中 refresh 失败后的分支、`discardIfIssuerMismatch`、scope 选择顺序）。
@@ -336,9 +337,22 @@ README 的原则是不把凭据写进配置文件或命令参数。本方案如�
 - **`logout` 仅清除本地凭据，不撤销 token**：被复制出去的 token 在过期前仍然有效；不删除 DCR 注册。RFC 7009 撤销列入复审条件。
 - Windows：不校验权限位、不设置 ACL，无实测，与 ADR-0032 对 Windows ACL 的要求有差距。
 - 凭据文件名含 server 名：改 server 名等于未登录，需要重新 login。
-- `login` 默认不开浏览器，首次使用多一步操作；`--open` 在 Windows 上经 `cmd`，`%VAR%` 行为未验证。
+- `login` 默认不开浏览器，首次使用多一步操作；`--open` 在 Windows 上经 `rundll32` 启动（不经 shell），Windows 实机未验证。
 - 新增面：`nexora mcp login/logout`、三个运行时固定码与 login/logout 的固定码、`auth` 配置字段与 token 文件格式，`help`、`mcp status`（`authStatus`，已做）已同步；doctor 对 OAuth 凭据的专门检查**没有做**（doctor bundle 只验证了不泄露 token）。
 - 无新增运行时依赖；`pnpm verify:pack` 通过，依赖 allowlist 不变。
+
+## 已修复的加固项
+
+合入后的源码核实发现三个缺陷与一个设计偏差，先写在当时代码上会失败的复现测试，再修，每项一个提交。**以下“已验证”仍只指 loopback 假服务器与 mock spawn，没有真实环境验证。**
+
+| 项 | 原行为 | 现行为 | 测试 |
+| --- | --- | --- | --- |
+| Windows 浏览器启动经 `cmd` 展开 `%VAR%`（安全） | `cmd /d /v:off /c start "" <url>`，转义集只含 `& \| < > ( ) ^`，不含 `%`；授权 URL 来自授权服务器元数据（不可信），`%VAR%` 会被 `cmd` 展开 | `rundll32 url.dll,FileProtocolHandler <href>` 直启，不经 shell，`%` 与运算符原样保留；URL 先经 `new URL`、仅 http/https、含空白/控制字符/引号即拒绝；macOS/Linux 不变。选 `rundll32` 而非 `powershell Start-Process`：不引入第二个有自己引号规则的解释器，也无启动开销 | `browser-launcher.test.ts`：“never routes a Windows URL through a command interpreter, so %VAR% and operators stay literal”、“spawns the Windows opener directly with the URL as the last single argument”、“refuses whitespace, control characters and quotes on every platform” |
+| 错误 `state` 的回调终结登录（拒绝服务） | 首个 `GET /callback` 且 `state` 非空即结算，本机任何进程发一个错 `state` 就能让登录失败 | 监听只对与调用方传入的 `expectedState` 常量时间相等的请求结算；错 `state` 得到同一个裸 404，不结算、不关闭，继续等到真回调或超时；其余约束不变。`consumeAuthorizationResponse` 的校验保留为第二道防线，两处互不依赖对方的错误码 | `login-callback-server.test.ts`：“a request with the wrong state gets the same bare 404, settles nothing and keeps listening”、“a flood of wrong states cannot end, slow or probe the listener”、“matches nothing until the caller knows the state, then only that state”、“times out when only wrong states ever arrive”；`mcp-login.test.ts`：“a callback with the wrong state does not fail the login: it waits and ends by timeout, saving nothing”、“a wrong state followed by the real callback still completes the login”、“a flood of wrong states leaks nothing and does not stop the real callback” |
+| 401 触发的 refresh 在锁外（并发） | SDK 传输层直接 `auth()` 刷新，两个进程同时遇到 401 会复用同一个轮换 refresh token，授权服务器报 `invalid_grant`（假服务器 `refreshReuseDetected` 为 1，refresh 请求 2 次） | guarded fetch 接管携带 bearer 的 401：经 `refreshRejectedToken()` 取同一把文件锁，锁内重读 store，别的进程已换成有效新 token 就直接复用、不发 refresh，否则在锁内 `auth()`；用新 token 重试一次，再 401 报 `mcp_auth_required`。非交互 provider 仍不弹浏览器，对外错误码不变 | `oauth-runtime.test.ts`：“two processes whose token is rejected with 401 do not spend the rotating refresh token twice”（真实多进程）、“two openings in one process whose token is rejected with 401 refresh once” |
+| endpoint URL 的 fragment 未被拒绝（设计偏差） | `isAllowedAuthorizationUrl` 只查 userinfo 与协议 | 非空 fragment 即拒绝（空 `#` 序列化后等于没有）；覆盖授权服务器 URL、授权/token/注册端点、`redirectToAuthorization`、所有跨 origin 请求 | `oauth-fetch-url.test.ts`；`oauth-login-flow.test.ts`：“refuses an authorization endpoint that carries a fragment” |
+
+明确**没有**改变：refresh 的网络错误/授权服务器 5xx 仍统一归 `mcp_auth_required`（已知取舍，见「失败码」与「后果」）；没有 `--scope`、没有 `clientSecret`；凭据文件命名不变；`config read` 展示不变。
 
 ## 验证
 
@@ -349,14 +363,14 @@ README 的原则是不把凭据写进配置文件或命令参数。本方案如�
 | 1 | 假授权服务器 + 假 MCP server 端到端：login 走完授权码 + PKCE S256；文件 `0600`、目录 `0700`；运行时用已保存 token 握手与调用；授权与 token 请求都带 `resource` | 已验证（假服务器） | `mcp-login.test.ts:154`、`oauth-login-flow.test.ts:40`、`:72`、`oauth-store.test.ts:73-74`、`oauth-runtime.test.ts:75` |
 | 2 | 运行时不交互：无 token 文件 → `mcp_auth_required` 且零出站请求；refresh 被拒 → `mcp_auth_required`；`redirectToAuthorization` 从未被运行时调用、没有监听端口、没有注册请求 | 已验证（假服务器），一处无直接断言 | `oauth-runtime.test.ts:89`、`:167`、`:204`、`oauth-login-flow.test.ts:190`、`mcp-oauth-cli.test.ts:151`、`:162`；“没有监听端口”只靠代码路径 |
 | 3 | 403 `insufficient_scope`：重试恰为 2 次后报 `mcp_scope_insufficient`，challenge 每次不同也不超过 2 次 | 已验证（假服务器） | `oauth-runtime.test.ts:277`（3 次 `tools/call`，`scope="step-N"` 每次不同）、`:289`、`:267` |
-| 4 | 并发刷新：两个进程同时遇到过期 token、授权服务器轮换 refresh token——只发生一次 refresh | 已验证，**仅限过期触发的 refresh** | `oauth-runtime.test.ts:233`、`:243`；401 触发的 refresh 在锁外，**无测试** |
-| 5 | 出站约束：所有 OAuth 请求经 `boundedFetch`：重定向被拒、无 credentials、超时生效；`http:` 非 loopback、带凭据/fragment 的 endpoint 被拒；缺 `--allow-mcp-network` 时 exit 2 且无任何出站请求 | **部分** | 重定向：`oauth-runtime.test.ts:306`、`:316`、`oauth-login-flow.test.ts:152`；非 loopback `http:` 授权端点：`:145`；无同意零请求：`oauth-runtime.test.ts:102`、`mcp-login.test.ts:345`、`mcp-oauth-cli.test.ts:176`。缺口：`credentials: "omit"`/超时无 OAuth 专属断言；fragment 未检查；token/registration 端点无专属测试 |
+| 4 | 并发刷新：两个进程同时遇到过期 token、授权服务器轮换 refresh token——只发生一次 refresh | 已验证（假服务器），**过期触发与 401 触发两条路径** | `oauth-runtime.test.ts:233`、`:243`；401 路径：“two processes whose token is rejected with 401 …”、“two openings in one process whose token is rejected with 401 …” |
+| 5 | 出站约束：所有 OAuth 请求经 `boundedFetch`：重定向被拒、无 credentials、超时生效；`http:` 非 loopback、带凭据/fragment 的 endpoint 被拒；缺 `--allow-mcp-network` 时 exit 2 且无任何出站请求 | **部分** | 重定向：`oauth-runtime.test.ts:306`、`:316`、`oauth-login-flow.test.ts:152`；非 loopback `http:` 授权端点：`:145`；无同意零请求：`oauth-runtime.test.ts:102`、`mcp-login.test.ts:345`、`mcp-oauth-cli.test.ts:176`。fragment 被拒：`oauth-fetch-url.test.ts`、`oauth-login-flow.test.ts`（“refuses an authorization endpoint that carries a fragment”）。缺口：`credentials: "omit"`/超时无 OAuth 专属断言；token/registration 端点无专属测试 |
 | 6 | PKCE：元数据缺 `code_challenge_methods_supported` 或不含 `S256` 都拒绝 | 已验证（假服务器） | `oauth-login-flow.test.ts:120`、`:130` |
 | 7 | 泄露面：sentinel 在日志、journal、遥测、doctor bundle、`config read`、错误消息、`mcp status` 中检索均不得出现 | **部分** | `mcp-oauth-cli.test.ts:197`、`:94`、`mcp-login.test.ts:515`、`oauth-login-flow.test.ts:247`；缺口：遥测导出无专属断言，journal 仅经 state 目录扫描间接覆盖；stderr 上的授权 URL 含一次性 `state`（已知例外） |
 | 8 | 配置：项目层 `auth` → `CONFIG_POLICY_VIOLATION`；`--mcp-config` 与用户层可用；`auth` 与静态 `Authorization` 同时出现被拒 | 已验证 | `resolver.test.ts:169-194`、`configuration.test.ts:403`、`mcp-login.test.ts`（`--config` 路径） |
 | 9 | 文件安全：权限过宽、symlink、半写、损坏都 fail closed；resource 与 issuer 不匹配时 token 视为不可用 | **部分** | 权限/symlink/损坏：`oauth-store.test.ts:107`、`:122`、`oauth-runtime.test.ts:111`、`mcp-oauth-cli.test.ts:185`；改 URL → 未登录：`oauth-store.test.ts:50`。缺口：记录内 `resource` 读取时不比对；issuer 不匹配靠 SDK，无专属测试；“半写文件”由原子写保证，无注入崩溃的测试 |
-| 10 | `callbackPort`：随机与固定；固定端口被占用失败不回退；`state` 不匹配、非预期路径、重复回调都被拒；DCR 在 `redirect_uri` 变化时重新注册 | 已验证（假服务器） | `mcp-login.test.ts:305`、`:320`、`:234`、`:248`、`:493`；`login-callback-server.test.ts:58`、`:79`、`:100`；`oauth-login-redirect.test.ts:68` |
-| 11 | `--open`：未提供时绝不启动外部进程；提供时只对通过校验的 URL 调用固定 opener 且不经 shell | 已验证（**mock spawn**），Windows 不满足“不经 shell” | `browser-launcher.test.ts:8-64`、`mcp-login.test.ts:448`；从未真实拉起浏览器 |
+| 10 | `callbackPort`：随机与固定；固定端口被占用失败不回退；`state` 不匹配（不结算、继续等待）、非预期路径、重复回调都被拒；DCR 在 `redirect_uri` 变化时重新注册 | 已验证（假服务器） | `mcp-login.test.ts:305`、`:320`、`:234`、`:248`、`:493`；`login-callback-server.test.ts`（错 `state` 的裸 404/洪泛/超时）；`oauth-login-redirect.test.ts:68` |
+| 11 | `--open`：未提供时绝不启动外部进程；提供时只对通过校验的 URL 调用固定 opener 且不经 shell | 已验证（**mock spawn**），Windows 为 `rundll32` 直启、不经 shell，实机未验证 | `browser-launcher.test.ts`、`mcp-login.test.ts:448`；从未真实拉起浏览器 |
 | 12 | `pnpm verify:pack`：依赖 allowlist 不变 | 已验证 | 本次在构建后运行通过：104 个依赖包均在 allowlist |
 | 13 | 至少一次对真实远程 OAuth MCP server 的手工联调记录（本地 macOS），记录授权服务器类型与是否 rotate refresh token | **未满足** | 无记录。按下节清单执行；**在此之前本 ADR 保持 Proposed** |
 
@@ -369,7 +383,7 @@ README 的原则是不把凭据写进配置文件或命令参数。本方案如�
 **准备**
 
 - 一个 Streamable HTTP MCP server，要求 OAuth 2.1，提供 RFC 9728 PRM，授权服务器声明 `code_challenge_methods_supported` 含 `S256`。记录：授权服务器类型与版本、是否支持 DCR、access token 有效期、是否**轮换** refresh token、对 loopback 随机端口 `redirect_uri` 是否接受、被撤销的 refresh token 返回什么 `error`。
-- 本机 macOS（门槛要求）；可选补充 Linux（`xdg-open`）与 Windows（`cmd start`）。
+- 本机 macOS（门槛要求）；可选补充 Linux（`xdg-open`）与 Windows（`rundll32`）。
 - 在**用户配置**或 `--config` 文档里配置 `{ "name": "remote", "url": "https://…", "auth": { "type": "oauth" } }`（可选 `clientId`、`scope`、`callbackPort`）。使用临时 `HOME`/`--state-dir`，避免污染真实环境。
 - 能查看授权服务器侧的客户端/授权列表与访问日志，能用抓包或代理查看出站请求（只看目标与路径，不要把 token 贴进记录）。
 
@@ -381,11 +395,11 @@ README 的原则是不把凭据写进配置文件或命令参数。本方案如�
 | 4 | `nexora mcp login remote --allow-mcp-network --config <doc>`（不带 `--open`） | stderr 打印授权 URL（含 `resource`、`code_challenge`、`code_challenge_method=S256`、`state`）；手动在浏览器打开并同意后，浏览器显示固定页面 “You can close this window…”；终端 exit 0，stdout **仅一行** `{"protocol":"nexora.public.draft","version":0,"type":"mcp_login","server":"remote","authStatus":"authenticated",…}`；授权服务器侧出现一个新注册客户端（若 DCR） |
 | 5 | 检查 `~/.nexora/mcp-oauth/` | 目录 `0700`、`remote-<hash>.json` `0600`、无 `.lock`/`.tmp` 残留；stdout/stderr 中**不出现** token/refresh token/授权码；记录 `redirect_uri` 的端口 |
 | 6 | `nexora mcp status --config <doc>` | `authStatus: "authenticated"`，无 token 输出 |
-| 7 | `nexora mcp login … --open`（macOS `open`；有条件再测 Linux `xdg-open`、Windows `cmd start`） | 系统默认浏览器被拉起并打开授权页；失败（无 opener）不致命，URL 仍在 stderr；记录各平台实际现象，Windows 额外构造一个 URL 含 `%PATH%` 的授权页（测试用授权服务器）确认 `%VAR%` 不被展开 |
+| 7 | `nexora mcp login … --open`（macOS `open`；有条件再测 Linux `xdg-open`、Windows `rundll32`） | 系统默认浏览器被拉起并打开授权页；失败（无 opener）不致命，URL 仍在 stderr；记录各平台实际现象，Windows 额外构造一个 URL 含 `%PATH%` 的授权页（测试用授权服务器），确认 `%VAR%` 原样出现在浏览器地址里、没有被展开 |
 | 8 | 运行时调用：`nexora exec … --allow-mcp-network` 让模型调用该 server 的工具 | 成功；MCP server 日志里请求带 `Authorization: Bearer`；整个过程无浏览器、无监听端口；授权服务器侧无新的授权/注册请求 |
 | 9 | 过期刷新：等到 access token 过期（或在测试授权服务器上缩短有效期） | 下一次调用在**发出首个请求前**自动 refresh，授权服务器只看到 **1 次** `refresh_token` grant（带 `resource`）；调用成功；若服务器轮换，磁盘上的 refresh token 已更新 |
 | 10 | 并发刷新：token 过期后同时启动两个 `exec` | 授权服务器只看到 1 次 refresh；两者都成功；没有 `invalid_grant` |
-| 11 | 401 触发的 refresh（access token 未过期但在授权服务器侧被撤销）：先单个 `exec`，再同时两个 `exec` | 单个：refresh 并重试成功。**并发：这条路径在锁外，记录是否出现 `invalid_grant`/掉登录**，用于关闭「并发刷新」的待核项 |
+| 11 | 401 触发的 refresh（access token 未过期但在授权服务器侧被撤销）：先单个 `exec`，再同时两个 `exec` | 单个：refresh 并重试成功。并发：这条路径现在也在文件锁内（假服务器已验证），记录真实授权服务器上是否仍出现 `invalid_grant`/掉登录 |
 | 12 | step-up：用较窄 `auth.scope` 登录，调用需要更高 scope 的工具 | 预期（多数服务器）：最多重试 2 次后 exit 1 / 工具失败码 `mcp_scope_insufficient`；记录授权服务器对“refresh 请求更大 scope”的实际反应；改 `auth.scope` 重新 `login` 后成功 |
 | 13 | 重新登录：已登录状态下再次 `login`；然后再次登录并在授权页点“拒绝”；再来一次并 Ctrl-C；再来一次 5 分钟不操作 | 再次 login：重新出现授权页并覆盖凭据；拒绝：exit 1，`mcp_oauth_failed (mcp_login_denied)`，**旧凭据不变**；Ctrl-C：exit 130，旧凭据不变，无半写文件；超时：exit 1，`mcp_oauth_failed (mcp_login_timeout)`，监听关闭 |
 | 14 | 固定端口：`auth.callbackPort` 固定；两次 login；再改一个端口 login；再用 `--callback-port` 覆盖配置值；占用该端口后 login | 同端口两次：授权服务器侧只有 1 个客户端（复用注册）；换端口：新增一个客户端、旧的成为孤儿（记录，用于确认「后果」）；`--callback-port` 优先；端口被占：exit 1，`mcp_oauth_failed (mcp_login_port_in_use)`，无请求发出 |
@@ -413,13 +427,13 @@ README 的原则是不把凭据写进配置文件或命令参数。本方案如�
 
 1. **真实授权服务器**：发现、DCR、PKCE、refresh 轮换、scope 响应、token 响应形态、对 loopback 随机端口的接受度——所有测试都跑在 loopback 假服务器上。
 2. **真实浏览器流程**：浏览器对 `http://127.0.0.1:<port>/callback`、`Host` 头校验、额外请求（如 favicon）的实际表现。
-3. **系统 opener**：macOS `open`、Linux `xdg-open`、Windows `cmd /c start` 的实际拉起（现仅 mock spawn 测试）；Windows `cmd` 下 `%VAR%` 是否被展开（未列入转义字符集）。
+3. **系统 opener**：macOS `open`、Linux `xdg-open`、Windows `rundll32 url.dll,FileProtocolHandler` 的实际拉起（现仅 mock spawn 测试，只断言了参数形状）。**Windows 实机**：`rundll32` 是否接受含 `%`、`&`、`#` 的 http(s) URL 并原样交给默认浏览器、URL 过长时的行为，都没有实测。
 4. **SDK 对撤销与网络故障的区分**：已知 SDK 不区分、运行时统一 `mcp_auth_required`（假服务器验证了这一点）；真实授权服务器各种撤销/故障响应是否都落在上述路径、`invalid_client` 清除全部状态的行为，仅源码阅读。
 5. **step-up 放大 scope**：真实授权服务器对 refresh 请求更大 scope 的反应。
-6. **401 触发的 refresh 的多进程并发**：在文件锁之外，无测试。
+6. **401 触发的 refresh 的多进程并发（真实授权服务器）**：已在假服务器上用两个真实进程验证在锁内只刷新一次；真实授权服务器的轮换/复用检测行为未验证。
 7. **Windows**：权限/ACL、`process.kill(pid, 0)` 作为存活探测、文件锁语义——无任何实测。
 8. **NFS 与网络盘**：`O_EXCL` 锁语义不保证，未验证。
-9. **OAuth 路径上的 `credentials: "omit"` 与请求超时**：无专属断言；endpoint 带 fragment 未被拒绝（代码缺口）。
+9. **OAuth 路径上的 `credentials: "omit"` 与请求超时**：无专属断言。
 10. **PRM `resource` 与配置 URL 不一致、记录内 `resource`/issuer 读取时不一致**：无专属测试。
 11. **遥测导出（ADR-0043）不含 token**：无专属断言。
 12. **“没有监听端口被打开”（运行时）**：无直接断言。
@@ -438,5 +452,5 @@ README 的原则是不把凭据写进配置文件或命令参数。本方案如�
 - 发现 token、授权码或 `code_verifier` 出现在任何日志、journal、遥测或 bundle 中。
 - 需要 `logout` 同时撤销 token（RFC 7009）或删除 DCR 注册。
 - 需要运行时区分“凭据被撤销”与“授权服务器暂时不可达”（目前统一为 `mcp_auth_required`，见「失败码」）。
-- 真实联调发现 401 触发的 refresh 在并发下掉登录——需要把锁扩展到 SDK 的 401 路径，或自行接管 refresh。
+- 真实联调发现 401 或过期触发的 refresh 在并发下仍掉登录（锁已覆盖两条路径，若仍发生说明锁语义或授权服务器行为与假设不符）。
 - 需要首次写入前的存储位置提示/二次确认，或 doctor 对 OAuth 凭据的专门检查。
