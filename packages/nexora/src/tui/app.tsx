@@ -5,6 +5,7 @@ import { buildWelcomeLines } from "./banner.js";
 import { formatUpdatedAt } from "./catalog.js";
 import {
   defaultStatusLine,
+  displayWidth,
   formatCompactionLine,
   formatContextLine,
   formatStatusItems,
@@ -15,7 +16,7 @@ import {
   usageBarTone,
 } from "./status.js";
 import type { TuiStatusItem } from "../application/config/schema.js";
-import type { TuiEntry } from "./transcript.js";
+import { toolStatusSymbol, toolVerb, type TuiEntry } from "./transcript.js";
 import type { TuiSessionView } from "./session.js";
 import { completeSlashCommand, formatSlashRows, moveSlashIndex, slashSuggestions } from "./slash-commands.js";
 import { createTheme, diffTone, runningFrame, type TuiTheme, type TuiTone } from "./theme.js";
@@ -80,13 +81,34 @@ export interface TuiAppProps {
   readonly statusLine?: readonly TuiStatusItem[];
 }
 
-const entryPrefixes: Readonly<Record<TuiEntry["kind"], string>> = {
+const entryPrefixes: Readonly<Record<Exclude<TuiEntry["kind"], "tool_call">, string>> = {
   user: "> ",
   agent: "  ",
   reasoning: "~ ",
-  tool_call: "$ ",
-  tool_output: "= ",
 };
+
+/** Semantic tone for a tool status symbol; carries meaning even without colour. */
+function toolStatusTone(status: TuiEntry["status"]): TuiTone {
+  switch (status) {
+    case "ok": return "success";
+    case "error": return "danger";
+    case "cancelled":
+    case "denied":
+    case "uncertain":
+    case "unknown_tool": return "warning";
+    default: return "accent";
+  }
+}
+
+/** Splits a tool summary line into its three render segments, trimming the summary to the available width. */
+function toolSummaryLine(entry: TuiEntry, columns: number): { readonly symbol: string; readonly verb: string; readonly summary: string } {
+  const symbol = toolStatusSymbol(entry.status);
+  const verb = toolVerb(entry.status, entry.command === true);
+  const raw = entry.summary ?? "";
+  if (raw.length === 0) return { symbol, verb, summary: "" };
+  const budget = Math.max(0, columns - displayWidth(symbol) - 1 - displayWidth(verb) - 1 - displayWidth(entry.title) - 1);
+  return { symbol, verb, summary: truncateToColumns(raw, budget) };
+}
 
 export function TuiApp({ session, onExit, onReady, columns: fixedColumns, statusLine, welcome }: TuiAppProps) {
   const { exit } = useApp();
@@ -285,18 +307,43 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           ))}
         </Box>
       )}
-      {view.entries.map((entry) => (
-        <Box key={entry.id} flexDirection="column">
-          <Text {...paint(theme, theme.tone[entry.kind])} bold={theme.bold[entry.kind]}>
-            {`${entryPrefixes[entry.kind]}${entry.kind === "tool_call" || entry.kind === "tool_output" ? `${entry.title} ${entry.text}` : entry.text}`}
-          </Text>
-          {(entry.details ?? []).map((line, index) => (
-            <Text key={`${entry.id}-detail-${index}`} {...paint(theme, diffTone(line))}>
-              {`    ${line}`}
+      {view.entries.map((entry) => {
+        if (entry.kind === "tool_call") {
+          const line = toolSummaryLine(entry, columns);
+          return (
+            <Box key={entry.id} flexDirection="column">
+              <Text>
+                <Text {...paint(theme, toolStatusTone(entry.status))}>{`${line.symbol} `}</Text>
+                <Text bold>{`${line.verb} `}</Text>
+                <Text bold {...paint(theme, "accent")}>{entry.title}</Text>
+                {line.summary.length === 0 ? null : <Text {...paint(theme, "muted")}>{` ${line.summary}`}</Text>}
+              </Text>
+              {(entry.details ?? []).map((detail, index) => (
+                <Text key={`${entry.id}-detail-${index}`} {...paint(theme, diffTone(detail))}>
+                  {`    ${detail}`}
+                </Text>
+              ))}
+              {(entry.outputLines ?? []).map((outputLine, index) => (
+                <Text key={`${entry.id}-output-${index}`} {...paint(theme, "muted")}>
+                  {`    ${outputLine}`}
+                </Text>
+              ))}
+            </Box>
+          );
+        }
+        return (
+          <Box key={entry.id} flexDirection="column">
+            <Text {...paint(theme, theme.tone[entry.kind])} bold={theme.bold[entry.kind]}>
+              {`${entryPrefixes[entry.kind]}${entry.text}`}
             </Text>
-          ))}
-        </Box>
-      ))}
+            {(entry.details ?? []).map((line, index) => (
+              <Text key={`${entry.id}-detail-${index}`} {...paint(theme, diffTone(line))}>
+                {`    ${line}`}
+              </Text>
+            ))}
+          </Box>
+        );
+      })}
       {view.notice === null ? null : (
         <Text {...paint(theme, theme.tone.notice)}>{truncateToColumns(`! ${view.notice}`, columns)}</Text>
       )}

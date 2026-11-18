@@ -221,10 +221,12 @@ describe("TuiApp", () => {
             id: "call-1",
             kind: "tool_call",
             title: "apply_patch",
-            text: "#0 call-1",
-            details: ["src/a.ts", "- world", "+ nexora"],
+            text: "",
+            status: "ok",
+            summary: "1 file (+1 -1)",
+            details: ["src/a.ts (+1 -1)", "- world", "+ nexora"],
+            outputLines: ["patched"],
           },
-          { id: "out-1", kind: "tool_output", title: "ok", text: "call-1" },
           { id: "pending:1", kind: "agent", title: "agent", text: "streaming…", pending: true },
         ],
         status: "completed",
@@ -236,17 +238,69 @@ describe("TuiApp", () => {
     expect(frame).toContain("nexora · thread-tui-1");
     expect(frame).toContain("> 你好 world");
     expect(frame).toContain("Echo: 你好 world");
-    expect(frame).toContain("$ apply_patch #0 call-1");
-    expect(frame).toContain("    src/a.ts");
+    expect(frame).toContain("✓ Called apply_patch 1 file (+1 -1)");
+    expect(frame).toContain("    src/a.ts (+1 -1)");
     expect(frame).toContain("    - world");
     expect(frame).toContain("    + nexora");
-    expect(frame).toContain("= ok call-1");
+    expect(frame).toContain("    patched");
     expect(frame).toContain("  streaming…");
     expect(frame).toContain("ready · scripted-chat · Enter sends");
     expect(frame).toContain("status: completed · projection: on · durability: none");
     expect(frame).not.toContain("OS isolation");
     expect(frame).not.toContain("\u001b[");
     app.unmount();
+  });
+
+  it("shows status glyphs and verbs per paired status without colour", () => {
+    const statuses: Array<[TuiEntry["status"], string]> = [
+      ["ok", "✓ Called"],
+      ["error", "✗ Called"],
+      ["denied", "⊘ Called"],
+      ["unknown_tool", "? Called"],
+      [undefined, "◌ Calling"],
+    ];
+    for (const [status, expected] of statuses) {
+      const session = new FakeSession(
+        baseView({
+          entries: [
+            {
+              id: "tool-status",
+              kind: "tool_call",
+              title: "read_file",
+              text: "",
+              ...(status === undefined ? {} : { status }),
+              summary: "a.txt",
+            },
+          ],
+        }),
+      );
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+      const frame = app.lastFrame() ?? "";
+      expect(frame).toContain(`${expected} read_file a.txt`);
+      expect(frame).not.toContain("\u001b[");
+      app.unmount();
+    }
+  });
+
+  it("truncates a CJK tool summary by display width instead of overflowing", async () => {
+    const view = baseView({
+      entries: [
+        { id: "cjk", kind: "tool_call", title: "read_file", text: "", status: "ok", summary: "路径".repeat(30) },
+      ],
+    });
+    const { instance, stdout } = renderTerminal(view, 40);
+    await instance.waitUntilRenderFlush();
+    await waitForFrame(() => stdout.frames.length > 0);
+
+    const frame = stripAnsi(stdout.lastFrame());
+    expect(frame).toContain("✓ Called read_file");
+    for (const line of frame.split("\n")) {
+      expect(displayWidth(line)).toBeLessThanOrEqual(40);
+    }
+
+    instance.unmount();
+    await instance.waitUntilExit();
+    instance.cleanup();
   });
 
   it("attaches and detaches images without sending them as prompt text", async () => {
