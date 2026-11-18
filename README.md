@@ -100,27 +100,13 @@ nexora exec --provider openai --model <id> --allow-model-network --mcp-config ./
   - 未配置 `clientId` 时用动态客户端注册，注册的 `redirect_uri` 与本次回调端口完全一致；已保存的注册若端口不同会重新注册。
   - `nexora mcp logout <server> [--config <path>]`：**仅清除本地凭据**（不存在也算成功）。它不会向授权服务器发请求，也不会撤销令牌（RFC 7009 撤销本期未实现），令牌若已被复制到别处，在过期前仍然有效。
   - `nexora mcp status --config <path>` 会显示每个 OAuth server 的 `authStatus`（`needs-login` / `authenticated`），只看本地凭据文件，不发请求。
+  - 令牌保存在独立的 `0600` 文件而不是配置里，这是对「不保存明文凭据」的有范围例外，设计与取舍见 [ADR-0048](docs/adr/ADR-0048-mcp-oauth-authorization.md)（Proposed）。`auth` 配置只能来自用户配置或 `--mcp-config`，项目配置不可用。
+  - 静态 `headers` 里的明文令牌仍被接受（现状不变），但不推荐用于支持 OAuth 的 server。
 - `exec` 会自动批准 `readOnly` 的 MCP 只读工具；非只读工具需要 `dangerous-host-access`，且在当前 durability 档下会被拒绝（approval 不能覆盖 durability）。
 - 参数在客户端按 JSON Schema 2020-12 校验（不做类型强制/默认值/format 检查）；schema 无法编译的工具不会注册。
 - Ctrl-C 取消会转发给服务器（`notifications/cancelled`），会话保持可用；工具调用失败后该 server 本次运行内不再连接（不重试，避免重复副作用），只有启动握手会重试一次。
 - HTTP 流被中断时用 `Last-Event-ID` 续读（最多 2 次、1 s 内），续读只重放已产生的事件，不会重发工具调用；服务器不支持续读时按调用超时失败。MCP doctor 尚未实现。
 - 每次运行都重新列举 catalog，不缓存；工具身份由工具名 + `inputSchema` 的哈希决定，schema 一变就是新身份，因此旧批准不会套用到新契约。每个 server 的 `catalogRevision` 会写进日志，便于比较两次运行。
-
-### OAuth（实现中）
-
-> 状态：**实现中**，设计见 [ADR-0048](docs/adr/ADR-0048-mcp-oauth-authorization.md)（Proposed）。以下命令尚不可用，行为以 ADR 为准，可能调整。
-
-需要 OAuth 的远程 MCP server（仅 Streamable HTTP；stdio 的凭据继续走 `env`）将通过独立的登录命令授权，运行时只使用已保存的 token：
-
-```bash
-nexora mcp login <server>    # 交互式授权码 + PKCE；默认只打印授权链接，加 --open 才自动打开浏览器
-nexora mcp logout <server>   # 删除已保存的 token
-```
-
-- token 保存在 `~/.nexora/mcp-oauth/` 下的独立文件（目录 `0700`、文件 `0600`），不写入配置文件；这是对「不保存明文凭据」的有范围例外，见 ADR-0048。
-- `exec`/`tui`/`app-server` 运行时不会打开浏览器：未登录或 token 失效时报 `mcp_auth_required`，请先执行 `nexora mcp login <server>`。
-- 仍需 `--allow-mcp-network`，并覆盖授权服务器 host。`auth` 配置只能来自用户配置或 `--mcp-config`，项目配置不可用。
-- 静态 `headers` 里的明文 token 仍被接受（现状不变），但不推荐用于支持 OAuth 的 server。
 - 子进程只继承 `PATH`/`HOME` 等白名单环境变量，不会拿到 `OPENAI_API_KEY`。
 
 ## 多 Provider 配置（进行中）
