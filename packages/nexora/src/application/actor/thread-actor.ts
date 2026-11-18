@@ -21,7 +21,11 @@ import {
   type TurnInterruptionReason,
 } from "../../domain/model.js";
 import { deepFreeze } from "../../domain/json-value.js";
-import { compactionSummaryFragmentKey, createCompactionCheckpoint } from "../../domain/compaction.js";
+import {
+  COMPACTION_SUMMARY_FRAGMENT_PRIORITY,
+  compactionSummaryFragmentKey,
+  createCompactionCheckpoint,
+} from "../../domain/compaction.js";
 import { ThreadRecordReducer } from "../../domain/reducer.js";
 import type { ThreadRecord } from "../../domain/records.js";
 import { assertStepSnapshotLimitsFitStorage } from "../../domain/step-snapshot.js";
@@ -1021,7 +1025,7 @@ export class ThreadActor {
           Object.freeze({
             key: compactionSummaryFragmentKey(checkpoint.checkpointId),
             role: "system" as const,
-            priority: 0,
+            priority: COMPACTION_SUMMARY_FRAGMENT_PRIORITY,
             content: effectiveSummary.text,
             contentHash: effectiveSummary.sha256,
           }),

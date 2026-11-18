@@ -42,6 +42,19 @@ export interface CapturedContextFragment {
   readonly contentHash: string;
 }
 
+/**
+ * Canonical fragment order (ADR-0050): priority ascending, equal priorities by
+ * key in UTF-16 code-unit order. Keys are unique, so the order is total and
+ * independent of the input order. Runs at capture time only; stored snapshots
+ * are never re-sorted, so replay and the request prefix stay byte-identical.
+ */
+export function orderContextFragments<T extends Pick<CapturedContextFragment, "key" | "priority">>(
+  fragments: readonly T[],
+): T[] {
+  return [...fragments].sort((left, right) =>
+    left.priority - right.priority || (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
+}
+
 export interface StepSnapshot {
   readonly id: SamplingStepId;
   readonly capturedAt: IsoTimestamp;

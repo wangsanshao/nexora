@@ -194,6 +194,16 @@ export function compactionSummaryFragmentKey(checkpointId: string): string {
   return `compaction_summary:${checkpointId}`;
 }
 
+/**
+ * Fragments render in ascending priority (ADR-0050). Standing instructions
+ * (rules, project instructions, skill metadata) use priorities below this band
+ * so they form the stable, cacheable prefix; the compaction summary follows
+ * them and the conversation follows everything. Snapshots written before this
+ * band existed carry summary priority 0; they are replayed as stored and never
+ * re-sorted, and the next Step rebuilds its summary fragment with this value.
+ */
+export const COMPACTION_SUMMARY_FRAGMENT_PRIORITY = 1_000;
+
 export function isCompactionCheckpointId(value: string): boolean {
   return isHash(value);
 }

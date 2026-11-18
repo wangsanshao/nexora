@@ -17,9 +17,13 @@ import {
   type ThreadState,
   type TurnStatus,
 } from "../../../src/domain/model.js";
+import { hashText } from "../../../src/domain/canonical-hash.js";
+import { COMPACTION_SUMMARY_FRAGMENT_PRIORITY } from "../../../src/domain/compaction.js";
 import {
   STORED_STEP_SNAPSHOT_LIMITS,
   isValidatedStepSnapshot,
+  orderContextFragments,
+  parseStoredStepSnapshot,
   type StepSnapshotLimits,
 } from "../../../src/domain/step-snapshot.js";
 import {
@@ -280,6 +284,53 @@ describe("captureStepSnapshot", () => {
     ).toThrow(
       `model parameters exceeds byte limit ${STORED_STEP_SNAPSHOT_LIMITS.maxParametersBytes}`,
     );
+  });
+
+  describe("fragment order (ADR-0050)", () => {
+    const fragment = (key: string, priority: number) => ({
+      key, role: "system" as const, priority, content: key, contentHash: hashText(key),
+    });
+    const capture = (fragments: ReturnType<typeof fragment>[]) => {
+      const material = createCaptureMaterial();
+      return captureStepSnapshot(
+        createRequest(createThreadState()),
+        { ...material, context: { ...material.context, fragments } },
+        STORED_STEP_SNAPSHOT_LIMITS,
+      ).context.fragments.map(({ key }) => key);
+    };
+
+    it("sorts by priority ascending, then key, whatever order the material lists them in", () => {
+      const rules = [fragment("rule:b", 10), fragment("rule:a", 10), fragment("skill:x", 20)];
+      const summary = fragment("compaction_summary:sha256:0", COMPACTION_SUMMARY_FRAGMENT_PRIORITY);
+      const expected = ["rule:a", "rule:b", "skill:x", "compaction_summary:sha256:0"];
+      expect(capture([summary, ...rules])).toEqual(expected);
+      expect(capture([...rules].reverse().concat(summary))).toEqual(expected);
+      expect(capture([rules[2]!, summary, rules[0]!, rules[1]!])).toEqual(expected);
+    });
+
+    it("places standing rules before the compaction summary and orders equal keys deterministically", () => {
+      const summary = fragment("compaction_summary:sha256:0", COMPACTION_SUMMARY_FRAGMENT_PRIORITY);
+      expect(capture([summary, fragment("rule:z", COMPACTION_SUMMARY_FRAGMENT_PRIORITY - 1)]))
+        .toEqual(["rule:z", "compaction_summary:sha256:0"]);
+      // Same priority: UTF-16 code-unit order of the key, not locale order.
+      expect(orderContextFragments([fragment("b", 1), fragment("B", 1), fragment("a", 1)]).map(({ key }) => key))
+        .toEqual(["B", "a", "b"]);
+    });
+
+    it("does not mutate its input and leaves already stored snapshots untouched", () => {
+      const input = [fragment("b", 2), fragment("a", 1)];
+      orderContextFragments(input);
+      expect(input.map(({ key }) => key)).toEqual(["b", "a"]);
+      // A stored (pre-ordering) snapshot with an unsorted array still parses and keeps its order.
+      const material = createCaptureMaterial();
+      const stored = parseStoredStepSnapshot({
+        id: STEP_ID, capturedAt: CAPTURED_AT, model: material.model, tools: material.tools,
+        environment: material.environment,
+        context: { windowId: "w", itemIds: [], consumedSteerItemIds: [], fragments: input, estimatedTokens: 0, compactionCheckpointId: null },
+        configRevision: "c", policyRevision: "p",
+      });
+      expect(stored.context.fragments.map(({ key }) => key)).toEqual(["b", "a"]);
+    });
   });
 
   it("exposes a synchronous material source contract", () => {

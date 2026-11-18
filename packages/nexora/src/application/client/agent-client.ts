@@ -49,7 +49,7 @@ import { ModelProviderError, parseResolvedModel, type ModelProvider, type ModelR
 import { copyImageInputs } from "../agent/image-input.js";
 import { imageInputsFitBudget, type UserImage } from "../../domain/image-input.js";
 import { HeuristicTokenEstimator } from "../../adapters/model/heuristic-token-estimator.js";
-import { compactionSummaryFragmentKey } from "../../domain/compaction.js";
+import { COMPACTION_SUMMARY_FRAGMENT_PRIORITY, compactionSummaryFragmentKey } from "../../domain/compaction.js";
 import type { IdSource } from "../../ports/id-source.js";
 import { nullLogger, type Logger } from "../../ports/logger.js";
 import { nullTelemetry, type Telemetry, type TelemetrySpan } from "../../ports/telemetry.js";
@@ -715,7 +715,7 @@ export class AgentClient {
         windowId: `window-${request.stepId}`,
         itemIds: items.map(({ id }) => id),
         fragments: checkpoint?.summary ? [{
-          key: compactionSummaryFragmentKey(checkpoint.checkpointId), role: "system" as const, priority: 0,
+          key: compactionSummaryFragmentKey(checkpoint.checkpointId), role: "system" as const, priority: COMPACTION_SUMMARY_FRAGMENT_PRIORITY,
           content: checkpoint.summary.text, contentHash: checkpoint.summary.sha256,
         }] : [],
         estimatedTokens: 0,
