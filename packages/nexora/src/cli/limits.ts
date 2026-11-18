@@ -1,4 +1,5 @@
 import { HeuristicTokenEstimator } from "../adapters/model/heuristic-token-estimator.js";
+import { RUNTIME_STEP_SNAPSHOT_LIMITS } from "../application/client/step-snapshot-limits.js";
 import type { StepSnapshotLimits } from "../domain/step-snapshot.js";
 import type { ModelRequestLimits } from "../ports/model-provider.js";
 
@@ -28,9 +29,5 @@ export const requestLimits: ModelRequestLimits = {
   maxImages: 4, maxImageBytes: 524_288, maxTotalImageBytes: 1_048_576, maxEncodedImageBytes: 1_398_112,
 };
 
-export const cliStepSnapshotLimits: StepSnapshotLimits = Object.freeze({
-  maxTools: 8, maxContextItems: 64, maxContextFragments: 8, maxFragmentBytes: 4_096,
-  maxTotalFragmentBytes: 8_192, maxParametersBytes: 1_024, maxToolSchemaBytes: 4_096,
-  maxTotalToolSchemaBytes: 8_192, maxEstimatedTokens: 100_000,
-  jsonValue: Object.freeze({ ...requestLimits.inputJson, maxArrayItems: 64, maxObjectEntries: 64, maxStringBytes: 4_096, maxTotalBytes: 8_192, maxNodes: 512 }),
-});
+// Single source shared with AgentClient (ADR-0050); do not fork a CLI copy.
+export const cliStepSnapshotLimits: StepSnapshotLimits = RUNTIME_STEP_SNAPSHOT_LIMITS;

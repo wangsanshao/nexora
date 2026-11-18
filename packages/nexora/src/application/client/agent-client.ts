@@ -55,6 +55,7 @@ import { nullLogger, type Logger } from "../../ports/logger.js";
 import { nullTelemetry, type Telemetry, type TelemetrySpan } from "../../ports/telemetry.js";
 import type { CommittedCommandResult } from "../actor/thread-actor.js";
 import type { AgentStreamDelta } from "../agent/stream-delta.js";
+import { RUNTIME_STEP_SNAPSHOT_LIMITS } from "./step-snapshot-limits.js";
 
 export interface AgentClientOptions {
   readonly stateRoot: string;
@@ -665,7 +666,7 @@ export class AgentClient {
       recordIds: this.#ids.recordIds,
       internalCommandIds: this.#ids.internalCommandIds,
       stepSnapshotMaterialSource: (request) => this.#material(request),
-      stepSnapshotLimits: stepSnapshotLimits,
+      stepSnapshotLimits: RUNTIME_STEP_SNAPSHOT_LIMITS,
       ...(this.#budget ? { contextBudget: this.#budget } : {}),
       imageInputBudget: {
         limits: { ...this.#requestLimits, maxImageStringBytes: this.#requestLimits.inputJson.maxStringBytes },
@@ -791,16 +792,3 @@ export function isOpaqueStateReplayable(item: ModelItem, model: ResolvedModel): 
     && item.provider === model.provider
     && item.compatibilityKey === model.opaqueStateCompatibilityKey;
 }
-
-const stepSnapshotLimits: ThreadActorOptions["stepSnapshotLimits"] = {
-  maxTools: 8,
-  maxContextItems: 64,
-  maxContextFragments: 8,
-  maxFragmentBytes: 4_096,
-  maxTotalFragmentBytes: 8_192,
-  maxParametersBytes: 1_024,
-  maxToolSchemaBytes: 4_096,
-  maxTotalToolSchemaBytes: 8_192,
-  maxEstimatedTokens: 100_000,
-  jsonValue: { maxDepth: 12, maxArrayItems: 64, maxObjectEntries: 64, maxStringBytes: 4_096, maxNodes: 512, maxTotalBytes: 8_192 },
-};
