@@ -29,9 +29,10 @@ import { McpOAuthError } from "./oauth-errors.js";
 
 const loopbackHosts = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
-/** Authorization servers (and their endpoints) may be https, or http on loopback only. */
+/** Authorization servers (and their endpoints) may be https, or http on loopback only; no credentials, no fragment. */
 export function isAllowedAuthorizationUrl(url: URL): boolean {
   if (url.username !== "" || url.password !== "") return false;
+  if (url.hash !== "") return false;
   return url.protocol === "https:" || (url.protocol === "http:" && loopbackHosts.has(url.hostname));
 }
 

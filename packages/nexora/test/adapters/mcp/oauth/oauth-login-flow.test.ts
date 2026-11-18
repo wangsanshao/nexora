@@ -142,6 +142,15 @@ describe("MCP OAuth login flow (SDK-driven)", () => {
     expect(world.as.some((entry) => entry.path === "/authorize")).toBe(false);
   });
 
+  it("refuses an authorization endpoint that carries a fragment", async () => {
+    const { world, store } = await setup({ authorizationEndpoint: `${"http://127.0.0.1:1"}/authorize#frag` });
+    const begun = await beginLogin(world, store);
+    expect(code(begun.error)).toBe("mcp_oauth_failed");
+    expect(begun.authorizationUrl).toBeUndefined();
+    expect(world.registrations).toBe(0);
+    expect(world.as.some((entry) => entry.path === "/authorize")).toBe(false);
+  });
+
   it("refuses authorization endpoints that are not https or loopback http", async () => {
     const { world, store } = await setup({ authorizationEndpoint: "http://auth.example.test/authorize" });
     const begun = await beginLogin(world, store);
