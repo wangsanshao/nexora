@@ -76,6 +76,7 @@ export async function surfaceOptions(
   const runtime = await createProviderRuntime({
     config: effective, allowModelNetwork: options.allowModelNetwork === true,
     workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd,
+    homeDirectory: options.configuration?.homeDirectory ?? homedir(),
     scriptedProvider: createScriptedChatProvider, signal,
     allowWriteTools: parsed.allowApplyPatch && options.durabilityAcceptance === true,
     ...(mcpTools.length === 0 ? {} : { extraTools: mcpTools }),

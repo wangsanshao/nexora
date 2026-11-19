@@ -218,6 +218,7 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
     const runtime = openai ? await createProviderRuntime({
       config: effective!, allowModelNetwork: runOptions.allowModelNetwork === true,
       workspaceRoot, cwd: options?.cwd ?? ".", signal: lifecycle.signal,
+      homeDirectory: runOptions.configuration?.homeDirectory ?? homedir(),
       scriptedProvider: () => createFakeExecProvider(),
       allowWriteTools: options?.allowApplyPatch === true && runOptions.durabilityAcceptance === true,
       ...(mcpSource === null ? {} : { extraTools: mcpSource.tools }),

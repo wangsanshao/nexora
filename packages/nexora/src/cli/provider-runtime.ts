@@ -1,4 +1,5 @@
 import { validateHeaderValue } from "node:http";
+import { homedir } from "node:os";
 import { SafeCredentialProvider } from "../adapters/credentials/safe-credential-provider.js";
 import { KeychainCredentialSource } from "../adapters/credentials/keychain-credential-source.js";
 import { HeuristicTokenEstimator } from "../adapters/model/heuristic-token-estimator.js";
@@ -17,6 +18,7 @@ import { OpenAiResponsesModelProvider, type OpenAiResponsesStreamClient } from "
 import { createNodeApplyPatchTool } from "../adapters/tools/node-apply-patch-tool.js";
 import { createNodeListFilesTool } from "../adapters/tools/node-list-files-tool.js";
 import { createNodeReadFileTool } from "../adapters/tools/node-read-file-tool.js";
+import { createNodeReadUserContentTool } from "../adapters/tools/node-read-user-content-tool.js";
 import { createNodeSearchTextTool } from "../adapters/tools/node-search-text-tool.js";
 import type { ModelRetryPolicy } from "../application/agent/model-request-retry.js";
 import type { ResolvedConfig } from "../application/config/resolver.js";
@@ -78,6 +80,8 @@ export async function createProviderRuntime(input: {
   readonly allowWriteTools?: boolean;
   /** Tools assembled outside the built-ins, such as MCP servers. */
   readonly extraTools?: readonly ToolDefinition[];
+  /** User home directory for read_user_content; defaults to the process home. */
+  readonly homeDirectory?: string;
 }): Promise<ProviderRuntime> {
   assertNotAborted(input.signal);
   const effective = input.config.config;
@@ -190,6 +194,7 @@ export async function createProviderRuntime(input: {
   assertNotAborted(input.signal);
   const tools = new ToolRegistry();
   tools.register(createNodeReadFileTool({ workspaceRoot: input.workspaceRoot, cwd: input.cwd }));
+  tools.register(createNodeReadUserContentTool({ homeDirectory: input.homeDirectory ?? homedir() }));
   tools.register(createNodeListFilesTool({ workspaceRoot: input.workspaceRoot, cwd: input.cwd }));
   tools.register(createNodeSearchTextTool({ workspaceRoot: input.workspaceRoot, cwd: input.cwd }));
   const writeToolsEnabled = input.allowWriteTools === true;

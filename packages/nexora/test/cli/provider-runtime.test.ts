@@ -119,7 +119,7 @@ describe("createProviderRuntime", () => {
       overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
     });
     expect(writable.tools.snapshot().entries.map((entry) => entry.name)).toEqual([
-      "apply_patch", "list_files", "read_file", "search_text",
+      "apply_patch", "list_files", "read_file", "read_user_content", "search_text",
     ]);
     const gate = writable.sideEffectSafetyGate?.({ tier: "process-crash", reasonCode: null });
     expect(gate).toBeDefined();
@@ -320,7 +320,7 @@ describe("createProviderRuntime", () => {
       provider: "openai", model: runtime.modelName, opaqueStateCompatibilityKey: `openai:${runtime.modelName}:responses`,
     });
     const router = runtime.tools.snapshot();
-    expect(router.entries.map(({ name }) => name)).toEqual(["list_files", "read_file", "search_text"]);
+    expect(router.entries.map(({ name }) => name)).toEqual(["list_files", "read_file", "read_user_content", "search_text"]);
     for (const entry of router.entries) expect(router.resolve(entry.name)).toMatchObject({ sideEffect: "read", backend: { kind: "file" } });
     for (const name of ["apply_patch", "exec", "network", "mcp"]) expect(router.resolve(name)).toBeNull();
     const tool = router.resolve("read_file")!;
@@ -397,7 +397,7 @@ describe("createProviderRuntime", () => {
       const body = JSON.parse(captured.body) as { model: string; tools: { name: string }[]; store: boolean };
       expect(body.model).toBe(runtime.modelName);
       expect(body.store).toBe(false);
-      expect(body.tools.map(({ name }) => name)).toEqual(["list_files", "read_file", "search_text"]);
+      expect(body.tools.map(({ name }) => name)).toEqual(["list_files", "read_file", "read_user_content", "search_text"]);
     }
     assertNoState(input);
   });

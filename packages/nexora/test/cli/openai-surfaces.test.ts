@@ -103,7 +103,7 @@ function assertRequest(server: FakeSseServer, index: number, text: string) {
   const body = JSON.parse(captured.body) as { model: string; store: boolean; stream: boolean; temperature?: number; input: unknown[]; tools: Array<{ name: string; parameters: unknown }> };
   expect(body).toMatchObject({ model, store: false, stream: true });
   expect(body.input).toContainEqual({ role: "user", content: [{ type: "input_text", text }] });
-  expect(body.tools.map((tool) => tool.name)).toEqual(["list_files", "read_file", "search_text"]);
+  expect(body.tools.map((tool) => tool.name)).toEqual(["list_files", "read_file", "read_user_content", "search_text"]);
   expect(body.tools.find((tool) => tool.name === "read_file")?.parameters).toMatchObject({ type: "object", properties: { path: { type: "string" } }, required: ["path"] });
   expect(captured.body).not.toContain(secret);
   return body;
