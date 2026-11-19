@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import { McpConfigError, hasNetworkTransport, parseMcpConfig, summarizeMcpServers } from "../../../src/application/tools/mcp-config.js";
+import { parseJsonc } from "../../../src/adapters/config/jsonc.js";
+import { parseConfigDocument } from "../../../src/application/config/schema.js";
+import { McpConfigError, hasNetworkTransport, parseMcpConfig, spliceMcpServerIntoConfig, summarizeMcpServers } from "../../../src/application/tools/mcp-config.js";
 
 const valid = {
   schemaVersion: 1,
@@ -183,6 +185,60 @@ describe("MCP configuration", () => {
       });
       const withStatus = summarizeMcpServers(config.servers, (server) => server.kind === "http" && server.auth !== undefined ? "needs-login" : "none");
       expect(withStatus.map((entry) => entry["authStatus"])).toEqual(["needs-login", "none"]);
+    });
+  });
+
+  describe("write-back splice", () => {
+    const servers = (text: string): unknown => parseConfigDocument(parseJsonc(text)).mcp?.servers;
+
+    it("appends a server and keeps every other byte (fields, comments, unrelated servers)", () => {
+      const text = `{
+  // operator note
+  "schemaVersion": 1,
+  "allowMcpNetwork": true,
+  "mcp": {
+    "servers": [
+      { "name": "a", "command": "node" }
+    ]
+  }
+}`;
+      const result = spliceMcpServerIntoConfig(text, "b", { name: "b", url: "https://b.example.com/mcp" });
+      expect(result).toContain("// operator note");
+      expect(result).toContain('"allowMcpNetwork": true');
+      expect(result).toContain('{ "name": "a", "command": "node" }');
+      expect(result).toContain('{"name":"b","url":"https://b.example.com/mcp"}');
+      expect(servers(result)).toHaveLength(2);
+      expect((servers(result) as Array<{ name: string }>).map((server) => server.name)).toEqual(["a", "b"]);
+    });
+
+    it("overwrites an existing server by name, leaving its neighbours byte for byte", () => {
+      const text = `{ "schemaVersion": 1, "mcp": { "servers": [ { "name": "a", "command": "one" }, { "name": "b", "command": "two" } ] } }`;
+      const result = spliceMcpServerIntoConfig(text, "a", { name: "a", url: "https://a.example.com/mcp" });
+      expect(result).toContain('{ "name": "b", "command": "two" }');
+      expect(result).toContain('{"name":"a","url":"https://a.example.com/mcp"}');
+      expect(result).not.toContain('"command": "one"');
+      expect(servers(result)).toHaveLength(2);
+    });
+
+    it("inserts an mcp key when the document has none", () => {
+      const result = spliceMcpServerIntoConfig('{ "schemaVersion": 1, "allowMcpNetwork": true }', "x", { name: "x", command: "node" });
+      expect(result).toContain('"allowMcpNetwork": true');
+      expect(result).toContain('"mcp": {"servers": [{"name":"x","command":"node"}]}');
+      expect(servers(result)).toHaveLength(1);
+    });
+
+    it("handles a minimal document and a trailing comma in the array", () => {
+      const fresh = spliceMcpServerIntoConfig('{ "schemaVersion": 1 }\n', "x", { name: "x", command: "node" });
+      expect(fresh.endsWith("\n")).toBe(true);
+      expect(servers(fresh)).toHaveLength(1);
+
+      const trailing = spliceMcpServerIntoConfig('{ "schemaVersion": 1, "mcp": { "servers": [ { "name": "a", "command": "one" }, ] } }', "b", { name: "b", command: "two" });
+      expect(servers(trailing)).toHaveLength(2);
+    });
+
+    it("rejects malformed JSONC and a non-object document", () => {
+      expect(code(() => spliceMcpServerIntoConfig("{ not json", "x", { name: "x", command: "node" }))).toBe("mcp_config_invalid");
+      expect(code(() => spliceMcpServerIntoConfig("[1, 2]", "x", { name: "x", command: "node" }))).toBe("mcp_config_invalid");
     });
   });
 });

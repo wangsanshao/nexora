@@ -2,11 +2,13 @@ import { mcpAuthStatus } from "../../adapters/mcp/oauth/mcp-auth-status.js";
 import { McpOAuthStore } from "../../adapters/mcp/oauth/oauth-store.js";
 import { McpConfigError, summarizeMcpServers } from "../../application/tools/mcp-config.js";
 import { readMcpConfigDocument } from "../mcp-invocation.js";
+import { runMcpAdd } from "./mcp-add.js";
 import { runMcpLogin, runMcpLogout, type McpAuthContext } from "./mcp-login.js";
 import type { CommandIo } from "./shared.js";
 
 /**
- * `mcp status | login | logout`. Login and logout live in `mcp-login.ts`.
+ * `mcp status | login | logout | add`. Login and logout live in `mcp-login.ts`;
+ * `add` lives in `mcp-add.ts`.
  *
  * Status prints the configured MCP servers without starting them.
  *
@@ -24,6 +26,7 @@ import type { CommandIo } from "./shared.js";
 export async function runMcpCommand(args: readonly string[], io: CommandIo, context: McpAuthContext): Promise<number> {
   if (args[0] === "login") return runMcpLogin(args.slice(1), io, context);
   if (args[0] === "logout") return runMcpLogout(args.slice(1), io, context);
+  if (args[0] === "add") return runMcpAdd(args.slice(1), io, context);
   if (args[0] !== "status") {
     io.stderr.write("mcp_unknown_command\n");
     return 2;
