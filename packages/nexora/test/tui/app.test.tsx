@@ -397,6 +397,77 @@ describe("TuiApp", () => {
     app.unmount();
   });
 
+  describe("multiline paste and newline keys", () => {
+    // Bracketed paste wraps the pasted text in `\x1b[200~` … `\x1b[201~`, which
+    // Ink routes to `usePaste` so it stays decoupled from the Enter key.
+    const bracketed = (text: string): string => `\u001b[200~${text}\u001b[201~`;
+
+    it("preserves a multi-line paste, normalising CRLF, instead of submitting it", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write(bracketed("first line\r\nsecond line"));
+      await flush();
+      expect(session.submissions).toEqual([]);
+      expect(app.lastFrame()).toContain("first line");
+      expect(app.lastFrame()).toContain("second line");
+
+      app.stdin.write("\r");
+      await flush();
+      expect(session.submissions).toEqual(["first line\nsecond line"]);
+      app.unmount();
+    });
+
+    it("inserts a newline on Shift+Enter instead of submitting", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("a");
+      app.stdin.write("\u001b[13;2u"); // kitty keyboard protocol Shift+Enter
+      app.stdin.write("b");
+      await flush();
+      expect(session.submissions).toEqual([]);
+
+      app.stdin.write("\r");
+      await flush();
+      expect(session.submissions).toEqual(["a\nb"]);
+      app.unmount();
+    });
+
+    it("inserts a newline on Ctrl+J instead of submitting", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("x");
+      app.stdin.write("\n"); // Ctrl+J linefeed
+      app.stdin.write("y");
+      await flush();
+      expect(session.submissions).toEqual([]);
+
+      app.stdin.write("\r");
+      await flush();
+      expect(session.submissions).toEqual(["x\ny"]);
+      app.unmount();
+    });
+
+    it("collapses a large paste to a placeholder and expands it on submit", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      const big = "word ".repeat(300); // 1500 chars, above the 1000-char threshold
+      app.stdin.write(bracketed(big));
+      await flush();
+      expect(session.submissions).toEqual([]);
+      expect(app.lastFrame()).toContain("[Pasted Content 1500 chars]");
+      expect(app.lastFrame()).not.toContain("word word");
+
+      app.stdin.write("\r");
+      await flush();
+      expect(session.submissions).toEqual([big]);
+      app.unmount();
+    });
+  });
+
   it("composes and submits a message, then interrupts before exiting", async () => {
     const session = new FakeSession(baseView());
     const exits: number[] = [];
@@ -465,7 +536,7 @@ describe("TuiApp", () => {
     app.stdin.write("\u001b");
     await flush();
     expect(app.lastFrame()).not.toContain("resume · 2 thread(s)");
-    expect(app.lastFrame()).toContain("ready · scripted-chat · Enter sends · Ctrl+R resume · /model · /attach <path>");
+    expect(app.lastFrame()).toContain("ready · scripted-chat · Enter sends · Shift+Enter newline · Ctrl+R resume · /model · /attach <path>");
     app.unmount();
   });
 
@@ -681,7 +752,7 @@ describe("TuiApp", () => {
     const frame = stripAnsi(stdout.frames.at(-1) ?? "");
     expect(frame).toContain("scripted-chat · scripted · 20%");
     // The key hints stay last so discoverability does not depend on the order.
-    expect(frame).toContain("Enter sends · Ctrl+R resume");
+    expect(frame).toContain("Enter sends · Shift+Enter newline · Ctrl+R resume");
   });
 
   describe("startup card and composer", () => {

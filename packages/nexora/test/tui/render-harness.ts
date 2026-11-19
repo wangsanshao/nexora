@@ -21,6 +21,10 @@ export class FakeStdout extends EventEmitter {
   }
 
   write(frame: string): boolean {
+    // Ink's bracketed-paste mode toggles (from `usePaste`) are terminal
+    // protocol control writes, not render output, so they must not count as
+    // frames.
+    if (frame === "\u001B[?2004h" || frame === "\u001B[?2004l") return true;
     this.frames.push(String(frame));
     return true;
   }
