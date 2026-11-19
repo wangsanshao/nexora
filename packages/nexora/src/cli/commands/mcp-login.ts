@@ -66,7 +66,8 @@ interface ParsedArguments {
 function parseArguments(args: readonly string[], allowed: readonly string[]): ParsedArguments | undefined {
   let server: string | undefined;
   let configPath: string | null = null;
-  let open = false;
+  // The browser opens by default; `--no-open` opts back into print-only.
+  let open = true;
   let callbackPort: number | null = null;
   let allowMcpNetwork = false;
   const seen = new Set<string>();
@@ -91,6 +92,7 @@ function parseArguments(args: readonly string[], allowed: readonly string[]): Pa
       if (port < mcpLimits.minCallbackPort || port > mcpLimits.maxCallbackPort) return undefined;
       callbackPort = port;
     } else if (arg === "--open") open = true;
+    else if (arg === "--no-open") open = false;
     else if (arg === "--allow-mcp-network") allowMcpNetwork = true;
   }
   if (server === undefined || !serverNamePattern.test(server)) return undefined;
@@ -182,7 +184,7 @@ function storeFor(context: McpAuthContext): McpOAuthStore {
 }
 
 export async function runMcpLogin(args: readonly string[], io: CommandIo, context: McpAuthContext): Promise<number> {
-  const parsed = parseArguments(args, ["--config", "--open", "--callback-port", "--allow-mcp-network"]);
+  const parsed = parseArguments(args, ["--config", "--open", "--no-open", "--callback-port", "--allow-mcp-network"]);
   if (parsed === undefined) return usage(io, "mcp_login_invalid_arguments");
   const target = resolveTarget(parsed, context, true);
   if (!target.ok) return usage(io, target.code);

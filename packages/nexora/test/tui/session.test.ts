@@ -452,6 +452,59 @@ describe("TuiSession", () => {
     }
   }, 30_000);
 
+  it("tracks /mcp login from awaiting-browser to done and surfaces the URL", async () => {
+    const client = await openClient(tempRoot());
+    const gate = deferred();
+    const session = new TuiSession(client, {
+      projection: false,
+      loginMcp: async (_server, onUrl) => {
+        onUrl("https://auth.example/authorize?state=abc");
+        await gate.promise;
+        return { ok: true };
+      },
+    });
+    try {
+      expect(session.view().mcpLogin).toBeNull();
+      const running = session.loginMcp("remote");
+      await until(() => session.view().mcpLogin?.phase === "awaiting-browser");
+      expect(session.view().mcpLogin).toEqual({ server: "remote", phase: "awaiting-browser" });
+      expect(session.view().notice).toContain("https://auth.example/authorize");
+      gate.release();
+      await running;
+      expect(session.view().mcpLogin).toEqual({ server: "remote", phase: "done" });
+      expect(session.view().notice).toBe("MCP remote authenticated");
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("reports a failed /mcp login with its code", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, {
+      projection: false,
+      loginMcp: async () => ({ ok: false, code: "mcp_oauth_failed (mcp_login_denied)" }),
+    });
+    try {
+      await session.loginMcp("remote");
+      expect(session.view().mcpLogin).toEqual({ server: "remote", phase: "failed", code: "mcp_oauth_failed (mcp_login_denied)" });
+      expect(session.view().notice).toBe("MCP login failed: mcp_oauth_failed (mcp_login_denied)");
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("reports when /mcp login is unavailable", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false });
+    try {
+      await session.loginMcp("remote");
+      expect(session.view().mcpLogin).toBeNull();
+      expect(session.view().notice).toBe("MCP login is unavailable");
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
   it("opens the /skill picker, moves and confirms a skill name", async () => {
     const client = await openClient(tempRoot());
     const skills = [

@@ -29,6 +29,7 @@ function view(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     attachments: [],
     help: null,
     mcpPanel: null,
+    mcpLogin: null,
     skillPicker: null,
     rulePanel: null,
     ...overrides,

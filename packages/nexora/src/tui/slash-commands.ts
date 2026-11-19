@@ -64,7 +64,7 @@ export const slashCommands: readonly SlashCommand[] = Object.freeze([
   { name: "/attach", description: "attach an image: /attach <path>", takesArgument: true },
   { name: "/detach", description: "clear attached images", takesArgument: false },
   { name: "/help", description: "list commands and where they come from", takesArgument: false },
-  { name: "/mcp", description: "list MCP servers and connection status", takesArgument: false },
+  { name: "/mcp", description: "list MCP servers, or /mcp login <name> to authorize", takesArgument: true },
   { name: "/skill", description: "insert a skill by name", takesArgument: false },
   { name: "/rule", description: "list rules from ~/.nexora/rules", takesArgument: false },
 ]);

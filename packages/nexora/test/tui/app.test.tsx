@@ -48,6 +48,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     attachments: [],
     help: null,
     mcpPanel: null,
+    mcpLogin: null,
     skillPicker: null,
     rulePanel: null,
     ...overrides,
@@ -88,6 +89,7 @@ class FakeSession implements TuiSessionPort {
   closed = false;
   readonly attached: string[] = [];
   readonly modelCommands: string[] = [];
+  readonly logins: string[] = [];
   mcpServers: readonly TuiMcpServerSummary[] = [];
   skills: readonly TuiSkillSummary[] = [];
   rules: readonly TuiRuleSummary[] = [];
@@ -242,6 +244,10 @@ class FakeSession implements TuiSessionPort {
     this.attached.length = 0;
     this.#view = { ...this.#view, attachments: [] };
     this.#notify();
+  }
+
+  loginMcp(server: string): void {
+    this.logins.push(server);
   }
 
   close(): void {
@@ -877,6 +883,27 @@ describe("TuiApp", () => {
       await flush();
       expect(session.submissions).toEqual(["/usr/bin/env why is this here"]);
       app.unmount();
+    });
+
+    it("routes /mcp login <name> to the session and explains a malformed /mcp", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/mcp login remote\r");
+      await flush();
+      expect(session.logins).toEqual(["remote"]);
+      expect(session.submissions).toEqual([]);
+      expect(session.view().mcpPanel).toBeNull();
+      app.unmount();
+
+      const malformed = new FakeSession(baseView());
+      const other = render(<TuiApp session={malformed} onExit={() => undefined} />);
+      other.stdin.write("/mcp login\r");
+      await flush();
+      expect(other.lastFrame()).toContain("! Usage: /mcp [login <name>]");
+      expect(malformed.logins).toEqual([]);
+      expect(malformed.submissions).toEqual([]);
+      other.unmount();
     });
 
     it("explains /attach without a path and /detach with one, keeping the input", async () => {

@@ -177,7 +177,7 @@ export const commands: readonly CliCommand[] = Object.freeze([
       usage: [],
       entries: [
         { label: "mcp status --config <path>", text: "Inspect configured MCP servers without starting them" },
-        { label: "mcp login", text: "Authorize an OAuth MCP server <server> --allow-mcp-network [--config <path>] [--open] [--callback-port <n>]" },
+        { label: "mcp login", text: "Authorize an OAuth MCP server <server> --allow-mcp-network [--config <path>] [--no-open] [--callback-port <n>]" },
         { label: "mcp logout", text: "Clear the saved OAuth credentials of <server> [--config <path>] (local only; nothing is revoked)" },
       ],
     },

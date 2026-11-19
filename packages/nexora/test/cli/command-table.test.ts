@@ -65,7 +65,7 @@ describe("command table", () => {
     const mcp = commandNamed("mcp");
     expect(mcp.help.entries.map((entry) => entry.label)).toEqual(["mcp status --config <path>", "mcp login", "mcp logout"]);
     const login = mcp.help.entries.find((entry) => entry.label === "mcp login")!.text;
-    for (const flag of ["<server>", "--allow-mcp-network", "--config <path>", "--open", "--callback-port <n>"]) expect(login).toContain(flag);
+    for (const flag of ["<server>", "--allow-mcp-network", "--config <path>", "--no-open", "--callback-port <n>"]) expect(login).toContain(flag);
     expect(mcp.help.entries.find((entry) => entry.label === "mcp logout")!.text).toContain("local only");
     expect(mcp.ownFlags).toEqual(["--config"]);
     expect(HELP_TEXT).toContain("mcp login");
