@@ -123,6 +123,70 @@ describe("ContextAssembler (ADR-0051)", () => {
     expect(fragments.map((fragment) => fragment.key)).toEqual(["rule:user:real.md"]);
   });
 
+  it("uses a frontmatter name (without .md) as the fragment key", () => {
+    const fragments = assembleContextFragments({
+      homeDirectory: "/home/u",
+      readRuleFile: () => missing,
+      readRuleDirectory: () => ({
+        entries: [{ name: "code-style", content: "be concise", bytes: 10 }],
+        skipped: [],
+      }),
+    });
+    expect(fragments).toEqual([{
+      key: rulesDirectoryFragmentKey("code-style"),
+      role: "system",
+      priority: RULES_DIRECTORY_FRAGMENT_PRIORITY,
+      content: "be concise",
+      contentHash: hashText("be concise"),
+    }]);
+    expect(rulesDirectoryFragmentKey("code-style")).toBe("rule:user:code-style");
+  });
+
+  it("skips and logs a rule whose name collides with the AGENTS.md key", () => {
+    const warn = vi.fn();
+    const logger = { ...nullLogger, warn };
+    const fragments = assembleContextFragments({
+      homeDirectory: "/home/u",
+      readRuleFile: () => missing,
+      readRuleDirectory: () => ({
+        entries: [{ name: "AGENTS.md", content: "should not inject", bytes: 1 }],
+        skipped: [],
+      }),
+      logger,
+    });
+    expect(fragments).toEqual([]);
+    expect(warn).toHaveBeenCalledWith("context.rule.name_conflict", { name: "AGENTS.md", reason: "reserved" });
+    // The log carries only name and reason, never content or a path.
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("/home/u");
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("should not inject");
+  });
+
+  it("deduplicates rules by final key, keeping the first by file name", () => {
+    const warn = vi.fn();
+    const logger = { ...nullLogger, warn };
+    const fragments = assembleContextFragments({
+      homeDirectory: "/home/u",
+      readRuleFile: () => missing,
+      readRuleDirectory: () => ({
+        entries: [
+          { name: "shared", content: "first", bytes: 5 },
+          { name: "shared", content: "second", bytes: 6 },
+        ],
+        skipped: [],
+      }),
+      logger,
+    });
+    expect(fragments).toEqual([{
+      key: rulesDirectoryFragmentKey("shared"),
+      role: "system",
+      priority: RULES_DIRECTORY_FRAGMENT_PRIORITY,
+      content: "first",
+      contentHash: hashText("first"),
+    }]);
+    expect(warn).toHaveBeenCalledWith("context.rule.name_conflict", { name: "shared", reason: "duplicate" });
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("second");
+  });
+
   it("does not read or inject when no home is configured", () => {
     const readFile = vi.fn<() => ReturnType<UserRuleFileReader>>(() => ok("x"));
     const readDirectory = vi.fn<() => ReturnType<UserRuleDirectoryReader>>(() => noDirectory);

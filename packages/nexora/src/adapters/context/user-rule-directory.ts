@@ -3,7 +3,7 @@ import path from "node:path";
 
 import { configurationHome } from "../config/config-files.js";
 import { optionalStat } from "../fs/bounded-file.js";
-import { readRuleFileBytes, type UserRuleReadFailure } from "./rule-file-read.js";
+import { parseRuleMarkdown, readRuleFileBytes, type UserRuleReadFailure } from "./rule-file-read.js";
 
 /**
  * Scans the user-layer rules directory `<home>/.nexora/rules/*.md` (ADR-0051).
@@ -30,14 +30,28 @@ export const userRuleDirectoryName = "rules";
 export const maximumUserRuleFiles = 8;
 
 export interface UserRuleDirectoryEntry {
-  /** File name including the `.md` extension, e.g. `code-style.md`. */
+  /**
+   * Resolved fragment name: the frontmatter `name` (no `.md`) when present,
+   * otherwise the file name including the `.md` extension (e.g. `code-style.md`).
+   */
   readonly name: string;
+  /** Optional frontmatter `description`; metadata only, not injected this phase. */
+  readonly description?: string;
+  /** Rule body: the frontmatter-stripped text when present, otherwise the whole file. */
   readonly content: string;
   readonly bytes: number;
 }
 
 /** Reasons a rule file was skipped whole; "missing" never appears here because it is directory-level. */
-export type UserRuleSkipReason = "too_large" | "not_utf8" | "unsafe_file" | "unreadable" | "too_many_files";
+export type UserRuleSkipReason =
+  | "too_large"
+  | "not_utf8"
+  | "unsafe_file"
+  | "unreadable"
+  | "too_many_files"
+  | "disabled"
+  | "name_too_long"
+  | "invalid_frontmatter";
 
 export interface UserRuleDirectoryResult {
   readonly entries: readonly UserRuleDirectoryEntry[];
@@ -145,7 +159,23 @@ export function readUserRuleDirectory(homeDirectory: string): UserRuleDirectoryR
       }
       continue;
     }
-    entries.push({ name, content: read.content, bytes: read.bytes });
+    // An optional frontmatter block can rename the rule, disable it, or add
+    // metadata; a structurally invalid block or over-long name skips the rule.
+    const parsed = parseRuleMarkdown(read.content, name);
+    if (!parsed.ok) {
+      skipped.push(parsed.code);
+      continue;
+    }
+    if (!parsed.value.enabled) {
+      skipped.push("disabled");
+      continue;
+    }
+    entries.push({
+      name: parsed.value.name,
+      ...(parsed.value.description === undefined ? {} : { description: parsed.value.description }),
+      content: parsed.value.body,
+      bytes: read.bytes,
+    });
   }
 
   return { entries, skipped };
