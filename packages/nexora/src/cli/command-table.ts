@@ -177,6 +177,7 @@ export const commands: readonly CliCommand[] = Object.freeze([
       usage: [],
       entries: [
         { label: "mcp status --config <path>", text: "Inspect configured MCP servers without starting them" },
+        { label: "mcp add", text: "Record a server in ~/.nexora/config.jsonc: <name> <url> or <name> --command <cmd> [args...] (auto-detects OAuth)" },
         { label: "mcp login", text: "Authorize an OAuth MCP server <server> --allow-mcp-network [--config <path>] [--no-open] [--callback-port <n>]" },
         { label: "mcp logout", text: "Clear the saved OAuth credentials of <server> [--config <path>] (local only; nothing is revoked)" },
       ],
