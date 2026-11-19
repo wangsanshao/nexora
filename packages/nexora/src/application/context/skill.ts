@@ -20,6 +20,8 @@ export interface DiscoveredSkill {
   readonly description: string;
   /** SKILL.md body (frontmatter removed). Injected verbatim (bounded) on an explicit mention. */
   readonly body: string;
+  /** Whether the skill is active. `enabled: false` excludes it from the catalog and `$name` mentions. */
+  readonly enabled: boolean;
 }
 
 /**
@@ -108,11 +110,12 @@ function splitFrontmatter(text: string): { readonly lines: readonly string[]; re
 /**
  * Parses a SKILL.md document (ADR-0052). The frontmatter is required: it must
  * start with a `---` line and end with a closing `---` line. Fields are a small
- * `key: value` subset — `name` (optional, falls back to the directory name) and
- * `description` (required). Unknown fields are ignored, never mapped to config
- * or policy. A structurally invalid frontmatter, an over-long name, or a
- * missing description fails the skill (it is skipped and logged, never a Turn
- * failure).
+ * `key: value` subset — `name` (optional, falls back to the directory name),
+ * `description` (required) and `enabled` (optional, defaults to `true`; only
+ * the literals `true`/`false` are valid, anything else is an invalid
+ * frontmatter). Unknown fields are ignored, never mapped to config or policy.
+ * A structurally invalid frontmatter, an over-long name, or a missing
+ * description fails the skill (it is skipped and logged, never a Turn failure).
  */
 export function parseSkillMarkdown(source: string, fallbackName: string): SkillFrontmatterResult {
   if (source.includes("\0")) return { ok: false, code: "invalid_frontmatter" };
@@ -122,6 +125,7 @@ export function parseSkillMarkdown(source: string, fallbackName: string): SkillF
 
   let name: string | undefined;
   let description: string | undefined;
+  let enabled = true;
   let skippingBlock = false;
   for (const line of split.lines) {
     if (line.trim().length === 0 || line.trimStart().startsWith("#")) continue;
@@ -144,6 +148,13 @@ export function parseSkillMarkdown(source: string, fallbackName: string): SkillF
       description = sanitizeDisplayText(stripQuotes(rawValue), maximumSkillDescriptionChars);
       continue;
     }
+    if (key === "enabled") {
+      const value = stripQuotes(rawValue);
+      if (value === "true") enabled = true;
+      else if (value === "false") enabled = false;
+      else return { ok: false, code: "invalid_frontmatter" };
+      continue;
+    }
     // Unknown fields are ignored.
   }
 
@@ -160,6 +171,7 @@ export function parseSkillMarkdown(source: string, fallbackName: string): SkillF
       name: resolvedName,
       description,
       body: split.body.replace(/^(?:[ \t]*\n)+/u, "").trimEnd(),
+      enabled,
     },
   };
 }
@@ -192,6 +204,9 @@ export function buildSkillCatalog(
   let truncatedDescriptions = 0;
   let omittedSkills = 0;
   for (const skill of skills) {
+    // A disabled skill is excluded before any budget trimming: it is never in
+    // the catalog, and never counted as a trimmed/omitted entry.
+    if (!skill.enabled) continue;
     const full = `- ${skill.name}: ${skill.description}\n`;
     if (content.length + full.length <= maxChars) {
       content += full;
@@ -237,7 +252,8 @@ const linkPattern = /\[(\$?[^\]\n]+)\]\([^)\n]*\)/gu;
  */
 export function detectSkillMentions(text: string, skills: readonly DiscoveredSkill[]): readonly string[] {
   if (skills.length === 0) return [];
-  const byName = new Map(skills.map((skill) => [skill.name, skill]));
+  // Disabled skills never resolve: they are not injected on a `$name` mention.
+  const byName = new Map(skills.filter((skill) => skill.enabled).map((skill) => [skill.name, skill]));
   const mentioned = new Set<string>();
   for (const match of text.matchAll(sigilPattern)) {
     const token = match[1]!;

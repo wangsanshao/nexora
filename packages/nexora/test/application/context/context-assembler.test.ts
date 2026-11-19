@@ -24,7 +24,7 @@ import { nullLogger } from "../../../src/ports/logger.js";
 const ok = (content: string): ReturnType<UserRuleFileReader> => ({ ok: true, content, bytes: Buffer.byteLength(content, "utf8") });
 const missing: ReturnType<UserRuleFileReader> = { ok: false, reason: "missing" };
 const noDirectory: ReturnType<UserRuleDirectoryReader> = { entries: [], skipped: [] };
-const skillEntry = (name: string, description: string, body = "body"): DiscoveredSkill => ({ name, description, body });
+const skillEntry = (name: string, description: string, body = "body", enabled = true): DiscoveredSkill => ({ name, description, body, enabled });
 const skillScan = (skills: readonly DiscoveredSkill[] = []): ReturnType<SkillDiscoverer> => ({ skills, skipped: [] });
 
 describe("ContextAssembler (ADR-0051)", () => {
@@ -273,5 +273,43 @@ describe("ContextAssembler skills (ADR-0052)", () => {
     expect(warn.mock.calls.map((call) => call[0])).toEqual(["context.skill.skipped", "context.skill.skipped"]);
     expect(warn.mock.calls.map((call) => call[1]!.reason)).toEqual(["missing_description", "not_utf8"]);
     expect(JSON.stringify(warn.mock.calls)).not.toContain("SKILL.md");
+  });
+
+  it("excludes disabled skills from the catalog and logs a name+reason warn", () => {
+    const warn = vi.fn();
+    const logger = { ...nullLogger, warn };
+    const fragments = assembleContextFragments({
+      homeDirectory: "/home/u",
+      readRuleFile: () => missing,
+      discoverSkills: () => skillScan([skillEntry("on", "on desc"), skillEntry("off", "off desc", "OFF BODY", false)]),
+      logger,
+    });
+    const content = "## Skills\n- on: on desc\n";
+    expect(fragments).toEqual([{
+      key: SKILL_CATALOG_FRAGMENT_KEY,
+      role: "system",
+      priority: SKILL_CATALOG_FRAGMENT_PRIORITY,
+      content,
+      contentHash: hashText(content),
+    }]);
+    expect(warn.mock.calls.map((call) => call[0])).toEqual(["context.skill.disabled"]);
+    expect(warn.mock.calls.map((call) => call[1])).toEqual([{ name: "off", reason: "disabled" }]);
+    // The disabled warn carries only name + reason, never the body or a path.
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("OFF BODY");
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("SKILL.md");
+  });
+
+  it("does not inject a disabled skill on a $name mention", () => {
+    const fragments = assembleContextFragments({
+      homeDirectory: "/home/u",
+      readRuleFile: () => missing,
+      prompt: "run $off and $on",
+      discoverSkills: () => skillScan([skillEntry("on", "on desc", "ON BODY"), skillEntry("off", "off desc", "OFF BODY", false)]),
+    });
+    expect(fragments.map((fragment) => fragment.key)).toEqual([
+      SKILL_CATALOG_FRAGMENT_KEY,
+      skillExplicitFragmentKey("on"),
+    ]);
+    expect(fragments.some((fragment) => fragment.key === skillExplicitFragmentKey("off"))).toBe(false);
   });
 });

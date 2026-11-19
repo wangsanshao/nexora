@@ -235,4 +235,28 @@ describe("AgentClient skills (ADR-0052)", () => {
       await client.close();
     }
   }, 30_000);
+
+  it("excludes a disabled skill from the catalog and from $name injection", async () => {
+    const fixture = makeCommandHome();
+    putSkill(fixture, "on", "Enabled skill", "ON BODY");
+    putCommandFile(
+      path.join(fixture.home, ".nexora", "skills"),
+      "off/SKILL.md",
+      "---\nname: off\ndescription: Disabled skill\nenabled: false\n---\nOFF BODY",
+    );
+    const stateRoot = path.join(fixture.root, "state");
+    const seen: ModelRequest[] = [];
+    const client = await AgentClient.open(options(stateRoot, textProvider("ok", seen), fixture.home));
+    try {
+      expect((await client.runTurn("run $on and $off")).status).toBe("completed");
+      const catalog = "## Skills\n- on: Enabled skill\n";
+      const body = "<skill>\nON BODY\n</skill>";
+      expect(seen[0]!.snapshot.context.fragments).toEqual([
+        { key: SKILL_CATALOG_FRAGMENT_KEY, role: "system", priority: SKILL_CATALOG_FRAGMENT_PRIORITY, content: catalog, contentHash: hashText(catalog) },
+        { key: skillExplicitFragmentKey("on"), role: "system", priority: SKILL_EXPLICIT_FRAGMENT_PRIORITY, content: body, contentHash: hashText(body) },
+      ]);
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
 });

@@ -15,8 +15,8 @@ import {
 } from "../../../src/application/context/skill.js";
 import { COMPACTION_SUMMARY_FRAGMENT_PRIORITY } from "../../../src/domain/compaction.js";
 
-function skill(name: string, description: string, body = "body"): DiscoveredSkill {
-  return { name, description, body };
+function skill(name: string, description: string, body = "body", enabled = true): DiscoveredSkill {
+  return { name, description, body, enabled };
 }
 
 describe("SKILL.md frontmatter parsing (ADR-0052)", () => {
@@ -36,7 +36,7 @@ describe("SKILL.md frontmatter parsing (ADR-0052)", () => {
     const result = parseSkillMarkdown(source, "fallback");
     expect(result).toEqual({
       ok: true,
-      value: { name: "deploy", description: "Deploy the service", body: "# Deploy\nRun the deploy." },
+      value: { name: "deploy", description: "Deploy the service", body: "# Deploy\nRun the deploy.", enabled: true },
     });
   });
 
@@ -44,7 +44,7 @@ describe("SKILL.md frontmatter parsing (ADR-0052)", () => {
     const source = ["---", "description: Do a thing", "---", "body"].join("\n");
     expect(parseSkillMarkdown(source, "dir-name")).toEqual({
       ok: true,
-      value: { name: "dir-name", description: "Do a thing", body: "body" },
+      value: { name: "dir-name", description: "Do a thing", body: "body", enabled: true },
     });
   });
 
@@ -89,6 +89,44 @@ describe("SKILL.md frontmatter parsing (ADR-0052)", () => {
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.value.description).toBe("Build for AWS: ECS");
   });
+
+  it("defaults enabled to true when the field is absent", () => {
+    const result = parseSkillMarkdown("---\nname: x\ndescription: y\n---\nbody", "dir");
+    expect(result).toEqual({
+      ok: true,
+      value: { name: "x", description: "y", body: "body", enabled: true },
+    });
+  });
+
+  it("accepts an explicit enabled: true", () => {
+    const result = parseSkillMarkdown("---\nname: x\ndescription: y\nenabled: true\n---\nbody", "dir");
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.value.enabled).toBe(true);
+  });
+
+  it("accepts enabled: false (a valid, disabled skill)", () => {
+    const result = parseSkillMarkdown("---\nname: x\ndescription: y\nenabled: false\n---\nbody", "dir");
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.value.enabled).toBe(false);
+  });
+
+  it("strips quotes from the enabled value, like name and description", () => {
+    expect(parseSkillMarkdown("---\ndescription: y\nenabled: \"false\"\n---\nbody", "dir"))
+      .toEqual({ ok: true, value: { name: "dir", description: "y", body: "body", enabled: false } });
+  });
+
+  it("fails with invalid_frontmatter when enabled is not true/false", () => {
+    for (const bad of ["maybe", "yes", "0", "1", "TRUE", "False"]) {
+      expect(parseSkillMarkdown(`---\nname: x\ndescription: y\nenabled: ${bad}\n---\nbody`, "dir"))
+        .toEqual({ ok: false, code: "invalid_frontmatter" });
+    }
+  });
+
+  it("still requires name and description for a disabled skill", () => {
+    // enabled: false does not waive the required fields.
+    expect(parseSkillMarkdown("---\nname: x\nenabled: false\n---\nbody", "dir"))
+      .toEqual({ ok: false, code: "missing_description" });
+  });
 });
 
 describe("skill catalog composition and trimming (ADR-0052)", () => {
@@ -99,6 +137,19 @@ describe("skill catalog composition and trimming (ADR-0052)", () => {
 
   it("returns no content when there are no skills", () => {
     expect(buildSkillCatalog([])).toEqual({ content: "", truncatedDescriptions: 0, omittedSkills: 0 });
+  });
+
+  it("excludes disabled skills without counting them as trimmed or omitted", () => {
+    const catalog = buildSkillCatalog([
+      skill("a", "alpha"),
+      skill("off", "hidden", "body", false),
+      skill("b", "beta"),
+    ]);
+    expect(catalog).toEqual({
+      content: "## Skills\n- a: alpha\n- b: beta\n",
+      truncatedDescriptions: 0,
+      omittedSkills: 0,
+    });
   });
 
   it("drops descriptions first, then omits entire lines when the budget is exhausted", () => {
@@ -164,6 +215,14 @@ describe("skill mention detection (ADR-0052)", () => {
 
   it("returns an empty list when there are no skills", () => {
     expect(detectSkillMentions("$anything", [])).toEqual([]);
+  });
+
+  it("does not resolve a disabled skill via $name or the link form", () => {
+    const withDisabled = [skill("deploy", "deploy it"), skill("off", "off skill", "body", false)];
+    expect(detectSkillMentions("run $off now", withDisabled)).toEqual([]);
+    expect(detectSkillMentions("see [off](./skills/off/SKILL.md)", withDisabled)).toEqual([]);
+    // An enabled skill beside a disabled one still resolves.
+    expect(detectSkillMentions("run $deploy and $off", withDisabled)).toEqual(["deploy"]);
   });
 });
 

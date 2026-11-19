@@ -121,6 +121,13 @@ export function assembleContextFragments(options: ContextAssemblerOptions = {}):
   }
 
   const skills = scan.skills;
+  for (const skill of skills) {
+    // A disabled skill is a valid, intentional off-switch: log name + reason
+    // only (never a path or body) so operators can see which skill is off.
+    if (!skill.enabled) {
+      logger?.warn("context.skill.disabled", { name: skill.name, reason: "disabled" });
+    }
+  }
   const catalog = buildSkillCatalog(skills);
   if (catalog.content.length > 0) {
     fragments.push(makeFragment(SKILL_CATALOG_FRAGMENT_KEY, SKILL_CATALOG_FRAGMENT_PRIORITY, catalog.content.normalize("NFC")));

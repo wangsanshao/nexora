@@ -51,7 +51,7 @@ describe("skill directory discovery (ADR-0052)", () => {
     const { skills, skipped } = discoverSkills(fixture.home);
     expect(skipped).toEqual([]);
     expect(skills.map((skill) => skill.name)).toEqual(["alpha", "mid", "zeta"]);
-    expect(skills[0]).toEqual({ name: "alpha", description: "the first", body: "body of alpha" });
+    expect(skills[0]).toEqual({ name: "alpha", description: "the first", body: "body of alpha", enabled: true });
   });
 
   it("ignores a stray file directly in the skills root", () => {
@@ -86,6 +86,20 @@ describe("skill directory discovery (ADR-0052)", () => {
     const fixture = makeCommandHome();
     putSkill(fixture, "nodesc", "---\nname: nodesc\n---\nbody");
     expect(discoverSkills(fixture.home).skipped).toEqual(["missing_description"]);
+  });
+
+  it("discovers a disabled skill with enabled: false (not skipped)", () => {
+    const fixture = makeCommandHome();
+    putSkill(fixture, "off", "---\nname: off\ndescription: disabled skill\nenabled: false\n---\nbody");
+    const { skills, skipped } = discoverSkills(fixture.home);
+    expect(skipped).toEqual([]);
+    expect(skills).toEqual([{ name: "off", description: "disabled skill", body: "body", enabled: false }]);
+  });
+
+  it("skips a skill whose enabled value is invalid with invalid_frontmatter", () => {
+    const fixture = makeCommandHome();
+    putSkill(fixture, "bad", "---\nname: bad\ndescription: d\nenabled: maybe\n---\nbody");
+    expect(discoverSkills(fixture.home).skipped).toEqual(["invalid_frontmatter"]);
   });
 
   posixIt("skips a symlinked skill directory", () => {
