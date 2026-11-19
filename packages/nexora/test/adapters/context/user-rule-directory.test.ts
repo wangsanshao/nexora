@@ -53,9 +53,9 @@ describe("user rule directory scan (ADR-0051)", () => {
     putRule(fixture, "middle.md", "mmm");
     expect(readUserRuleDirectory(fixture.home)).toEqual({
       entries: [
-        { name: "alpha.md", content: "aaa", bytes: 3 },
-        { name: "middle.md", content: "mmm", bytes: 3 },
-        { name: "zeta.md", content: "zzz", bytes: 3 },
+        { name: "alpha.md", description: undefined, content: "aaa", bytes: 3 },
+        { name: "middle.md", description: undefined, content: "mmm", bytes: 3 },
+        { name: "zeta.md", description: undefined, content: "zzz", bytes: 3 },
       ],
       skipped: [],
     });
@@ -145,7 +145,72 @@ describe("user rule directory scan (ADR-0051)", () => {
     const content = "x".repeat(maximumUserRuleFileBytes);
     putRule(fixture, "max.md", content);
     const result = readUserRuleDirectory(fixture.home);
-    expect(result.entries).toEqual([{ name: "max.md", content, bytes: maximumUserRuleFileBytes }]);
+    expect(result.entries).toEqual([{ name: "max.md", description: undefined, content, bytes: maximumUserRuleFileBytes }]);
+    expect(result.skipped).toEqual([]);
+  });
+
+  it("resolves a frontmatter name into the entry name and strips the frontmatter", () => {
+    const fixture = makeCommandHome();
+    const source = "---\nname: Code Style\n---\nBe concise.\n";
+    putRule(fixture, "code.md", source);
+    const result = readUserRuleDirectory(fixture.home);
+    expect(result.entries).toEqual([{
+      name: "Code Style",
+      description: undefined,
+      content: "Be concise.",
+      bytes: Buffer.byteLength(source, "utf8"),
+    }]);
+    expect(result.skipped).toEqual([]);
+  });
+
+  it("carries the frontmatter description as metadata only", () => {
+    const fixture = makeCommandHome();
+    putRule(fixture, "code.md", "---\nname: Code Style\ndescription: How to write code\n---\nBody\n");
+    const result = readUserRuleDirectory(fixture.home);
+    expect(result.entries).toEqual([{
+      name: "Code Style",
+      description: "How to write code",
+      content: "Body",
+      bytes: Buffer.byteLength("---\nname: Code Style\ndescription: How to write code\n---\nBody\n", "utf8"),
+    }]);
+    expect(result.skipped).toEqual([]);
+  });
+
+  it("skips a rule disabled by frontmatter and records disabled", () => {
+    const fixture = makeCommandHome();
+    putRule(fixture, "off.md", "---\nenabled: false\n---\nshould not inject\n");
+    putRule(fixture, "on.md", "rule");
+    const result = readUserRuleDirectory(fixture.home);
+    expect(result.entries.map((entry) => entry.name)).toEqual(["on.md"]);
+    expect(result.skipped).toEqual(["disabled"]);
+  });
+
+  it("skips a rule with an over-long frontmatter name", () => {
+    const fixture = makeCommandHome();
+    putRule(fixture, "long.md", `---\nname: ${"a".repeat(65)}\n---\nbody\n`);
+    putRule(fixture, "ok.md", "rule");
+    const result = readUserRuleDirectory(fixture.home);
+    expect(result.entries.map((entry) => entry.name)).toEqual(["ok.md"]);
+    expect(result.skipped).toEqual(["name_too_long"]);
+  });
+
+  it("skips a rule with an unclosed frontmatter block", () => {
+    const fixture = makeCommandHome();
+    putRule(fixture, "bad.md", "---\nname: x\n");
+    putRule(fixture, "ok.md", "rule");
+    const result = readUserRuleDirectory(fixture.home);
+    expect(result.entries.map((entry) => entry.name)).toEqual(["ok.md"]);
+    expect(result.skipped).toEqual(["invalid_frontmatter"]);
+  });
+
+  it("orders entries by file name, not by the frontmatter name", () => {
+    const fixture = makeCommandHome();
+    putRule(fixture, "z.md", "---\nname: aaa\n---\nbody z\n");
+    putRule(fixture, "a.md", "---\nname: zzz\n---\nbody a\n");
+    const result = readUserRuleDirectory(fixture.home);
+    // File name order (a.md before z.md), regardless of the names resolving otherwise.
+    expect(result.entries.map((entry) => entry.name)).toEqual(["zzz", "aaa"]);
+    expect(result.entries.map((entry) => entry.content)).toEqual(["body a", "body z"]);
     expect(result.skipped).toEqual([]);
   });
 });

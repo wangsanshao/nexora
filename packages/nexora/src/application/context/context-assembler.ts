@@ -28,7 +28,8 @@ import {
  * Phase 1 covers the user layer only:
  *
  * - the rules directory `<home>/.nexora/rules/*.md` — one fragment per file,
- *   priority 90, keyed `rule:user:<file-name>`;
+ *   priority 90, keyed `rule:user:<name>` (the optional frontmatter `name`, or
+ *   the file name when absent);
  * - the project-instructions file `<home>/.nexora/AGENTS.md` — a single
  *   fragment, priority 100, keyed `rule:user:AGENTS.md` (ADR-0051);
  * - the skill catalog plus explicitly mentioned skill bodies
@@ -56,9 +57,13 @@ export const RULES_DIRECTORY_FRAGMENT_PRIORITY = 90;
 
 export const RULES_DIRECTORY_FRAGMENT_KEY_PREFIX = "rule:user:";
 
-/** Key for one rules-directory fragment; the file name keeps its `.md` extension. */
-export function rulesDirectoryFragmentKey(fileName: string): string {
-  return `${RULES_DIRECTORY_FRAGMENT_KEY_PREFIX}${fileName}`;
+/**
+ * Key for one rules-directory fragment: `rule:user:<name>`, where `name` is the
+ * resolved rule name (the frontmatter `name` when present, otherwise the file
+ * name which keeps its `.md` extension).
+ */
+export function rulesDirectoryFragmentKey(name: string): string {
+  return `${RULES_DIRECTORY_FRAGMENT_KEY_PREFIX}${name}`;
 }
 
 export type UserRuleFileReader = (homeDirectory: string) => UserRuleReadResult;
@@ -94,11 +99,24 @@ export function assembleContextFragments(options: ContextAssemblerOptions = {}):
     // Operational note only: reason, never content or a path.
     logger?.warn("context.rule.skipped", { reason });
   }
+  const seenRuleKeys = new Set<string>();
   for (const entry of directory.entries) {
     // hashText hashes the NFC form, so normalize once and store what is hashed.
     const content = entry.content.normalize("NFC");
     if (content.length === 0) continue;
-    fragments.push(makeFragment(rulesDirectoryFragmentKey(entry.name), RULES_DIRECTORY_FRAGMENT_PRIORITY, content));
+    const key = rulesDirectoryFragmentKey(entry.name);
+    if (key === USER_RULE_FRAGMENT_KEY) {
+      // A rule named `AGENTS.md` collides with the project-instructions fragment.
+      logger?.warn("context.rule.name_conflict", { name: entry.name, reason: "reserved" });
+      continue;
+    }
+    if (seenRuleKeys.has(key)) {
+      // Two rules resolved to the same final key: the first by file name wins.
+      logger?.warn("context.rule.name_conflict", { name: entry.name, reason: "duplicate" });
+      continue;
+    }
+    seenRuleKeys.add(key);
+    fragments.push(makeFragment(key, RULES_DIRECTORY_FRAGMENT_PRIORITY, content));
   }
 
   // Project instructions AGENTS.md (priority 100).

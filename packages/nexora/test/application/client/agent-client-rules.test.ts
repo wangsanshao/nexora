@@ -355,4 +355,89 @@ describe("AgentClient user rules (ADR-0051)", () => {
       await client.close();
     }
   }, 30_000);
+
+  it("injects a frontmatter name and strips the frontmatter from the body", async () => {
+    const fixture = makeCommandHome();
+    putCommandFile(path.join(fixture.home, ".nexora"), "rules/code.md", "---\nname: Code Style\n---\nBe concise.\n");
+    const stateRoot = path.join(fixture.root, "state");
+    const seen: ModelRequest[] = [];
+    const client = await AgentClient.open(options(stateRoot, textProvider("ok", seen), fixture.home));
+    try {
+      expect((await client.runTurn("hi")).status).toBe("completed");
+      expect(seen[0]!.snapshot.context.fragments).toEqual([{
+        key: "rule:user:Code Style",
+        role: "system",
+        priority: RULES_DIRECTORY_FRAGMENT_PRIORITY,
+        content: "Be concise.",
+        contentHash: hashText("Be concise."),
+      }]);
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
+
+  it("skips a rule disabled by frontmatter", async () => {
+    const fixture = makeCommandHome();
+    putCommandFile(path.join(fixture.home, ".nexora"), "rules/off.md", "---\nenabled: false\n---\nhidden\n");
+    putCommandFile(path.join(fixture.home, ".nexora"), "rules/on.md", "visible");
+    const stateRoot = path.join(fixture.root, "state");
+    const seen: ModelRequest[] = [];
+    const client = await AgentClient.open(options(stateRoot, textProvider("ok", seen), fixture.home));
+    try {
+      expect((await client.runTurn("hi")).status).toBe("completed");
+      expect(seen[0]!.snapshot.context.fragments).toEqual([{
+        key: rulesDirectoryFragmentKey("on.md"),
+        role: "system",
+        priority: RULES_DIRECTORY_FRAGMENT_PRIORITY,
+        content: "visible",
+        contentHash: hashText("visible"),
+      }]);
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
+
+  it("skips a rule whose file name collides with the AGENTS.md instructions", async () => {
+    const fixture = makeCommandHome();
+    putCommandFile(path.join(fixture.home, ".nexora"), "rules/AGENTS.md", "rule named AGENTS.md\n");
+    putCommandFile(path.join(fixture.home, ".nexora"), "AGENTS.md", "INSTRUCTIONS");
+    const stateRoot = path.join(fixture.root, "state");
+    const seen: ModelRequest[] = [];
+    const client = await AgentClient.open(options(stateRoot, textProvider("ok", seen), fixture.home));
+    try {
+      expect((await client.runTurn("hi")).status).toBe("completed");
+      // The rules/AGENTS.md rule is skipped (its key collides); only the
+      // project-instructions AGENTS.md fragment is injected.
+      expect(seen[0]!.snapshot.context.fragments).toEqual([{
+        key: USER_RULE_FRAGMENT_KEY,
+        role: "system",
+        priority: USER_RULE_FRAGMENT_PRIORITY,
+        content: "INSTRUCTIONS",
+        contentHash: hashText("INSTRUCTIONS"),
+      }]);
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
+
+  it("deduplicates rules with the same frontmatter name, first file winning", async () => {
+    const fixture = makeCommandHome();
+    putCommandFile(path.join(fixture.home, ".nexora"), "rules/a.md", "---\nname: shared\n---\nfirst\n");
+    putCommandFile(path.join(fixture.home, ".nexora"), "rules/b.md", "---\nname: shared\n---\nsecond\n");
+    const stateRoot = path.join(fixture.root, "state");
+    const seen: ModelRequest[] = [];
+    const client = await AgentClient.open(options(stateRoot, textProvider("ok", seen), fixture.home));
+    try {
+      expect((await client.runTurn("hi")).status).toBe("completed");
+      expect(seen[0]!.snapshot.context.fragments).toEqual([{
+        key: "rule:user:shared",
+        role: "system",
+        priority: RULES_DIRECTORY_FRAGMENT_PRIORITY,
+        content: "first",
+        contentHash: hashText("first"),
+      }]);
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
 });
