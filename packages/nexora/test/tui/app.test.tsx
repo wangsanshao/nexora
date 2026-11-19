@@ -88,6 +88,7 @@ class FakeSession implements TuiSessionPort {
   interrupts = 0;
   closed = false;
   readonly attached: string[] = [];
+  readonly pastedImages: string[] = [];
   readonly modelCommands: string[] = [];
   readonly logins: string[] = [];
   mcpServers: readonly TuiMcpServerSummary[] = [];
@@ -246,6 +247,12 @@ class FakeSession implements TuiSessionPort {
     this.#notify();
   }
 
+  pasteImage(): void {
+    this.pastedImages.push("clipboard");
+    this.#view = { ...this.#view, attachments: [...this.#view.attachments, `[Image #${this.pastedImages.length}]`] };
+    this.#notify();
+  }
+
   loginMcp(server: string): void {
     this.logins.push(server);
   }
@@ -389,6 +396,32 @@ describe("TuiApp", () => {
     session.detachImages();
     await flush();
     expect(app.lastFrame()).not.toContain("attachments:");
+    app.unmount();
+  });
+
+  it("pastes a clipboard image via /paste-image without sending prompt text", async () => {
+    const session = new FakeSession(baseView());
+    const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+    app.stdin.write("/paste-image\r");
+    await flush();
+    expect(session.pastedImages).toEqual(["clipboard"]);
+    expect(session.submissions).toEqual([]);
+    expect(app.lastFrame()).toContain("attachments: 1 image(s) · [Image #1]");
+
+    app.stdin.write("\r");
+    await flush();
+    expect(session.submissions).toEqual([""]);
+    app.unmount();
+  });
+
+  it("explains /paste-image with arguments instead of reading the clipboard", async () => {
+    const session = new FakeSession(baseView());
+    const app = render(<TuiApp session={session} onExit={() => undefined} />);
+    app.stdin.write("/paste-image now\r");
+    await flush();
+    expect(session.pastedImages).toEqual([]);
+    expect(app.lastFrame()).toContain("! Usage: /paste-image");
     app.unmount();
   });
 

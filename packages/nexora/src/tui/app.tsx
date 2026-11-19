@@ -109,6 +109,8 @@ export interface TuiSessionPort {
   /** Optional so read-only render fakes do not need attachments. */
   attachImages?(paths: readonly string[]): boolean | void;
   detachImages?(): void;
+  /** Reads an image off the OS clipboard; optional so read-only render fakes stay small. */
+  pasteImage?(): Promise<void> | void;
   close(): Promise<void> | void;
   onChange(listener: () => void): () => void;
 }
@@ -354,6 +356,15 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           }
           setComposer("");
           session.detachImages?.();
+          return;
+        }
+        if (slash.name === "/paste-image") {
+          if (slash.rest.length > 0) {
+            keepInput("Usage: /paste-image");
+            return;
+          }
+          setComposer("");
+          void session.pasteImage?.();
           return;
         }
         if (slash.name === "/attach") {

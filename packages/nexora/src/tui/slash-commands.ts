@@ -57,12 +57,13 @@ export function looksLikePath(name: string): boolean {
 }
 
 /** Commands the surface handles itself; custom commands can never take these names. */
-export const builtinSlashNames: readonly string[] = Object.freeze(["/model", "/provider", "/attach", "/detach", "/help", "/mcp", "/skill", "/rule"]);
+export const builtinSlashNames: readonly string[] = Object.freeze(["/model", "/provider", "/attach", "/detach", "/paste-image", "/help", "/mcp", "/skill", "/rule"]);
 
 export const slashCommands: readonly SlashCommand[] = Object.freeze([
   { name: "/model", description: "switch the model for the next Turn", takesArgument: true },
   { name: "/attach", description: "attach an image: /attach <path>", takesArgument: true },
   { name: "/detach", description: "clear attached images", takesArgument: false },
+  { name: "/paste-image", description: "attach an image from the clipboard", takesArgument: false },
   { name: "/help", description: "list commands and where they come from", takesArgument: false },
   { name: "/mcp", description: "list MCP servers, or /mcp login <name> to authorize", takesArgument: true },
   { name: "/skill", description: "insert a skill by name", takesArgument: false },
