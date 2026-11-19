@@ -36,7 +36,7 @@ describe("custom commands in the table", () => {
       custom("user", "review", "---\ndescription: Review the branch\nargument-hint: [pr]\n---\nBody"),
       custom("compat", "opsx-apply", "---\ndescription: Implement tasks\nargument-hint: command arguments\n---\nBody"),
     ]);
-    expect(names(table)).toEqual(["/model", "/attach", "/detach", "/help", "/mcp", "/opsx-apply", "/review"]);
+    expect(names(table)).toEqual(["/model", "/attach", "/detach", "/help", "/mcp", "/skill", "/rule", "/opsx-apply", "/review"]);
     expect(table.find((command) => command.name === "/review")).toEqual({
       name: "/review", description: "Review the branch", takesArgument: true, source: "user", argumentHint: "[pr]",
     });
@@ -55,7 +55,7 @@ describe("custom commands in the table", () => {
 
   it("never lists a command a built-in owns, and never lists the loser of a name clash", () => {
     const table = tableOf([custom("user", "model"), custom("user", "same"), custom("compat", "same")]);
-    expect(names(table)).toEqual(["/model", "/attach", "/detach", "/help", "/mcp", "/same"]);
+    expect(names(table)).toEqual(["/model", "/attach", "/detach", "/help", "/mcp", "/skill", "/rule", "/same"]);
     expect(table.at(-1)?.source).toBe("user");
   });
 });
@@ -71,7 +71,7 @@ describe("candidate order", () => {
   it("puts an exact match first, then built-ins in table order, then custom by source and name", () => {
     expect(names(slashSuggestions("/review", table))).toEqual(["/review", "/review-pr", "/review-compat"]);
     expect(names(slashSuggestions("/", table))).toEqual([
-      "/model", "/attach", "/detach", "/help", "/mcp", "/alpha", "/review", "/review-pr", "/review-compat",
+      "/model", "/attach", "/detach", "/help", "/mcp", "/skill", "/rule", "/alpha", "/review", "/review-pr", "/review-compat",
     ]);
     expect(names(slashSuggestions("/REV", table))).toEqual(["/review", "/review-pr", "/review-compat"]);
   });
@@ -89,14 +89,16 @@ describe("rows with sources", () => {
   ]);
 
   it("shows the hint after the name and a source tag before the description", () => {
-    const rows = formatSlashRows(slashSuggestions("/", table), 5, 100);
+    // Seven built-ins plus two custom commands exceed the window, so select the
+    // last row to bring both tagged commands into view.
+    const rows = formatSlashRows(slashSuggestions("/", table), 8, 100);
     // Columns: marker, label (widest is "/opsx-propose", 13), tag (widest is "[codex]", 7), description.
     // Built-ins have no tag but keep the column, so every description lines up.
-    expect(rows[0]).toBe(`  ${"/model".padEnd(13)}  ${"".padEnd(7)}  switch the model for the next Turn`);
+    expect(rows[0]).toBe(`  ${"/attach".padEnd(13)}  ${"".padEnd(7)}  attach an image: /attach <path>`);
     // User commands come before Codex ones whatever their names (user > compat).
-    expect(rows[5]).toBe(`> ${"/review [pr]".padEnd(13)}  ${"[user]".padEnd(7)}  Review the branch`);
-    expect(rows[6]).toBe(`  ${"/opsx-propose".padEnd(13)}  ${"[codex]".padEnd(7)}  Propose a change`);
-    const columns = new Set(rows.slice(5).map((row) => row.search(/\[(?:user|codex)\]/u)));
+    expect(rows[6]).toBe(`  ${"/review [pr]".padEnd(13)}  ${"[user]".padEnd(7)}  Review the branch`);
+    expect(rows[7]).toBe(`> ${"/opsx-propose".padEnd(13)}  ${"[codex]".padEnd(7)}  Propose a change`);
+    const columns = new Set(rows.slice(6).map((row) => row.search(/\[(?:user|codex)\]/u)));
     expect(columns.size).toBe(1);
   });
 
@@ -129,7 +131,7 @@ describe("viewport", () => {
   const all = slashSuggestions("/", many);
 
   it("shows at most the row limit and keeps the selection inside", () => {
-    expect(all).toHaveLength(25);
+    expect(all).toHaveLength(27);
     for (let selected = 0; selected < all.length; selected += 1) {
       const rows = formatSlashRows(all, selected, 80);
       expect(rows.length).toBeLessThanOrEqual(maxSlashRows);
@@ -143,7 +145,7 @@ describe("viewport", () => {
 
   it("wraps like the rest of the list and scrolls to the far end", () => {
     const last = moveSlashIndex(0, -1, all.length);
-    expect(last).toBe(24);
+    expect(last).toBe(26);
     const rows = formatSlashRows(all, last, 80);
     expect(rows.at(-1)).toContain("/c19");
     expect(rows.at(-1)!.startsWith(">")).toBe(true);

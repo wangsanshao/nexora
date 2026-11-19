@@ -2,6 +2,8 @@ import { homedir } from "node:os";
 
 import type { McpToolSource } from "../../adapters/mcp/stdio-mcp-tool-source.js";
 import { createFileCommandRuntime } from "../../adapters/commands/file-command-runtime.js";
+import { discoverSkills } from "../../adapters/context/skill-directory.js";
+import { readUserRuleDirectory } from "../../adapters/context/user-rule-directory.js";
 import { KeychainCredentialSource } from "../../adapters/credentials/keychain-credential-source.js";
 import { SafeCredentialProvider } from "../../adapters/credentials/safe-credential-provider.js";
 import { AgentClient } from "../../application/client/agent-client.js";
@@ -132,15 +134,22 @@ export async function runTuiCommand(args: readonly string[], io: CliIo, options:
     // User and Codex-prompt commands only; a repository contributes none (ADR-0049).
     // The Codex directory is read unless the user layer turned it off.
     const codexPrompts = options.resolvedConfig?.config.commands?.codexPrompts !== false;
+    const homeDirectory = options.configuration?.homeDirectory ?? homedir();
     const commands = createFileCommandRuntime({
-      homeDirectory: options.configuration?.homeDirectory ?? homedir(),
+      homeDirectory,
       codexPrompts,
       builtinNames: builtinSlashNames.map((name) => name.slice(1)),
     });
+    // One snapshot each for `/skill` and `/rule`: names and descriptions only,
+    // never rule or skill bodies (ADR-0051/0052 keep bodies behind an explicit mention).
+    const skills = discoverSkills(homeDirectory).skills.map((skill) => ({ name: skill.name, description: skill.description }));
+    const rules = readUserRuleDirectory(homeDirectory).entries.map((entry) => ({ name: entry.name }));
     return await runTui({
       commands,
       codexPrompts,
       mcpServers,
+      skills,
+      rules,
       ...(options.logger ? { logger: options.logger } : {}),
       startupSignal: startup.signal,
       onReady: () => startup.dispose(),

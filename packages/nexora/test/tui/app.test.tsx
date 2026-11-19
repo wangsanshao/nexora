@@ -4,7 +4,7 @@ import { render } from "ink-testing-library";
 import { render as renderInk } from "ink";
 
 import { renderTui, TuiApp, type TuiSessionPort } from "../../src/tui/app.js";
-import type { TuiSessionView } from "../../src/tui/session.js";
+import type { TuiSessionView, TuiRuleSummary, TuiSkillSummary } from "../../src/tui/session.js";
 import type { TuiMcpServerSummary } from "../../src/tui/mcp-panel.js";
 import type { TuiApprovalRequest } from "../../src/tui/approval-controller.js";
 import type { TuiThreadSummary } from "../../src/tui/catalog.js";
@@ -48,6 +48,8 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     attachments: [],
     help: null,
     mcpPanel: null,
+    skillPicker: null,
+    rulePanel: null,
     ...overrides,
   };
 }
@@ -87,6 +89,8 @@ class FakeSession implements TuiSessionPort {
   readonly attached: string[] = [];
   readonly modelCommands: string[] = [];
   mcpServers: readonly TuiMcpServerSummary[] = [];
+  skills: readonly TuiSkillSummary[] = [];
+  rules: readonly TuiRuleSummary[] = [];
 
   openMcpPanel(): void {
     this.#view = { ...this.#view, mcpPanel: this.mcpServers };
@@ -95,6 +99,45 @@ class FakeSession implements TuiSessionPort {
 
   closeMcpPanel(): void {
     this.#view = { ...this.#view, mcpPanel: null };
+    this.#notify();
+  }
+
+  openSkillPicker(): boolean {
+    this.#view = { ...this.#view, skillPicker: { items: this.skills, index: 0 } };
+    this.#notify();
+    return true;
+  }
+
+  moveSkillPicker(delta: number): boolean {
+    const picker = this.#view.skillPicker;
+    if (!picker || picker.items.length === 0) return false;
+    const index = Math.min(Math.max(picker.index + delta, 0), picker.items.length - 1);
+    this.#view = { ...this.#view, skillPicker: { items: picker.items, index } };
+    this.#notify();
+    return true;
+  }
+
+  closeSkillPicker(): void {
+    this.#view = { ...this.#view, skillPicker: null };
+    this.#notify();
+  }
+
+  confirmSkillPicker(): string | null {
+    const picker = this.#view.skillPicker;
+    const item = picker?.items[picker.index];
+    if (!item) return null;
+    this.#view = { ...this.#view, skillPicker: null };
+    this.#notify();
+    return item.name;
+  }
+
+  openRulePanel(): void {
+    this.#view = { ...this.#view, rulePanel: this.rules };
+    this.#notify();
+  }
+
+  closeRulePanel(): void {
+    this.#view = { ...this.#view, rulePanel: null };
     this.#notify();
   }
 
@@ -975,6 +1018,127 @@ describe("TuiApp", () => {
       instance.unmount();
       await instance.waitUntilExit();
       instance.cleanup();
+    });
+  });
+
+  describe("skill picker and rule panel", () => {
+    const skills: TuiSkillSummary[] = [
+      { name: "pdf", description: "Read PDF files" },
+      { name: "xlsx", description: "Edit spreadsheets" },
+    ];
+    const rules: TuiRuleSummary[] = [{ name: "code-style.md" }, { name: "naming.md" }];
+
+    it("lists skill candidates as name: description and inserts $name on Enter", async () => {
+      const session = new FakeSession(baseView());
+      session.skills = skills;
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/skill\r");
+      await flush();
+      let frame = app.lastFrame() ?? "";
+      expect(frame).toContain("skill · 2 skill(s)");
+      expect(frame).toContain("> pdf: Read PDF files");
+      expect(frame).toContain("  xlsx: Edit spreadsheets");
+      expect(frame).toContain("Enter insert · Esc cancel · j/k move");
+      expect(session.submissions).toEqual([]);
+
+      app.stdin.write("j");
+      await flush();
+      expect(app.lastFrame()).toContain("> xlsx: Edit spreadsheets");
+
+      app.stdin.write("\r");
+      await flush();
+      frame = app.lastFrame() ?? "";
+      expect(frame).toContain("> $xlsx ▌");
+      expect(frame).not.toContain("skill · 2 skill(s)");
+      // Nothing is submitted: the sigil waits for the user's own Enter.
+      expect(session.submissions).toEqual([]);
+      expect(frame).not.toContain("\u001b[");
+      app.unmount();
+    });
+
+    it("shows the empty state when no skills are found", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+      app.stdin.write("/skill\r");
+      await flush();
+      expect(app.lastFrame()).toContain("skill · 0 skill(s)");
+      expect(app.lastFrame()).toContain("No skills found in ~/.nexora/skills");
+      app.unmount();
+    });
+
+    it("closes the skill picker with Esc", async () => {
+      const session = new FakeSession(baseView());
+      session.skills = skills;
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+      app.stdin.write("/skill\r");
+      await flush();
+      app.stdin.write("\u001b");
+      await flush();
+      expect(app.lastFrame()).not.toContain("skill · 2 skill(s)");
+      expect(app.lastFrame()).toContain("Enter sends");
+      app.unmount();
+    });
+
+    it("explains /skill with arguments instead of opening it", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+      app.stdin.write("/skill extra\r");
+      await flush();
+      expect(app.lastFrame()).toContain("! Usage: /skill");
+      expect(app.lastFrame()).not.toContain("skill · ");
+      app.unmount();
+    });
+
+    it("lists rule file names and closes with Esc", async () => {
+      const session = new FakeSession(baseView());
+      session.rules = rules;
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/rule\r");
+      await flush();
+      let frame = app.lastFrame() ?? "";
+      expect(frame).toContain("rules · 2 file(s)");
+      expect(frame).toContain("• code-style.md");
+      expect(frame).toContain("• naming.md");
+      expect(frame).toContain("Esc closes");
+      expect(session.submissions).toEqual([]);
+
+      app.stdin.write("\u001b");
+      await flush();
+      frame = app.lastFrame() ?? "";
+      expect(frame).not.toContain("rules · 2 file(s)");
+      expect(frame).not.toContain("\u001b[");
+      app.unmount();
+    });
+
+    it("shows the empty state when no rules are found", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+      app.stdin.write("/rule\r");
+      await flush();
+      expect(app.lastFrame()).toContain("rules · 0 file(s)");
+      expect(app.lastFrame()).toContain("No rules found in ~/.nexora/rules");
+      app.unmount();
+    });
+
+    it("keeps skill and rule rows inside the terminal width", async () => {
+      const wideSkills: TuiSkillSummary[] = [{ name: "说明", description: "很长的中文说明文字".repeat(5) }];
+      for (const columns of [30, 60]) {
+        const skillSession = new FakeSession(baseView({ skillPicker: { items: wideSkills, index: 0 } }));
+        const skillApp = render(<TuiApp session={skillSession} onExit={() => undefined} columns={columns} />);
+        for (const line of (skillApp.lastFrame() ?? "").split("\n")) {
+          expect(displayWidth(line)).toBeLessThanOrEqual(Math.max(columns, 80));
+        }
+        skillApp.unmount();
+
+        const ruleSession = new FakeSession(baseView({ rulePanel: [{ name: "路径很长很长.md" }] }));
+        const ruleApp = render(<TuiApp session={ruleSession} onExit={() => undefined} columns={columns} />);
+        for (const line of (ruleApp.lastFrame() ?? "").split("\n")) {
+          expect(displayWidth(line)).toBeLessThanOrEqual(Math.max(columns, 80));
+        }
+        ruleApp.unmount();
+      }
     });
   });
 });

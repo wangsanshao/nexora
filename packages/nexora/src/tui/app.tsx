@@ -76,6 +76,15 @@ export interface TuiSessionPort {
   /** Read-only `/mcp` panel; optional so read-only render fakes stay small. */
   openMcpPanel?(): void;
   closeMcpPanel?(): void;
+  /** `/skill` picker; optional so read-only render fakes stay small. */
+  openSkillPicker?(): boolean | void;
+  moveSkillPicker?(delta: number): boolean | void;
+  closeSkillPicker?(): void;
+  /** Returns the confirmed skill name so the composer can fill the `$name` sigil. */
+  confirmSkillPicker?(): string | null | void;
+  /** Read-only `/rule` panel; optional so read-only render fakes stay small. */
+  openRulePanel?(): void;
+  closeRulePanel?(): void;
   /** `sent`: expanded and submitted; `rejected`: refused with a notice; `unknown`: not a custom command. */
   runCommand?(text: string): "sent" | "rejected" | "unknown";
   /** Optional so read-only render fakes do not need attachments. */
@@ -151,7 +160,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const [slashState, setSlashState] = useState<{ readonly text: string; readonly index: number; readonly dismissed: boolean }>(
     { text: "", index: 0, dismissed: false },
   );
-  const modalOpen = view.modelPicker !== null || picker !== null || view.approval !== null || view.help !== null || view.mcpPanel !== null;
+  const modalOpen = view.modelPicker !== null || picker !== null || view.approval !== null || view.help !== null || view.mcpPanel !== null || view.skillPicker !== null || view.rulePanel !== null;
   const slashCurrent = slashState.text === composer ? slashState : { text: composer, index: 0, dismissed: false };
   const suggestions = modalOpen || slashCurrent.dismissed
     ? []
@@ -218,6 +227,21 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     if (view.mcpPanel !== null) {
       // Read-only: only Esc closes, nothing here is selectable.
       if (key.escape) session.closeMcpPanel?.();
+      return;
+    }
+    if (view.rulePanel !== null) {
+      // Read-only: only Esc closes, nothing here is selectable.
+      if (key.escape) session.closeRulePanel?.();
+      return;
+    }
+    if (view.skillPicker) {
+      if (input === "j" || key.downArrow) session.moveSkillPicker?.(1);
+      else if (input === "k" || key.upArrow) session.moveSkillPicker?.(-1);
+      else if (key.return || input.includes("\r")) {
+        const name = session.confirmSkillPicker?.();
+        if (name) setComposer(`$${name} `);
+      }
+      else if (key.escape) session.closeSkillPicker?.();
       return;
     }
     if (picker) {
@@ -312,6 +336,24 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           session.openMcpPanel?.();
           return;
         }
+        if (slash.name === "/skill") {
+          if (slash.rest.length > 0) {
+            keepInput("Usage: /skill");
+            return;
+          }
+          setComposer("");
+          session.openSkillPicker?.();
+          return;
+        }
+        if (slash.name === "/rule") {
+          if (slash.rest.length > 0) {
+            keepInput("Usage: /rule");
+            return;
+          }
+          setComposer("");
+          session.openRulePanel?.();
+          return;
+        }
         // A custom command expands into an ordinary user message. When it can
         // not run the input stays so it can be corrected; nothing is sent.
         const outcome = session.runCommand?.(text) ?? "unknown";
@@ -358,6 +400,10 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     ? "help · Enter or Esc closes"
     : view.mcpPanel !== null
     ? "mcp · Esc closes"
+    : view.rulePanel !== null
+    ? "rules · Esc closes"
+    : view.skillPicker !== null
+    ? "skill · Enter inserts"
     : view.modelPicker !== null
     ? "model picker · Enter switches the next Turn"
     : picker !== null
@@ -470,6 +516,26 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           <Text {...paint(theme, theme.tone.chrome)}>{"Enter switch · Esc cancel · j/k move"}</Text>
         </Box>
       )}
+      {view.skillPicker === null ? null : (
+        <Box flexDirection="column">
+          <Text bold {...paint(theme, theme.tone.header)}>{`skill · ${view.skillPicker.items.length} skill(s)`}</Text>
+          {view.skillPicker.items.length === 0 ? (
+            <Text>{"No skills found in ~/.nexora/skills"}</Text>
+          ) : (
+            view.skillPicker.items.map((item, index) => (
+              <Text key={item.name}>
+                {truncateToColumns(
+                  `${index === view.skillPicker!.index ? ">" : " "} ${item.name}: ${item.description}`,
+                  columns,
+                )}
+              </Text>
+            ))
+          )}
+          <Text {...paint(theme, theme.tone.chrome)}>
+            {view.skillPicker.items.length === 0 ? "Esc closes" : "Enter insert · Esc cancel · j/k move"}
+          </Text>
+        </Box>
+      )}
       {view.help === null ? null : (
         <Box flexDirection="column">
           {view.help.map((line, index) => (
@@ -498,6 +564,19 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
                 </Text>
               );
             })
+          )}
+          <Text {...paint(theme, theme.tone.chrome)}>{"Esc closes"}</Text>
+        </Box>
+      )}
+      {view.rulePanel === null ? null : (
+        <Box flexDirection="column">
+          <Text bold {...paint(theme, theme.tone.header)}>{`rules · ${view.rulePanel.length} file(s)`}</Text>
+          {view.rulePanel.length === 0 ? (
+            <Text>{"No rules found in ~/.nexora/rules"}</Text>
+          ) : (
+            view.rulePanel.map((rule) => (
+              <Text key={rule.name}>{truncateToColumns(`• ${rule.name}`, columns)}</Text>
+            ))
           )}
           <Text {...paint(theme, theme.tone.chrome)}>{"Esc closes"}</Text>
         </Box>
