@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Box, Text, render, useApp, useInput, useStdout } from "ink";
+import { Box, Text, render, useApp, useInput, usePaste, useStdout } from "ink";
 
 import { buildWelcomeLines } from "./banner.js";
 import { formatUpdatedAt } from "./catalog.js";
@@ -46,6 +46,23 @@ const toneColors: Readonly<Record<TuiTone, string | undefined>> = Object.freeze(
 function paint(theme: TuiTheme, tone: TuiTone): { readonly color?: string } {
   const color = toneColors[tone];
   return theme.color && color !== undefined ? { color } : {};
+}
+
+/** Pastes larger than this are collapsed to a placeholder instead of rendering inline. */
+const LARGE_PASTE_CHAR_THRESHOLD = 1000;
+
+/** Placeholder inserted into the composer when a paste is too large to render inline. */
+function pastedPlaceholder(length: number): string {
+  return `[Pasted Content ${length} chars]`;
+}
+
+/** Expands collapsed large-paste placeholders back to their full text, in paste order. */
+function expandPendingPastes(text: string, pastes: readonly string[]): string {
+  let expanded = text;
+  for (const paste of pastes) {
+    expanded = expanded.replace(pastedPlaceholder(paste.length), paste);
+  }
+  return expanded;
 }
 
 /** Structural port so render tests do not need a real AgentClient. */
@@ -149,6 +166,9 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const { stdout } = useStdout();
   const [view, setView] = useState<TuiSessionView>(() => session.view());
   const [composer, setComposer] = useState("");
+  // Full text of pastes collapsed to a placeholder in the composer; expanded
+  // back into the message only at submit time.
+  const [pendingPastes, setPendingPastes] = useState<readonly string[]>([]);
   const [terminalColumns, setTerminalColumns] = useState(() => resolveColumns(stdout?.columns));
   const theme = useMemo(() => createTheme(), []);
   // Frames are counted rather than timed: the spinner advances when the surface
@@ -202,6 +222,18 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const contextLine = formatContextLine(view.usage, columns);
   const usageLine = formatUsageLine(view.usage, columns);
   const compactionLine = formatCompactionLine(view.usage, columns);
+
+  // Pasted text keeps its full multi-line structure (newlines normalised to
+  // `\n`); only large pastes are folded to a placeholder until submit.
+  const appendPaste = (raw: string): void => {
+    const text = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    if (text.length > LARGE_PASTE_CHAR_THRESHOLD) {
+      setPendingPastes((pastes) => [...pastes, text]);
+      setComposer((value) => value + pastedPlaceholder(text.length));
+    } else {
+      setComposer((value) => value + text);
+    }
+  };
 
   useInput((input, key) => {
     if (key.ctrl && input === "c") {
@@ -275,7 +307,20 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
         return;
       }
     }
+    // Shift+Enter (kitty keyboard protocol) and Ctrl+J insert a newline rather
+    // than submitting, matching the industry composer convention.
+    if ((key.shift && key.return) || input === "\n") {
+      setComposer((value) => value + "\n");
+      return;
+    }
     if (key.return || input.includes("\r") || input.includes("\n")) {
+      // A raw (non-bracketed) chunk containing a linefeed is a multi-line
+      // paste; keep every line instead of truncating to the first. Bracketed
+      // pastes are handled by usePaste and never reach this branch.
+      if (!key.return && input.includes("\n")) {
+        appendPaste(input);
+        return;
+      }
       // A paste can arrive as one chunk that ends with a newline.
       const head = input.split(/[\r\n]/, 1)[0] ?? "";
       // A half-typed command is completed, never submitted as a prompt; a
@@ -284,7 +329,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
         setComposer(completeSlashCommand(selectedCommand));
         return;
       }
-      const text = `${composer}${head}`.trim();
+      const text = expandPendingPastes(`${composer}${head}`.trim(), pendingPastes);
       // A rejected command keeps what was typed, including a pasted chunk that
       // arrived together with its Enter.
       const keepInput = (message: string): void => {
@@ -375,6 +420,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       // An image-only Turn is valid; empty text without attachments is not.
       if ((text.length === 0 && view.attachments.length === 0) || view.running) return;
       setComposer("");
+      setPendingPastes([]);
       void session.submit(text);
       return;
     }
@@ -388,6 +434,12 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     if (input.length > 0) {
       setComposer((value) => value + input);
     }
+  });
+
+  // Bracketed paste arrives on its own channel, decoupled from Enter, so a
+  // pasted multi-line block is preserved verbatim instead of being submitted.
+  usePaste((text) => {
+    appendPaste(text);
   });
 
   // This effect follows useInput's setup, so startup can safely hand off SIGINT ownership.
@@ -421,7 +473,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     threadId: view.threadId,
     usage: view.usage,
   });
-  const statusHint = view.running ? "Ctrl+C interrupts" : "Enter sends · Ctrl+R resume · /model · /attach <path> · /help";
+  const statusHint = view.running ? "Ctrl+C interrupts" : "Enter sends · Shift+Enter newline · Ctrl+R resume · /model · /attach <path> · /help";
   const statusLineText = modalStatus ?? [...statusItems, statusHint].join(" · ");
 
   return (
