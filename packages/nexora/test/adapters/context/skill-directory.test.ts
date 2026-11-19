@@ -1,11 +1,40 @@
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { discoverSkills, maximumScannedSkillEntries } from "../../../src/adapters/context/skill-directory.js";
 import { maximumSkillFileBytes, maximumSkills } from "../../../src/application/context/skill.js";
 import { cleanupCommandHomes, makeCommandHome, putCommandFile, type CommandHome } from "../../fixtures/command-home.js";
+
+// The scan-limit test needs a skills root with more entries than the 2048-entry
+// scan budget. Creating that many real files makes the test slow (20-45 s) under
+// whole-repo parallel runs. The test only cares that the scan *reports* the
+// limit, so the directory listing is stubbed: when enabled, `opendirSync` hands
+// back a virtual directory of dotfiles (skipped without stat-ing). The real
+// budget-check and `scan_limit_reached` code paths still run unchanged.
+const scanLimitStub = vi.hoisted(() => ({ enabled: false, entries: 0 }));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...fs,
+    opendirSync(...args: Parameters<typeof fs.opendirSync>): ReturnType<typeof fs.opendirSync> {
+      if (scanLimitStub.enabled) {
+        let emitted = 0;
+        return {
+          readSync() {
+            if (emitted >= scanLimitStub.entries) return null;
+            emitted += 1;
+            return { name: `.scan-stub-${emitted}` };
+          },
+          closeSync() {},
+        } as unknown as ReturnType<typeof fs.opendirSync>;
+      }
+      return fs.opendirSync(...args);
+    },
+  };
+});
 
 const posixIt = it.runIf(process.platform !== "win32");
 
@@ -132,9 +161,12 @@ describe("skill directory discovery (ADR-0052)", () => {
     const fixture = makeCommandHome();
     const root = skillsRoot(fixture);
     mkdirSync(root, { recursive: true, mode: 0o700 });
-    for (let index = 0; index < maximumScannedSkillEntries + 1; index += 1) {
-      writeFileSync(path.join(root, `f${index}.txt`), "x");
+    scanLimitStub.entries = maximumScannedSkillEntries + 1;
+    scanLimitStub.enabled = true;
+    try {
+      expect(discoverSkills(fixture.home).skipped).toContain("scan_limit_reached");
+    } finally {
+      scanLimitStub.enabled = false;
     }
-    expect(discoverSkills(fixture.home).skipped).toContain("scan_limit_reached");
-  }, 60_000);
+  });
 });

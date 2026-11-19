@@ -3,12 +3,42 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { commandLimits } from "../../../src/application/commands/limits.js";
 import { createFileCommandRuntime } from "../../../src/adapters/commands/file-command-runtime.js";
 import { loadCommandFile, resolveCommandRoots, scanCommandRoot } from "../../../src/adapters/commands/discover.js";
 import { cleanupCommandHomes, makeCommandHome, putCommandFile, type CommandHome } from "../../fixtures/command-home.js";
+
+// The scan-limit test needs a directory with more entries than the 2048-entry
+// scan budget. Creating that many real files makes the test slow (20-45 s) under
+// whole-repo parallel runs, where every file open/close contends with the other
+// test files' I/O. The test only cares that the scan *reports* the limit, so the
+// directory listing is stubbed: when enabled, `opendirSync` hands back a virtual
+// directory of dotfiles (which the scan skips without stat-ing). The real
+// budget-check and `scan_limit_reached` code paths still run unchanged.
+const scanLimitStub = vi.hoisted(() => ({ enabled: false, entries: 0 }));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...fs,
+    opendirSync(...args: Parameters<typeof fs.opendirSync>): ReturnType<typeof fs.opendirSync> {
+      if (scanLimitStub.enabled) {
+        let emitted = 0;
+        return {
+          readSync() {
+            if (emitted >= scanLimitStub.entries) return null;
+            emitted += 1;
+            return { name: `.scan-stub-${emitted}` };
+          },
+          closeSync() {},
+        } as unknown as ReturnType<typeof fs.opendirSync>;
+      }
+      return fs.opendirSync(...args);
+    },
+  };
+});
 
 const posixIt = it.runIf(process.platform !== "win32");
 afterEach(cleanupCommandHomes);
@@ -156,15 +186,16 @@ describe("discovery: bounds", () => {
 
   it("stops at the scanned-entry limit instead of listing a huge directory", () => {
     const fixture = makeHome();
-    for (let index = 0; index < commandLimits.maxScannedEntriesPerLayer + 30; index += 1) {
-      writeFileSync(path.join(fixture.compat, `.n${index}`), "");
+    scanLimitStub.entries = commandLimits.maxScannedEntriesPerLayer + 1;
+    scanLimitStub.enabled = true;
+    try {
+      const runtime = runtimeFor(fixture);
+      expect(runtime.catalog().truncated).toBe(true);
+      expect(codes(runtime)).toContain("scan_limit_reached");
+    } finally {
+      scanLimitStub.enabled = false;
     }
-    put(fixture.compat, "real.md", "x");
-    const runtime = runtimeFor(fixture);
-    expect(runtime.catalog().truncated).toBe(true);
-    expect(codes(runtime)).toContain("scan_limit_reached");
-    // Thousands of files are created above; allow for a loaded machine.
-  }, 30_000);
+  });
 });
 
 describe("discovery: file system safety", () => {
