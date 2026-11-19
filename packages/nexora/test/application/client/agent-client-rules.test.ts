@@ -6,7 +6,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { buildChatRequest } from "../../../src/adapters/model/openai-chat-model-provider.js";
 import { HeuristicTokenEstimator } from "../../../src/adapters/model/heuristic-token-estimator.js";
 import { AgentClient, type AgentClientOptions } from "../../../src/application/client/agent-client.js";
-import { USER_RULE_FRAGMENT_KEY, USER_RULE_FRAGMENT_PRIORITY } from "../../../src/application/context/context-assembler.js";
+import {
+  RULES_DIRECTORY_FRAGMENT_PRIORITY,
+  USER_RULE_FRAGMENT_KEY,
+  USER_RULE_FRAGMENT_PRIORITY,
+  rulesDirectoryFragmentKey,
+} from "../../../src/application/context/context-assembler.js";
 import { providerKindCapabilities } from "../../../src/application/model/provider-registry.js";
 import { createFakeEchoTool } from "../../../src/application/tools/fake-tools.js";
 import { ToolRegistry } from "../../../src/application/tools/tool-registry.js";
@@ -106,6 +111,10 @@ function toolThenTextProvider(seen: ModelRequest[], onFirstSample?: () => void):
 
 function ruleFile(fixture: CommandHome): string {
   return path.join(fixture.home, ".nexora", "AGENTS.md");
+}
+
+function ruleDirFile(fixture: CommandHome, name: string): string {
+  return path.join(fixture.home, ".nexora", "rules", name);
 }
 
 describe("AgentClient user rules (ADR-0051)", () => {
@@ -244,6 +253,104 @@ describe("AgentClient user rules (ADR-0051)", () => {
       const params = buildChatRequest("deepseek-chat", seen[0]!, providerKindCapabilities["openai-chat"]);
       const messages = params["messages"] as Array<{ role: string; content: string }>;
       expect(messages[0]).toEqual({ role: "system", content });
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
+
+  it("injects rules directory fragments ahead of the AGENTS.md instructions", async () => {
+    const fixture = makeCommandHome();
+    putCommandFile(path.join(fixture.home, ".nexora"), "rules/zeta.md", "RULE ZETA");
+    putCommandFile(path.join(fixture.home, ".nexora"), "rules/alpha.md", "RULE ALPHA");
+    putCommandFile(path.join(fixture.home, ".nexora"), "AGENTS.md", "INSTRUCTIONS");
+    const stateRoot = path.join(fixture.root, "state");
+    const seen: ModelRequest[] = [];
+    const client = await AgentClient.open(options(stateRoot, textProvider("ok", seen), fixture.home));
+    try {
+      expect((await client.runTurn("hi")).status).toBe("completed");
+      expect(seen[0]!.snapshot.context.fragments).toEqual([
+        {
+          key: rulesDirectoryFragmentKey("alpha.md"),
+          role: "system",
+          priority: RULES_DIRECTORY_FRAGMENT_PRIORITY,
+          content: "RULE ALPHA",
+          contentHash: hashText("RULE ALPHA"),
+        },
+        {
+          key: rulesDirectoryFragmentKey("zeta.md"),
+          role: "system",
+          priority: RULES_DIRECTORY_FRAGMENT_PRIORITY,
+          content: "RULE ZETA",
+          contentHash: hashText("RULE ZETA"),
+        },
+        {
+          key: USER_RULE_FRAGMENT_KEY,
+          role: "system",
+          priority: USER_RULE_FRAGMENT_PRIORITY,
+          content: "INSTRUCTIONS",
+          contentHash: hashText("INSTRUCTIONS"),
+        },
+      ]);
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
+
+  it("freezes rules directory entries across Steps even when a rule file changes mid-Turn", async () => {
+    const fixture = makeCommandHome();
+    putCommandFile(path.join(fixture.home, ".nexora"), "rules/a.md", "rule v1");
+    const stateRoot = path.join(fixture.root, "state");
+    const seen: ModelRequest[] = [];
+    const tools = new ToolRegistry();
+    tools.register(createFakeEchoTool());
+    const provider = toolThenTextProvider(seen, () => writeFileSync(ruleDirFile(fixture, "a.md"), "rule v2"));
+    const client = await AgentClient.open({ ...options(stateRoot, provider, fixture.home), tools });
+    try {
+      expect((await client.runTurn("hi")).status).toBe("completed");
+      expect(seen).toHaveLength(2);
+      const expected = [{
+        key: rulesDirectoryFragmentKey("a.md"),
+        role: "system",
+        priority: RULES_DIRECTORY_FRAGMENT_PRIORITY,
+        content: "rule v1",
+        contentHash: hashText("rule v1"),
+      }];
+      expect(seen[0]!.snapshot.context.fragments).toEqual(expected);
+      expect(seen[1]!.snapshot.context.fragments).toEqual(expected);
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
+
+  it("keeps rules and AGENTS.md ahead of the compaction summary", async () => {
+    const fixture = makeCommandHome();
+    putCommandFile(path.join(fixture.home, ".nexora"), "rules/a.md", "RULE A");
+    putCommandFile(path.join(fixture.home, ".nexora"), "AGENTS.md", "INSTRUCTIONS");
+    const stateRoot = path.join(fixture.root, "state");
+    const seen: ModelRequest[] = [];
+    const summarize = async ({ texts }: { texts: readonly string[] }) => ({ text: texts.join(" ") });
+    const client = await AgentClient.open({
+      ...options(stateRoot, textProvider("ok", seen), fixture.home),
+      contextBudget: {
+        contextWindowTokens: 40,
+        keepLatestItems: 1,
+        strategy: "summarized",
+        estimator: new HeuristicTokenEstimator(),
+      },
+      contextSummarizer: { summarize },
+    });
+    try {
+      expect((await client.runTurn("first")).status).toBe("completed");
+      expect((await client.runTurn("second message")).status).toBe("completed");
+      const fragments = seen[1]!.snapshot.context.fragments;
+      expect(fragments.map((fragment) => fragment.key)).toEqual([
+        rulesDirectoryFragmentKey("a.md"),
+        USER_RULE_FRAGMENT_KEY,
+        expect.stringMatching(/^compaction_summary:/),
+      ]);
+      expect(fragments[0]!.content).toBe("RULE A");
+      expect(fragments[1]!.content).toBe("INSTRUCTIONS");
+      expect(fragments[1]!.priority).toBeLessThan(COMPACTION_SUMMARY_FRAGMENT_PRIORITY);
     } finally {
       await client.close();
     }
