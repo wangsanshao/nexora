@@ -114,6 +114,12 @@ describe("parseCommandFile", () => {
     expect(parsed("***\n---\nReal first line").description).toBe("Real first line");
   });
 
+  it("reports whether the description came from the frontmatter", () => {
+    expect(parsed("---\ndescription: Real\n---\nBody").descriptionFromFrontmatter).toBe(true);
+    expect(parsed("---\ndescription:\n---\nDerived body").descriptionFromFrontmatter).toBe(false);
+    expect(parsed("No frontmatter\nBody").descriptionFromFrontmatter).toBe(false);
+  });
+
   it("bounds descriptions and hints", () => {
     expect(Array.from(parsed(`---\ndescription: ${"d".repeat(500)}\n---\nBody`).description)).toHaveLength(200);
     expect(Array.from(parsed(`---\nargument-hint: ${"h".repeat(500)}\n---\nBody`).argumentHint ?? "")).toHaveLength(80);
@@ -153,7 +159,7 @@ describe("parseCommandFile", () => {
     expect(value.ignoredKeys).toEqual(["allowed-tools", "approval-mode", "model", "permission-mode", "sandbox", "unknown_key"]);
     expect(JSON.stringify(value)).not.toContain("my-secret-key-name");
     expect(Object.keys(value).sort()).toEqual(
-      ["argumentHint", "body", "description", "ignoredKeys", "usesPlaceholders", "warnings"],
+      ["argumentHint", "body", "description", "descriptionFromFrontmatter", "ignoredKeys", "usesPlaceholders", "warnings"],
     );
   });
 
