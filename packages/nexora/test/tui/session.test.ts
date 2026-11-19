@@ -6,6 +6,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ImageFileError } from "../../src/adapters/images/node-image-file-reader.js";
+import type { ClipboardImageOutcome } from "../../src/adapters/images/clipboard-image-reader.js";
 import { AgentClient } from "../../src/application/client/agent-client.js";
 import { PolicyEngine } from "../../src/application/tools/policy-engine.js";
 import { ToolRegistry } from "../../src/application/tools/tool-registry.js";
@@ -701,6 +702,7 @@ describe("TuiSession image attachments", () => {
   async function openImageSession(
     stateRoot: string,
     readImages?: (paths: readonly string[]) => readonly { readonly content: Uint8Array }[],
+    readClipboardImage?: () => Promise<ClipboardImageOutcome>,
   ) {
     const requests: ModelRequest[] = [];
     const client = await AgentClient.open({
@@ -715,7 +717,11 @@ describe("TuiSession image attachments", () => {
       enableProjection: false,
       idPrefix: "tui-image",
     });
-    const session = new TuiSession(client, { projection: false, ...(readImages ? { readImages } : {}) });
+    const session = new TuiSession(client, {
+      projection: false,
+      ...(readImages ? { readImages } : {}),
+      ...(readClipboardImage ? { readClipboardImage } : {}),
+    });
     return { session, requests };
   }
 
@@ -783,6 +789,108 @@ describe("TuiSession image attachments", () => {
       expect(env.session.attachImages(["missing.png"])).toBe(false);
       expect(env.session.view().attachments).toEqual(["one.png"]);
       expect(env.session.view().notice).toBe("Image could not be read");
+    } finally {
+      await env.session.close();
+    }
+  }, 30_000);
+
+  it("pastes a clipboard image as an [Image #N] attachment and forwards it", async () => {
+    const env = await openImageSession(tempRoot(), undefined, async () => ({ status: "ok", content: new Uint8Array(PNG_IMAGE) }));
+    try {
+      await env.session.pasteImage();
+      expect(env.session.view().attachments).toEqual(["[Image #1]"]);
+
+      await env.session.submit("What is this?");
+      const user = env.requests[0]!.input.find((item) => item.type === "user_message");
+      if (user?.type !== "user_message") throw new Error("missing user message");
+      expect(user.text).toBe("What is this?");
+      expect(user.images?.map((image) => image.base64)).toEqual([PNG_IMAGE.toString("base64")]);
+      expect(env.session.view().attachments).toEqual([]);
+    } finally {
+      await env.session.close();
+    }
+  }, 30_000);
+
+  it("numbers pasted images in paste order", async () => {
+    const env = await openImageSession(tempRoot(), undefined, async () => ({ status: "ok", content: new Uint8Array(PNG_IMAGE) }));
+    try {
+      await env.session.pasteImage();
+      await env.session.pasteImage();
+      expect(env.session.view().attachments).toEqual(["[Image #1]", "[Image #2]"]);
+    } finally {
+      await env.session.close();
+    }
+  }, 30_000);
+
+  it("reports no_image without attaching anything", async () => {
+    const env = await openImageSession(tempRoot(), undefined, async () => ({ status: "no_image" }));
+    try {
+      await env.session.pasteImage();
+      expect(env.session.view().attachments).toEqual([]);
+      expect(env.session.view().notice).toBe("No image on the clipboard");
+    } finally {
+      await env.session.close();
+    }
+  }, 30_000);
+
+  it("reports which command to install when the clipboard command is missing", async () => {
+    const env = await openImageSession(tempRoot(), undefined, async () => ({ status: "no_command", program: "xclip" }));
+    try {
+      await env.session.pasteImage();
+      expect(env.session.view().notice).toBe("Install xclip to paste images from the clipboard");
+    } finally {
+      await env.session.close();
+    }
+  }, 30_000);
+
+  it("reports an unsupported platform notice", async () => {
+    const env = await openImageSession(tempRoot(), undefined, async () => ({ status: "unsupported_platform", platform: "win32" }));
+    try {
+      await env.session.pasteImage();
+      expect(env.session.view().notice).toBe("Clipboard image paste is not supported on this platform");
+    } finally {
+      await env.session.close();
+    }
+  }, 30_000);
+
+  it("refuses to paste when the model cannot accept images", async () => {
+    const stateRoot = tempRoot();
+    const client = await openClient(stateRoot, "thread-tui-paste-text-only");
+    const session = new TuiSession(client, {
+      projection: false,
+      readClipboardImage: async () => ({ status: "ok", content: new Uint8Array(PNG_IMAGE) }),
+    });
+    try {
+      await session.pasteImage();
+      expect(session.view().attachments).toEqual([]);
+      expect(session.view().notice).toBe("The selected model does not accept images");
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("rejects a clipboard image that fails structure validation", async () => {
+    const env = await openImageSession(tempRoot(), undefined, async () => ({ status: "ok", content: new Uint8Array([1, 2, 3]) }));
+    try {
+      await env.session.pasteImage();
+      expect(env.session.view().attachments).toEqual([]);
+      expect(env.session.view().notice).toBe("Only static PNG, JPEG or WebP images are supported");
+    } finally {
+      await env.session.close();
+    }
+  }, 30_000);
+
+  it("refuses to paste past the per-Turn image count", async () => {
+    const env = await openImageSession(
+      tempRoot(),
+      (paths) => paths.map(() => ({ content: new Uint8Array(PNG_IMAGE) })),
+      async () => ({ status: "ok", content: new Uint8Array(PNG_IMAGE) }),
+    );
+    try {
+      expect(env.session.attachImages(["a.png", "b.png", "c.png", "d.png"])).toBe(true);
+      await env.session.pasteImage();
+      expect(env.session.view().attachments).toEqual(["a.png", "b.png", "c.png", "d.png"]);
+      expect(env.session.view().notice).toBe("At most 4 images per Turn");
     } finally {
       await env.session.close();
     }
