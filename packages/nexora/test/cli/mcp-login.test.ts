@@ -99,7 +99,14 @@ async function run(env: Env, args: readonly string[], browser?: Browser, extra: 
       },
     },
   };
-  const code = await runCli(args, io, "test", { configuration: env.configuration, ...extra });
+  // `mcp login` opens the browser by default now, so the tests inject a no-op
+  // launcher (unless the test provides its own) to keep the suite hermetic: the
+  // stderr-triggered `browser` above plays the real browser instead.
+  const code = await runCli(args, io, "test", {
+    ...extra,
+    configuration: env.configuration,
+    mcpLogin: { browser: () => undefined, ...(extra.mcpLogin ?? {}) },
+  });
   return { code, stdout, stderr, url };
 }
 
@@ -482,23 +489,34 @@ describe("mcp login", () => {
     expect(readdirSync(env.store.directory).filter((name) => !name.endsWith(".json"))).toEqual([]);
   });
 
-  it("--open hands the URL to the injected launcher as one value; without --open it is never called; a failing launcher is not fatal", async () => {
+  it("opens the browser by default; --no-open prints only; --open still works; a failing launcher is not fatal", async () => {
     const env = await setup();
     const opened: string[] = [];
     const launcher = (url: string): void => { opened.push(url); };
 
-    const without = await run(env, loginArgs(env), approve(), { mcpLogin: { browser: launcher } });
-    expect(without.code).toBe(0);
+    // Default: the browser is launched with the URL as one value; the URL is still printed, on stderr only.
+    const byDefault = await run(env, loginArgs(env), approve(), { mcpLogin: { browser: launcher } });
+    expect(byDefault.code).toBe(0);
+    expect(opened).toEqual([byDefault.url!.href]);
+    expect(byDefault.stderr).toContain(byDefault.url!.href);
+    expect(byDefault.stdout).not.toContain(byDefault.url!.href);
+
+    // --no-open opts out: the launcher is never called, the URL is still the fallback.
+    opened.length = 0;
+    const noOpen = await run(env, loginArgs(env, ["--no-open"]), approve(), { mcpLogin: { browser: launcher } });
+    expect(noOpen.code).toBe(0);
     expect(opened).toEqual([]);
+    expect(noOpen.stderr).toContain(noOpen.url!.href);
+    expect(noOpen.stdout).not.toContain(noOpen.url!.href);
 
-    const withOpen = await run(env, loginArgs(env, ["--open"]), approve(), { mcpLogin: { browser: launcher } });
-    expect(withOpen.code).toBe(0);
-    expect(opened).toEqual([withOpen.url!.href]);
-    // The URL is still printed, on stderr only.
-    expect(withOpen.stderr).toContain(withOpen.url!.href);
-    expect(withOpen.stdout).not.toContain(withOpen.url!.href);
+    // --open stays accepted and behaves like the new default.
+    opened.length = 0;
+    const explicit = await run(env, loginArgs(env, ["--open"]), approve(), { mcpLogin: { browser: launcher } });
+    expect(explicit.code).toBe(0);
+    expect(opened).toEqual([explicit.url!.href]);
 
-    const failing = await run(env, loginArgs(env, ["--open"]), approve(), { mcpLogin: { browser: () => { throw new Error("no browser"); } } });
+    // A failing launcher is not fatal: the URL above is the fallback.
+    const failing = await run(env, loginArgs(env), approve(), { mcpLogin: { browser: () => { throw new Error("no browser"); } } });
     expect(failing.code).toBe(0);
     expect(failing.stderr).toContain(failing.url!.href);
   });

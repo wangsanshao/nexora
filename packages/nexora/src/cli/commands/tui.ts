@@ -15,10 +15,12 @@ import { shortenHome } from "../../tui/banner.js";
 import { builtinSlashNames } from "../../tui/slash-commands.js";
 import { runTui } from "../../tui/index.js";
 import type { TuiMcpServerSummary } from "../../tui/mcp-panel.js";
-import type { TuiModelOption } from "../../tui/session.js";
+import type { TuiModelOption, TuiMcpLoginOutcome } from "../../tui/session.js";
 import { CliInterruptCoordinator } from "../interrupt-coordinator.js";
 import { openInvocationMcp } from "../mcp-invocation.js";
 import { formatCliError } from "../output.js";
+import { runMcpLogin } from "./mcp-login.js";
+import type { CommandIo } from "./shared.js";
 import { createCliThreadCatalog, parseSurfaceArgs, surfaceOptions } from "../surface.js";
 import type { CliIo, CliRunOptions } from "../types.js";
 
@@ -144,10 +146,43 @@ export async function runTuiCommand(args: readonly string[], io: CliIo, options:
     // never rule or skill bodies (ADR-0051/0052 keep bodies behind an explicit mention).
     const skills = discoverSkills(homeDirectory).skills.map((skill) => ({ name: skill.name, description: skill.description }));
     const rules = readUserRuleDirectory(homeDirectory).entries.map((entry) => ({ name: entry.name }));
+    // `/mcp login <name>` reuses the CLI login flow. Its output is captured so the
+    // TUI frame is never garbled: the authorization URL is surfaced through `onUrl`
+    // and the terminal failure code comes from the last stderr line. Consent is
+    // inherited from the surface, not bypassed: without `--allow-mcp-network` the
+    // login still fails with `mcp_network_not_allowed`.
+    const loginMcp = async (server: string, onUrl: (url: string) => void): Promise<TuiMcpLoginOutcome> => {
+      let stderr = "";
+      const loginIo: CommandIo = {
+        stdout: { write: () => undefined },
+        stderr: {
+          write(text: string) {
+            stderr += text;
+            const match = /(https?:\/\/\S+)/u.exec(text);
+            if (match !== null) onUrl(match[1]!);
+          },
+        },
+      };
+      const args = [
+        server,
+        ...(options.mcpConfigPath === undefined ? [] : ["--config", options.mcpConfigPath]),
+        ...(options.allowMcpNetwork === true ? ["--allow-mcp-network"] : []),
+      ];
+      const code = await runMcpLogin(args, loginIo, {
+        version: options.version ?? "0.0.0",
+        ...(options.configuration === undefined ? {} : { configuration: options.configuration }),
+        ...(options.shutdownTimeoutMs === undefined ? {} : { shutdownTimeoutMs: options.shutdownTimeoutMs }),
+        ...(options.mcpLogin === undefined ? {} : { overrides: options.mcpLogin }),
+      });
+      if (code === 0) return { ok: true };
+      const lines = stderr.trim().split("\n").filter((line) => line.length > 0);
+      return { ok: false, code: lines.at(-1) ?? "mcp_login_failed" };
+    };
     return await runTui({
       commands,
       codexPrompts,
       mcpServers,
+      loginMcp,
       skills,
       rules,
       ...(options.logger ? { logger: options.logger } : {}),

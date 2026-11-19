@@ -93,9 +93,9 @@ nexora exec --provider openai --model <id> --allow-model-network --mcp-config ./
 - 也支持 Streamable HTTP：把 `command`/`args`/`env` 换成 `url`（远程必须 `https:`，`http:` 仅限 loopback），并可带 `headers`；含 HTTP 服务器时必须同时给出 `--allow-mcp-network`。
 - 每个 server 可用 `tools` 白名单限制暴露的工具；`nexora mcp status --config <path>` 只读查看配置（不启动服务、不输出 URL/环境值/header 值）。
 - **OAuth（Streamable HTTP）**：在 HTTP server 上加 `"auth": { "type": "oauth" }`（可选 `clientId`、`scope`、`callbackPort`）。令牌不写进配置，保存在 `~/.nexora/mcp-oauth/`（目录 0700、文件 0600）。先登录一次，之后 `exec`/`tui`/`app-server` 直接使用已保存的令牌，运行时**不会**打开浏览器或等待输入：未登录时报 `mcp_auth_required: run nexora mcp login <server>`。
-  - `nexora mcp login <server> --allow-mcp-network [--config <path>] [--open] [--callback-port <n>]`：授权码 + PKCE（S256）流程。`<server>` 按 `--config` 指定的 MCP 文档解析，没有 `--config` 时用 `~/.nexora/config.jsonc` 的 `mcp.servers`（两者都有时 `--config` 完全覆盖）。目标必须是带 `auth.type: "oauth"` 的 HTTP server，否则退出码 2（`mcp_server_not_found` / `mcp_server_not_http` / `mcp_server_not_oauth`）。
+  - `nexora mcp login <server> --allow-mcp-network [--config <path>] [--no-open] [--callback-port <n>]`：授权码 + PKCE（S256）流程。`<server>` 按 `--config` 指定的 MCP 文档解析，没有 `--config` 时用 `~/.nexora/config.jsonc` 的 `mcp.servers`（两者都有时 `--config` 完全覆盖）。目标必须是带 `auth.type: "oauth"` 的 HTTP server，否则退出码 2（`mcp_server_not_found` / `mcp_server_not_http` / `mcp_server_not_oauth`）。
   - 必须带 `--allow-mcp-network`（也可在用户配置里持久化）；这项同意同时覆盖授权服务器的 host。缺失时退出码 2，不发任何请求。
-  - 授权 URL 只打印到 **stderr**；加 `--open` 才调用系统浏览器（失败不致命，链接仍在 stderr）。回调监听只绑定 `127.0.0.1`，端口默认随机；`--callback-port <n>`（1024–65535）或 `auth.callbackPort` 可固定，两者同时给出时以命令行为准。整个登录 5 分钟超时。
+  - 授权 URL 只打印到 **stderr**；默认自动调用系统浏览器（失败不致命，链接仍在 stderr），加 `--no-open` 则只打印 URL 不开浏览器。回调监听只绑定 `127.0.0.1`，端口默认随机；`--callback-port <n>`（1024–65535）或 `auth.callbackPort` 可固定，两者同时给出时以命令行为准。整个登录 5 分钟超时。
   - 成功时 stdout 只有一行不含秘密的 JSON（`server`、`authStatus: "authenticated"`、`hasScope`、可选 `expiresAt`）；失败是 stderr 上的固定码（`mcp_oauth_failed`，可带原因如 `mcp_login_denied`、`mcp_login_timeout`、`mcp_login_port_in_use`），授权服务器返回的 `error_description` 不会被回显。Ctrl-C 退出码 130，不留下半写凭据，已有登录保持不变。已登录的 server 再次 `login` 就是重新授权并覆盖。
   - 未配置 `clientId` 时用动态客户端注册，注册的 `redirect_uri` 与本次回调端口完全一致；已保存的注册若端口不同会重新注册。
   - `nexora mcp logout <server> [--config <path>]`：**仅清除本地凭据**（不存在也算成功）。它不会向授权服务器发请求，也不会撤销令牌（RFC 7009 撤销本期未实现），令牌若已被复制到别处，在过期前仍然有效。

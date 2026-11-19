@@ -93,6 +93,8 @@ export interface TuiSessionPort {
   /** Read-only `/mcp` panel; optional so read-only render fakes stay small. */
   openMcpPanel?(): void;
   closeMcpPanel?(): void;
+  /** `/mcp login <name>`; optional so read-only render fakes stay small. */
+  loginMcp?(server: string): void | Promise<void>;
   /** `/skill` picker; optional so read-only render fakes stay small. */
   openSkillPicker?(): boolean | void;
   moveSkillPicker?(delta: number): boolean | void;
@@ -373,12 +375,18 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           return;
         }
         if (slash.name === "/mcp") {
-          if (slash.rest.length > 0) {
-            keepInput("Usage: /mcp");
+          const words = slash.rest.trim().split(/\s+/u).filter((word) => word.length > 0);
+          if (words.length === 0) {
+            setComposer("");
+            session.openMcpPanel?.();
             return;
           }
-          setComposer("");
-          session.openMcpPanel?.();
+          if (words[0] === "login" && words.length === 2) {
+            setComposer("");
+            void session.loginMcp?.(words[1]!);
+            return;
+          }
+          keepInput("Usage: /mcp [login <name>]");
           return;
         }
         if (slash.name === "/skill") {

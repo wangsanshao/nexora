@@ -41,6 +41,8 @@ export interface TuiSessionView {
   readonly help: readonly string[] | null;
   /** `/mcp` panel snapshot; null when closed, an empty array is "no servers". */
   readonly mcpPanel: readonly TuiMcpServerSummary[] | null;
+  /** `/mcp login` progress; null when no login is running or has run. */
+  readonly mcpLogin: TuiMcpLoginState | null;
   /** `/skill` picker; null when closed. */
   readonly skillPicker: TuiSkillPickerState | null;
   /** `/rule` panel snapshot; null when closed, an empty array is "no rules". */
@@ -85,6 +87,26 @@ export interface TuiSkillPickerState {
 }
 
 /**
+ * Progress of an in-TUI `/mcp login <server>`.
+ *
+ * - `awaiting-browser`: the authorization URL has been shown and the login is
+ *   waiting for the browser callback (or to time out);
+ * - `done`: the OAuth flow completed and the credentials were saved silently;
+ * - `failed`: the login did not complete; `code` is the fixed failure code.
+ */
+export interface TuiMcpLoginState {
+  readonly server: string;
+  readonly phase: "awaiting-browser" | "done" | "failed";
+  /** Fixed failure code; present only when `phase` is `failed`. */
+  readonly code?: string;
+}
+
+/** The terminal result of one login run, as the TUI reports it. */
+export type TuiMcpLoginOutcome =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: string };
+
+/**
  * Coalesces advisory delta refreshes into frames. Durable notifications never
  * go through this path: they flush immediately.
  */
@@ -122,6 +144,13 @@ export interface TuiSessionOptions {
   readonly codexPrompts?: boolean;
   /** Snapshot of the MCP servers opened for this invocation, for `/mcp`. */
   readonly mcpServers?: readonly TuiMcpServerSummary[];
+  /**
+   * Runs the OAuth login for one server; absent means `/mcp login` reports that
+   * it is unavailable. `onUrl` receives the authorization URL when it is shown,
+   * so the surface can keep the fallback visible even though the browser is the
+   * primary path.
+   */
+  readonly loginMcp?: (server: string, onUrl: (url: string) => void) => Promise<TuiMcpLoginOutcome>;
   /** User skills snapshot for `/skill`; absent means none were discovered. */
   readonly skills?: readonly TuiSkillSummary[];
   /** User rules snapshot for `/rule`; absent means none were discovered. */
@@ -241,6 +270,7 @@ export class TuiSession {
   #help: readonly string[] | null = null;
   readonly #mcpServers: readonly TuiMcpServerSummary[];
   #mcpPanel: readonly TuiMcpServerSummary[] | null = null;
+  #mcpLogin: TuiMcpLoginState | null = null;
   readonly #skills: readonly TuiSkillSummary[];
   readonly #rules: readonly TuiRuleSummary[];
   #skillPicker: TuiSkillPickerState | null = null;
@@ -311,6 +341,7 @@ export class TuiSession {
       attachments: this.#attachments.map((attachment) => attachment.name),
       help: this.#help,
       mcpPanel: this.#mcpPanel,
+      mcpLogin: this.#mcpLogin,
       skillPicker: this.#skillPicker,
       rulePanel: this.#rulePanel,
     };
@@ -405,6 +436,54 @@ export class TuiSession {
   closeMcpPanel(): void {
     if (this.#mcpPanel === null) return;
     this.#mcpPanel = null;
+    this.#notify();
+  }
+
+  /**
+   * Starts the OAuth login for one server and tracks its progress in `mcpLogin`.
+   * The browser is the primary path; the authorization URL is still surfaced
+   * through the notice so a failed launch leaves the fallback on screen.
+   */
+  async loginMcp(server: string): Promise<void> {
+    if (this.#closed) return;
+    const run = this.#options.loginMcp;
+    if (run === undefined) {
+      this.#notice = "MCP login is unavailable";
+      this.#notify();
+      return;
+    }
+    if (this.#busy()) {
+      this.#notice = "Interrupt the Turn before logging in";
+      this.#notify();
+      return;
+    }
+    if (this.#mcpLogin?.phase === "awaiting-browser") {
+      this.#notice = `A login for ${this.#mcpLogin.server} is already in progress`;
+      this.#notify();
+      return;
+    }
+    this.#mcpLogin = { server, phase: "awaiting-browser" };
+    this.#notice = `Opening browser to authorize ${server}…`;
+    this.#notify();
+    let outcome: TuiMcpLoginOutcome;
+    try {
+      outcome = await run(server, (url) => {
+        if (this.#closed) return;
+        this.#mcpLogin = { server, phase: "awaiting-browser" };
+        this.#notice = `Authorize ${server} in your browser: ${url}`;
+        this.#notify();
+      });
+    } catch {
+      outcome = { ok: false, code: "mcp_login_failed" };
+    }
+    if (this.#closed) return;
+    if (outcome.ok) {
+      this.#mcpLogin = { server, phase: "done" };
+      this.#notice = `MCP ${server} authenticated`;
+    } else {
+      this.#mcpLogin = { server, phase: "failed", code: outcome.code };
+      this.#notice = `MCP login failed: ${outcome.code}`;
+    }
     this.#notify();
   }
 
