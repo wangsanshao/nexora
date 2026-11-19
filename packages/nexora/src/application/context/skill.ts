@@ -188,12 +188,26 @@ export interface SkillCatalog {
 const catalogHeader = "## Skills\n";
 
 /**
+ * `~`-abbreviated path to a skill's `SKILL.md` (ADR-0052). Skills always live
+ * at `<home>/.nexora/skills/<name>/SKILL.md`, so the user-facing path is the
+ * fixed `~/.nexora/skills/<name>/SKILL.md` — the tilde stands for the home
+ * directory and keeps the machine-specific absolute path out of the prompt.
+ * Derived from name (home + name), never read from disk.
+ */
+export function skillCatalogPath(name: string): string {
+  return `~/.nexora/skills/${name}/SKILL.md`;
+}
+
+/**
  * Composes the catalog fragment content: one line per skill, bounded to
  * `maxChars` (defaults to `maximumSkillCatalogChars`; injectable so tests can
- * exercise the trim boundary precisely). When the budget is exhausted the
- * remaining skills are first reduced to a name-only line and finally omitted
- * entirely, so the trim is observable and never silently loses a name. Skill
- * order is the discovery order (deterministic: directory names sorted).
+ * exercise the trim boundary precisely). Each line carries the `~`-abbreviated
+ * `SKILL.md` path so the model can locate a skill to read on demand. When the
+ * budget is exhausted the remaining skills are first reduced to a name-and-path
+ * line (the description is sacrificed, the name and path are kept) and finally
+ * omitted entirely, so the trim is observable and never silently loses a name
+ * or path. Skill order is the discovery order (deterministic: directory names
+ * sorted).
  */
 export function buildSkillCatalog(
   skills: readonly DiscoveredSkill[],
@@ -207,14 +221,15 @@ export function buildSkillCatalog(
     // A disabled skill is excluded before any budget trimming: it is never in
     // the catalog, and never counted as a trimmed/omitted entry.
     if (!skill.enabled) continue;
-    const full = `- ${skill.name}: ${skill.description}\n`;
+    const path = skillCatalogPath(skill.name);
+    const full = `- ${skill.name}: ${skill.description} (file: ${path})\n`;
     if (content.length + full.length <= maxChars) {
       content += full;
       continue;
     }
-    const nameOnly = `- ${skill.name}\n`;
-    if (content.length + nameOnly.length <= maxChars) {
-      content += nameOnly;
+    const nameAndPath = `- ${skill.name} (file: ${path})\n`;
+    if (content.length + nameAndPath.length <= maxChars) {
+      content += nameAndPath;
       truncatedDescriptions += 1;
       continue;
     }

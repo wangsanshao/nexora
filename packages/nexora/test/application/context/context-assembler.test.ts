@@ -261,7 +261,7 @@ describe("ContextAssembler skills (ADR-0052)", () => {
       readRuleFile: () => missing,
       discoverSkills: () => skillScan([skillEntry("deploy", "Deploy it")]),
     });
-    const content = "## Skills\n- deploy: Deploy it\n";
+    const content = "## Skills\n- deploy: Deploy it (file: ~/.nexora/skills/deploy/SKILL.md)\n";
     expect(fragments).toEqual([{
       key: SKILL_CATALOG_FRAGMENT_KEY,
       role: "system",
@@ -348,7 +348,7 @@ describe("ContextAssembler skills (ADR-0052)", () => {
       discoverSkills: () => skillScan([skillEntry("on", "on desc"), skillEntry("off", "off desc", "OFF BODY", false)]),
       logger,
     });
-    const content = "## Skills\n- on: on desc\n";
+    const content = "## Skills\n- on: on desc (file: ~/.nexora/skills/on/SKILL.md)\n";
     expect(fragments).toEqual([{
       key: SKILL_CATALOG_FRAGMENT_KEY,
       role: "system",
