@@ -11,7 +11,7 @@ Proposed
 Codex 源码调研（`ctx-codex-study` §2）给出关键事实：
 
 - `SKILL.md` 有 frontmatter，字段 `name`（可缺省，≤64 字符，清洗为单行）、`description`（必填，≤1024 字符）、未知字段忽略；无 frontmatter 或缺 description 视为 `MissingFrontmatter`/`MissingField`。
-- **目录默认常驻**：模型每个窗口开头看到一个 `## Skills` 目录片段，每行 `- name: description`；目录预算默认 = 上下文窗口 2%，窗口未知时 **8000 字符**；超限先保证每条的"名字行"，再把剩余预算分给描述，仍超则整条省略并 warning。
+- **目录默认常驻**：模型每个窗口开头看到一个 `## Skills` 目录片段，每行 `- name: description (file: path)`（`path` 为 `~` 缩写的家目录路径 `~/.nexora/skills/<name>/SKILL.md`，供模型按需定位读取）；目录预算默认 = 上下文窗口 2%，窗口未知时 **8000 字符**；超限先保证每条的"名字 + 路径行"（牺牲描述），仍超则整条省略并 warning。
 - **正文显式按需注入**：用户消息里出现 `$name` 或 `[$name](path)` 链接时，被提及技能的 `SKILL.md` 正文以 `<skill>…</skill>` 包裹成片段注入；单技能正文上限 **8000 字节**（UTF-8 边界截断 + warning）；提及解析排除常见环境变量名（`is_common_env_var`）。
 - 隐式调用（模型按目录描述自己决定读哪个技能文件）依赖文件读取工具，属后续阶段。
 
@@ -22,7 +22,7 @@ Codex 源码调研（`ctx-codex-study` §2）给出关键事实：
 ### 1. 一期只做用户层；目录常驻 + 显式全文两段注入
 
 - 发现目录：`<home>/.nexora/skills/<name>/SKILL.md`，用 `homeDirectory` 解析（`configurationHome`），不硬编码；`AgentClient` 只在 `homeDirectory` 显式提供时才读取（测试默认不碰真实 home）。
-- **目录 fragment**：所有**已启用**技能合成一条 fragment，key `skill:catalog`，role `system`，priority `200`（介于规则 `100` 与 summary `1000` 之间），content 形如 `## Skills\n- <name>: <description>`；`enabled: false` 的技能不进入（见决策 2a）。
+- **目录 fragment**：所有**已启用**技能合成一条 fragment，key `skill:catalog`，role `system`，priority `200`（介于规则 `100` 与 summary `1000` 之间），content 形如 `## Skills\n- <name>: <description> (file: <path>)`，`<path>` 为 `~` 缩写的家目录路径 `~/.nexora/skills/<name>/SKILL.md`（由 `homeDirectory + name` 派生，不改磁盘发现）；`enabled: false` 的技能不进入（见决策 2a）。
 - **显式全文 fragment**：本 Turn 用户消息里出现 `$<name>`（或 `[$name](path)` 链接）且 `<name>` 匹配已发现**且已启用**技能时，把该技能正文以 `<skill>\n<body>\n</skill>` 包裹注入，key `skill:<name>`，role `system`，priority `300`（目录之后、summary 之前）；多个被提及技能各一条。
 - **项目层技能本期完全不读取**，理由与 ADR-0051 §2 项目层规则相同：需要项目 trust 绑定，默认注入构成提示注入面。留待后续与 trust 一起实现。
 
@@ -52,11 +52,11 @@ Codex 源码调研（`ctx-codex-study` §2）给出关键事实：
 
 ### 4. 目录裁剪：先名字、再描述、仍超整条省略
 
-目录内容有上限 `maximumSkillCatalogChars = 8000` 字符（对齐 Codex 未知窗口默认）。超限时：
+目录内容有上限 `maximumSkillCatalogChars = 8000` 字符（对齐 Codex 未知窗口默认）。每行含 `~` 缩写的路径，路径计入预算。超限时：
 
-1. 先给每条保留最小行 `- <name>`；
-2. 把剩余额度分给 `description`；
-3. 名字行也放不下时整条省略。
+1. 完整行 `- <name>: <description> (file: <path>)`；
+2. 放不下时牺牲描述，保留 `- <name> (file: <path>)`（名字 + 路径）；
+3. 名字 + 路径行也放不下时整条省略。
 
 裁剪是**可观测**的：`context.skill.catalog.trimmed` 记录 `truncatedDescriptions` 与 `omittedSkills`，不静默吞。若没有一条技能行能放下，则不注入目录 fragment（只剩标题是无意义噪声）。
 
@@ -100,7 +100,7 @@ Codex 源码调研（`ctx-codex-study` §2）给出关键事实：
 
 ## 验证
 
-- `test/application/context/skill.test.ts`：frontmatter 解析（缺 description / 非法 YAML / 未知字段忽略 / 超长 name / 缺省 name 用目录名 / `enabled` 缺省 true、显式 true/false、非法值 `invalid_frontmatter`）；目录合成与裁剪（name-first、整条省略、`enabled: false` 不进入目录且不计入裁剪）；`$name` 提及检测（sigil、链接、环境变量不误判、不存在的技能名、`enabled: false` 不解析）；8000 字节 UTF-8 边界截断。
+- `test/application/context/skill.test.ts`：frontmatter 解析（缺 description / 非法 YAML / 未知字段忽略 / 超长 name / 缺省 name 用目录名 / `enabled` 缺省 true、显式 true/false、非法值 `invalid_frontmatter`）；目录合成与裁剪（每行含 `~` 缩写的 `SKILL.md` 路径、超限先牺牲描述保名字 + 路径、整条省略、`enabled: false` 不进入目录且不计入裁剪）；`$name` 提及检测（sigil、链接、环境变量不误判、不存在的技能名、`enabled: false` 不解析）；8000 字节 UTF-8 边界截断。
 - `test/adapters/context/skill-directory.test.ts`：目录扫描有界（数量 / 大小 / 符号链接 / 非 UTF-8 / 无目录 / 空目录）。
 - `test/application/context/context-assembler.test.ts` 增补：目录/显式 fragment 的 key/role/priority/contentHash、无技能不注入。
 - `test/application/client/agent-client-skills.test.ts`：冻结语义（多 Step 一致、源文件中途变化不影响）、fragment 顺序（规则 → 目录 → 显式技能 → summary → 对话）、预算 fail closed（超限不静默截断）、adapter 请求体 role=system、无技能/空目录不注入、fake provider 断言 `ModelRequest.snapshot.context.fragments`。
