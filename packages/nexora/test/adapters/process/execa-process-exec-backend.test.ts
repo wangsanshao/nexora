@@ -109,7 +109,10 @@ describe("ExecaProcessExecBackend", () => {
   });
   it.skipIf(process.platform === "win32")("escalates timeout to KILL for both a TERM-ignoring root and descendant", async () => {
     const childCode = "process.on('SIGTERM',()=>{}); console.log(process.pid); setInterval(()=>{},1000)";
-    const rootCode = `process.on('SIGTERM',()=>{}); const {spawn}=require('node:child_process'); const c=spawn(process.execPath,['-e',${JSON.stringify(childCode)}],{stdio:['ignore','pipe','ignore']}); c.stdout.pipe(process.stdout); setInterval(()=>{},1000)`;
+    // The descendant PID is printed synchronously from the root (c.pid) rather than
+    // piped from the child after it boots: the child's Node startup races the 300 ms
+    // timeout under whole-repo parallel load, leaving stdout empty and the PID unknown.
+    const rootCode = `process.on('SIGTERM',()=>{}); const {spawn}=require('node:child_process'); const c=spawn(process.execPath,['-e',${JSON.stringify(childCode)}],{stdio:['ignore','pipe','ignore']}); console.log(c.pid); setInterval(()=>{},1000)`;
     const result = await new ExecaProcessExecBackend({ terminationGraceMs: 80 }).execute(request({ argv: ["-e", rootCode], timeoutMs: 300 }));
     const descendant = Number(result.stdout.trim());
     expect(descendant).toBeGreaterThan(0);
