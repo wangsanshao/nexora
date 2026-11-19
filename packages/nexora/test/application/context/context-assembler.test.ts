@@ -6,6 +6,7 @@ import {
   USER_RULE_FRAGMENT_PRIORITY,
   assembleContextFragments,
   rulesDirectoryFragmentKey,
+  type CommandDiscoverer,
   type UserRuleDirectoryReader,
   type SkillDiscoverer,
   type UserRuleFileReader,
@@ -17,6 +18,11 @@ import {
   skillExplicitFragmentKey,
   type DiscoveredSkill,
 } from "../../../src/application/context/skill.js";
+import {
+  COMMAND_CATALOG_FRAGMENT_KEY,
+  COMMAND_CATALOG_FRAGMENT_PRIORITY,
+} from "../../../src/application/context/command-catalog.js";
+import type { CommandCandidate, CommandCatalog } from "../../../src/application/commands/catalog.js";
 import { hashText } from "../../../src/domain/canonical-hash.js";
 import { COMPACTION_SUMMARY_FRAGMENT_PRIORITY } from "../../../src/domain/compaction.js";
 import { nullLogger } from "../../../src/ports/logger.js";
@@ -26,6 +32,18 @@ const missing: ReturnType<UserRuleFileReader> = { ok: false, reason: "missing" }
 const noDirectory: ReturnType<UserRuleDirectoryReader> = { entries: [], skipped: [] };
 const skillEntry = (name: string, description: string, body = "body", enabled = true): DiscoveredSkill => ({ name, description, body, enabled });
 const skillScan = (skills: readonly DiscoveredSkill[] = []): ReturnType<SkillDiscoverer> => ({ skills, skipped: [] });
+const commandEntry = (
+  name: string,
+  description: string,
+  layer: CommandCandidate["layer"] = "user",
+  descriptionFromFrontmatter = true,
+): CommandCandidate => ({
+  name, layer, description, descriptionFromFrontmatter,
+  argumentHint: undefined, body: "body", ignoredKeys: [], warnings: [], usesPlaceholders: false, sourceBytes: 10,
+});
+const commandScan = (commands: readonly CommandCandidate[] = []): CommandCatalog => ({
+  commands, shadowed: [], diagnostics: [], truncated: false,
+});
 
 describe("ContextAssembler (ADR-0051)", () => {
   it("injects the project-instructions fragment with the agreed key, role, priority, content and hash", () => {
@@ -375,5 +393,71 @@ describe("ContextAssembler skills (ADR-0052)", () => {
       skillExplicitFragmentKey("on"),
     ]);
     expect(fragments.some((fragment) => fragment.key === skillExplicitFragmentKey("off"))).toBe(false);
+  });
+});
+
+describe("ContextAssembler commands (ADR-0049)", () => {
+  it("injects the command catalog fragment with the agreed key, role, priority and content", () => {
+    const fragments = assembleContextFragments({
+      homeDirectory: "/home/u",
+      readRuleFile: () => missing,
+      discoverCommands: () => commandScan([commandEntry("review", "Review the branch")]),
+    });
+    const content = "## Commands\n- review: Review the branch (file: ~/.nexora/commands/review.md)\n";
+    expect(fragments).toEqual([{
+      key: COMMAND_CATALOG_FRAGMENT_KEY,
+      role: "system",
+      priority: COMMAND_CATALOG_FRAGMENT_PRIORITY,
+      content,
+      contentHash: hashText(content),
+    }]);
+  });
+
+  it("injects nothing when there are no commands", () => {
+    expect(assembleContextFragments({
+      homeDirectory: "/home/u",
+      readRuleFile: () => missing,
+      discoverCommands: () => commandScan(),
+    })).toEqual([]);
+  });
+
+  it("lists a compat command with its ~/.codex/prompts path", () => {
+    const fragments = assembleContextFragments({
+      homeDirectory: "/home/u",
+      readRuleFile: () => missing,
+      discoverCommands: () => commandScan([commandEntry("opsx-apply", "Apply", "compat")]),
+    });
+    expect(fragments[0]!.content).toBe("## Commands\n- opsx-apply: Apply (file: ~/.codex/prompts/opsx-apply.md)\n");
+  });
+
+  it("omits the description of a command whose description was not written in frontmatter", () => {
+    const fragments = assembleContextFragments({
+      homeDirectory: "/home/u",
+      readRuleFile: () => missing,
+      discoverCommands: () => commandScan([commandEntry("derived", "derived", "user", false)]),
+    });
+    expect(fragments[0]!.content).toBe("## Commands\n- derived (file: ~/.nexora/commands/derived.md)\n");
+  });
+
+  it("orders rule, skill catalog, command catalog and explicit skill by their priority bands", () => {
+    const fragments = assembleContextFragments({
+      homeDirectory: "/home/u",
+      readRuleFile: () => ok("RULE"),
+      prompt: "use $deploy",
+      discoverSkills: () => skillScan([skillEntry("deploy", "Deploy it", "BODY")]),
+      discoverCommands: () => commandScan([commandEntry("review", "Review")]),
+    });
+    expect(fragments.map((fragment) => fragment.key)).toEqual([
+      USER_RULE_FRAGMENT_KEY,
+      SKILL_CATALOG_FRAGMENT_KEY,
+      COMMAND_CATALOG_FRAGMENT_KEY,
+      skillExplicitFragmentKey("deploy"),
+    ]);
+    expect(fragments.map((fragment) => fragment.priority)).toEqual([
+      USER_RULE_FRAGMENT_PRIORITY,
+      SKILL_CATALOG_FRAGMENT_PRIORITY,
+      COMMAND_CATALOG_FRAGMENT_PRIORITY,
+      SKILL_EXPLICIT_FRAGMENT_PRIORITY,
+    ]);
   });
 });
