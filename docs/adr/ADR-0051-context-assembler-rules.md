@@ -49,20 +49,36 @@ Proposed
 
 #### 2b. 规则目录：`<home>/.nexora/rules/*.md`
 
-每个 `.md` 文件是一条规则，各自一个 fragment，注入字段如下（文件名保留 `.md` 后缀）：
+每个 `.md` 文件是一条规则，各自一个 fragment，注入字段如下：
 
 | 字段 | 值 |
 | --- | --- |
-| key | `rule:user:<文件名>`（如 `rule:user:code-style.md`） |
+| key | `rule:user:<name>`（`name` 为可选 frontmatter `name`，缺省为文件名保留 `.md` 后缀，见下） |
 | role | `system` |
 | priority | `90`（排在项目指令 `100` 之前） |
-| content | 文件正文，NFC 归一化后存储 |
+| content | 规则正文（有 frontmatter 时为其后的 body；无 frontmatter 时为整个文件），NFC 归一化后存储 |
 | contentHash | `hashText(content)`（沿用现有短哈希约定） |
+
+##### 2b-i. 可选 frontmatter
+
+`rules/*.md` 支持可选 frontmatter（首行 `---`、结尾 `---`，行式 `key: value`），风格与 SKILL.md（ADR-0052）对齐，但字段语义不同。**无 frontmatter 时行为与一期完全一致**：整个文件是正文、文件名当 name、`enabled` 默认 true，现有纯正文 rules 不被破坏。
+
+| 字段 | 必填 | 约束 | 语义 |
+| --- | --- | --- | --- |
+| `name` | 否 | ≤ 64 字符，单行清洗（去引号、首尾空白、折叠不可见字符） | 用于 fragment key `rule:user:<name>`（不含 `.md`）；缺省或清洗后为空时用文件名（保留 `.md`） |
+| `description` | 否 | ≤ 1024 字符，仅元数据 | 本期不注入正文，仅解析为元数据保留 |
+| `enabled` | 否 | 布尔（`true`/`false`，大小写不敏感），默认 `true` | `false` 时该规则整体跳过不注入，记录一条 warn（`disabled`，不含正文/路径） |
+
+未知字段忽略。结构非法（首行 `---` 但无结尾 `---`、非 `key: value` 行、`enabled` 非布尔值）或 `name` 超 64 字符时，该规则整体跳过并记录（`invalid_frontmatter` / `name_too_long`），绝不使 Turn 失败。
+
+##### 2b-ii. name 冲突防护
+
+两条规则解析出相同最终 key，或 `name` 等于 `AGENTS.md`（与项目指令 key `rule:user:AGENTS.md` 冲突）时，跳过该规则并记录（`context.rule.name_conflict`，只含 name/reason，不含路径/正文），不使 Turn 失败。去重按最终 key，按文件名序先到者保留。
 
 目录扫描是**有界且确定**的：
 
 - **最多 `maximumUserRuleFiles = 8` 个文件**：按文件名排序（UTF-16 code-unit 序）后取前 8 个，其余忽略并记录 `too_many_files`，不使 Turn 失败。
-- **按文件名排序**保证稳定顺序，结果不依赖 `readdir` 顺序；同 priority（90）下 fragment 最终顺序由 `orderContextFragments` 的 key 排序决定，与文件名字典序一致。
+- **按文件名排序**保证稳定顺序（排序用文件名而非 frontmatter `name`），结果不依赖 `readdir` 顺序；同 priority（90）下 fragment 最终顺序由 `orderContextFragments` 的 key 排序决定。
 - **跳过**：符号链接（目录内不跟随）、非常规文件（目录/设备/FIFO/socket，静默跳过）、非 UTF-8 文件（跳过并记录 `not_utf8`）、隐藏文件（`.` 前缀，静默跳过）；非 `.md` 后缀的文件不是规则，静默跳过。
 - 单文件上限同 `AGENTS.md`（32 KiB），超限整条跳过并记录 `too_large`，不截断。
 
@@ -125,7 +141,8 @@ rules(90) → 项目指令 AGENTS.md(100) → 技能目录 skill:catalog(200，�
 
 - `test/adapters/context/user-rule-file.test.ts`：AGENTS.md 发现与有界读取（大小上限、非 UTF-8、符号链接、不存在、空文件）。
 - `test/adapters/context/user-rule-directory.test.ts`：rules 目录扫描（8 条上限与排序、符号链接/非常规/非 UTF-8/隐藏文件跳过、单文件超限、无目录/空目录）。
-- `test/application/context/context-assembler.test.ts`：key/role/priority/contentHash（`rule:user:<filename>` 且 90，AGENTS.md 仍是 100）、NFC、无文件/空文件/无目录不注入、可注入 reader、顺序（rules 在 AGENTS.md 前）。
+- `test/adapters/context/rule-file-read.test.ts`：rules frontmatter 解析（name/description/enabled 各字段、缺省值、未知字段忽略、非法值、缺 closing `---`）。
+- `test/application/context/context-assembler.test.ts`：key/role/priority/contentHash（`rule:user:<name>` 且 90，AGENTS.md 仍是 100）、NFC、无文件/空文件/无目录不注入、可注入 reader、顺序（rules 在 AGENTS.md 前）、name 覆盖 key 与冲突去重。
 - `test/application/client/agent-client-rules.test.ts`：冻结语义（多 Step 一致、源文件中途变化不影响）、fragment 顺序（rules → AGENTS.md → summary）、预算计入 fail closed（超限不静默截断）、adapter 请求体 role=system、无文件不注入、fake provider 断言 `ModelRequest.snapshot.context.fragments` 顺序与内容。
 - `pnpm typecheck`、`pnpm vitest run` 全绿；`jsonl-v1-stream.jsonl`、`app-server-stream.ndjson`、`projection-schema-v1.json` 零 diff。
 
