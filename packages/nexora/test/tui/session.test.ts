@@ -452,6 +452,69 @@ describe("TuiSession", () => {
     }
   }, 30_000);
 
+  it("opens the /skill picker, moves and confirms a skill name", async () => {
+    const client = await openClient(tempRoot());
+    const skills = [
+      { name: "pdf", description: "Read PDF files" },
+      { name: "xlsx", description: "Edit spreadsheets" },
+    ];
+    const session = new TuiSession(client, { projection: false, skills });
+    try {
+      expect(session.view().skillPicker).toBeNull();
+      expect(session.openSkillPicker()).toBe(true);
+      expect(session.view().skillPicker).toEqual({ items: skills, index: 0 });
+      expect(session.moveSkillPicker(1)).toBe(true);
+      expect(session.view().skillPicker?.index).toBe(1);
+      expect(session.confirmSkillPicker()).toBe("xlsx");
+      expect(session.view().skillPicker).toBeNull();
+      // Confirming with no picker open yields no name.
+      expect(session.confirmSkillPicker()).toBeNull();
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("opens an empty /skill picker and closes it without confirming", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false });
+    try {
+      expect(session.openSkillPicker()).toBe(true);
+      expect(session.view().skillPicker).toEqual({ items: [], index: 0 });
+      expect(session.moveSkillPicker(1)).toBe(false);
+      expect(session.confirmSkillPicker()).toBeNull();
+      session.closeSkillPicker();
+      expect(session.view().skillPicker).toBeNull();
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("opens the /rule panel sorted by file name and closes it", async () => {
+    const client = await openClient(tempRoot());
+    const rules = [{ name: "b.md" }, { name: "a.md" }];
+    const session = new TuiSession(client, { projection: false, rules });
+    try {
+      expect(session.view().rulePanel).toBeNull();
+      session.openRulePanel();
+      expect(session.view().rulePanel).toEqual([{ name: "a.md" }, { name: "b.md" }]);
+      session.closeRulePanel();
+      expect(session.view().rulePanel).toBeNull();
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("opens an empty /rule panel when no rules were supplied", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false });
+    try {
+      session.openRulePanel();
+      expect(session.view().rulePanel).toEqual([]);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
   it("reports when a Turn is already running", async () => {
     const client = await openClient(tempRoot());
     const session = new TuiSession(client, { projection: false });
