@@ -30,6 +30,12 @@ export type CommandParseWarning = "frontmatter_unclosed" | "frontmatter_syntax";
 
 export interface ParsedCommandFile {
   readonly description: string;
+  /**
+   * True when `description` came from the frontmatter `description` field
+   * (rather than being derived from the first body line). A catalog that wants
+   * to show only author-written descriptions can omit the derived ones.
+   */
+  readonly descriptionFromFrontmatter: boolean;
   /** Undefined when absent or when it is the generator placeholder. */
   readonly argumentHint: string | undefined;
   /** Template text: frontmatter removed, line endings normalised, edges trimmed. */
@@ -134,11 +140,20 @@ export function parseCommandFile(source: string): CommandParseResult {
     || argumentHint.toLowerCase() === placeholderArgumentHint
     ? undefined
     : argumentHint;
-  const resolvedDescription = description !== undefined && description.length > 0 ? description : deriveDescription(body);
+  let resolvedDescription: string;
+  let descriptionFromFrontmatter: boolean;
+  if (description !== undefined && description.length > 0) {
+    resolvedDescription = description;
+    descriptionFromFrontmatter = true;
+  } else {
+    resolvedDescription = deriveDescription(body);
+    descriptionFromFrontmatter = false;
+  }
   return {
     ok: true,
     value: {
       description: resolvedDescription,
+      descriptionFromFrontmatter,
       argumentHint: hint,
       body,
       ignoredKeys: [...ignored].sort(),

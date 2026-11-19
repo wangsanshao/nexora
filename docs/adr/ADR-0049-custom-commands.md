@@ -126,6 +126,17 @@ Proposed
 
 日志只记 `commandInvoked`、`commandSource`（`user|compat`）与 `expandedBytes`（以及拒绝时的固定码）。**不记命令名、参数、正文或文件哈希**（沿用 ADR-0041：不记录内容哈希，因为同一 prompt 的哈希仍能跨 Thread 关联）。这三个字段不在 `telemetryAttributeKeys` 里，因此 OTLP 与 doctor bundle 的投影不会包含它们；命令名、参数与展开文本只存在于 canonical journal（ADR-0032 允许）与前台界面。`test/application/commands/privacy.test.ts` 在名字、正文、参数里放金丝雀，断言它们不出现在本地日志、OTLP/doctor-bundle 投影、bundle 与公开事件中，并通过让代码记录命令名来确认测试会失败。
 
+### 10. 命令目录常驻 fragment（只读名字 + 描述 + 路径，正文不进上下文）
+
+在 `ContextAssembler`（ADR-0051/0052 同一通道）新增一条命令目录 fragment，让模型知道有哪些自定义命令、各自描述、去哪读，按需自己加载，而不是把正文全文常驻：
+
+- key `command:catalog`，role `system`，priority `250`（技能目录 `200` 之后、技能全文 `300` 之前、summary `1000` 之前）。
+- content 形如 `## Commands\n- <name>: <description> (file: <path>)`；描述取 frontmatter 的 `description`，**无则省略描述**（只留 `- <name> (file: <path>)`，不取正文首行派生的描述，为此 `ParsedCommandFile` 暴露 `descriptionFromFrontmatter`）。
+- 路径 `~` 缩写：user 层 `~/.nexora/commands/<name 的冒号还原为斜杠>.md`，compat 层 `~/.codex/prompts/<name>.md`。
+- 发现复用 `resolveCommandRoots` + `scanCommandRoot` + `buildCommandCatalog`（`builtinNames` 为空），**只读 user + compat 两层，不读 project 层**；无命令或空目录不注入；命令正文不进上下文（按需读正文是后续任务）。
+- 有界：命令数量与描述长度沿用 `commandLimits`（`maxCommandsTotal`、`maxDescriptionChars`），不另设目录字符预算。
+- 冻结语义与预算同 ADR-0052 §7/§8：在 `runTurn` 起点解析并冻结，计入 fragment 预算（Phase 0 已计入），超限 fail closed（`context_overhead_exceeded`），不静默截断。
+
 ## 替代方案
 
 - **compat 默认关闭 + 提示**：设计报告的初始倾向。未采用，见第 2 条；安全面等价，差别只在显式性。
@@ -140,6 +151,7 @@ Proposed
 
 - 新增 `application/commands/`（纯函数）与 `adapters/commands/`（文件系统）；`adapters/fs/bounded-file.ts` 由 `config-files.ts` 抽出，二者共用同一个有界读取原语。
 - 新增一个用户层配置键与一个 CLI 命令；`nexora config schema` 输出变化。
+- 新增命令目录常驻 fragment `command:catalog`（名字 + 描述 + 路径，正文不进上下文，见决策 10），随 ADR-0051/0052 的 standing fragments 一起在每个 Step 注入；`ParsedCommandFile` 新增只读布尔字段 `descriptionFromFrontmatter`。
 - 无新增运行时依赖；无 journal、协议、StepSnapshot 变化；公开 JSONL 与 app-server 的 golden 不变。
 - 一条命令在转录里是整段展开文本且被截断显示（降级方案）。
 - compat 默认开启意味着第一次启动就会列出用户的 `~/.codex/prompts` 文件；其中互相引用的名字（`/opsx:propose`）与 nexora 的名字（`opsx-propose`）不会自动对应，不做魔法映射。

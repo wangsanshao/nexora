@@ -128,7 +128,7 @@ describe("AgentClient skills (ADR-0052)", () => {
     const client = await AgentClient.open(options(stateRoot, textProvider("ok", seen), fixture.home));
     try {
       expect((await client.runTurn("please run $deploy now")).status).toBe("completed");
-      const catalog = "## Skills\n- deploy: Deploy the service\n";
+      const catalog = "## Skills\n- deploy: Deploy the service (file: ~/.nexora/skills/deploy/SKILL.md)\n";
       const body = "<skill>\nDO THE DEPLOY\n</skill>";
       expect(seen[0]!.snapshot.context.fragments).toEqual([
         { key: SKILL_CATALOG_FRAGMENT_KEY, role: "system", priority: SKILL_CATALOG_FRAGMENT_PRIORITY, content: catalog, contentHash: hashText(catalog) },
@@ -168,7 +168,7 @@ describe("AgentClient skills (ADR-0052)", () => {
     const summarize = async ({ texts }: { texts: readonly string[] }) => ({ text: texts.join(" ") });
     const client = await AgentClient.open({
       ...options(stateRoot, textProvider("ok", seen), fixture.home),
-      contextBudget: { contextWindowTokens: 60, keepLatestItems: 1, strategy: "summarized", estimator: new HeuristicTokenEstimator() },
+      contextBudget: { contextWindowTokens: 80, keepLatestItems: 1, strategy: "summarized", estimator: new HeuristicTokenEstimator() },
       contextSummarizer: { summarize },
     });
     try {
@@ -216,7 +216,7 @@ describe("AgentClient skills (ADR-0052)", () => {
       await client.runTurn("use $deploy");
       const params = buildChatRequest("deepseek-chat", seen[0]!, providerKindCapabilities["openai-chat"]);
       const messages = params["messages"] as Array<{ role: string; content: string }>;
-      expect(messages[0]).toEqual({ role: "system", content: "## Skills\n- deploy: Deploy the service\n" });
+      expect(messages[0]).toEqual({ role: "system", content: "## Skills\n- deploy: Deploy the service (file: ~/.nexora/skills/deploy/SKILL.md)\n" });
       expect(messages[1]).toEqual({ role: "system", content: "<skill>\nBODY\n</skill>" });
     } finally {
       await client.close();
@@ -249,7 +249,7 @@ describe("AgentClient skills (ADR-0052)", () => {
     const client = await AgentClient.open(options(stateRoot, textProvider("ok", seen), fixture.home));
     try {
       expect((await client.runTurn("run $on and $off")).status).toBe("completed");
-      const catalog = "## Skills\n- on: Enabled skill\n";
+      const catalog = "## Skills\n- on: Enabled skill (file: ~/.nexora/skills/on/SKILL.md)\n";
       const body = "<skill>\nON BODY\n</skill>";
       expect(seen[0]!.snapshot.context.fragments).toEqual([
         { key: SKILL_CATALOG_FRAGMENT_KEY, role: "system", priority: SKILL_CATALOG_FRAGMENT_PRIORITY, content: catalog, contentHash: hashText(catalog) },

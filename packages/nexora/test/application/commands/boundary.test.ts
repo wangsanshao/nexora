@@ -97,7 +97,7 @@ describe("custom command module boundaries", () => {
     const parse = readFileSync(path.join(pureDirectory, "parse.ts"), "utf8");
     const result = /export interface ParsedCommandFile \{([\s\S]*?)\n\}/u.exec(parse)?.[1] ?? "";
     const fields = [...result.matchAll(/readonly (\w+):/gu)].map((match) => match[1]);
-    expect(fields.sort()).toEqual(["argumentHint", "body", "description", "ignoredKeys", "usesPlaceholders", "warnings"]);
+    expect(fields.sort()).toEqual(["argumentHint", "body", "description", "descriptionFromFrontmatter", "ignoredKeys", "usesPlaceholders", "warnings"]);
   });
 
   it("expands commands from the surface through one function that returns text and provenance only", () => {

@@ -4,7 +4,13 @@ import path from "node:path";
 import { commandLimits } from "../../application/commands/limits.js";
 import { commandNameFromRelativePath, validateCommandName } from "../../application/commands/name.js";
 import { parseCommandFile, type ParsedCommandFile } from "../../application/commands/parse.js";
-import type { CommandCandidate, CommandDiagnostic, CommandDiagnosticCode } from "../../application/commands/catalog.js";
+import {
+  buildCommandCatalog,
+  type CommandCandidate,
+  type CommandCatalog,
+  type CommandDiagnostic,
+  type CommandDiagnosticCode,
+} from "../../application/commands/catalog.js";
 import { assertConfigDirectory, configurationHome } from "../config/config-files.js";
 import { BoundedReadError, decodeStrictUtf8, optionalStat, readCheckedFile } from "../fs/bounded-file.js";
 
@@ -282,4 +288,25 @@ export function scanCommandRoot(root: CommandRoot): ScanResult {
     if (listing.limited) break;
   }
   return { candidates, diagnostics };
+}
+
+/**
+ * Discovers and merges the user and compat command layers into one catalog for
+ * the standing context fragment (ADR-0049). Reads both layers (the compat layer
+ * is on by default; the context assembler does not thread the `codexPrompts`
+ * toggle), never the project layer, and uses no built-ins: every entry in the
+ * result is a custom command file.
+ */
+export function discoverCommandCatalog(homeDirectory: string): CommandCatalog {
+  const resolved = resolveCommandRoots({ homeDirectory, codexPrompts: true });
+  const candidates: CommandCandidate[] = [];
+  const diagnostics: CommandDiagnostic[] = [...resolved.diagnostics];
+  for (const root of resolved.roots) {
+    const result = scanCommandRoot(root);
+    diagnostics.push(...result.diagnostics);
+    for (const { relativePath, ...candidate } of result.candidates) {
+      candidates.push(candidate);
+    }
+  }
+  return buildCommandCatalog({ builtinNames: [], candidates, discoveryDiagnostics: diagnostics });
 }

@@ -7,6 +7,8 @@ import {
 } from "../../adapters/context/user-rule-directory.js";
 import { readUserRuleFile, type UserRuleReadResult } from "../../adapters/context/user-rule-file.js";
 import { discoverSkills, type SkillScanResult } from "../../adapters/context/skill-directory.js";
+import { discoverCommandCatalog } from "../../adapters/commands/discover.js";
+import type { CommandCatalog } from "../../application/commands/catalog.js";
 import type { Logger } from "../../ports/logger.js";
 import {
   buildSkillCatalog,
@@ -18,6 +20,11 @@ import {
   skillExplicitFragmentKey,
   truncateUtf8,
 } from "./skill.js";
+import {
+  buildCommandCatalogFragment,
+  COMMAND_CATALOG_FRAGMENT_KEY,
+  COMMAND_CATALOG_FRAGMENT_PRIORITY,
+} from "./command-catalog.js";
 
 /**
  * ContextAssembler (Phase 1, ADR-0051/0052): resolves standing context
@@ -33,7 +40,10 @@ import {
  * - the project-instructions file `<home>/.nexora/AGENTS.md` — a single
  *   fragment, priority 100, keyed `rule:user:AGENTS.md` (ADR-0051);
  * - the skill catalog plus explicitly mentioned skill bodies
- *   `<home>/.nexora/skills/<name>/SKILL.md` (ADR-0052).
+ *   `<home>/.nexora/skills/<name>/SKILL.md` (ADR-0052);
+ * - the command catalog `<home>/.nexora/commands/**` and
+ *   `<home>/.codex/prompts/*.md` — name, description and path only, never a
+ *   body (ADR-0049).
  *
  * The project layer is deliberately not read: it needs project trust
  * (ADR-0016), which is a separate, later phase.
@@ -47,8 +57,8 @@ export const USER_RULE_FRAGMENT_KEY = "rule:user:AGENTS.md";
  * The compaction summary follows the instructions and the conversation follows
  * both. Individual rules from the rules directory sit just before the
  * `AGENTS.md` project instructions, so the merged order is:
- * rules (90) → AGENTS.md (100) → skill catalog (200) → skill bodies (300)
- * → compaction summary (1000).
+ * rules (90) → AGENTS.md (100) → skill catalog (200) → command catalog (250)
+ * → skill bodies (300) → compaction summary (1000).
  */
 export const USER_RULE_FRAGMENT_PRIORITY = 100;
 
@@ -72,6 +82,8 @@ export type UserRuleDirectoryReader = (homeDirectory: string) => UserRuleDirecto
 
 export type SkillDiscoverer = (homeDirectory: string) => SkillScanResult;
 
+export type CommandDiscoverer = (homeDirectory: string) => CommandCatalog;
+
 export interface ContextAssemblerOptions {
   readonly homeDirectory?: string;
   /** This Turn's user text, used for `$name` skill mention detection (ADR-0052). */
@@ -80,6 +92,7 @@ export interface ContextAssemblerOptions {
   readonly readRuleFile?: UserRuleFileReader;
   readonly readRuleDirectory?: UserRuleDirectoryReader;
   readonly discoverSkills?: SkillDiscoverer;
+  readonly discoverCommands?: CommandDiscoverer;
   readonly logger?: Logger;
 }
 
@@ -155,6 +168,14 @@ export function assembleContextFragments(options: ContextAssemblerOptions = {}):
       truncatedDescriptions: catalog.truncatedDescriptions,
       omittedSkills: catalog.omittedSkills,
     });
+  }
+
+  // Command catalog (priority 250): name + description + path, no bodies.
+  const discoverCommands = options.discoverCommands ?? discoverCommandCatalog;
+  const commandCatalog = discoverCommands(options.homeDirectory);
+  const commandFragment = buildCommandCatalogFragment(commandCatalog.commands);
+  if (commandFragment.length > 0) {
+    fragments.push(makeFragment(COMMAND_CATALOG_FRAGMENT_KEY, COMMAND_CATALOG_FRAGMENT_PRIORITY, commandFragment.normalize("NFC")));
   }
 
   if (options.prompt !== undefined) {

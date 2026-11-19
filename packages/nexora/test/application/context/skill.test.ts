@@ -9,6 +9,7 @@ import {
   detectSkillMentions,
   maximumSkillBodyBytes,
   parseSkillMarkdown,
+  skillCatalogPath,
   skillExplicitFragmentKey,
   truncateUtf8,
   type DiscoveredSkill,
@@ -130,9 +131,13 @@ describe("SKILL.md frontmatter parsing (ADR-0052)", () => {
 });
 
 describe("skill catalog composition and trimming (ADR-0052)", () => {
-  it("renders one full line per skill", () => {
+  it("renders one full line per skill with its ~-abbreviated SKILL.md path", () => {
     const catalog = buildSkillCatalog([skill("a", "alpha"), skill("b", "beta")]);
-    expect(catalog).toEqual({ content: "## Skills\n- a: alpha\n- b: beta\n", truncatedDescriptions: 0, omittedSkills: 0 });
+    expect(catalog).toEqual({
+      content: "## Skills\n- a: alpha (file: ~/.nexora/skills/a/SKILL.md)\n- b: beta (file: ~/.nexora/skills/b/SKILL.md)\n",
+      truncatedDescriptions: 0,
+      omittedSkills: 0,
+    });
   });
 
   it("returns no content when there are no skills", () => {
@@ -146,7 +151,7 @@ describe("skill catalog composition and trimming (ADR-0052)", () => {
       skill("b", "beta"),
     ]);
     expect(catalog).toEqual({
-      content: "## Skills\n- a: alpha\n- b: beta\n",
+      content: "## Skills\n- a: alpha (file: ~/.nexora/skills/a/SKILL.md)\n- b: beta (file: ~/.nexora/skills/b/SKILL.md)\n",
       truncatedDescriptions: 0,
       omittedSkills: 0,
     });
@@ -155,29 +160,35 @@ describe("skill catalog composition and trimming (ADR-0052)", () => {
   it("drops descriptions first, then omits entire lines when the budget is exhausted", () => {
     const long = "x".repeat(200);
     const skills = Array.from({ length: 40 }, (_, index) => skill(`s${index}`, long));
-    const catalog = buildSkillCatalog(skills, 500);
+    const catalog = buildSkillCatalog(skills, 300);
     expect(catalog.content.startsWith("## Skills\n")).toBe(true);
     // Some full lines fit, some lose their description, and the rest are omitted.
     expect(catalog.truncatedDescriptions).toBeGreaterThan(0);
     expect(catalog.omittedSkills).toBeGreaterThan(0);
     // The produced content stays within budget.
-    expect(catalog.content.length).toBeLessThanOrEqual(500);
-    // The three counts account for every skill: full + name-only + omitted.
-    const fullLines = (catalog.content.match(/: /g) ?? []).length;
-    expect(fullLines + catalog.truncatedDescriptions + catalog.omittedSkills).toBe(40);
+    expect(catalog.content.length).toBeLessThanOrEqual(300);
+    // Every skill is accounted for: rendered lines (full + name-and-path) plus omitted.
+    const renderedLines = (catalog.content.match(/^- /gm) ?? []).length;
+    expect(renderedLines + catalog.omittedSkills).toBe(40);
+    // At least one line kept its description.
+    expect(renderedLines - catalog.truncatedDescriptions).toBeGreaterThan(0);
   });
 
-  it("prioritises names over descriptions", () => {
-    // Two skills, budget fits only the header plus name-only lines.
-    const catalog = buildSkillCatalog([skill("a", "long description"), skill("b", "another long description")], 30);
-    expect(catalog.content).toBe("## Skills\n- a\n- b\n");
-    expect(catalog.truncatedDescriptions).toBe(2);
+  it("sacrifices the description but keeps the name and path when the budget is tight", () => {
+    // Budget fits the header plus the name-and-path line, not the full line.
+    const catalog = buildSkillCatalog([skill("a", "alpha")], 50);
+    expect(catalog.content).toBe("## Skills\n- a (file: ~/.nexora/skills/a/SKILL.md)\n");
+    expect(catalog.truncatedDescriptions).toBe(1);
     expect(catalog.omittedSkills).toBe(0);
   });
 
-  it("returns empty content when not even one name-only line fits", () => {
+  it("returns empty content when not even one name-and-path line fits", () => {
     const catalog = buildSkillCatalog([skill("a", "desc")], 10);
     expect(catalog).toEqual({ content: "", truncatedDescriptions: 0, omittedSkills: 1 });
+  });
+
+  it("derives the ~-abbreviated path from the name, never from disk", () => {
+    expect(skillCatalogPath("opsx:propose")).toBe("~/.nexora/skills/opsx:propose/SKILL.md");
   });
 });
 
