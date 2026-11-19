@@ -1,10 +1,12 @@
 import type { AgentClient } from "../application/client/agent-client.js";
 import type { AgentStreamDelta } from "../application/agent/stream-delta.js";
 import { copyImageInputs } from "../application/agent/image-input.js";
+import { createClipboardImageReader, type ClipboardImageOutcome } from "../adapters/images/clipboard-image-reader.js";
 import { ImageFileError, readImageFiles } from "../adapters/images/node-image-file-reader.js";
 import { emptyCommandCatalog as emptyCatalog } from "../application/commands/catalog.js";
 import type { CommandRuntime } from "../application/commands/invoke.js";
 import type { PublicDraftEvent } from "../application/projection/public-draft-events.js";
+import { imageInputLimits } from "../domain/image-input.js";
 import { threadId as brandedThreadId, type ThreadId, type TurnStatus } from "../domain/model.js";
 import { ModelProviderError } from "../ports/model-provider.js";
 import type { Logger } from "../ports/logger.js";
@@ -159,6 +161,8 @@ export interface TuiSessionOptions {
   readonly logger?: Logger;
   /** Test seam: replaces bounded file reads for `/attach`. */
   readonly readImages?: (paths: readonly string[]) => readonly { readonly content: Uint8Array }[];
+  /** Test seam: reads an image off the OS clipboard; defaults to osascript/xclip/wl-paste. */
+  readonly readClipboardImage?: () => Promise<ClipboardImageOutcome>;
 }
 
 const maxAttachmentNameChars = 64;
@@ -284,8 +288,11 @@ export class TuiSession {
   readonly #deltaScheduler: TuiDeltaScheduler;
   #flushPending = false;
   readonly #readImages: (paths: readonly string[]) => readonly { readonly content: Uint8Array }[];
+  readonly #readClipboardImage: () => Promise<ClipboardImageOutcome>;
   #attachmentPaths: readonly string[] = [];
   #attachments: readonly { readonly name: string; readonly content: Uint8Array }[] = [];
+  /** Clipboard images, kept apart from paths so a later `/attach` re-read never loses them. */
+  #clipboardImages: readonly { readonly name: string; readonly content: Uint8Array }[] = [];
 
   constructor(client: AgentClient, options: TuiSessionOptions) {
     this.#client = client;
@@ -295,6 +302,7 @@ export class TuiSession {
     this.#skills = options.skills ?? [];
     this.#rules = [...(options.rules ?? [])].sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
     this.#readImages = options.readImages ?? defaultReadImages;
+    this.#readClipboardImage = options.readClipboardImage ?? createClipboardImageReader();
     this.#deltaScheduler = options.deltaScheduler ?? createTimerScheduler(options.notifyIntervalMs ?? defaultNotifyIntervalMs);
     this.#approvalUnsubscribe = this.#options.approval?.onChange(() => this.#notify()) ?? null;
     this.#bindTransport();
@@ -338,7 +346,7 @@ export class TuiSession {
       durabilityVerified: durability.tier === "os-crash",
       durabilityTier: durability.tier,
       usage: buildUsageView(state, this.#client.contextWindow, this.model.id),
-      attachments: this.#attachments.map((attachment) => attachment.name),
+      attachments: [...this.#attachments, ...this.#clipboardImages].map((attachment) => attachment.name),
       help: this.#help,
       mcpPanel: this.#mcpPanel,
       mcpLogin: this.#mcpLogin,
@@ -365,7 +373,7 @@ export class TuiSession {
       this.#notify();
       return;
     }
-    const images = this.#attachments.map((attachment) => ({ content: attachment.content }));
+    const images = [...this.#attachments, ...this.#clipboardImages].map((attachment) => ({ content: attachment.content }));
     if (text.length === 0 && images.length === 0) return;
     this.#notice = options.notice ?? null;
     // Set before the first await, so a second submit in the same tick is refused.
@@ -390,6 +398,7 @@ export class TuiSession {
       this.#submitting = false;
       this.#attachments = [];
       this.#attachmentPaths = [];
+      this.#clipboardImages = [];
       this.#notify();
     }
   }
@@ -621,7 +630,75 @@ export class TuiSession {
     if (this.#closed) return;
     this.#attachmentPaths = [];
     this.#attachments = [];
+    this.#clipboardImages = [];
     this.#notice = null;
+    this.#notify();
+  }
+
+  /**
+   * Reads an image off the OS clipboard and attaches it for the next Turn. The
+   * bytes go through the same validation as `/attach`, and the attachment shows
+   * as `[Image #N]` instead of a file name. A clipboard with no image, or a
+   * missing platform command, is a notice rather than an error.
+   */
+  async pasteImage(): Promise<void> {
+    if (this.#closed) return;
+    if (this.#busy()) {
+      this.#notice = "Interrupt the Turn before attaching images";
+      this.#notify();
+      return;
+    }
+    if (!this.#client.modelCapabilities.imageInput) {
+      this.#notice = "The selected model does not accept images";
+      this.#notify();
+      return;
+    }
+    if (this.#attachments.length + this.#clipboardImages.length >= imageInputLimits.maxImages) {
+      this.#notice = "At most 4 images per Turn";
+      this.#notify();
+      return;
+    }
+    let outcome: ClipboardImageOutcome;
+    try {
+      outcome = await this.#readClipboardImage();
+    } catch {
+      outcome = { status: "failed" };
+    }
+    if (this.#closed) return;
+    switch (outcome.status) {
+      case "ok": {
+        try {
+          copyImageInputs([
+            ...this.#attachments.map((image) => ({ content: image.content })),
+            ...this.#clipboardImages.map((image) => ({ content: image.content })),
+            { content: outcome.content },
+          ]);
+        } catch (error) {
+          this.#notice = attachmentFailureNotice(error);
+          this.#notify();
+          return;
+        }
+        this.#clipboardImages = [...this.#clipboardImages, {
+          name: `[Image #${this.#clipboardImages.length + 1}]`,
+          content: outcome.content,
+        }];
+        this.#notice = null;
+        this.#notify();
+        return;
+      }
+      case "no_image":
+        this.#notice = "No image on the clipboard";
+        break;
+      case "no_command":
+        this.#notice = `Install ${outcome.program} to paste images from the clipboard`;
+        break;
+      case "unsupported_platform":
+        this.#notice = "Clipboard image paste is not supported on this platform";
+        break;
+      case "failed":
+        this.#notice = "Clipboard could not be read";
+        break;
+    }
     this.#notify();
   }
 
