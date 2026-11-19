@@ -22,16 +22,24 @@ Codex 源码调研（`ctx-codex-study` §2）给出关键事实：
 ### 1. 一期只做用户层；目录常驻 + 显式全文两段注入
 
 - 发现目录：`<home>/.nexora/skills/<name>/SKILL.md`，用 `homeDirectory` 解析（`configurationHome`），不硬编码；`AgentClient` 只在 `homeDirectory` 显式提供时才读取（测试默认不碰真实 home）。
-- **目录 fragment**：所有技能合成一条 fragment，key `skill:catalog`，role `system`，priority `200`（介于规则 `100` 与 summary `1000` 之间），content 形如 `## Skills\n- <name>: <description>`。
-- **显式全文 fragment**：本 Turn 用户消息里出现 `$<name>`（或 `[$name](path)` 链接）且 `<name>` 匹配已发现技能时，把该技能正文以 `<skill>\n<body>\n</skill>` 包裹注入，key `skill:<name>`，role `system`，priority `300`（目录之后、summary 之前）；多个被提及技能各一条。
+- **目录 fragment**：所有**已启用**技能合成一条 fragment，key `skill:catalog`，role `system`，priority `200`（介于规则 `100` 与 summary `1000` 之间），content 形如 `## Skills\n- <name>: <description>`；`enabled: false` 的技能不进入（见决策 2a）。
+- **显式全文 fragment**：本 Turn 用户消息里出现 `$<name>`（或 `[$name](path)` 链接）且 `<name>` 匹配已发现**且已启用**技能时，把该技能正文以 `<skill>\n<body>\n</skill>` 包裹注入，key `skill:<name>`，role `system`，priority `300`（目录之后、summary 之前）；多个被提及技能各一条。
 - **项目层技能本期完全不读取**，理由与 ADR-0051 §2 项目层规则相同：需要项目 trust 绑定，默认注入构成提示注入面。留待后续与 trust 一起实现。
 
 ### 2. SKILL.md frontmatter 解析（手写子集，无 YAML 依赖）
 
 - 前置块：首行 `---`、结尾 `---`，缺一不可（`missing_frontmatter`）；逐行 `key: value`（按首个冒号切分，值两端成对引号剥掉），key 转小写、`_` 归一为 `-`，空行与 `#` 注释跳过，块标量/列表的续行静默跳过。
-- 字段：`name`（可缺省→用目录名清洗，**≤64 字符**，超限 `name_too_long`）、`description`（**必填**，缺省/空 `missing_description`，**≤1024 字符**，超限截断加 `…`，复用 `sanitizeDisplayText`）。**未知字段忽略**（不映射到配置/策略）。
+- 字段：`name`（可缺省→用目录名清洗，**≤64 字符**，超限 `name_too_long`）、`description`（**必填**，缺省/空 `missing_description`，**≤1024 字符**，超限截断加 `…`，复用 `sanitizeDisplayText`）、`enabled`（**可缺省，默认 `true`**；只接受字面量 `true`/`false`，引号剥离后仍只认这两个字面量）。**未知字段忽略**（不映射到配置/策略）。
 - 结构性非法行（顶层无冒号）→ `invalid_frontmatter`；`NUL` → `invalid_frontmatter`。
 - **解析失败或缺 description 时跳过该技能并记录（`context.skill.skipped`，只含 reason），绝不使 Turn 失败**。
+
+#### 2a. `enabled` 开关语义
+
+`enabled` 是一个显式的"关"开关，与规则层（ADR-0051）的 `enabled` 语义对齐，但语义是**合法的技能被关闭**，不是解析失败：
+
+- `enabled: false` 的技能**不进入目录**（`buildSkillCatalog` 在裁剪之前就排除它，不计入 `truncatedDescriptions`/`omittedSkills`）、**不被 `$name`/`[$name](path)` 提及注入**（`detectSkillMentions` 不把它纳入名字映射），并在解析时记录一条 warn（`context.skill.disabled`，只含 `name` 与 `reason`，不记路径/正文）。
+- `enabled` 缺省为 `true`：现有无 `enabled` 字段的技能行为完全不变，默认开启。
+- `enabled` 为非法值（非 `true`/`false`）→ **`invalid_frontmatter`**，与其他结构性非法 frontmatter 一致（跳过该技能并记 `context.skill.skipped`，只含 reason）。选择"非法值按无效 frontmatter 跳过"而非"按默认 true 兜底"，是为了让错误配置**可观测地 fail closed**，而不是静默当作开启。
 
 ### 3. 目录扫描有界（复用/泛化 bounded-file.ts 与 user-rule-file.ts）
 
@@ -59,6 +67,7 @@ Codex 源码调研（`ctx-codex-study` §2）给出关键事实：
 - **sigil 形式** `$<name>`：`$` 后跟 `[A-Za-z0-9][A-Za-z0-9._-]*` 词元，且词元精确匹配（区分大小写）已发现技能名。
 - **链接形式** `[$name](path)`：方括号标签（可选 `$` 前缀）匹配技能名。
 - **排除常见环境变量名**（`HOME`、`PATH`、`USER`、`SHELL` 等闭集白名单外，见 `skill.ts` 的 `commonEnvironmentVariableNames`）：sigil 命中环境变量名时不解析为技能；链接形式是显式引用，不做该排除。
+- **排除 `enabled: false` 的技能**：被关闭的技能不进入名字映射，`$name` 与 `[$name](path)` 都不解析（见决策 2a）。
 - 名字带空格/其他字符的技能只能用链接形式引用（sigil 是词元语法）。
 
 ### 6. 显式正文 8000 字节上限
@@ -91,7 +100,7 @@ Codex 源码调研（`ctx-codex-study` §2）给出关键事实：
 
 ## 验证
 
-- `test/application/context/skill.test.ts`：frontmatter 解析（缺 description / 非法 YAML / 未知字段忽略 / 超长 name / 缺省 name 用目录名）；目录合成与裁剪（name-first、整条省略）；`$name` 提及检测（sigil、链接、环境变量不误判、不存在的技能名）；8000 字节 UTF-8 边界截断。
+- `test/application/context/skill.test.ts`：frontmatter 解析（缺 description / 非法 YAML / 未知字段忽略 / 超长 name / 缺省 name 用目录名 / `enabled` 缺省 true、显式 true/false、非法值 `invalid_frontmatter`）；目录合成与裁剪（name-first、整条省略、`enabled: false` 不进入目录且不计入裁剪）；`$name` 提及检测（sigil、链接、环境变量不误判、不存在的技能名、`enabled: false` 不解析）；8000 字节 UTF-8 边界截断。
 - `test/adapters/context/skill-directory.test.ts`：目录扫描有界（数量 / 大小 / 符号链接 / 非 UTF-8 / 无目录 / 空目录）。
 - `test/application/context/context-assembler.test.ts` 增补：目录/显式 fragment 的 key/role/priority/contentHash、无技能不注入。
 - `test/application/client/agent-client-skills.test.ts`：冻结语义（多 Step 一致、源文件中途变化不影响）、fragment 顺序（规则 → 目录 → 显式技能 → summary → 对话）、预算 fail closed（超限不静默截断）、adapter 请求体 role=system、无技能/空目录不注入、fake provider 断言 `ModelRequest.snapshot.context.fragments`。
