@@ -76,7 +76,8 @@ export const mcpLimits = Object.freeze({
 export type McpConfigErrorCode =
   | "mcp_config_unreadable"
   | "mcp_config_invalid"
-  | "mcp_config_limit_exceeded";
+  | "mcp_config_limit_exceeded"
+  | "mcp_config_write_failed";
 
 export class McpConfigError extends Error {
   readonly code: McpConfigErrorCode;
@@ -88,7 +89,8 @@ export class McpConfigError extends Error {
   }
 }
 
-const serverNamePattern = /^[a-z][a-z0-9_-]{0,31}$/;
+/** Server names: at most 32 chars, lowercase start, `[a-z0-9_-]` after. Shared by `mcp add`. */
+export const serverNamePattern = /^[a-z][a-z0-9_-]{0,31}$/;
 const envNamePattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const headerNamePattern = /^[A-Za-z0-9-]{1,64}$/;
 const toolNamePattern = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -121,7 +123,7 @@ function boundedString(value: unknown, maxChars: number): string {
 }
 
 /** Plain http is only acceptable for a loopback endpoint, never a remote host. */
-function assertEndpoint(url: string): string {
+export function assertEndpoint(url: string): string {
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -346,4 +348,306 @@ export function readMcpConfigFile(filePath: string, readFile: (path: string) => 
     throw new McpConfigError("mcp_config_invalid");
   }
   return parseMcpConfig(parsed);
+}
+
+// ---------------------------------------------------------------------------
+// Config write-back (`nexora mcp add`): a JSONC-preserving, position-aware
+// splice. The user document is edited in place so every other field, comment
+// and byte stays untouched; only the target server entry (or the array tail)
+// changes. This module is pure: it never touches the filesystem.
+// ---------------------------------------------------------------------------
+
+const maxJsoncDepth = 32;
+
+function isJsoncDigit(character: string | undefined): boolean {
+  return character !== undefined && character >= "0" && character <= "9";
+}
+
+/** Skips whitespace and line/block comments; the scanner is comment-tolerant like the reader. */
+function skipJsoncTrivia(text: string, offset: number): number {
+  while (offset < text.length) {
+    const character = text[offset];
+    if (character === " " || character === "\t" || character === "\n" || character === "\r") {
+      offset += 1;
+    } else if (character === "/" && text[offset + 1] === "/") {
+      offset += 2;
+      while (offset < text.length && text[offset] !== "\n" && text[offset] !== "\r") offset += 1;
+    } else if (character === "/" && text[offset + 1] === "*") {
+      offset += 2;
+      while (offset < text.length && !(text[offset] === "*" && text[offset + 1] === "/")) offset += 1;
+      if (offset >= text.length) invalid();
+      offset += 2;
+    } else {
+      return offset;
+    }
+  }
+  return offset;
+}
+
+function scanJsoncString(text: string, offset: number): { readonly end: number; readonly value: string } {
+  // `offset` is at the opening quote.
+  let cursor = offset + 1;
+  let output = "";
+  while (cursor < text.length) {
+    const character = text[cursor]!;
+    cursor += 1;
+    if (character === '"') return { end: cursor, value: output };
+    if (character.charCodeAt(0) < 0x20) invalid();
+    if (character !== "\\") {
+      output += character;
+      continue;
+    }
+    const escaped = text[cursor];
+    cursor += 1;
+    switch (escaped) {
+      case '"': case "\\": case "/": output += escaped; break;
+      case "b": output += "\b"; break;
+      case "f": output += "\f"; break;
+      case "n": output += "\n"; break;
+      case "r": output += "\r"; break;
+      case "t": output += "\t"; break;
+      case "u": {
+        let code = 0;
+        for (let index = 0; index < 4; index += 1) {
+          const digit = text[cursor]?.charCodeAt(0);
+          if (digit === undefined) invalid();
+          let value: number;
+          if (digit >= 48 && digit <= 57) value = digit - 48;
+          else if (digit >= 65 && digit <= 70) value = digit - 65 + 10;
+          else if (digit >= 97 && digit <= 102) value = digit - 97 + 10;
+          else invalid();
+          code = code * 16 + value;
+          cursor += 1;
+        }
+        output += String.fromCharCode(code);
+        break;
+      }
+      default: invalid();
+    }
+  }
+  return invalid();
+}
+
+function scanJsoncNumber(text: string, offset: number): { readonly end: number; readonly value: number } {
+  const start = offset;
+  if (text[offset] === "-") offset += 1;
+  if (text[offset] === "0") {
+    offset += 1;
+  } else {
+    if (!isJsoncDigit(text[offset]) || text[offset] === "0") invalid();
+    while (isJsoncDigit(text[offset])) offset += 1;
+  }
+  if (text[offset] === ".") {
+    offset += 1;
+    if (!isJsoncDigit(text[offset])) invalid();
+    while (isJsoncDigit(text[offset])) offset += 1;
+  }
+  if (text[offset] === "e" || text[offset] === "E") {
+    offset += 1;
+    if (text[offset] === "+" || text[offset] === "-") offset += 1;
+    if (!isJsoncDigit(text[offset])) invalid();
+    while (isJsoncDigit(text[offset])) offset += 1;
+  }
+  const value = Number(text.slice(start, offset));
+  if (!Number.isFinite(value)) invalid();
+  return { end: offset, value };
+}
+
+function scanJsoncObject(text: string, offset: number, depth: number): { readonly end: number; readonly value: Record<string, unknown> } {
+  // `offset` is just after the opening `{`.
+  const output: Record<string, unknown> = {};
+  offset = skipJsoncTrivia(text, offset);
+  if (text[offset] === "}") return { end: offset + 1, value: output };
+  while (true) {
+    offset = skipJsoncTrivia(text, offset);
+    const key = scanJsoncString(text, offset);
+    if (key.value === "__proto__" || key.value === "constructor" || key.value === "prototype") invalid();
+    offset = skipJsoncTrivia(text, key.end);
+    if (text[offset] !== ":") invalid();
+    offset += 1;
+    const scanned = scanJsoncValue(text, offset, depth);
+    output[key.value] = scanned.value;
+    offset = skipJsoncTrivia(text, scanned.end);
+    if (text[offset] === "}") return { end: offset + 1, value: output };
+    if (text[offset] !== ",") invalid();
+    offset += 1;
+    offset = skipJsoncTrivia(text, offset);
+    if (text[offset] === "}") return { end: offset + 1, value: output };
+  }
+}
+
+function scanJsoncArray(text: string, offset: number, depth: number): { readonly end: number; readonly value: unknown[] } {
+  // `offset` is just after the opening `[`.
+  const output: unknown[] = [];
+  offset = skipJsoncTrivia(text, offset);
+  if (text[offset] === "]") return { end: offset + 1, value: output };
+  while (true) {
+    offset = skipJsoncTrivia(text, offset);
+    const scanned = scanJsoncValue(text, offset, depth);
+    output.push(scanned.value);
+    offset = skipJsoncTrivia(text, scanned.end);
+    if (text[offset] === "]") return { end: offset + 1, value: output };
+    if (text[offset] !== ",") invalid();
+    offset += 1;
+    offset = skipJsoncTrivia(text, offset);
+    if (text[offset] === "]") return { end: offset + 1, value: output };
+  }
+}
+
+function scanJsoncValue(text: string, offset: number, depth: number): { readonly end: number; readonly value: unknown } {
+  offset = skipJsoncTrivia(text, offset);
+  const character = text[offset];
+  if (character === "{" || character === "[") {
+    if (depth >= maxJsoncDepth) invalid();
+    offset += 1;
+    return character === "{" ? scanJsoncObject(text, offset, depth + 1) : scanJsoncArray(text, offset, depth + 1);
+  }
+  if (character === '"') return scanJsoncString(text, offset);
+  if (character === "-" || isJsoncDigit(character)) return scanJsoncNumber(text, offset);
+  for (const [keyword, value] of [["true", true], ["false", false], ["null", null]] as const) {
+    if (text.startsWith(keyword, offset)) return { end: offset + keyword.length, value };
+  }
+  return invalid();
+}
+
+interface LocatedServerElement {
+  readonly start: number;
+  readonly end: number;
+  readonly name: string | undefined;
+}
+
+interface LocatedServersArray {
+  readonly open: number;
+  readonly close: number;
+  readonly elements: readonly LocatedServerElement[];
+}
+
+function readElementName(value: unknown): string | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const name = (value as Record<string, unknown>)["name"];
+  return typeof name === "string" ? name : undefined;
+}
+
+/** Scans the `servers` array whose opening bracket is at `offset` (after trivia). */
+function scanServersArray(text: string, offset: number): LocatedServersArray {
+  offset = skipJsoncTrivia(text, offset);
+  if (text[offset] !== "[") invalid();
+  const open = offset;
+  offset += 1;
+  const elements: LocatedServerElement[] = [];
+  offset = skipJsoncTrivia(text, offset);
+  if (text[offset] === "]") return { open, close: offset, elements };
+  while (true) {
+    offset = skipJsoncTrivia(text, offset);
+    const start = offset;
+    const scanned = scanJsoncValue(text, offset, 0);
+    elements.push({ start, end: scanned.end, name: readElementName(scanned.value) });
+    offset = skipJsoncTrivia(text, scanned.end);
+    if (text[offset] === "]") return { open, close: offset, elements };
+    if (text[offset] !== ",") invalid();
+    offset += 1;
+    offset = skipJsoncTrivia(text, offset);
+    if (text[offset] === "]") return { open, close: offset, elements };
+  }
+}
+
+/** Scans the `mcp` object whose opening brace is at `offset`, returning its `servers` array. */
+function locateServersWithinMcp(text: string, offset: number): LocatedServersArray {
+  offset = skipJsoncTrivia(text, offset);
+  if (text[offset] !== "{") invalid();
+  offset += 1;
+  offset = skipJsoncTrivia(text, offset);
+  if (text[offset] === "}") invalid();
+  while (true) {
+    offset = skipJsoncTrivia(text, offset);
+    const key = scanJsoncString(text, offset);
+    offset = skipJsoncTrivia(text, key.end);
+    if (text[offset] !== ":") invalid();
+    offset += 1;
+    if (key.value === "servers") return scanServersArray(text, offset);
+    offset = scanJsoncValue(text, offset, 0).end;
+    offset = skipJsoncTrivia(text, offset);
+    if (text[offset] === "}") invalid();
+    if (text[offset] !== ",") invalid();
+    offset += 1;
+    offset = skipJsoncTrivia(text, offset);
+  }
+}
+
+/** Finds the user document's `mcp.servers` array, or undefined when there is no `mcp` key. */
+function locateServersArray(text: string): LocatedServersArray | undefined {
+  let offset = skipJsoncTrivia(text, 0);
+  if (text[offset] !== "{") invalid();
+  offset += 1;
+  offset = skipJsoncTrivia(text, offset);
+  if (text[offset] === "}") return undefined;
+  while (true) {
+    offset = skipJsoncTrivia(text, offset);
+    const key = scanJsoncString(text, offset);
+    offset = skipJsoncTrivia(text, key.end);
+    if (text[offset] !== ":") invalid();
+    offset += 1;
+    if (key.value === "mcp") return locateServersWithinMcp(text, offset);
+    offset = scanJsoncValue(text, offset, 0).end;
+    offset = skipJsoncTrivia(text, offset);
+    if (text[offset] === "}") return undefined;
+    if (text[offset] !== ",") invalid();
+    offset += 1;
+    offset = skipJsoncTrivia(text, offset);
+    if (text[offset] === "}") return undefined;
+  }
+}
+
+/** Where to insert a new top-level key, and the comma separator to prepend (empty when a trailing comma already separates). */
+function topLevelInsertPoint(text: string): { readonly insertAt: number; readonly comma: string } {
+  let offset = skipJsoncTrivia(text, 0);
+  if (text[offset] !== "{") invalid();
+  offset += 1;
+  offset = skipJsoncTrivia(text, offset);
+  if (text[offset] === "}") return { insertAt: offset, comma: "" };
+  while (true) {
+    offset = skipJsoncTrivia(text, offset);
+    const key = scanJsoncString(text, offset);
+    offset = skipJsoncTrivia(text, key.end);
+    if (text[offset] !== ":") invalid();
+    offset += 1;
+    const scanned = scanJsoncValue(text, offset, 0);
+    offset = skipJsoncTrivia(text, scanned.end);
+    if (text[offset] === "}") return { insertAt: scanned.end, comma: ", " };
+    if (text[offset] !== ",") invalid();
+    offset = skipJsoncTrivia(text, offset + 1);
+    if (text[offset] === "}") return { insertAt: offset, comma: "" };
+  }
+}
+
+/** Appends the serialized server just before the array's closing bracket, preserving the other elements byte for byte. */
+function appendServerElement(text: string, located: LocatedServersArray, serialized: string): string {
+  const { elements, close } = located;
+  if (elements.length === 0) return text.slice(0, close) + serialized + text.slice(close);
+  const last = elements[elements.length - 1]!;
+  const hasTrailingComma = text[skipJsoncTrivia(text, last.end)] === ",";
+  return text.slice(0, close) + (hasTrailingComma ? serialized : `, ${serialized}`) + text.slice(close);
+}
+
+/**
+ * Adds (or overwrites) one server in a user-config JSONC document while leaving
+ * every other byte — fields, comments, formatting, unrelated servers — untouched.
+ * The new server is serialized compactly; existing entries keep their exact text.
+ *
+ * Throws `McpConfigError("mcp_config_invalid")` when the document is not a valid
+ * JSONC object. This is a pure transformation; it does not validate the full
+ * configuration schema (callers re-parse the result for that).
+ */
+export function spliceMcpServerIntoConfig(text: string, serverName: string, server: Readonly<Record<string, unknown>>): string {
+  const serialized = JSON.stringify(server);
+  const located = locateServersArray(text);
+  if (located === undefined) {
+    const point = topLevelInsertPoint(text);
+    const insertion = `${point.comma}"mcp": {"servers": [${serialized}]}`;
+    return text.slice(0, point.insertAt) + insertion + text.slice(point.insertAt);
+  }
+  const index = located.elements.findIndex((element) => element.name === serverName);
+  if (index === -1) return appendServerElement(text, located, serialized);
+  const element = located.elements[index]!;
+  return text.slice(0, element.start) + serialized + text.slice(element.end);
 }
