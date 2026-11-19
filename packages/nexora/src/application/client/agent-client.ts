@@ -201,8 +201,8 @@ export class AgentClient {
   #activeTurn: { readonly turnId: TurnId; readonly correlationId: CorrelationId } | null = null;
   #closed = false;
   #turnSamplingConfig: { readonly modelParameters: JsonObject; readonly retryPolicy: Partial<ModelRetryPolicy>; readonly revision: string } | null = null;
-  /** Standing rule fragments frozen at the start of the running Turn (ADR-0051). */
-  #turnRuleFragments: readonly CapturedContextFragment[] = [];
+  /** Standing fragments (rules + skills) frozen at the start of the running Turn (ADR-0051/0052). */
+  #turnStandingFragments: readonly CapturedContextFragment[] = [];
   #preparation: {
     readonly controller: AbortController;
     readonly settled: Promise<void>;
@@ -468,9 +468,11 @@ export class AgentClient {
     };
     try {
       // Freeze this Turn's standing fragments before any Step can read them, so
-      // every Step sees identical rule content even if the source changes.
-      this.#turnRuleFragments = assembleContextFragments({
+      // every Step sees identical rule and skill content even if the source
+      // changes mid-Turn. Mention detection runs here, before material freeze.
+      this.#turnStandingFragments = assembleContextFragments({
         ...(this.#options.homeDirectory === undefined ? {} : { homeDirectory: this.#options.homeDirectory }),
+        prompt,
         logger: turnLogger,
       });
       await this.#ensureThread();
@@ -607,7 +609,7 @@ export class AgentClient {
       this.#activeTurn = null;
       this.#turnModel = null;
       this.#turnSamplingConfig = null;
-      this.#turnRuleFragments = [];
+      this.#turnStandingFragments = [];
     }
   }
 
@@ -702,10 +704,10 @@ export class AgentClient {
   /**
    * Synchronous StepSnapshot material, called once per Step by the actor.
    *
-   * Standing fragments (rules) are resolved and frozen once at the start of
-   * `runTurn` by the ContextAssembler (ADR-0051) and merged here next to the
-   * compaction summary. This method never does I/O: every Step of a Turn sees
-   * identical fragments. Ordering and the priority bands are applied later by
+   * Standing fragments (rules, skill catalog, explicitly mentioned skills) are
+   * resolved and frozen once at the start of `runTurn` by the ContextAssembler
+   * (ADR-0051/0052) and merged here next to the compaction summary. This method
+   * never does I/O: every Step of a Turn sees identical fragments. Ordering and the priority bands are applied later by
    * `captureStepSnapshot`, and fragment and tool-spec size is charged by the
    * actor's context budget, so a producer only has to supply
    * `{ key, role: "system", priority, content, contentHash }` and stay below
@@ -744,7 +746,7 @@ export class AgentClient {
         windowId: `window-${request.stepId}`,
         itemIds: items.map(({ id }) => id),
         fragments: [
-          ...this.#turnRuleFragments,
+          ...this.#turnStandingFragments,
           ...(checkpoint?.summary ? [{
             key: compactionSummaryFragmentKey(checkpoint.checkpointId), role: "system" as const, priority: COMPACTION_SUMMARY_FRAGMENT_PRIORITY,
             content: checkpoint.summary.text, contentHash: checkpoint.summary.sha256,
