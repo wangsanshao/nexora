@@ -4,7 +4,7 @@ import type { ThreadId } from "../domain/model.js";
 import type { Logger } from "../ports/logger.js";
 import type { TuiApprovalController } from "./approval-controller.js";
 import type { ThreadCatalog } from "./catalog.js";
-import { TuiSession, type TuiModelOption } from "./session.js";
+import { TuiSession, type TuiModelOption, type TuiRuleSummary, type TuiSkillSummary } from "./session.js";
 import type { TuiMcpServerSummary } from "./mcp-panel.js";
 import type { TuiStatusItem } from "../application/config/schema.js";
 
@@ -29,6 +29,10 @@ export interface RunTuiOptions {
   readonly codexPrompts?: boolean;
   /** Snapshot of the MCP servers opened for this invocation, for `/mcp`. */
   readonly mcpServers?: readonly TuiMcpServerSummary[];
+  /** User skills snapshot for `/skill`; absent means none were discovered. */
+  readonly skills?: readonly TuiSkillSummary[];
+  /** User rules snapshot for `/rule`; absent means none were discovered. */
+  readonly rules?: readonly TuiRuleSummary[];
   /** Receives that a command ran, its source and size; never its name, arguments or text. */
   readonly logger?: Logger;
   /** Startup card content; absent keeps the one-line header. */
@@ -77,6 +81,8 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     ...(options.commands ? { commands: options.commands } : {}),
     ...(options.codexPrompts === undefined ? {} : { codexPrompts: options.codexPrompts }),
     ...(options.mcpServers ? { mcpServers: options.mcpServers } : {}),
+    ...(options.skills === undefined ? {} : { skills: options.skills }),
+    ...(options.rules === undefined ? {} : { rules: options.rules }),
     ...(options.logger ? { logger: options.logger } : {}),
   });
   try {

@@ -27,6 +27,8 @@ function view(): TuiSessionView {
     attachments: [],
     help: null,
     mcpPanel: null,
+    skillPicker: null,
+    rulePanel: null,
   };
 }
 

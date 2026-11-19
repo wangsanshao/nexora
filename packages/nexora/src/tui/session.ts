@@ -41,6 +41,10 @@ export interface TuiSessionView {
   readonly help: readonly string[] | null;
   /** `/mcp` panel snapshot; null when closed, an empty array is "no servers". */
   readonly mcpPanel: readonly TuiMcpServerSummary[] | null;
+  /** `/skill` picker; null when closed. */
+  readonly skillPicker: TuiSkillPickerState | null;
+  /** `/rule` panel snapshot; null when closed, an empty array is "no rules". */
+  readonly rulePanel: readonly TuiRuleSummary[] | null;
 }
 
 export interface TuiPickerState {
@@ -61,6 +65,22 @@ export interface TuiModelOption {
 
 export interface TuiModelPickerState {
   readonly items: readonly TuiModelOption[];
+  readonly index: number;
+}
+
+/** One discovered user skill, trimmed to what the picker shows. */
+export interface TuiSkillSummary {
+  readonly name: string;
+  readonly description: string;
+}
+
+/** One user rule file, by name; the panel never shows rule content. */
+export interface TuiRuleSummary {
+  readonly name: string;
+}
+
+export interface TuiSkillPickerState {
+  readonly items: readonly TuiSkillSummary[];
   readonly index: number;
 }
 
@@ -102,6 +122,10 @@ export interface TuiSessionOptions {
   readonly codexPrompts?: boolean;
   /** Snapshot of the MCP servers opened for this invocation, for `/mcp`. */
   readonly mcpServers?: readonly TuiMcpServerSummary[];
+  /** User skills snapshot for `/skill`; absent means none were discovered. */
+  readonly skills?: readonly TuiSkillSummary[];
+  /** User rules snapshot for `/rule`; absent means none were discovered. */
+  readonly rules?: readonly TuiRuleSummary[];
   /** Operational log; receives only that a command ran, its source and its size. */
   readonly logger?: Logger;
   /** Test seam: replaces bounded file reads for `/attach`. */
@@ -217,6 +241,10 @@ export class TuiSession {
   #help: readonly string[] | null = null;
   readonly #mcpServers: readonly TuiMcpServerSummary[];
   #mcpPanel: readonly TuiMcpServerSummary[] | null = null;
+  readonly #skills: readonly TuiSkillSummary[];
+  readonly #rules: readonly TuiRuleSummary[];
+  #skillPicker: TuiSkillPickerState | null = null;
+  #rulePanel: readonly TuiRuleSummary[] | null = null;
   /**
    * True from the moment a submit starts until its Turn ends. It covers the gap
    * before the Turn exists, so a second submit in that gap is refused; it is not
@@ -234,6 +262,8 @@ export class TuiSession {
     this.#transport = new InProcessTransport(client);
     this.#options = options;
     this.#mcpServers = options.mcpServers ?? [];
+    this.#skills = options.skills ?? [];
+    this.#rules = [...(options.rules ?? [])].sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
     this.#readImages = options.readImages ?? defaultReadImages;
     this.#deltaScheduler = options.deltaScheduler ?? createTimerScheduler(options.notifyIntervalMs ?? defaultNotifyIntervalMs);
     this.#approvalUnsubscribe = this.#options.approval?.onChange(() => this.#notify()) ?? null;
@@ -281,6 +311,8 @@ export class TuiSession {
       attachments: this.#attachments.map((attachment) => attachment.name),
       help: this.#help,
       mcpPanel: this.#mcpPanel,
+      skillPicker: this.#skillPicker,
+      rulePanel: this.#rulePanel,
     };
   }
 
@@ -373,6 +405,58 @@ export class TuiSession {
   closeMcpPanel(): void {
     if (this.#mcpPanel === null) return;
     this.#mcpPanel = null;
+    this.#notify();
+  }
+
+  /** Opens the `/skill` picker on the invocation's skill snapshot, even when empty. */
+  openSkillPicker(): boolean {
+    if (this.#closed) return false;
+    this.#skillPicker = { items: this.#skills, index: 0 };
+    this.#notice = null;
+    this.#notify();
+    return true;
+  }
+
+  moveSkillPicker(delta: number): boolean {
+    const picker = this.#skillPicker;
+    if (!picker || picker.items.length === 0) return false;
+    const index = Math.min(Math.max(picker.index + delta, 0), picker.items.length - 1);
+    this.#skillPicker = { items: picker.items, index };
+    this.#notify();
+    return true;
+  }
+
+  closeSkillPicker(): void {
+    if (!this.#skillPicker) return;
+    this.#skillPicker = null;
+    this.#notify();
+  }
+
+  /**
+   * Confirms the highlighted skill and returns its name, so the caller can fill
+   * the composer with the `$name` sigil. Nothing is sent here.
+   */
+  confirmSkillPicker(): string | null {
+    const picker = this.#skillPicker;
+    const item = picker?.items[picker.index];
+    if (!item) return null;
+    this.#skillPicker = null;
+    this.#notice = null;
+    this.#notify();
+    return item.name;
+  }
+
+  /** Opens the read-only `/rule` panel on the invocation's rule snapshot. */
+  openRulePanel(): void {
+    if (this.#closed) return;
+    this.#rulePanel = this.#rules;
+    this.#notice = null;
+    this.#notify();
+  }
+
+  closeRulePanel(): void {
+    if (this.#rulePanel === null) return;
+    this.#rulePanel = null;
     this.#notify();
   }
 

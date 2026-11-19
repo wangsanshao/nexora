@@ -17,7 +17,7 @@ const names = (list: readonly SlashCommand[]): string[] => list.map((command) =>
 
 describe("slashSuggestions", () => {
   it("lists every command for a bare slash", () => {
-    expect(names(slashSuggestions("/"))).toEqual(["/model", "/attach", "/detach", "/help", "/mcp"]);
+    expect(names(slashSuggestions("/"))).toEqual(["/model", "/attach", "/detach", "/help", "/mcp", "/skill", "/rule"]);
   });
 
   it("filters by prefix, ignoring case", () => {

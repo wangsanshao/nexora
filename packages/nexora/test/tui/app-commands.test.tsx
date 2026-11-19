@@ -29,6 +29,8 @@ function view(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     attachments: [],
     help: null,
     mcpPanel: null,
+    skillPicker: null,
+    rulePanel: null,
     ...overrides,
   };
 }
@@ -95,13 +97,20 @@ describe("custom commands in the composer", () => {
     const app = render(<TuiApp session={session} onExit={() => undefined} />);
     app.stdin.write("/");
     await flush();
-    const frame = app.lastFrame() ?? "";
+    let frame = app.lastFrame() ?? "";
     expect(frame).toContain("> /model");
     expect(frame).toMatch(/\/review \[pr\]\s+\[user\]\s+Review the branch/u);
-    expect(frame).toMatch(/\/opsx-propose\s+\[codex\]\s+Propose a change/u);
     // A generator placeholder never reaches the row: the catalog drops it, so nothing here shows it.
     expect(frame).not.toContain("command arguments");
     expect(frame).not.toContain("\u001b[");
+
+    // The codex command sits past the first window; scroll down to it.
+    for (let index = 0; index < 5; index += 1) {
+      app.stdin.write(down);
+      await flush();
+    }
+    frame = app.lastFrame() ?? "";
+    expect(frame).toMatch(/\/opsx-propose\s+\[codex\]\s+Propose a change/u);
     app.unmount();
   });
 
@@ -124,21 +133,21 @@ describe("custom commands in the composer", () => {
     app.stdin.write("/");
     await flush();
     let frame = app.lastFrame() ?? "";
-    expect(frame).toContain("1-8 of 25");
+    expect(frame).toContain("1-8 of 27");
     expect(frame).toContain("> /model");
     expect(frame).not.toContain("/c19");
     const rowCount = (text: string): number => text.split("\n").filter((line) => /^[> ] \/\S/u.test(line)).length;
     expect(rowCount(frame)).toBe(8);
 
     // One key per frame, as a held key arrives; the handler reads the index of the last render.
-    for (let index = 0; index < 12; index += 1) {
+    for (let index = 0; index < 14; index += 1) {
       app.stdin.write(down);
       await flush();
     }
     frame = app.lastFrame() ?? "";
     expect(rowCount(frame)).toBe(8);
-    expect(frame).toMatch(/\d+-\d+ of 25/u);
-    expect(frame).not.toContain("1-8 of 25");
+    expect(frame).toMatch(/\d+-\d+ of 27/u);
+    expect(frame).not.toContain("1-8 of 27");
     expect(frame).toContain("> /c07");
     expect(frame).not.toContain("> /model");
     app.unmount();

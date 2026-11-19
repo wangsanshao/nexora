@@ -226,6 +226,58 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
     }
   }, 60_000);
 
+  it("inserts a $name skill mention from the /skill picker", async () => {
+    const harness = spawnTui(100, false, (home) => {
+      mkdirSync(path.join(home, ".nexora"), { mode: 0o700 });
+      mkdirSync(path.join(home, ".nexora", "skills"), { mode: 0o700 });
+      mkdirSync(path.join(home, ".nexora", "skills", "pdf"), { mode: 0o700 });
+      writeFileSync(
+        path.join(home, ".nexora", "skills", "pdf", "SKILL.md"),
+        "---\nname: pdf\ndescription: Read PDF files\n---\nUse the pdf tool.\n",
+        { mode: 0o600 },
+      );
+    });
+    try {
+      await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
+
+      harness.term.write("/skill\r");
+      await harness.waitFor((clean) => clean.includes("skill · 1 skill(s)"), "the skill picker header");
+      await harness.waitFor((clean) => clean.includes("pdf: Read PDF files"), "the skill candidate");
+
+      harness.term.write("\r");
+      await harness.waitFor((clean) => clean.includes("> $pdf"), "the $pdf mention in the composer");
+      // Nothing was submitted: the sigil waits for the user's own Enter.
+      expect(harness.clean()).not.toContain("Echo:");
+
+      harness.term.write("\u0003");
+      expect((await harness.exited).exitCode).toBe(130);
+    } finally {
+      harness.dispose();
+    }
+  }, 60_000);
+
+  it("lists rule file names from the /rule panel", async () => {
+    const harness = spawnTui(100, false, (home) => {
+      mkdirSync(path.join(home, ".nexora"), { mode: 0o700 });
+      mkdirSync(path.join(home, ".nexora", "rules"), { mode: 0o700 });
+      writeFileSync(path.join(home, ".nexora", "rules", "code-style.md"), "# Style\n", { mode: 0o600 });
+      writeFileSync(path.join(home, ".nexora", "rules", "naming.md"), "# Naming\n", { mode: 0o600 });
+    });
+    try {
+      await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
+
+      harness.term.write("/rule\r");
+      await harness.waitFor((clean) => clean.includes("rules · 2 file(s)"), "the rule panel header");
+      expect(harness.clean()).toContain("• code-style.md");
+      expect(harness.clean()).toContain("• naming.md");
+
+      harness.term.write("\u0003");
+      expect((await harness.exited).exitCode).toBe(130);
+    } finally {
+      harness.dispose();
+    }
+  }, 60_000);
+
   it("keeps an unknown slash command in the composer and sends nothing", async () => {
     const harness = spawnTui(100);
     try {
