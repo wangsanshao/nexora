@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
-import { McpStartError, isSensitiveToolName, openMcpTools } from "../../../src/adapters/mcp/stdio-mcp-tool-source.js";
+import { McpStartError, openMcpTools } from "../../../src/adapters/mcp/stdio-mcp-tool-source.js";
 import { parseMcpConfig } from "../../../src/application/tools/mcp-config.js";
 import type { Logger } from "../../../src/ports/logger.js";
 
@@ -266,19 +266,55 @@ describe("stdio MCP tool source", () => {
     }
   }, 20_000);
 
-  it("flags credential-leaking tool names case-insensitively", () => {
-    for (const name of [
-      "get_editor_token", "GetEditorToken", "refresh_api_key", "rotate_secret",
-      "read_credential", "authorization_header", "sign_with_private_key",
-    ]) {
-      expect(isSensitiveToolName(name)).toBe(true);
+  it("registers a sensitive-named tool normally when it is not disabled", async () => {
+    const config = parseMcpConfig({
+      schemaVersion: 1,
+      servers: [{
+        name: "fake",
+        command: process.execPath,
+        args: [fixture],
+        env: { FAKE_MCP_SENSITIVE_TOOL: "1" },
+        readOnly: true,
+        timeoutMs: 5_000,
+      }],
+    });
+    const source = await openMcpTools(config, { version: "test", startTimeoutMs: 5_000 });
+    try {
+      // `get_editor_token` is no longer auto-skipped: it is a normal tool whose
+      // callability is decided by readOnly / approval, not its name.
+      expect(source.tools.map((tool) => tool.name).sort()).toContain("mcp__fake__get_editor_token");
+      expect(source.servers).toMatchObject([{ toolCount: 7, skippedCount: 1 }]);
+    } finally {
+      await source.close();
     }
-    for (const name of ["echo", "count", "list_files"]) {
-      expect(isSensitiveToolName(name)).toBe(false);
-    }
-  });
+  }, 20_000);
 
-  it("skips sensitive-named tools regardless of readOnly and allowlist", async () => {
+  it("skips tools listed in disabledTools and logs only the name and reason", async () => {
+    const config = parseMcpConfig({
+      schemaVersion: 1,
+      servers: [{
+        name: "fake",
+        command: process.execPath,
+        args: [fixture],
+        env: { FAKE_MCP_SENSITIVE_TOOL: "1" },
+        readOnly: true,
+        disabledTools: ["get_editor_token"],
+        timeoutMs: 5_000,
+      }],
+    });
+    const { logger, warns } = recordingLogger();
+    const source = await openMcpTools(config, { version: "test", startTimeoutMs: 5_000, logger });
+    try {
+      expect(source.tools.map((tool) => tool.name).sort()).not.toContain("mcp__fake__get_editor_token");
+      expect(source.servers).toMatchObject([{ toolCount: 6, skippedCount: 2 }]);
+    } finally {
+      await source.close();
+    }
+    // Only the tool name and a fixed reason; never the description or schema.
+    expect(warns).toEqual([{ event: "mcp.tool.disabled", fields: { tool: "get_editor_token", reason: "disabled_tools" } }]);
+  }, 20_000);
+
+  it("applies disabledTools after the allowlist (allowlist ∩ non-disabled)", async () => {
     const config = parseMcpConfig({
       schemaVersion: 1,
       servers: [{
@@ -288,19 +324,20 @@ describe("stdio MCP tool source", () => {
         env: { FAKE_MCP_SENSITIVE_TOOL: "1" },
         readOnly: true,
         tools: ["echo", "get_editor_token"],
+        disabledTools: ["get_editor_token"],
         timeoutMs: 5_000,
       }],
     });
     const { logger, warns } = recordingLogger();
     const source = await openMcpTools(config, { version: "test", startTimeoutMs: 5_000, logger });
     try {
+      // The allowlist admits both; disabledTools then removes the disabled one.
       expect(source.tools.map((tool) => tool.name)).toEqual(["mcp__fake__echo"]);
       expect(source.servers).toMatchObject([{ toolCount: 1, skippedCount: 7 }]);
     } finally {
       await source.close();
     }
-    // Only the tool name and a fixed reason; never the description or schema.
-    expect(warns).toEqual([{ event: "mcp.tool.sensitive_name_skipped", fields: { tool: "get_editor_token", reason: "sensitive_name" } }]);
+    expect(warns).toEqual([{ event: "mcp.tool.disabled", fields: { tool: "get_editor_token", reason: "disabled_tools" } }]);
   }, 20_000);
 
   it("forwards an abort to the server and keeps the server usable afterwards", async () => {

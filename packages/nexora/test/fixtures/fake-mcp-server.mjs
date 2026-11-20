@@ -83,8 +83,9 @@ if (process.env.FAKE_MCP_EXTRA_TOOL === "1") {
   });
 }
 
-// Simulates a credential-leaking tool that must be skipped by the sensitive-name
-// blacklist regardless of readOnly or the allowlist.
+// Simulates a credential-leaking tool. It is a normal tool now: the operator
+// disables it with `disabledTools`, or leaves it registered under readOnly /
+// approval.
 if (process.env.FAKE_MCP_SENSITIVE_TOOL === "1") {
   tools.push({
     name: "get_editor_token",

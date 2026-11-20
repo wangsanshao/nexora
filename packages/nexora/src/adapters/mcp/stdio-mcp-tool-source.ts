@@ -133,22 +133,6 @@ const maxOutputBytes = 262_144;
 const maxTextChars = 65_536;
 const maxPages = 8;
 
-/**
- * Tool names that would plausibly leak credentials. Matched case-insensitively
- * as substrings, so `get_editor_token`, `GetEditorToken` and
- * `refresh_api_key` all hit. This is a registration-time default protection
- * independent of `readOnly` and the per-server tool allowlist: a matched tool
- * is skipped and cannot be rescued by either.
- */
-const sensitiveToolNameMarkers = Object.freeze([
-  "token", "secret", "credential", "authorization", "api_key", "private_key",
-]);
-
-export function isSensitiveToolName(name: string): boolean {
-  const lower = name.toLowerCase();
-  return sensitiveToolNameMarkers.some((marker) => lower.includes(marker));
-}
-
 /** Only variables a local tool server plausibly needs; never the whole env. */
 const inheritedEnvironmentKeys = Object.freeze([
   "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL",
@@ -416,17 +400,21 @@ export async function openMcpTools(config: McpConfig, options: OpenMcpToolSource
         for (const remote of listed) {
           if (accepted >= maxToolsPerServer) { skipped += 1; continue; }
           const remoteName = remote["name"];
-          // Credential-leaking names are skipped before the allowlist: neither
-          // `readOnly` nor an explicit tool allowlist can rescue them.
-          if (typeof remoteName === "string" && isSensitiveToolName(remoteName)) {
+          // The allowlist runs first: when set, only names the operator listed
+          // are exposed.
+          if (server.tools !== undefined && (typeof remoteName !== "string" || !server.tools.includes(remoteName))) {
+            skipped += 1;
+            continue;
+          }
+          // The disable list then removes any remaining tool the operator
+          // disabled. It complements the allowlist (allowlist ∩ non-disabled)
+          // instead of overriding `readOnly`: a tool can only be disabled, not
+          // rescued, by configuration.
+          if (typeof remoteName === "string" && server.disabledTools?.includes(remoteName)) {
             skipped += 1;
             // Only the tool name and a fixed reason; never the description,
             // schema or a path, which could themselves carry a secret.
-            logger.warn("mcp.tool.sensitive_name_skipped", { tool: remoteName, reason: "sensitive_name" });
-            continue;
-          }
-          if (server.tools !== undefined && (typeof remoteName !== "string" || !server.tools.includes(remoteName))) {
-            skipped += 1;
+            logger.warn("mcp.tool.disabled", { tool: remoteName, reason: "disabled_tools" });
             continue;
           }
           const tool = buildTool(server, remote, clients.at(-1)!, usedNames, compile, dead, classify);
