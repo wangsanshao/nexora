@@ -146,6 +146,39 @@ describe("MCP configuration", () => {
     expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ name: "a", command: "node", timeoutMs: 120_001 }] }))).toBe("mcp_config_invalid");
   });
 
+  it("accepts `type` as an alias for `kind` and folds it onto `kind`", () => {
+    const http = parseMcpConfig({ schemaVersion: 1, servers: [{ name: "remote", type: "http", url: "https://mcp.example.com/mcp" }] });
+    expect(http.servers[0]).toMatchObject({ kind: "http", url: "https://mcp.example.com/mcp" });
+    expect(http.servers[0]).not.toHaveProperty("type");
+
+    const stdio = parseMcpConfig({ schemaVersion: 1, servers: [{ name: "local", type: "stdio", command: "node" }] });
+    expect(stdio.servers[0]).toMatchObject({ kind: "stdio", command: "node" });
+    expect(stdio.servers[0]).not.toHaveProperty("type");
+  });
+
+  it("accepts `type` and `kind` together when they agree", () => {
+    const config = parseMcpConfig({
+      schemaVersion: 1,
+      servers: [{ name: "local", type: "stdio", kind: "stdio", command: "node" }],
+    });
+    expect(config.servers[0]).toMatchObject({ kind: "stdio", command: "node" });
+  });
+
+  it("rejects `type` and `kind` together when they disagree, and `type` that contradicts the transport", () => {
+    expect(code(() => parseMcpConfig({
+      schemaVersion: 1,
+      servers: [{ name: "local", type: "stdio", kind: "http", command: "node" }],
+    }))).toBe("mcp_config_invalid");
+    // `type` must still match what `command`/`url` imply.
+    expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ name: "local", type: "http", command: "node" }] }))).toBe("mcp_config_invalid");
+    expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ name: "remote", type: "stdio", url: "https://mcp.example.com/mcp" }] }))).toBe("mcp_config_invalid");
+  });
+
+  it("rejects an unknown `type` value", () => {
+    expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ name: "local", type: "sse", command: "node" }] }))).toBe("mcp_config_invalid");
+    expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ name: "remote", type: "streamable-http", url: "https://mcp.example.com/mcp" }] }))).toBe("mcp_config_invalid");
+  });
+
   describe("oauth auth block", () => {
     const remote = { name: "remote", url: "https://mcp.example.com/mcp" };
 
