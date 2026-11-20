@@ -64,6 +64,7 @@
 | [ADR-0050](./adr/ADR-0050-context-fragment-control-plane.md) | 上下文 Fragment 控制面（Phase 0） | Proposed | 4 | 运行时 snapshot 上限单一来源并在 storage v1 内上调（单记录 ≤ ~513 KiB）；fragment 与工具规格计入压缩预算、超限 fail closed；priority 升序 + key 稳定排序（仅捕获时）；Chat/Messages adapter 显式映射 fragment role；hash 不动，仅记录结论 |
 | [ADR-0051](./adr/ADR-0051-context-assembler-rules.md) | ContextAssembler 与用户层规则文件注入（Phase 1） | Proposed | 4 | Turn 级预解析并冻结规则 fragment；一期只读用户层单文件 `~/.nexora/AGENTS.md`（key `rule:user:AGENTS.md`、role system、priority 100）；32 KiB 超限整条跳过不截断；项目层留后续与 trust 一起做 |
 | [ADR-0052](./adr/ADR-0052-skills.md) | Skills 作为受限上下文（Phase 1：目录常驻 + 显式 `$name` 全文注入） | Proposed | 9 | 一期只做用户层 `~/.nexora/skills/<name>/SKILL.md`；目录 fragment（key `skill:catalog`、role system、priority 200、8000 字符 name-first 裁剪）；显式 `$name`/`[$name](path)` 提及注入 `<skill>` 正文（priority 300、8000 字节 UTF-8 边界截断，排除环境变量名）；目录/全文计入预算超限 fail closed；项目层与隐式读文件留后续 |
+| [ADR-0053](./adr/ADR-0053-mcp-write-approval.md) | 放开 MCP 写工具：process 副作用改走审批路径 | Proposed | 7 | gate 放开 process（放弃崩溃恢复幂等保证、靠人工审批兜底），network 仍 deny；policy 层 process→dangerous-host-access+on-risk 审批；敏感工具名黑名单（token/secret/credential/authorization/api_key/private_key，注册期跳过、只记工具名与 reason、无覆盖手段） |
 
 ## 阶段 2 当前实施状态
 
