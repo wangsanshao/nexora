@@ -51,9 +51,14 @@ export function createWriteToolGate(options: {
  * at least process-crash durability, the tool is explicitly allowlisted for this
  * invocation, and the tool's duplicate execution is detectable (preimage check).
  *
- * `process` and `network` stay denied even at a higher tier: a child process can
- * outlive a killed parent, and a repeated command or request has no preimage
- * that would turn a duplicate into an error.
+ * `process` is allowed here and delegated to the policy layer, which maps it to
+ * `dangerous-host-access` risk and requires on-risk approval. A child process
+ * can outlive a killed parent and has no preimage, so crash recovery no longer
+ * guarantees idempotency for it; the human approval is the safety net.
+ *
+ * `network` stays denied even at a higher tier: no MCP tool currently maps to
+ * this side effect, and a repeated request has no preimage that would turn a
+ * duplicate into an error. Keep it closed until a real network tool exists.
  */
 export class ProductionSideEffectSafetyGate implements SideEffectSafetyGate {
   readonly #durability: DurabilityCapability;
@@ -68,7 +73,12 @@ export class ProductionSideEffectSafetyGate implements SideEffectSafetyGate {
     if (input.tool.sideEffect === "none" || input.tool.sideEffect === "read") {
       return { outcome: "allow" };
     }
-    if (input.tool.sideEffect !== "write") {
+    if (input.tool.sideEffect === "process") {
+      // The policy layer already ranked this as dangerous-host-access and will
+      // prompt for approval before execution; the gate only guards durability.
+      return { outcome: "allow" };
+    }
+    if (input.tool.sideEffect === "network") {
       return { outcome: "deny", reasonCode: "production_side_effect_not_allowed" };
     }
     if (!durabilityAtLeast(this.#durability.tier, "process-crash")) {
