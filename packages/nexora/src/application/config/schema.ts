@@ -589,6 +589,7 @@ export interface CodexMcpServerEntry {
   readonly http_headers?: Readonly<Record<string, string>>;
   readonly tool_timeout_sec?: number;
   readonly enabled_tools?: readonly string[];
+  readonly disabled_tools?: readonly string[];
   readonly enabled?: boolean;
   readonly required?: true;
   /** nexora extension: the operator's read-only assertion (ADR-0044). */
@@ -598,7 +599,7 @@ export interface CodexMcpServerEntry {
 export type CodexMcpServersTable = Readonly<Record<string, CodexMcpServerEntry>>;
 
 const mcpServerEntryKeys = [
-  "command", "args", "env", "url", "http_headers", "tool_timeout_sec", "enabled_tools", "enabled", "required", "read_only",
+  "command", "args", "env", "url", "http_headers", "tool_timeout_sec", "enabled_tools", "disabled_tools", "enabled", "required", "read_only",
 ] as const;
 const maxMcpServerTableEntries = 16;
 const mcpServerNamePattern = /^[a-z][a-z0-9_-]{0,31}$/u;
@@ -618,6 +619,7 @@ const mcpServersJsonSchema: JsonValue = {
       http_headers: { type: "object", maxProperties: 16, additionalProperties: { type: "string", maxLength: 2_048 } },
       tool_timeout_sec: { type: "number", minimum: 1, maximum: 120 },
       enabled_tools: { type: "array", maxItems: 64, items: { type: "string" } },
+      disabled_tools: { type: "array", maxItems: 64, items: { type: "string" } },
       enabled: { type: "boolean" },
       required: { type: "boolean", const: true },
       read_only: { type: "boolean" },
@@ -684,6 +686,7 @@ export function mcpServersToConfig(table: CodexMcpServersTable): McpConfig | und
     if (entry.url !== undefined) server["url"] = entry.url;
     if (entry.http_headers !== undefined) server["headers"] = entry.http_headers;
     if (entry.enabled_tools !== undefined) server["tools"] = entry.enabled_tools;
+    if (entry.disabled_tools !== undefined) server["disabledTools"] = entry.disabled_tools;
     if (entry.read_only !== undefined) server["readOnly"] = entry.read_only;
     if (entry.tool_timeout_sec !== undefined) {
       const seconds = entry.tool_timeout_sec;

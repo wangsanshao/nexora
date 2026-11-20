@@ -120,6 +120,27 @@ describe("MCP configuration", () => {
     }))).toBe("mcp_config_limit_exceeded");
   });
 
+  it("validates the per-server disabledTools list with the same constraints as tools", () => {
+    const disabled = parseMcpConfig({
+      schemaVersion: 1,
+      servers: [{ name: "srv", command: "node", disabledTools: ["echo", "ns.tool:v1"] }],
+    });
+    expect(disabled.servers[0]).toMatchObject({ disabledTools: ["echo", "ns.tool:v1"] });
+    // Unset means nothing is disabled and the field is absent from the result.
+    expect(parseMcpConfig(valid).servers[0]).not.toHaveProperty("disabledTools");
+
+    expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ name: "srv", command: "node", disabledTools: [] }] }))).toBe("mcp_config_invalid");
+    expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ name: "srv", command: "node", disabledTools: ["dup", "dup"] }] }))).toBe("mcp_config_invalid");
+    expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ name: "srv", command: "node", disabledTools: ["bad name"] }] }))).toBe("mcp_config_invalid");
+    expect(code(() => parseMcpConfig({
+      schemaVersion: 1,
+      servers: [{ name: "srv", command: "node", disabledTools: Array.from({ length: 65 }, (_, index) => `t${index}`) }],
+    }))).toBe("mcp_config_limit_exceeded");
+    // stdio and http both accept the field.
+    expect(parseMcpConfig({ schemaVersion: 1, servers: [{ name: "remote", url: "https://mcp.example.com/mcp", disabledTools: ["token"] }] }).servers[0])
+      .toMatchObject({ disabledTools: ["token"] });
+  });
+
   it("bounds the timeout", () => {
     expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ name: "a", command: "node", timeoutMs: 10 }] }))).toBe("mcp_config_invalid");
     expect(code(() => parseMcpConfig({ schemaVersion: 1, servers: [{ name: "a", command: "node", timeoutMs: 120_001 }] }))).toBe("mcp_config_invalid");

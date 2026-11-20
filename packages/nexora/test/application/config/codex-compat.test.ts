@@ -267,6 +267,13 @@ describe("mcp_servers", () => {
     expect("mcp_servers" in patch).toBe(false);
   });
 
+  it("maps disabled_tools onto disabledTools", () => {
+    const patch = parseConfigPatch({
+      mcp_servers: { alpha: { ...stdio, disabled_tools: ["search", "get_editor_token"] } },
+    });
+    expect(patch.mcp?.servers[0]).toMatchObject({ name: "alpha", disabledTools: ["search", "get_editor_token"] });
+  });
+
   it("is order independent for the effective revision and idempotent on re-parse", () => {
     const first = parseConfigPatch({ mcp_servers: { b: { command: "b" }, a: { command: "a" } } });
     const second = parseConfigPatch({ mcp_servers: { a: { command: "a" }, b: { command: "b" } } });
@@ -293,7 +300,7 @@ describe("mcp_servers", () => {
   });
 
   it("reports unsupported per-server fields by template name, never by the user's server name", () => {
-    expect(codexUnsupportedMcpServerKeys.size).toBe(18);
+    expect(codexUnsupportedMcpServerKeys.size).toBe(17);
     for (const field of codexUnsupportedMcpServerKeys) {
       const error = errorOf(() => parseConfigPatch({ mcp_servers: { "secret-server": { command: "a", [field]: secret } } }));
       expect(error.code, field).toBe("CONFIG_UNSUPPORTED_KEY");
@@ -309,7 +316,7 @@ describe("mcp_servers", () => {
       { a: {} }, { a: { url: "http://remote.example.test/mcp" } }, { a: { command: "a", http_headers: { X: "1" } } },
       { a: { url: "https://example.test", args: ["x"] } }, { a: { command: "a", tool_timeout_sec: 0.5 } },
       { a: { command: "a", tool_timeout_sec: 121 } }, { a: { command: "a", tool_timeout_sec: "5" } },
-      { a: { command: "a", enabled_tools: [] } }, { a: { command: "a", surprise: true } }, { a: "node" }, [],
+      { a: { command: "a", enabled_tools: [] } }, { a: { command: "a", disabled_tools: [] } }, { a: { command: "a", surprise: true } }, { a: "node" }, [],
       { a: { command: "a", env: { "bad-name": "x" } } },
     ];
     for (const value of bad) {
