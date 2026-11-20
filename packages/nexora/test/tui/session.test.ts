@@ -11,6 +11,7 @@ import { AgentClient } from "../../src/application/client/agent-client.js";
 import { PolicyEngine } from "../../src/application/tools/policy-engine.js";
 import { ToolRegistry } from "../../src/application/tools/tool-registry.js";
 import { createNodeApplyPatchTool } from "../../src/adapters/tools/node-apply-patch-tool.js";
+import { createFakeReadFileTool } from "../../src/application/tools/fake-tools.js";
 import { HeuristicTokenEstimator } from "../../src/adapters/model/heuristic-token-estimator.js";
 import { createScriptedChatProvider } from "../../src/cli/scripted-chat-provider.js";
 import { threadId } from "../../src/domain/model.js";
@@ -78,6 +79,52 @@ async function openClient(stateRoot: string, id = "thread-tui-session"): Promise
     idPrefix: "tui-session",
     resolveModelProvider: async () => createScriptedChatProvider(),
   });
+}
+
+/** A scripted provider that emits one `read_file` call per step, then a final text. */
+function scriptedToolsProvider(calls: readonly { readonly path: string }[]): ModelProvider {
+  let call = 0;
+  return {
+    id: "scripted",
+    async resolveModel() {
+      return { ...streamedModel, capabilities: { ...streamedModel.capabilities, toolCalls: true } };
+    },
+    sample(_request: ModelRequest): AsyncIterable<ModelStreamEvent> {
+      call += 1;
+      const events: ModelStreamEvent[] = [];
+      if (call <= calls.length) {
+        const path = calls[call - 1]!.path;
+        events.push({ type: "response.started", responseId: `response-tool-${call}`, requestId: `request-tool-${call}` });
+        events.push({ type: "tool_call.started", providerItemId: `tool-${call}`, providerCallId: `call-${call}`, providerOutputIndex: 0, name: "read_file" });
+        events.push({ type: "tool_call.done", providerItemId: `tool-${call}`, providerCallId: `call-${call}`, providerOutputIndex: 0, name: "read_file", argumentsJson: JSON.stringify({ path }) });
+        events.push({ type: "response.completed", responseId: `response-tool-${call}` });
+      } else {
+        events.push({ type: "response.started", responseId: "response-final", requestId: "request-final" });
+        events.push({ type: "output_text.done", providerItemId: "text-final", text: "done" });
+        events.push({ type: "response.completed", responseId: "response-final" });
+      }
+      return { async *[Symbol.asyncIterator]() { for (const event of events) yield event; } };
+    },
+  };
+}
+
+async function openToolSession(stateRoot: string, paths: readonly string[]): Promise<TuiSession> {
+  const tools = new ToolRegistry();
+  tools.register(createFakeReadFileTool({
+    files: Object.fromEntries(paths.map((path) => [path, `content of ${path}`])),
+  }));
+  const client = await AgentClient.open({
+    stateRoot,
+    threadId: threadId("thread-tui-focus"),
+    workspaceRoot: stateRoot,
+    provider: scriptedToolsProvider(paths.map((path) => ({ path }))),
+    tools,
+    stateDirectoryHooks: testStateDirectoryHooks,
+    durabilityHooks: testDurabilityHooks,
+    enableProjection: false,
+    idPrefix: "tui-focus",
+  });
+  return new TuiSession(client, { projection: false });
 }
 
 function deferred(): { readonly promise: Promise<void>; readonly release: () => void } {
@@ -998,6 +1045,107 @@ describe("TuiSession model switching", () => {
     const session = new TuiSession(client, { projection: false, models });
     try {
       expect(session.applyModelCommand("hello /model")).toBe(false);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+});
+
+describe("TuiSession tool focus", () => {
+  it("defaults tool entries to folded and remembers expansion in session memory", async () => {
+    const session = await openToolSession(tempRoot(), ["a.txt"]);
+    try {
+      await session.submit("read a.txt");
+
+      const call = session.view().entries.find((entry) => entry.kind === "tool_call");
+      expect(call?.title).toBe("read_file");
+      expect(call?.outputLines).toEqual(["content of a.txt"]);
+      // Folded by default: the view leaves the entry unexpanded.
+      expect(call?.expanded).toBeUndefined();
+
+      expect(session.toggleToolFocus()).toBe(true);
+      expect(session.view().toolFocus).toEqual({ active: true, id: call!.id });
+
+      expect(session.toggleFocusedTool()).toBe(true);
+      expect(session.view().entries.find((entry) => entry.kind === "tool_call")?.expanded).toBe(true);
+      // Expansion survives further view() renders (same in-memory session).
+      expect(session.view().entries.find((entry) => entry.kind === "tool_call")?.expanded).toBe(true);
+
+      session.closeToolFocus();
+      expect(session.view().toolFocus).toEqual({ active: false, id: null });
+      // Leaving focus keeps the expansion.
+      expect(session.view().entries.find((entry) => entry.kind === "tool_call")?.expanded).toBe(true);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("moves focus cyclically across tool entries", async () => {
+    const session = await openToolSession(tempRoot(), ["a.txt", "b.txt"]);
+    try {
+      await session.submit("read both");
+
+      const toolIds = session.view().entries.filter((entry) => entry.kind === "tool_call").map((entry) => entry.id);
+      expect(toolIds).toHaveLength(2);
+
+      expect(session.toggleToolFocus()).toBe(true);
+      expect(session.view().toolFocus.id).toBe(toolIds[0]);
+
+      expect(session.moveToolFocus(1)).toBe(true);
+      expect(session.view().toolFocus.id).toBe(toolIds[1]);
+
+      // Wrap forward to the first.
+      expect(session.moveToolFocus(1)).toBe(true);
+      expect(session.view().toolFocus.id).toBe(toolIds[0]);
+
+      // Wrap backward to the last.
+      expect(session.moveToolFocus(-1)).toBe(true);
+      expect(session.view().toolFocus.id).toBe(toolIds[1]);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("refuses focus while a Turn is running or when a modal is open", async () => {
+    const gate = deferred();
+    const client = await AgentClient.open({
+      stateRoot: tempRoot(),
+      threadId: threadId("thread-tui-focus-busy"),
+      workspaceRoot: tempRoot(),
+      provider: gatedTextProvider(["a"], "a", gate.promise),
+      tools: new ToolRegistry(),
+      stateDirectoryHooks: testStateDirectoryHooks,
+      durabilityHooks: testDurabilityHooks,
+      enableProjection: false,
+      idPrefix: "focus-busy",
+    });
+    const session = new TuiSession(client, { projection: false });
+    try {
+      const submitted = session.submit("go");
+      await until(() => session.view().running);
+      expect(session.toggleToolFocus()).toBe(false);
+      expect(session.view().toolFocus.active).toBe(false);
+      gate.release();
+      await submitted;
+
+      // A modal (the /mcp panel) blocks focus even when idle.
+      session.openMcpPanel();
+      expect(session.toggleToolFocus()).toBe(false);
+      expect(session.view().toolFocus.active).toBe(false);
+      session.closeMcpPanel();
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("refuses focus when there are no tool entries", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false });
+    try {
+      await session.submit("hi");
+      expect(session.view().entries.some((entry) => entry.kind === "tool_call")).toBe(false);
+      expect(session.toggleToolFocus()).toBe(false);
+      expect(session.view().toolFocus).toEqual({ active: false, id: null });
     } finally {
       await session.close();
     }
