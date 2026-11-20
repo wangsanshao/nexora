@@ -52,11 +52,13 @@ describe("production side effect gate", () => {
       .toEqual({ outcome: "allow" });
   });
 
-  it("keeps process and network denied even at the highest tier", () => {
-    const gate = new ProductionSideEffectSafetyGate({ durability: { tier: "os-crash", reasonCode: null }, allowedWriteTools: ["apply_patch"] });
-    expect(decide(gate, { name: "exec", sideEffect: "process" }))
-      .toEqual({ outcome: "deny", reasonCode: "production_side_effect_not_allowed" });
-    expect(decide(gate, { name: "fetch", sideEffect: "network" }))
+  it("allows process regardless of tier and keeps network denied", () => {
+    const gate = new ProductionSideEffectSafetyGate({ durability: { tier: "none", reasonCode: null }, allowedWriteTools: ["apply_patch"] });
+    expect(decide(gate, { name: "exec", sideEffect: "process" })).toEqual({ outcome: "allow" });
+
+    const highTier = new ProductionSideEffectSafetyGate({ durability: { tier: "os-crash", reasonCode: null }, allowedWriteTools: ["apply_patch"] });
+    expect(decide(highTier, { name: "exec", sideEffect: "process" })).toEqual({ outcome: "allow" });
+    expect(decide(highTier, { name: "fetch", sideEffect: "network" }))
       .toEqual({ outcome: "deny", reasonCode: "production_side_effect_not_allowed" });
   });
 

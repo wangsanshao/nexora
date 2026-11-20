@@ -43,6 +43,7 @@ export async function openInvocationMcp(
       // servers that consent also covers the authorisation server's host.
       allowMcpNetwork: true,
       oauthStore: new McpOAuthStore(homeDirectory === undefined ? {} : { homeDirectory }),
+      ...(runOptions.logger === undefined ? {} : { logger: runOptions.logger }),
     });
     runOptions.logger?.info("mcp.servers.started", {
       count: source.servers.length,
