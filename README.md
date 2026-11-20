@@ -92,6 +92,7 @@ nexora exec --provider openai --model <id> --allow-model-network --mcp-config ./
 - `readOnly` 是**你的断言**，不是服务器自报的 annotation：不标 `readOnly` 的工具按 `process` 处理，会被 durability 门禁拒绝。
 - 也支持 Streamable HTTP：把 `command`/`args`/`env` 换成 `url`（远程必须 `https:`，`http:` 仅限 loopback），并可带 `headers`；含 HTTP 服务器时必须同时给出 `--allow-mcp-network`。
 - 每个 server 可用 `tools` 白名单限制暴露的工具；`nexora mcp status --config <path>` 只读查看配置（不启动服务、不输出 URL/环境值/header 值）。
+- `timeoutMs` 单位是**毫秒**（默认 30000，即 30 秒；范围 1000–120000）。Codex 的 `tool_timeout_sec` 是**秒**，由兼容层按 `round(秒×1000)` 折叠成 `timeoutMs`——Codex 写秒、Nexora 写 ms。
 - **OAuth（Streamable HTTP）**：在 HTTP server 上加 `"auth": { "type": "oauth" }`（可选 `clientId`、`scope`、`callbackPort`）。令牌不写进配置，保存在 `~/.nexora/mcp-oauth/`（目录 0700、文件 0600）。先登录一次，之后 `exec`/`tui`/`app-server` 直接使用已保存的令牌，运行时**不会**打开浏览器或等待输入：未登录时报 `mcp_auth_required: run nexora mcp login <server>`。
   - `nexora mcp login <server> --allow-mcp-network [--config <path>] [--no-open] [--callback-port <n>]`：授权码 + PKCE（S256）流程。`<server>` 按 `--config` 指定的 MCP 文档解析，没有 `--config` 时用 `~/.nexora/config.jsonc` 的 `mcp.servers`（两者都有时 `--config` 完全覆盖）。目标必须是带 `auth.type: "oauth"` 的 HTTP server，否则退出码 2（`mcp_server_not_found` / `mcp_server_not_http` / `mcp_server_not_oauth`）。
   - 必须带 `--allow-mcp-network`（也可在用户配置里持久化）；这项同意同时覆盖授权服务器的 host。缺失时退出码 2，不发任何请求。
