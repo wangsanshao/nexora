@@ -6,12 +6,49 @@ import { fileURLToPath } from "node:url";
 import { spawn as spawnPty, type IPty } from "node-pty";
 import { describe, expect, it } from "vitest";
 
+import { AgentClient } from "../../src/application/client/agent-client.js";
+import { createFakeReadFileTool } from "../../src/application/tools/fake-tools.js";
+import { ToolRegistry } from "../../src/application/tools/tool-registry.js";
+import { threadId } from "../../src/domain/model.js";
+import type { ModelProvider, ModelRequest, ModelStreamEvent } from "../../src/ports/model-provider.js";
 import { installCodexPromptSamples } from "../fixtures/command-home.js";
 import { stripAnsi } from "./render-harness.js";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const cliPath = path.join(packageRoot, "dist", "bin", "nexora.js");
 const cliBuilt = existsSync(cliPath);
+
+/** Emits one `read_file` call and then a final text, mirroring the scripted exec preview. */
+function focusSeedProvider(): ModelProvider {
+  let call = 0;
+  return {
+    id: "scripted",
+    async resolveModel() {
+      return {
+        provider: "scripted",
+        model: "scripted-chat",
+        capabilities: { toolCalls: true, parallelToolCalls: false, reasoningSummaries: false, providerOpaqueState: false, structuredOutput: false, imageInput: false },
+        opaqueStateCompatibilityKey: null,
+      };
+    },
+    sample(_request: ModelRequest): AsyncIterable<ModelStreamEvent> {
+      call += 1;
+      const events: ModelStreamEvent[] = call === 1
+        ? [
+            { type: "response.started", responseId: "response-seed-1", requestId: "request-seed-1" },
+            { type: "tool_call.started", providerItemId: "seed-tool-1", providerCallId: "seed-call-1", providerOutputIndex: 0, name: "read_file" },
+            { type: "tool_call.done", providerItemId: "seed-tool-1", providerCallId: "seed-call-1", providerOutputIndex: 0, name: "read_file", argumentsJson: '{"path":"prompt.txt"}' },
+            { type: "response.completed", responseId: "response-seed-1" },
+          ]
+        : [
+            { type: "response.started", responseId: "response-seed-2", requestId: "request-seed-2" },
+            { type: "output_text.done", providerItemId: "seed-text-1", text: "fake final: hello world" },
+            { type: "response.completed", responseId: "response-seed-2" },
+          ];
+      return { async *[Symbol.asyncIterator]() { for (const event of events) yield event; } };
+    },
+  };
+}
 
 interface PtyExit {
   readonly exitCode: number;
@@ -275,6 +312,103 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
       expect((await harness.exited).exitCode).toBe(130);
     } finally {
       harness.dispose();
+    }
+  }, 60_000);
+
+  it("focuses, expands and exits a seeded tool entry with Ctrl+E/Enter/Esc", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-pty-focus-"));
+    const env: Record<string, string> = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value !== undefined) env[key] = value;
+    }
+    delete env["CI"];
+    delete env["NEXORA_MODEL"];
+    env["HOME"] = stateRoot;
+    env["USERPROFILE"] = stateRoot;
+    env["FORCE_COLOR"] = "0";
+    env["NO_COLOR"] = "1";
+
+    // Seed a Thread carrying a read_file tool entry in-process (production
+    // storage, no projection), then open that exact Thread in the TUI. F4 is
+    // not exposed by Ink's `useInput` (see app.tsx), so focus uses Ctrl+E.
+    const seedTools = new ToolRegistry();
+    seedTools.register(createFakeReadFileTool({ files: { "prompt.txt": "hello world" } }));
+    const seedClient = await AgentClient.open({
+      stateRoot,
+      threadId: threadId("thread-fake-exec-focus"),
+      workspaceRoot: stateRoot,
+      provider: focusSeedProvider(),
+      tools: seedTools,
+      enableProjection: false,
+      idPrefix: "pty-focus",
+    });
+    await seedClient.runTurn("hello world");
+    await seedClient.close();
+
+    const term = spawnPty(process.execPath, [cliPath, "tui", "--thread", "thread-fake-exec-focus", "--state-dir", stateRoot], {
+      name: "xterm-256color",
+      cols: 100,
+      rows: 30,
+      cwd: packageRoot,
+      env,
+    });
+    let output = "";
+    term.onData((data) => {
+      output += data;
+    });
+    let exitRecord: PtyExit | null = null;
+    const exited = new Promise<PtyExit>((resolve) => {
+      term.onExit((event) => {
+        exitRecord = event;
+        resolve(event);
+      });
+    });
+    const waitFor = async (predicate: (clean: string) => boolean, label: string): Promise<void> => {
+      const deadline = Date.now() + 20_000;
+      while (!predicate(stripAnsi(output))) {
+        if (exitRecord !== null) {
+          throw new Error(`the CLI exited before ${label}\n--- terminal output ---\n${stripAnsi(output)}`);
+        }
+        if (Date.now() > deadline) {
+          throw new Error(`timed out waiting for ${label}\n--- terminal output ---\n${stripAnsi(output)}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    };
+    try {
+      await waitFor((clean) => clean.includes("status: completed"), "the seeded transcript");
+      // Folded by default: summary line plus disclosure suffix, output preview hidden.
+      expect(stripAnsi(output)).toContain("✓ Called read_file prompt.txt");
+      expect(stripAnsi(output)).toContain("▸ … 1 line");
+      expect(stripAnsi(output)).not.toContain("    hello world");
+
+      term.write("\u0005"); // Ctrl+E enters focus
+      await waitFor((clean) => clean.includes("tool focus · j/k move"), "the focus footer");
+      expect(stripAnsi(output)).toContain("› ✓ Called read_file prompt.txt");
+
+      // j/k are handled in focus mode (single tool: they wrap in place, so the
+      // focused row and footer are unchanged). Multi-tool cyclic movement is
+      // covered by the TuiSession unit test.
+      term.write("j");
+      term.write("k");
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(stripAnsi(output)).toContain("› ✓ Called read_file prompt.txt");
+
+      term.write("\r"); // Enter expands the focused tool
+      await waitFor((clean) => clean.includes("    hello world"), "the expanded output preview");
+      expect(stripAnsi(output)).toContain("▾");
+
+      // Esc exits focus. The exit is observed on the fresh frame that follows
+      // the key, so the next Ctrl+C cannot merge with the pending Escape byte.
+      const beforeEsc = output.length;
+      term.write("\u001b");
+      await waitFor(() => stripAnsi(output.slice(beforeEsc)).includes("Enter sends"), "the idle footer after Esc");
+
+      term.write("\u0003"); // Ctrl+C exits 130
+      expect((await exited).exitCode).toBe(130);
+    } finally {
+      if (exitRecord === null) term.kill();
+      rmSync(stateRoot, { recursive: true, force: true });
     }
   }, 60_000);
 

@@ -23,6 +23,12 @@ export interface TuiEntry {
   readonly summary?: string;
   /** Bounded output preview lines rendered indented under the summary line. */
   readonly outputLines?: readonly string[];
+  /**
+   * True when this tool entry is expanded (its output preview and diff details
+   * are shown). Absent means folded. Only the session's in-memory fold state
+   * sets this; `buildTranscript` itself always leaves tool entries folded.
+   */
+  readonly expanded?: boolean;
 }
 
 export interface TranscriptOptions {

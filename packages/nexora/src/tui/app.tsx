@@ -104,6 +104,11 @@ export interface TuiSessionPort {
   /** Read-only `/rule` panel; optional so read-only render fakes stay small. */
   openRulePanel?(): void;
   closeRulePanel?(): void;
+  /** Tool focus mode; optional so read-only render fakes stay small. */
+  toggleToolFocus?(): boolean | void;
+  moveToolFocus?(delta: number): boolean | void;
+  toggleFocusedTool?(): boolean | void;
+  closeToolFocus?(): void;
   /** `sent`: expanded and submitted; `rejected`: refused with a notice; `unknown`: not a custom command. */
   runCommand?(text: string): "sent" | "rejected" | "unknown";
   /** Optional so read-only render fakes do not need attachments. */
@@ -155,13 +160,38 @@ function toolStatusTone(status: TuiEntry["status"]): TuiTone {
   }
 }
 
-/** Splits a tool summary line into its three render segments, trimming the summary to the available width. */
-function toolSummaryLine(entry: TuiEntry, columns: number): { readonly symbol: string; readonly verb: string; readonly summary: string } {
+/** Number of body lines a folded tool entry hides (diff details + output preview). */
+function toolFoldedLineCount(entry: TuiEntry): number {
+  return (entry.details?.length ?? 0) + (entry.outputLines?.length ?? 0);
+}
+
+/** True when a tool entry has a body to unfold. */
+function toolIsFoldable(entry: TuiEntry): boolean {
+  return toolFoldedLineCount(entry) > 0;
+}
+
+/**
+ * One-line suffix for a tool summary: the disclosure indicator plus, while
+ * folded, a count of the hidden body lines. Empty when there is nothing to fold.
+ */
+function toolSummarySuffix(entry: TuiEntry): string {
+  if (!toolIsFoldable(entry)) return "";
+  if (entry.expanded === true) return "▾";
+  const hidden = toolFoldedLineCount(entry);
+  return `▸ … ${hidden} line${hidden === 1 ? "" : "s"}`;
+}
+
+/**
+ * Splits a tool summary line into its render segments, trimming the summary to
+ * the width left after the prefix, suffix and fixed parts. `reserved` is the
+ * width already committed to the focus prefix and the disclosure suffix.
+ */
+function toolSummaryLine(entry: TuiEntry, columns: number, reserved: number): { readonly symbol: string; readonly verb: string; readonly summary: string } {
   const symbol = toolStatusSymbol(entry.status);
   const verb = toolVerb(entry.status, entry.command === true);
   const raw = entry.summary ?? "";
   if (raw.length === 0) return { symbol, verb, summary: "" };
-  const budget = Math.max(0, columns - displayWidth(symbol) - 1 - displayWidth(verb) - 1 - displayWidth(entry.title) - 1);
+  const budget = Math.max(0, columns - reserved - displayWidth(symbol) - 1 - displayWidth(verb) - 1 - displayWidth(entry.title) - 1);
   return { symbol, verb, summary: truncateToColumns(raw, budget) };
 }
 
@@ -184,7 +214,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const [slashState, setSlashState] = useState<{ readonly text: string; readonly index: number; readonly dismissed: boolean }>(
     { text: "", index: 0, dismissed: false },
   );
-  const modalOpen = view.modelPicker !== null || picker !== null || view.approval !== null || view.help !== null || view.mcpPanel !== null || view.skillPicker !== null || view.rulePanel !== null;
+  const modalOpen = view.modelPicker !== null || picker !== null || view.approval !== null || view.help !== null || view.mcpPanel !== null || view.skillPicker !== null || view.rulePanel !== null || view.toolFocus.active;
   const slashCurrent = slashState.text === composer ? slashState : { text: composer, index: 0, dismissed: false };
   const suggestions = modalOpen || slashCurrent.dismissed
     ? []
@@ -230,6 +260,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   // Pasted text keeps its full multi-line structure (newlines normalised to
   // `\n`); only large pastes are folded to a placeholder until submit.
   const appendPaste = (raw: string): void => {
+    if (view.toolFocus.active) return;
     const text = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
     if (text.length > LARGE_PASTE_CHAR_THRESHOLD) {
       setPendingPastes((pastes) => [...pastes, text]);
@@ -246,6 +277,22 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       } else {
         onExit(130);
         exit();
+      }
+      return;
+    }
+    // Tool focus mode owns the keyboard: only movement, disclosure and exit
+    // keys are handled (Ctrl+C above still interrupts/exits).
+    if (view.toolFocus.active) {
+      if (key.ctrl && (input === "e" || input === "E" || input === "\u0005")) {
+        session.toggleToolFocus?.();
+      } else if (input === "j" || key.downArrow) {
+        session.moveToolFocus?.(1);
+      } else if (input === "k" || key.upArrow) {
+        session.moveToolFocus?.(-1);
+      } else if (key.return || input.includes("\r")) {
+        session.toggleFocusedTool?.();
+      } else if (key.escape) {
+        session.closeToolFocus?.();
       }
       return;
     }
@@ -290,6 +337,10 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     if (view.approval) {
       if (input === "y" || input === "Y") session.approve();
       else if (input === "n" || input === "N" || key.escape) session.deny();
+      return;
+    }
+    if (key.ctrl && (input === "e" || input === "E" || input === "\u0005")) {
+      session.toggleToolFocus?.();
       return;
     }
     if (key.ctrl && (input === "r" || input === "R" || input === "\u0012")) {
@@ -481,7 +532,9 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       ? "resume picker · Enter selects"
       : view.approval !== null
         ? "! approval pending · y/n"
-        : null;
+        : view.toolFocus.active
+          ? "tool focus · j/k move · Enter expand/collapse · Esc exit"
+          : null;
   const statusItems = formatStatusItems(statusLine ?? defaultStatusLine, {
     running: view.running,
     frame: frame.current,
@@ -522,25 +575,37 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       )}
       {view.entries.map((entry) => {
         if (entry.kind === "tool_call") {
-          const line = toolSummaryLine(entry, columns);
+          const focused = view.toolFocus.active && view.toolFocus.id === entry.id;
+          const focusPrefix = view.toolFocus.active ? (focused ? "› " : "  ") : "";
+          const suffix = toolSummarySuffix(entry);
+          const reserved = (focusPrefix.length === 0 ? 0 : displayWidth(focusPrefix))
+            + (suffix.length === 0 ? 0 : displayWidth(suffix) + 1);
+          const line = toolSummaryLine(entry, columns, reserved);
+          const expanded = entry.expanded === true;
           return (
             <Box key={entry.id} flexDirection="column">
-              <Text>
+              <Text inverse={theme.color && focused}>
+                {focusPrefix.length === 0 ? null : <Text {...paint(theme, focused ? "accent" : "plain")}>{focusPrefix}</Text>}
                 <Text {...paint(theme, toolStatusTone(entry.status))}>{`${line.symbol} `}</Text>
                 <Text bold>{`${line.verb} `}</Text>
                 <Text bold {...paint(theme, "accent")}>{entry.title}</Text>
                 {line.summary.length === 0 ? null : <Text {...paint(theme, "muted")}>{` ${line.summary}`}</Text>}
+                {suffix.length === 0 ? null : <Text {...paint(theme, "muted")}>{` ${suffix}`}</Text>}
               </Text>
-              {(entry.details ?? []).map((detail, index) => (
-                <Text key={`${entry.id}-detail-${index}`} {...paint(theme, diffTone(detail))}>
-                  {`    ${detail}`}
-                </Text>
-              ))}
-              {(entry.outputLines ?? []).map((outputLine, index) => (
-                <Text key={`${entry.id}-output-${index}`} {...paint(theme, "muted")}>
-                  {`    ${outputLine}`}
-                </Text>
-              ))}
+              {!expanded ? null : (
+                <>
+                  {(entry.details ?? []).map((detail, index) => (
+                    <Text key={`${entry.id}-detail-${index}`} {...paint(theme, diffTone(detail))}>
+                      {`    ${detail}`}
+                    </Text>
+                  ))}
+                  {(entry.outputLines ?? []).map((outputLine, index) => (
+                    <Text key={`${entry.id}-output-${index}`} {...paint(theme, "muted")}>
+                      {`    ${outputLine}`}
+                    </Text>
+                  ))}
+                </>
+              )}
             </Box>
           );
         }

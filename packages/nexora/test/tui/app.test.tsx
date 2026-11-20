@@ -51,6 +51,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     mcpLogin: null,
     skillPicker: null,
     rulePanel: null,
+    toolFocus: { active: false, id: null },
     ...overrides,
   };
 }
@@ -141,6 +142,49 @@ class FakeSession implements TuiSessionPort {
 
   closeRulePanel(): void {
     this.#view = { ...this.#view, rulePanel: null };
+    this.#notify();
+  }
+
+  toggleToolFocus(): boolean {
+    const view = this.#view;
+    if (view.toolFocus.active) {
+      this.closeToolFocus();
+      return false;
+    }
+    const firstTool = view.entries.find((entry) => entry.kind === "tool_call");
+    if (firstTool === undefined) return false;
+    this.#view = { ...view, toolFocus: { active: true, id: firstTool.id } };
+    this.#notify();
+    return true;
+  }
+
+  moveToolFocus(delta: number): boolean {
+    const view = this.#view;
+    if (!view.toolFocus.active) return false;
+    const ids = view.entries.filter((entry) => entry.kind === "tool_call").map((entry) => entry.id);
+    if (ids.length === 0) return false;
+    const current = ids.indexOf(view.toolFocus.id ?? "");
+    const base = current < 0 ? 0 : current;
+    const next = (((base + delta) % ids.length) + ids.length) % ids.length;
+    this.#view = { ...view, toolFocus: { active: true, id: ids[next]! } };
+    this.#notify();
+    return true;
+  }
+
+  toggleFocusedTool(): boolean {
+    const view = this.#view;
+    if (!view.toolFocus.active || view.toolFocus.id === null) return false;
+    const id = view.toolFocus.id;
+    this.#view = {
+      ...view,
+      entries: view.entries.map((entry) => (entry.id === id ? { ...entry, expanded: entry.expanded !== true } : entry)),
+    };
+    this.#notify();
+    return true;
+  }
+
+  closeToolFocus(): void {
+    this.#view = { ...this.#view, toolFocus: { active: false, id: null } };
     this.#notify();
   }
 
@@ -315,10 +359,13 @@ describe("TuiApp", () => {
     expect(frame).toContain("> 你好 world");
     expect(frame).toContain("Echo: 你好 world");
     expect(frame).toContain("✓ Called apply_patch 1 file (+1 -1)");
-    expect(frame).toContain("    src/a.ts (+1 -1)");
-    expect(frame).toContain("    - world");
-    expect(frame).toContain("    + nexora");
-    expect(frame).toContain("    patched");
+    // Tool entries are folded by default: the summary line shows a disclosure
+    // suffix, but the diff details and output preview stay hidden.
+    expect(frame).toContain("▸ … 4 lines");
+    expect(frame).not.toContain("    src/a.ts (+1 -1)");
+    expect(frame).not.toContain("    - world");
+    expect(frame).not.toContain("    + nexora");
+    expect(frame).not.toContain("    patched");
     expect(frame).toContain("  streaming…");
     expect(frame).toContain("ready · scripted-chat · Enter sends");
     expect(frame).toContain("status: completed · projection: on · durability: none");
@@ -1270,6 +1317,161 @@ describe("TuiApp", () => {
         }
         ruleApp.unmount();
       }
+    });
+  });
+
+  describe("tool focus and folding", () => {
+    const toolEntries = (): TuiEntry[] => [
+      {
+        id: "tool-a",
+        kind: "tool_call",
+        title: "read_file",
+        text: "",
+        status: "ok",
+        summary: "a.txt",
+        details: ["- old", "+ new"],
+        outputLines: ["hello"],
+      },
+      {
+        id: "tool-b",
+        kind: "tool_call",
+        title: "list_files",
+        text: "",
+        status: "ok",
+        summary: ".",
+        outputLines: ["a.txt", "b.txt"],
+      },
+    ];
+
+    it("enters focus with Ctrl+E, moves with j/k and arrows, and exits with Esc", async () => {
+      const session = new FakeSession(baseView({ entries: toolEntries() }));
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("\u0005"); // Ctrl+E
+      await flush();
+      let frame = app.lastFrame() ?? "";
+      expect(frame).toContain("tool focus · j/k move · Enter expand/collapse · Esc exit");
+      expect(frame).toContain("› ✓ Called read_file a.txt");
+
+      app.stdin.write("j");
+      await flush();
+      frame = app.lastFrame() ?? "";
+      expect(frame).toContain("› ✓ Called list_files .");
+      expect(frame).toContain("  ✓ Called read_file a.txt");
+
+      app.stdin.write("j"); // wrap from last back to first
+      await flush();
+      expect(app.lastFrame()).toContain("› ✓ Called read_file a.txt");
+
+      app.stdin.write("k"); // wrap from first back to last
+      await flush();
+      expect(app.lastFrame()).toContain("› ✓ Called list_files .");
+
+      app.stdin.write("\u001b[B"); // down arrow == j
+      await flush();
+      expect(app.lastFrame()).toContain("› ✓ Called read_file a.txt");
+
+      app.stdin.write("\u001b"); // Esc
+      await flush();
+      frame = app.lastFrame() ?? "";
+      expect(frame).not.toContain("tool focus ·");
+      expect(frame).not.toContain("› ");
+      expect(frame).toContain("Enter sends");
+      app.unmount();
+    });
+
+    it("expands and collapses the focused tool with Enter", async () => {
+      const session = new FakeSession(baseView({ entries: toolEntries() }));
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      // Folded by default: hidden details and outputs, disclosure suffix present.
+      let frame = app.lastFrame() ?? "";
+      expect(frame).toContain("▸ … 3 lines");
+      expect(frame).not.toContain("    - old");
+
+      app.stdin.write("\u0005"); // Ctrl+E -> focus first tool
+      await flush();
+      expect(app.lastFrame()).toContain("› ✓ Called read_file a.txt");
+
+      app.stdin.write("\r"); // Enter -> expand
+      await flush();
+      frame = app.lastFrame() ?? "";
+      expect(frame).toContain("▾");
+      expect(frame).toContain("    - old");
+      expect(frame).toContain("    + new");
+      expect(frame).toContain("    hello");
+
+      app.stdin.write("\r"); // Enter -> collapse
+      await flush();
+      frame = app.lastFrame() ?? "";
+      expect(frame).not.toContain("    - old");
+      expect(frame).toContain("▸ … 3 lines");
+      app.unmount();
+    });
+
+    it("keeps the focus prefix as the only carrier without colour", () => {
+      // The FakeSession view already renders without colour (no FORCE_COLOR), so
+      // the `› ` prefix is the structural focus marker and the non-focused rows
+      // carry the aligned blank prefix.
+      const session = new FakeSession(baseView({
+        entries: toolEntries(),
+        toolFocus: { active: true, id: "tool-b" },
+      }));
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+      const frame = app.lastFrame() ?? "";
+      expect(frame).toContain("› ✓ Called list_files .");
+      expect(frame).toContain("  ✓ Called read_file a.txt");
+      expect(frame).not.toContain("\u001b[");
+      app.unmount();
+    });
+
+    it("does not fold user, agent or reasoning entries", () => {
+      const session = new FakeSession(baseView({
+        entries: [
+          { id: "u1", kind: "user", title: "user", text: "read it" },
+          { id: "r1", kind: "reasoning", title: "reasoning", text: "thinking…" },
+          ...toolEntries(),
+          { id: "a1", kind: "agent", title: "agent", text: "done" },
+        ],
+      }));
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+      const frame = app.lastFrame() ?? "";
+      expect(frame).toContain("> read it");
+      expect(frame).toContain("~ thinking…");
+      expect(frame).toContain("  done");
+      // Tools remain folded but the non-tool entries render unchanged.
+      expect(frame).not.toContain("    - old");
+      app.unmount();
+    });
+
+    it("does not enter focus while a modal owns the keyboard", async () => {
+      const session = new FakeSession(baseView({ entries: toolEntries(), picker: { items: [], index: 0 } }));
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+      app.stdin.write("\u0005"); // Ctrl+E while the resume picker is open
+      await flush();
+      expect(app.lastFrame()).toContain("resume · 0 thread(s)");
+      expect(app.lastFrame()).not.toContain("› ");
+      expect(session.view().toolFocus.active).toBe(false);
+      app.unmount();
+    });
+
+    it("still dispatches slash commands and approvals alongside folding", async () => {
+      const session = new FakeSession(baseView({ entries: toolEntries() }));
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/detach\r");
+      await flush();
+      expect(session.submissions).toEqual([]);
+
+      session.requestApproval({
+        approvalId: "a", toolName: "read_file", risk: "read", purpose: null,
+        title: "approval · read_file (read)", target: null, argumentsHash: "sha256:x",
+      });
+      await flush();
+      app.stdin.write("y");
+      await flush();
+      expect(session.decisions).toEqual(["approved"]);
+      app.unmount();
     });
   });
 });
