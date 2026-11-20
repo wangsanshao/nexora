@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { ApprovalBroker } from "../../../src/application/tools/approval-broker.js";
 import { DeterministicToolScheduler, type ApprovalResolver, type ToolPolicy } from "../../../src/application/tools/deterministic-tool-scheduler.js";
 import { createFakeReadFileTool } from "../../../src/application/tools/fake-tools.js";
+import { PolicyEngine } from "../../../src/application/tools/policy-engine.js";
 import { ProductionSideEffectSafetyGate } from "../../../src/application/tools/side-effect-safety-gate.js";
 import { ToolRegistry, type ToolDefinition, type ToolRouterSnapshot } from "../../../src/application/tools/tool-registry.js";
 import { hashCanonicalJson } from "../../../src/domain/canonical-hash.js";
@@ -559,7 +560,7 @@ describe("DeterministicToolScheduler", () => {
     ]);
   });
 
-  it("denies approved process tools with the production safety gate", async () => {
+  it("executes an approved process tool through the production safety gate and records dangerous-host-access risk", async () => {
     const sink = new RecordingSink();
     let handlerStarted = 0;
     const baseTool = createFakeReadFileTool({ files: { "0.txt": "zero" } });
@@ -602,12 +603,108 @@ describe("DeterministicToolScheduler", () => {
       },
     }).executeToolCalls(executeInput([call(0)]));
 
-    expect(handlerStarted).toBe(0);
-    expect(sink.submissions.map(({ command }) => command.type)).toEqual(["modelItem.append"]);
+    expect(handlerStarted).toBe(1);
+    expect(sink.submissions.map(({ command }) => command.type)).toEqual([
+      "approval.request",
+      "approval.resolve",
+      "toolExecution.start",
+      "modelItem.append",
+    ]);
     expect(sink.submissions[0]?.command).toMatchObject({
-      type: "modelItem.append",
-      item: { itemType: "tool_output", status: "denied", output: { error: { reasonCode: "production_side_effect_not_allowed" } } },
+      type: "approval.request",
+      summary: { risk: "dangerous-host-access" },
     });
+  });
+
+  it("does not execute a process tool whose approval is denied", async () => {
+    const sink = new RecordingSink();
+    let handlerStarted = 0;
+    const baseTool = createFakeReadFileTool({ files: { "0.txt": "zero" } });
+    const processTool: ToolDefinition<{ readonly path: string }> = {
+      ...baseTool,
+      sideEffect: "process",
+      async execute(input, context) {
+        handlerStarted += 1;
+        return baseTool.execute(input, context);
+      },
+    };
+    const registry = new ToolRegistry();
+    registry.register(processTool);
+    const policy: ToolPolicy = {
+      evaluate(input): PolicyDecision {
+        return {
+          outcome: "needs_approval",
+          approval: "required",
+          intentHash: hashCanonicalIntent(input.intent),
+          policyRevision: input.intent.policyRevision,
+          permissionProfile: "dangerous-host-access",
+          approvalMode: "on-risk",
+          risk: "dangerous-host-access",
+          requiredProfile: "dangerous-host-access",
+          reasonCode: "approval_required",
+        };
+      },
+    };
+
+    await new DeterministicToolScheduler({
+      actor: sink,
+      router: registry.snapshot(),
+      policy,
+      approvalResolver: { async resolve() { return { status: "denied" }; } },
+      approvalIds: new DeterministicIdSource("approval", 1),
+      sideEffectSafetyGate: new ProductionSideEffectSafetyGate({ durability: { tier: "none", reasonCode: "production_durability_unverified" } }),
+      ids: {
+        commandIds: new DeterministicIdSource("command", 1),
+        modelItemIds: new DeterministicIdSource("model", 1),
+      },
+    }).executeToolCalls(executeInput([call(0)]));
+
+    expect(handlerStarted).toBe(0);
+    expect(sink.submissions.map(({ command }) => command.type)).toEqual([
+      "approval.request",
+      "approval.resolve",
+      "modelItem.append",
+    ]);
+    expect(sink.submissions[2]?.command).toMatchObject({
+      type: "modelItem.append",
+      item: { itemType: "tool_output", status: "denied" },
+    });
+  });
+
+  it("denies process tools at the policy layer for insufficient permission profiles", async () => {
+    for (const permissionProfile of ["untrusted", "workspace-write"] as const) {
+      const sink = new RecordingSink();
+      let handlerStarted = 0;
+      const baseTool = createFakeReadFileTool({ files: { "0.txt": "zero" } });
+      const processTool: ToolDefinition<{ readonly path: string }> = {
+        ...baseTool,
+        sideEffect: "process",
+        async execute(input, context) {
+          handlerStarted += 1;
+          return baseTool.execute(input, context);
+        },
+      };
+      const registry = new ToolRegistry();
+      registry.register(processTool);
+
+      await new DeterministicToolScheduler({
+        actor: sink,
+        router: registry.snapshot(),
+        policy: new PolicyEngine({ policyRevision: "policy-1", permissionProfile, approvalMode: "on-risk" }),
+        sideEffectSafetyGate: new ProductionSideEffectSafetyGate({ durability: { tier: "os-crash", reasonCode: null } }),
+        ids: {
+          commandIds: new DeterministicIdSource("command", 1),
+          modelItemIds: new DeterministicIdSource("model", 1),
+        },
+      }).executeToolCalls(executeInput([call(0)]));
+
+      expect(handlerStarted).toBe(0);
+      expect(sink.submissions.map(({ command }) => command.type)).toEqual(["modelItem.append"]);
+      expect(sink.submissions[0]?.command).toMatchObject({
+        type: "modelItem.append",
+        item: { itemType: "tool_output", status: "denied", output: { error: { reasonCode: "permission_profile_insufficient" } } },
+      });
+    }
   });
 
   it("denies approved write tools when production durability is unverified", async () => {
