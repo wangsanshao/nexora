@@ -10,6 +10,7 @@ import {
 } from "../../application/tools/tool-execution-envelope.js";
 import { mcpLimits, type McpAuthStatus, type McpConfig, type McpServerConfig } from "../../application/tools/mcp-config.js";
 import type { ToolDefinition } from "../../application/tools/tool-registry.js";
+import { nullLogger, type Logger } from "../../ports/logger.js";
 import { boundedFetch } from "./bounded-fetch.js";
 import { mcpAuthStatus } from "./oauth/mcp-auth-status.js";
 import { McpOAuthError, McpOAuthStoreError, type McpOAuthErrorCode } from "./oauth/oauth-errors.js";
@@ -120,6 +121,8 @@ export interface OpenMcpToolSourceOptions {
   readonly allowMcpNetwork?: boolean;
   /** Credential store for OAuth servers; defaults to `~/.nexora/mcp-oauth`. */
   readonly oauthStore?: McpOAuthStore;
+  /** Local structured logger for catalog warnings; defaults to nullLogger. */
+  readonly logger?: Logger;
 }
 
 const maxToolsPerServer = 64;
@@ -129,6 +132,22 @@ const maxToolNameChars = 64;
 const maxOutputBytes = 262_144;
 const maxTextChars = 65_536;
 const maxPages = 8;
+
+/**
+ * Tool names that would plausibly leak credentials. Matched case-insensitively
+ * as substrings, so `get_editor_token`, `GetEditorToken` and
+ * `refresh_api_key` all hit. This is a registration-time default protection
+ * independent of `readOnly` and the per-server tool allowlist: a matched tool
+ * is skipped and cannot be rescued by either.
+ */
+const sensitiveToolNameMarkers = Object.freeze([
+  "token", "secret", "credential", "authorization", "api_key", "private_key",
+]);
+
+export function isSensitiveToolName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return sensitiveToolNameMarkers.some((marker) => lower.includes(marker));
+}
 
 /** Only variables a local tool server plausibly needs; never the whole env. */
 const inheritedEnvironmentKeys = Object.freeze([
@@ -336,6 +355,7 @@ function buildTool(
  */
 export async function openMcpTools(config: McpConfig, options: OpenMcpToolSourceOptions): Promise<McpToolSource> {
   const startTimeoutMs = options.startTimeoutMs ?? mcpLimits.defaultTimeoutMs;
+  const logger = options.logger ?? nullLogger;
   const clients: Client[] = [];
   const tools: ToolDefinition[] = [];
   const dead = new Map<string, McpStartErrorCode>();
@@ -396,6 +416,15 @@ export async function openMcpTools(config: McpConfig, options: OpenMcpToolSource
         for (const remote of listed) {
           if (accepted >= maxToolsPerServer) { skipped += 1; continue; }
           const remoteName = remote["name"];
+          // Credential-leaking names are skipped before the allowlist: neither
+          // `readOnly` nor an explicit tool allowlist can rescue them.
+          if (typeof remoteName === "string" && isSensitiveToolName(remoteName)) {
+            skipped += 1;
+            // Only the tool name and a fixed reason; never the description,
+            // schema or a path, which could themselves carry a secret.
+            logger.warn("mcp.tool.sensitive_name_skipped", { tool: remoteName, reason: "sensitive_name" });
+            continue;
+          }
           if (server.tools !== undefined && (typeof remoteName !== "string" || !server.tools.includes(remoteName))) {
             skipped += 1;
             continue;

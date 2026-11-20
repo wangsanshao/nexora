@@ -5,8 +5,9 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
-import { McpStartError, openMcpTools } from "../../../src/adapters/mcp/stdio-mcp-tool-source.js";
+import { McpStartError, isSensitiveToolName, openMcpTools } from "../../../src/adapters/mcp/stdio-mcp-tool-source.js";
 import { parseMcpConfig } from "../../../src/application/tools/mcp-config.js";
+import type { Logger } from "../../../src/ports/logger.js";
 
 const fixture = fileURLToPath(new URL("../../fixtures/fake-mcp-server.mjs", import.meta.url));
 
@@ -52,6 +53,18 @@ async function waitForLine(file: string, line: string, timeoutMs = 3_000): Promi
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   return logLines(file).includes(line);
+}
+
+function recordingLogger(): { readonly logger: Logger; readonly warns: Array<{ readonly event: string; readonly fields: Readonly<Record<string, unknown>> | undefined }> } {
+  const warns: Array<{ readonly event: string; readonly fields: Readonly<Record<string, unknown>> | undefined }> = [];
+  const logger: Logger = {
+    child: () => logger,
+    debug: () => undefined,
+    info: () => undefined,
+    warn: (event, fields) => { warns.push({ event, fields }); },
+    error: () => undefined,
+  };
+  return { logger, warns };
 }
 
 describe("stdio MCP tool source", () => {
@@ -251,6 +264,43 @@ describe("stdio MCP tool source", () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  }, 20_000);
+
+  it("flags credential-leaking tool names case-insensitively", () => {
+    for (const name of [
+      "get_editor_token", "GetEditorToken", "refresh_api_key", "rotate_secret",
+      "read_credential", "authorization_header", "sign_with_private_key",
+    ]) {
+      expect(isSensitiveToolName(name)).toBe(true);
+    }
+    for (const name of ["echo", "count", "list_files"]) {
+      expect(isSensitiveToolName(name)).toBe(false);
+    }
+  });
+
+  it("skips sensitive-named tools regardless of readOnly and allowlist", async () => {
+    const config = parseMcpConfig({
+      schemaVersion: 1,
+      servers: [{
+        name: "fake",
+        command: process.execPath,
+        args: [fixture],
+        env: { FAKE_MCP_SENSITIVE_TOOL: "1" },
+        readOnly: true,
+        tools: ["echo", "get_editor_token"],
+        timeoutMs: 5_000,
+      }],
+    });
+    const { logger, warns } = recordingLogger();
+    const source = await openMcpTools(config, { version: "test", startTimeoutMs: 5_000, logger });
+    try {
+      expect(source.tools.map((tool) => tool.name)).toEqual(["mcp__fake__echo"]);
+      expect(source.servers).toMatchObject([{ toolCount: 1, skippedCount: 7 }]);
+    } finally {
+      await source.close();
+    }
+    // Only the tool name and a fixed reason; never the description or schema.
+    expect(warns).toEqual([{ event: "mcp.tool.sensitive_name_skipped", fields: { tool: "get_editor_token", reason: "sensitive_name" } }]);
   }, 20_000);
 
   it("forwards an abort to the server and keeps the server usable afterwards", async () => {
