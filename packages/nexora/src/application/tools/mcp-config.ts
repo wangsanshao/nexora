@@ -14,6 +14,8 @@ export interface McpServerBaseConfig {
   readonly timeoutMs: number;
   /** Optional allowlist of remote tool names; absent means every tool is exposed. */
   readonly tools?: readonly string[];
+  /** Optional list of remote tool names to disable at registration; absent means nothing is disabled. */
+  readonly disabledTools?: readonly string[];
 }
 
 export interface McpStdioServerConfig extends McpServerBaseConfig {
@@ -187,7 +189,13 @@ function parseAuth(value: unknown, headers: Readonly<Record<string, string>>): M
   });
 }
 
-function parseToolAllowlist(value: unknown): readonly string[] | undefined {
+/**
+ * A list of remote tool names (`tools` allowlist or `disabledTools` disable
+ * list). Entries are the raw MCP tool names, not the namespaced router names.
+ * Duplicates are an error (matching the allowlist); empty entries and names
+ * over 128 chars are rejected.
+ */
+function parseToolNameList(value: unknown): readonly string[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value) || value.length === 0) invalid();
   if (value.length > mcpLimits.maxToolAllowlist) limit();
@@ -213,7 +221,8 @@ function parseServer(raw: unknown, names: Set<string>): McpServerConfig {
   if (typeof timeoutMs !== "number" || !Number.isSafeInteger(timeoutMs)
     || timeoutMs < mcpLimits.minTimeoutMs || timeoutMs > mcpLimits.maxTimeoutMs) invalid();
 
-  const tools = parseToolAllowlist(server["tools"]);
+  const tools = parseToolNameList(server["tools"]);
+  const disabledTools = parseToolNameList(server["disabledTools"]);
 
   // `kind` is accepted so a document already normalised by this function can be
   // parsed again (layered config resolves and re-parses), but it may not
@@ -227,7 +236,7 @@ function parseServer(raw: unknown, names: Set<string>): McpServerConfig {
   if (kind !== undefined && kind !== (hasCommand ? "stdio" : "http")) invalid();
 
   if (hasCommand) {
-    exactKeys(server, ["kind", "name", "command", "args", "env", "readOnly", "timeoutMs", "tools"]);
+    exactKeys(server, ["kind", "name", "command", "args", "env", "readOnly", "timeoutMs", "tools", "disabledTools"]);
     const command = boundedString(server["command"], mcpLimits.maxCommandChars);
     const rawArgs: unknown = server["args"] === undefined ? [] : server["args"];
     if (!Array.isArray(rawArgs)) invalid();
@@ -252,10 +261,11 @@ function parseServer(raw: unknown, names: Set<string>): McpServerConfig {
       readOnly,
       timeoutMs,
       ...(tools === undefined ? {} : { tools }),
+      ...(disabledTools === undefined ? {} : { disabledTools }),
     });
   }
 
-  exactKeys(server, ["kind", "name", "url", "headers", "auth", "readOnly", "timeoutMs", "tools"]);
+  exactKeys(server, ["kind", "name", "url", "headers", "auth", "readOnly", "timeoutMs", "tools", "disabledTools"]);
   const url = assertEndpoint(boundedString(server["url"], mcpLimits.maxUrlChars));
   const headers = parseHeaders(server["headers"]);
   const auth = server["auth"] === undefined ? undefined : parseAuth(server["auth"], headers);
@@ -268,6 +278,7 @@ function parseServer(raw: unknown, names: Set<string>): McpServerConfig {
     readOnly,
     timeoutMs,
     ...(tools === undefined ? {} : { tools }),
+    ...(disabledTools === undefined ? {} : { disabledTools }),
   });
 }
 

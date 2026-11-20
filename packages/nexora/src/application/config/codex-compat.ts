@@ -91,7 +91,7 @@ export const codexUnsupportedTuiKeys: ReadonlySet<string> = new Set(unsupportedT
 /** `[mcp_servers.<id>]` keys nexora has no equivalent for. `required = false` is handled separately. */
 const unsupportedMcpServerKeys = [
   "cwd", "env_vars", "bearer_token_env_var", "env_http_headers", "http_headers_helper", "startup_timeout_sec",
-  "disabled_tools", "default_tools_approval_mode", "tools", "supports_parallel_tool_calls",
+  "default_tools_approval_mode", "tools", "supports_parallel_tool_calls",
   "tool_input_schema_max_bytes", "omit_tools_from", "startup_readiness", "environment_id", "scopes", "oauth",
   "oauth_resource", "auth",
 ];

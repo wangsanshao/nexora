@@ -153,10 +153,11 @@ Codex 字段来源：`mcp_types.rs:232`（`McpServerConfig`）、`:658`（transp
 | `http_headers` | 别名映射 | `headers` |
 | `tool_timeout_sec` | 别名映射 | `timeoutMs = round(sec × 1000)`，须落在 1000–120000，否则 `CONFIG_INVALID` |
 | `enabled_tools` | 别名映射 | `tools` 白名单 |
+| `disabled_tools` | 别名映射 | `disabledTools` 禁用列表（注册期跳过） |
 | `enabled = false` | 别名映射 | 校验后从 `servers` 中剔除；全部被禁用则不产生 `mcp` |
 | `required = true` | 已支持 | nexora 握手失败本就让整个 invocation 失败（ADR-0044），接受且无状态 |
 | `read_only`（**nexora 扩展，非 Codex 键**） | 已支持 | → `readOnly`；沿用 ADR-0044 的“操作者断言”，默认 `false` |
-| `required = false`、`cwd`、`env_vars`、`bearer_token_env_var`、`env_http_headers`、`http_headers_helper`、`startup_timeout_sec`、`disabled_tools`、`default_tools_approval_mode`、`tools.<name>.*`、`supports_parallel_tool_calls`、`tool_input_schema_max_bytes`、`omit_tools_from`、`startup_readiness`、`environment_id`、`scopes`、`oauth`、`oauth_resource`、`auth` | 需新增能力 | 报 `CONFIG_UNSUPPORTED_KEY`，键名为 `mcp_servers.<id>.<field>` 模板（不含用户的服务器名） |
+| `required = false`、`cwd`、`env_vars`、`bearer_token_env_var`、`env_http_headers`、`http_headers_helper`、`startup_timeout_sec`、`default_tools_approval_mode`、`tools.<name>.*`、`supports_parallel_tool_calls`、`tool_input_schema_max_bytes`、`omit_tools_from`、`startup_readiness`、`environment_id`、`scopes`、`oauth`、`oauth_resource`、`auth` | 需新增能力 | 报 `CONFIG_UNSUPPORTED_KEY`，键名为 `mcp_servers.<id>.<field>` 模板（不含用户的服务器名） |
 
 限制：服务器名须满足 nexora 的 `^[a-z][a-z0-9_-]{0,31}$`（Codex 允许大写，含大写的名字报 `CONFIG_INVALID`）；最多 8 个服务器；servers 按名称排序以保证有效配置 hash 与 TOML 键顺序无关。`mcp` 与 `mcp_servers` 同时出现时折叠结果必须一致，否则 `CONFIG_INVALID`。
 
