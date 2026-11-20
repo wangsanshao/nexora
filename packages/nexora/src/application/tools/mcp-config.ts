@@ -11,6 +11,7 @@ export interface McpServerBaseConfig {
   readonly name: string;
   /** Operator assertion that this server only reads. Annotations are not trusted. */
   readonly readOnly: boolean;
+  /** Per-tool timeout in milliseconds. Codex spells this `tool_timeout_sec` in seconds; nexora keeps ms. */
   readonly timeoutMs: number;
   /** Optional allowlist of remote tool names; absent means every tool is exposed. */
   readonly tools?: readonly string[];
@@ -224,19 +225,26 @@ function parseServer(raw: unknown, names: Set<string>): McpServerConfig {
   const tools = parseToolNameList(server["tools"]);
   const disabledTools = parseToolNameList(server["disabledTools"]);
 
-  // `kind` is accepted so a document already normalised by this function can be
-  // parsed again (layered config resolves and re-parses), but it may not
-  // contradict the transport the fields describe.
+  // `kind` (and its `type` alias) is accepted so a document already normalised
+  // by this function can be parsed again (layered config resolves and
+  // re-parses), but it may not contradict the transport the fields describe.
+  // `type` is the industry-standard key (Claude Code / Cursor); it folds onto
+  // `kind`, and the normalised result only ever carries `kind`.
   const kind = server["kind"];
-  if (kind !== undefined && kind !== "stdio" && kind !== "http") invalid();
+  const type = server["type"];
+  for (const value of [kind, type]) {
+    if (value !== undefined && value !== "stdio" && value !== "http") invalid();
+  }
+  if (kind !== undefined && type !== undefined && kind !== type) invalid();
 
   const hasCommand = server["command"] !== undefined;
   const hasUrl = server["url"] !== undefined;
   if (hasCommand === hasUrl) invalid();
-  if (kind !== undefined && kind !== (hasCommand ? "stdio" : "http")) invalid();
+  const explicitKind = kind ?? type;
+  if (explicitKind !== undefined && explicitKind !== (hasCommand ? "stdio" : "http")) invalid();
 
   if (hasCommand) {
-    exactKeys(server, ["kind", "name", "command", "args", "env", "readOnly", "timeoutMs", "tools", "disabledTools"]);
+    exactKeys(server, ["kind", "type", "name", "command", "args", "env", "readOnly", "timeoutMs", "tools", "disabledTools"]);
     const command = boundedString(server["command"], mcpLimits.maxCommandChars);
     const rawArgs: unknown = server["args"] === undefined ? [] : server["args"];
     if (!Array.isArray(rawArgs)) invalid();
@@ -265,7 +273,7 @@ function parseServer(raw: unknown, names: Set<string>): McpServerConfig {
     });
   }
 
-  exactKeys(server, ["kind", "name", "url", "headers", "auth", "readOnly", "timeoutMs", "tools", "disabledTools"]);
+  exactKeys(server, ["kind", "type", "name", "url", "headers", "auth", "readOnly", "timeoutMs", "tools", "disabledTools"]);
   const url = assertEndpoint(boundedString(server["url"], mcpLimits.maxUrlChars));
   const headers = parseHeaders(server["headers"]);
   const auth = server["auth"] === undefined ? undefined : parseAuth(server["auth"], headers);

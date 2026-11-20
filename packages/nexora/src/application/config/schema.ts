@@ -273,7 +273,7 @@ const mcpServerJsonSchema: JsonValue = {
       },
     },
     readOnly: { type: "boolean" },
-    timeoutMs: { type: "integer", minimum: 1_000, maximum: 120_000 },
+    timeoutMs: { type: "integer", minimum: 1_000, maximum: 120_000, description: "Per-tool timeout in milliseconds (Codex `tool_timeout_sec` is seconds)." },
     tools: { type: "array", maxItems: 64, items: { type: "string" } },
   },
 };

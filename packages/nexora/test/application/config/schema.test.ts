@@ -134,6 +134,11 @@ describe("configuration schema", () => {
     const properties = (configSchema as unknown as { properties: Record<string, Record<string, unknown>> }).properties;
     expect(properties.mcp).toMatchObject({ type: "object", required: ["servers"], additionalProperties: false });
     expect(properties.mcp?.properties).toMatchObject({ servers: { maxItems: 8 } });
+    // `timeoutMs` is documented as milliseconds (Codex `tool_timeout_sec` is seconds).
+    const timeoutMs = (properties.mcp as { properties: { servers: { items: { properties: { timeoutMs: { description: string } } } } } })
+      .properties.servers.items.properties.timeoutMs;
+    expect(timeoutMs.description).toContain("milliseconds");
+    expect(timeoutMs.description).toContain("tool_timeout_sec");
   });
 
   it("accepts a provider registry and a model selection, and re-parses them", () => {
