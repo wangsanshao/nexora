@@ -51,6 +51,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     mcpLogin: null,
     skillPicker: null,
     rulePanel: null,
+    toolFocus: { active: false, id: null },
     ...overrides,
   };
 }
@@ -141,6 +142,49 @@ class FakeSession implements TuiSessionPort {
 
   closeRulePanel(): void {
     this.#view = { ...this.#view, rulePanel: null };
+    this.#notify();
+  }
+
+  toggleToolFocus(): boolean {
+    const view = this.#view;
+    if (view.toolFocus.active) {
+      this.closeToolFocus();
+      return false;
+    }
+    const firstTool = view.entries.find((entry) => entry.kind === "tool_call");
+    if (firstTool === undefined) return false;
+    this.#view = { ...view, toolFocus: { active: true, id: firstTool.id } };
+    this.#notify();
+    return true;
+  }
+
+  moveToolFocus(delta: number): boolean {
+    const view = this.#view;
+    if (!view.toolFocus.active) return false;
+    const ids = view.entries.filter((entry) => entry.kind === "tool_call").map((entry) => entry.id);
+    if (ids.length === 0) return false;
+    const current = ids.indexOf(view.toolFocus.id ?? "");
+    const base = current < 0 ? 0 : current;
+    const next = (((base + delta) % ids.length) + ids.length) % ids.length;
+    this.#view = { ...view, toolFocus: { active: true, id: ids[next]! } };
+    this.#notify();
+    return true;
+  }
+
+  toggleFocusedTool(): boolean {
+    const view = this.#view;
+    if (!view.toolFocus.active || view.toolFocus.id === null) return false;
+    const id = view.toolFocus.id;
+    this.#view = {
+      ...view,
+      entries: view.entries.map((entry) => (entry.id === id ? { ...entry, expanded: entry.expanded !== true } : entry)),
+    };
+    this.#notify();
+    return true;
+  }
+
+  closeToolFocus(): void {
+    this.#view = { ...this.#view, toolFocus: { active: false, id: null } };
     this.#notify();
   }
 
@@ -315,10 +359,13 @@ describe("TuiApp", () => {
     expect(frame).toContain("> 你好 world");
     expect(frame).toContain("Echo: 你好 world");
     expect(frame).toContain("✓ Called apply_patch 1 file (+1 -1)");
-    expect(frame).toContain("    src/a.ts (+1 -1)");
-    expect(frame).toContain("    - world");
-    expect(frame).toContain("    + nexora");
-    expect(frame).toContain("    patched");
+    // Tool entries are folded by default: the summary line shows a disclosure
+    // suffix, but the diff details and output preview stay hidden.
+    expect(frame).toContain("▸ … 4 lines");
+    expect(frame).not.toContain("    src/a.ts (+1 -1)");
+    expect(frame).not.toContain("    - world");
+    expect(frame).not.toContain("    + nexora");
+    expect(frame).not.toContain("    patched");
     expect(frame).toContain("  streaming…");
     expect(frame).toContain("ready · scripted-chat · Enter sends");
     expect(frame).toContain("status: completed · projection: on · durability: none");

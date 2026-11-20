@@ -32,6 +32,7 @@ function view(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     mcpLogin: null,
     skillPicker: null,
     rulePanel: null,
+    toolFocus: { active: false, id: null },
     ...overrides,
   };
 }

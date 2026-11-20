@@ -21,6 +21,12 @@ import { buildTranscript, type TuiEntry } from "./transcript.js";
 
 export type TuiTurnStatus = TurnStatus | "idle";
 
+/** Focus mode over the tool entries: active plus the focused tool entry id. */
+export interface TuiToolFocusState {
+  readonly active: boolean;
+  readonly id: string | null;
+}
+
 export interface TuiSessionView {
   readonly threadId: string;
   readonly status: TuiTurnStatus;
@@ -49,6 +55,8 @@ export interface TuiSessionView {
   readonly skillPicker: TuiSkillPickerState | null;
   /** `/rule` panel snapshot; null when closed, an empty array is "no rules". */
   readonly rulePanel: readonly TuiRuleSummary[] | null;
+  /** Tool focus mode over the transcript's tool entries (display-only). */
+  readonly toolFocus: TuiToolFocusState;
 }
 
 export interface TuiPickerState {
@@ -279,6 +287,12 @@ export class TuiSession {
   readonly #rules: readonly TuiRuleSummary[];
   #skillPicker: TuiSkillPickerState | null = null;
   #rulePanel: readonly TuiRuleSummary[] | null = null;
+  /** Tool entries the operator expanded this session, keyed by entry id. Never persisted. */
+  readonly #expandedTools = new Set<string>();
+  /** Whether tool focus mode is active; entered only while the surface is idle. */
+  #toolFocusActive = false;
+  /** The focused tool entry id while focus mode is active; null when none. */
+  #focusedToolId: string | null = null;
   /**
    * True from the moment a submit starts until its Turn ends. It covers the gap
    * before the Turn exists, so a second submit in that gap is refused; it is not
@@ -326,17 +340,20 @@ export class TuiSession {
     const turn = state?.turns.at(-1) ?? null;
     const status: TuiTurnStatus = turn?.status ?? "idle";
     const durability = this.#client.durability;
+    const entries = [
+      ...buildTranscript(state, {
+        ...(this.#options.maxEntries === undefined ? {} : { maxEntries: this.#options.maxEntries }),
+        ...(this.#options.maxTextChars === undefined ? {} : { maxTextChars: this.#options.maxTextChars }),
+      }),
+      ...this.#partialEntries(),
+    ].map((entry) => (entry.kind === "tool_call" && this.#expandedTools.has(entry.id)
+      ? { ...entry, expanded: true }
+      : entry));
     return {
       threadId: this.#client.threadId,
       status,
       running: turn ? activeStatuses.has(turn.status) : false,
-      entries: [
-        ...buildTranscript(state, {
-          ...(this.#options.maxEntries === undefined ? {} : { maxEntries: this.#options.maxEntries }),
-          ...(this.#options.maxTextChars === undefined ? {} : { maxTextChars: this.#options.maxTextChars }),
-        }),
-        ...this.#partialEntries(),
-      ],
+      entries,
       notice: this.#notice,
       approval: this.#options.approval?.current() ?? null,
       picker: this.#picker,
@@ -352,6 +369,7 @@ export class TuiSession {
       mcpLogin: this.#mcpLogin,
       skillPicker: this.#skillPicker,
       rulePanel: this.#rulePanel,
+      toolFocus: { active: this.#toolFocusActive, id: this.#focusedToolId },
     };
   }
 
@@ -546,6 +564,70 @@ export class TuiSession {
     if (this.#rulePanel === null) return;
     this.#rulePanel = null;
     this.#notify();
+  }
+
+  /**
+   * Enters or exits tool focus mode. Entering requires an idle surface (no
+   * modal open and no Turn running) and at least one tool entry to focus.
+   * Returns true only when it entered focus mode; exiting always returns false.
+   */
+  toggleToolFocus(): boolean {
+    if (this.#closed) return false;
+    if (this.#toolFocusActive) {
+      this.closeToolFocus();
+      return false;
+    }
+    const view = this.view();
+    if (this.#submitting || view.running || this.#modalOpen(view)) return false;
+    const firstTool = view.entries.find((entry) => entry.kind === "tool_call");
+    if (firstTool === undefined) return false;
+    this.#toolFocusActive = true;
+    this.#focusedToolId = firstTool.id;
+    this.#notify();
+    return true;
+  }
+
+  /** Moves focus by `delta` among the tool entries, wrapping around. */
+  moveToolFocus(delta: number): boolean {
+    if (this.#closed || !this.#toolFocusActive) return false;
+    const ids = this.view().entries
+      .filter((entry) => entry.kind === "tool_call")
+      .map((entry) => entry.id);
+    if (ids.length === 0) {
+      this.closeToolFocus();
+      return false;
+    }
+    const current = ids.indexOf(this.#focusedToolId ?? "");
+    const base = current < 0 ? 0 : current;
+    const next = (((base + delta) % ids.length) + ids.length) % ids.length;
+    this.#focusedToolId = ids[next]!;
+    this.#notify();
+    return true;
+  }
+
+  /** Expands or collapses the currently focused tool entry. */
+  toggleFocusedTool(): boolean {
+    if (this.#closed || !this.#toolFocusActive) return false;
+    const id = this.#focusedToolId;
+    if (id === null) return false;
+    if (this.#expandedTools.has(id)) this.#expandedTools.delete(id);
+    else this.#expandedTools.add(id);
+    this.#notify();
+    return true;
+  }
+
+  /** Exits tool focus mode (Esc). */
+  closeToolFocus(): void {
+    if (this.#closed || !this.#toolFocusActive) return;
+    this.#toolFocusActive = false;
+    this.#focusedToolId = null;
+    this.#notify();
+  }
+
+  /** True when a modal owns the keyboard, so focus mode must not start. */
+  #modalOpen(view: TuiSessionView): boolean {
+    return view.modelPicker !== null || view.picker !== null || view.approval !== null
+      || view.help !== null || view.mcpPanel !== null || view.skillPicker !== null || view.rulePanel !== null;
   }
 
   /**
@@ -912,6 +994,11 @@ export class TuiSession {
     this.#bindTransport();
     this.#picker = null;
     this.#notice = null;
+    // Tool focus and fold state are per-thread session memory: a switched
+    // Thread starts fresh, exactly as a restart would.
+    this.#toolFocusActive = false;
+    this.#focusedToolId = null;
+    this.#expandedTools.clear();
     this.#notify();
     return true;
   }
