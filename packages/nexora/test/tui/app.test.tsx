@@ -1320,6 +1320,192 @@ describe("TuiApp", () => {
     });
   });
 
+  describe("composer cursor editing", () => {
+    const left = "\u001b[D";
+    const up = "\u001b[A";
+    const down = "\u001b[B";
+    const home = "\u001b[H";
+    const end = "\u001b[F";
+    const del = "\u001b[3~";
+
+    it("moves the cursor left and inserts in the middle", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("abc");
+      await flush();
+      app.stdin.write(left);
+      await flush();
+      expect(app.lastFrame()).toContain("> ab▌c");
+
+      app.stdin.write("X");
+      await flush();
+      expect(app.lastFrame()).toContain("> abX▌c");
+      expect(session.submissions).toEqual([]);
+      app.unmount();
+    });
+
+    it("Backspace deletes the grapheme before the cursor", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("abc");
+      app.stdin.write(left);
+      await flush();
+      app.stdin.write("\u007f");
+      await flush();
+      expect(app.lastFrame()).toContain("> a▌c");
+      app.unmount();
+    });
+
+    it("Delete removes the grapheme after the cursor", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("abc");
+      app.stdin.write("\u0001"); // Ctrl+A to line start
+      await flush();
+      app.stdin.write(del);
+      await flush();
+      expect(app.lastFrame()).toContain("> ▌bc");
+      app.unmount();
+    });
+
+    it("Home/End and Ctrl+A/Ctrl+E jump to line boundaries", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("abc");
+      await flush();
+      app.stdin.write(home);
+      await flush();
+      expect(app.lastFrame()).toContain("> ▌abc");
+      app.stdin.write(end);
+      await flush();
+      expect(app.lastFrame()).toContain("> abc▌");
+      app.stdin.write("\u0001");
+      await flush();
+      expect(app.lastFrame()).toContain("> ▌abc");
+      app.stdin.write("\u0005");
+      await flush();
+      expect(app.lastFrame()).toContain("> abc▌");
+      app.unmount();
+    });
+
+    it("moves up and down across hard newlines", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("ab");
+      app.stdin.write("\u001b[13;2u"); // Shift+Enter
+      app.stdin.write("cd");
+      await flush();
+      expect(app.lastFrame()).toContain("cd▌");
+
+      app.stdin.write(up);
+      await flush();
+      expect(app.lastFrame()).toContain("ab▌");
+      expect(app.lastFrame()).not.toContain("cd▌");
+
+      app.stdin.write(down);
+      await flush();
+      expect(app.lastFrame()).toContain("cd▌");
+      app.unmount();
+    });
+
+    it("keeps the cursor on a grapheme boundary for CJK text", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("你好");
+      await flush();
+      app.stdin.write(left);
+      await flush();
+      expect(app.lastFrame()).toContain("> 你▌好");
+      app.unmount();
+    });
+
+    it("pastes at the cursor and leaves the cursor after the paste", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("ac");
+      app.stdin.write(left);
+      await flush();
+      app.stdin.write("\u001b[200~b\u001b[201~"); // bracketed paste "b"
+      await flush();
+      expect(app.lastFrame()).toContain("> ab▌c");
+      expect(session.submissions).toEqual([]);
+      app.unmount();
+    });
+
+    it("places the large-paste placeholder at the cursor with the cursor after it", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("ac");
+      app.stdin.write(left);
+      await flush();
+      const big = "word ".repeat(300); // 1500 chars, above the threshold
+      app.stdin.write(`\u001b[200~${big}\u001b[201~`);
+      await flush();
+      expect(app.lastFrame()).toContain("a[Pasted Content 1500 chars]▌c");
+      expect(session.submissions).toEqual([]);
+      app.unmount();
+    });
+
+    it("Ctrl+K deletes to line end and Ctrl+U to line start", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("abc");
+      app.stdin.write(left);
+      await flush();
+      app.stdin.write("\u000b"); // Ctrl+K deletes "c"
+      await flush();
+      expect(app.lastFrame()).toContain("> ab▌");
+      app.unmount();
+
+      const second = new FakeSession(baseView());
+      const other = render(<TuiApp session={second} onExit={() => undefined} />);
+      other.stdin.write("abc");
+      other.stdin.write(left);
+      await flush();
+      other.stdin.write("\u0015"); // Ctrl+U deletes "ab"
+      await flush();
+      expect(other.lastFrame()).toContain("> ▌c");
+      other.unmount();
+    });
+
+    it("deletes the word before the cursor with Ctrl+W", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("one two three");
+      await flush();
+      app.stdin.write("\u0017"); // Ctrl+W
+      await flush();
+      expect(app.lastFrame()).toContain("> one two ▌");
+      app.unmount();
+    });
+
+    it("moves by word with Alt+B and Alt+F", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("one two three");
+      await flush();
+      app.stdin.write("\u001bb"); // Alt+B
+      await flush();
+      expect(app.lastFrame()).toContain("one two ▌three");
+
+      app.stdin.write("\u001bf"); // Alt+F
+      await flush();
+      expect(app.lastFrame()).toContain("one two three▌");
+      app.unmount();
+    });
+  });
+
   describe("tool focus and folding", () => {
     const toolEntries = (): TuiEntry[] => [
       {
@@ -1343,11 +1529,11 @@ describe("TuiApp", () => {
       },
     ];
 
-    it("enters focus with Ctrl+E, moves with j/k and arrows, and exits with Esc", async () => {
+    it("enters focus with Ctrl+G, moves with j/k and arrows, and exits with Esc", async () => {
       const session = new FakeSession(baseView({ entries: toolEntries() }));
       const app = render(<TuiApp session={session} onExit={() => undefined} />);
 
-      app.stdin.write("\u0005"); // Ctrl+E
+      app.stdin.write("\u0007"); // Ctrl+G
       await flush();
       let frame = app.lastFrame() ?? "";
       expect(frame).toContain("tool focus · j/k move · Enter expand/collapse · Esc exit");
@@ -1389,7 +1575,7 @@ describe("TuiApp", () => {
       expect(frame).toContain("▸ … 3 lines");
       expect(frame).not.toContain("    - old");
 
-      app.stdin.write("\u0005"); // Ctrl+E -> focus first tool
+      app.stdin.write("\u0007"); // Ctrl+G -> focus first tool
       await flush();
       expect(app.lastFrame()).toContain("› ✓ Called read_file a.txt");
 
@@ -1447,7 +1633,7 @@ describe("TuiApp", () => {
     it("does not enter focus while a modal owns the keyboard", async () => {
       const session = new FakeSession(baseView({ entries: toolEntries(), picker: { items: [], index: 0 } }));
       const app = render(<TuiApp session={session} onExit={() => undefined} />);
-      app.stdin.write("\u0005"); // Ctrl+E while the resume picker is open
+      app.stdin.write("\u0007"); // Ctrl+G while the resume picker is open
       await flush();
       expect(app.lastFrame()).toContain("resume · 0 thread(s)");
       expect(app.lastFrame()).not.toContain("› ");

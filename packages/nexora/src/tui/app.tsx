@@ -31,6 +31,26 @@ import {
   type SlashCommand,
 } from "./slash-commands.js";
 import { mcpPanelRow, mcpStatusTone } from "./mcp-panel.js";
+import {
+  composerBorderState,
+  composerLines,
+  cursorGlyph,
+  deleteAfter,
+  deleteBefore,
+  deleteToLineEnd,
+  deleteToLineStart,
+  deleteWordBefore,
+  fromText,
+  insertText,
+  moveLeft,
+  moveLineEnd,
+  moveLineStart,
+  moveRight,
+  moveVertical,
+  moveWordLeft,
+  moveWordRight,
+  type ComposerState,
+} from "./composer.js";
 import { createTheme, diffTone, runningFrame, type TuiTheme, type TuiTone } from "./theme.js";
 
 /** Semantic tones map onto terminal colours Ink/chalk actually know. */
@@ -50,6 +70,9 @@ function paint(theme: TuiTheme, tone: TuiTone): { readonly color?: string } {
 
 /** Pastes larger than this are collapsed to a placeholder instead of rendering inline. */
 const LARGE_PASTE_CHAR_THRESHOLD = 1000;
+
+/** A cleared composer; shared so every reset lands on the same shape. */
+const EMPTY_COMPOSER: ComposerState = Object.freeze({ text: "", cursor: 0 });
 
 /** Placeholder inserted into the composer when a paste is too large to render inline. */
 function pastedPlaceholder(length: number): string {
@@ -199,7 +222,8 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const { exit } = useApp();
   const { stdout } = useStdout();
   const [view, setView] = useState<TuiSessionView>(() => session.view());
-  const [composer, setComposer] = useState("");
+  const [composer, setComposer] = useState<ComposerState>({ text: "", cursor: 0 });
+  const composerText = composer.text;
   // Full text of pastes collapsed to a placeholder in the composer; expanded
   // back into the message only at submit time.
   const [pendingPastes, setPendingPastes] = useState<readonly string[]>([]);
@@ -215,10 +239,10 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     { text: "", index: 0, dismissed: false },
   );
   const modalOpen = view.modelPicker !== null || picker !== null || view.approval !== null || view.help !== null || view.mcpPanel !== null || view.skillPicker !== null || view.rulePanel !== null || view.toolFocus.active;
-  const slashCurrent = slashState.text === composer ? slashState : { text: composer, index: 0, dismissed: false };
+  const slashCurrent = slashState.text === composerText ? slashState : { text: composerText, index: 0, dismissed: false };
   const suggestions = modalOpen || slashCurrent.dismissed
     ? []
-    : slashSuggestions(composer, session.slashCommands?.() ?? slashCommands);
+    : slashSuggestions(composerText, session.slashCommands?.() ?? slashCommands);
   const slashIndex = Math.min(slashCurrent.index, Math.max(0, suggestions.length - 1));
 
   useEffect(() => session.onChange(() => setView(session.view())), [session]);
@@ -226,8 +250,8 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   // A new `/` is the moment the list is wanted; picking up files added since the
   // last look costs one rate-limited directory scan.
   useEffect(() => {
-    if (composer === "/") session.refreshCommands?.();
-  }, [composer, session]);
+    if (composerText === "/") session.refreshCommands?.();
+  }, [composerText, session]);
 
   useEffect(() => {
     if (fixedColumns !== undefined || !stdout?.on) return;
@@ -264,9 +288,9 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     const text = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
     if (text.length > LARGE_PASTE_CHAR_THRESHOLD) {
       setPendingPastes((pastes) => [...pastes, text]);
-      setComposer((value) => value + pastedPlaceholder(text.length));
+      setComposer((state) => insertText(state, pastedPlaceholder(text.length)));
     } else {
-      setComposer((value) => value + text);
+      setComposer((state) => insertText(state, text));
     }
   };
 
@@ -283,7 +307,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     // Tool focus mode owns the keyboard: only movement, disclosure and exit
     // keys are handled (Ctrl+C above still interrupts/exits).
     if (view.toolFocus.active) {
-      if (key.ctrl && (input === "e" || input === "E" || input === "\u0005")) {
+      if (key.ctrl && (input === "g" || input === "G" || input === "\u0007")) {
         session.toggleToolFocus?.();
       } else if (input === "j" || key.downArrow) {
         session.moveToolFocus?.(1);
@@ -322,7 +346,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       else if (input === "k" || key.upArrow) session.moveSkillPicker?.(-1);
       else if (key.return || input.includes("\r")) {
         const name = session.confirmSkillPicker?.();
-        if (name) setComposer(`$${name} `);
+        if (name) setComposer(fromText(`$${name} `));
       }
       else if (key.escape) session.closeSkillPicker?.();
       return;
@@ -339,7 +363,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       else if (input === "n" || input === "N" || key.escape) session.deny();
       return;
     }
-    if (key.ctrl && (input === "e" || input === "E" || input === "\u0005")) {
+    if (key.ctrl && (input === "g" || input === "G" || input === "\u0007")) {
       session.toggleToolFocus?.();
       return;
     }
@@ -350,22 +374,22 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     const selectedCommand = suggestions[slashIndex];
     if (selectedCommand !== undefined) {
       if (key.downArrow || key.upArrow) {
-        setSlashState({ text: composer, index: moveSlashIndex(slashIndex, key.downArrow ? 1 : -1, suggestions.length), dismissed: false });
+        setSlashState({ text: composerText, index: moveSlashIndex(slashIndex, key.downArrow ? 1 : -1, suggestions.length), dismissed: false });
         return;
       }
       if (key.escape) {
-        setSlashState({ text: composer, index: slashIndex, dismissed: true });
+        setSlashState({ text: composerText, index: slashIndex, dismissed: true });
         return;
       }
       if (key.tab) {
-        setComposer(completeSlashCommand(selectedCommand));
+        setComposer(fromText(completeSlashCommand(selectedCommand)));
         return;
       }
     }
     // Shift+Enter (kitty keyboard protocol) and Ctrl+J insert a newline rather
     // than submitting, matching the industry composer convention.
     if ((key.shift && key.return) || input === "\n") {
-      setComposer((value) => value + "\n");
+      setComposer((state) => insertText(state, "\n"));
       return;
     }
     if (key.return || input.includes("\r") || input.includes("\n")) {
@@ -380,15 +404,18 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       const head = input.split(/[\r\n]/, 1)[0] ?? "";
       // A half-typed command is completed, never submitted as a prompt; a
       // command typed in full falls through and runs.
-      if (selectedCommand !== undefined && head === "" && composer !== selectedCommand.name) {
-        setComposer(completeSlashCommand(selectedCommand));
+      if (selectedCommand !== undefined && head === "" && composerText !== selectedCommand.name) {
+        setComposer(fromText(completeSlashCommand(selectedCommand)));
         return;
       }
-      const text = expandPendingPastes(`${composer}${head}`.trim(), pendingPastes);
+      // `head` is the text of a chunk that ended with a newline; it is inserted
+      // at the cursor like any other input before the whole line is submitted.
+      const fullComposer = insertText(composer, head);
+      const text = expandPendingPastes(fullComposer.text.trim(), pendingPastes);
       // A rejected command keeps what was typed, including a pasted chunk that
       // arrived together with its Enter.
       const keepInput = (message: string): void => {
-        if (head.length > 0) setComposer(`${composer}${head}`);
+        if (head.length > 0) setComposer(fullComposer);
         session.notify?.(message);
       };
       // Slash commands are dispatched on their exact first word before
@@ -396,7 +423,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       const slash = parseSlashInput(text);
       if (slash !== null) {
         if (slash.name === "/model" || slash.name === "/provider") {
-          if (session.applyModelCommand?.(text) === true) setComposer("");
+          if (session.applyModelCommand?.(text) === true) setComposer(EMPTY_COMPOSER);
           else keepInput("Model switching is unavailable");
           return;
         }
@@ -405,7 +432,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
             keepInput("Usage: /detach");
             return;
           }
-          setComposer("");
+          setComposer(EMPTY_COMPOSER);
           session.detachImages?.();
           return;
         }
@@ -414,7 +441,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
             keepInput("Usage: /paste-image");
             return;
           }
-          setComposer("");
+          setComposer(EMPTY_COMPOSER);
           void session.pasteImage?.();
           return;
         }
@@ -423,7 +450,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
             keepInput("Usage: /attach <path>");
             return;
           }
-          setComposer("");
+          setComposer(EMPTY_COMPOSER);
           session.attachImages?.([slash.rest]);
           return;
         }
@@ -432,19 +459,19 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
             keepInput("Usage: /help");
             return;
           }
-          setComposer("");
+          setComposer(EMPTY_COMPOSER);
           session.openHelp?.();
           return;
         }
         if (slash.name === "/mcp") {
           const words = slash.rest.trim().split(/\s+/u).filter((word) => word.length > 0);
           if (words.length === 0) {
-            setComposer("");
+            setComposer(EMPTY_COMPOSER);
             session.openMcpPanel?.();
             return;
           }
           if (words[0] === "login" && words.length === 2) {
-            setComposer("");
+            setComposer(EMPTY_COMPOSER);
             void session.loginMcp?.(words[1]!);
             return;
           }
@@ -456,7 +483,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
             keepInput("Usage: /skill");
             return;
           }
-          setComposer("");
+          setComposer(EMPTY_COMPOSER);
           session.openSkillPicker?.();
           return;
         }
@@ -465,7 +492,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
             keepInput("Usage: /rule");
             return;
           }
-          setComposer("");
+          setComposer(EMPTY_COMPOSER);
           session.openRulePanel?.();
           return;
         }
@@ -473,11 +500,11 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
         // not run the input stays so it can be corrected; nothing is sent.
         const outcome = session.runCommand?.(text) ?? "unknown";
         if (outcome === "sent") {
-          setComposer("");
+          setComposer(EMPTY_COMPOSER);
           return;
         }
         if (outcome === "rejected") {
-          if (head.length > 0) setComposer(`${composer}${head}`);
+          if (head.length > 0) setComposer(fullComposer);
           return;
         }
         // Not ours: a path stays a prompt, anything else is a typo. The input
@@ -489,20 +516,40 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       }
       // An image-only Turn is valid; empty text without attachments is not.
       if ((text.length === 0 && view.attachments.length === 0) || view.running) return;
-      setComposer("");
+      setComposer(EMPTY_COMPOSER);
       setPendingPastes([]);
       void session.submit(text);
       return;
     }
     if (key.backspace) {
-      setComposer((value) => value.slice(0, -1));
+      setComposer((state) => deleteBefore(state));
       return;
     }
-    if (key.ctrl || key.meta || key.escape || key.upArrow || key.downArrow || key.leftArrow || key.rightArrow) {
-      return;
-    }
+    // Cursor movement and editing. Arrow keys only move the cursor here; while
+    // slash candidates are open the up/down branch above owns them instead.
+    if (key.leftArrow) { setComposer((state) => moveLeft(state)); return; }
+    if (key.rightArrow) { setComposer((state) => moveRight(state)); return; }
+    if (key.upArrow) { setComposer((state) => moveVertical(state, -1)); return; }
+    if (key.downArrow) { setComposer((state) => moveVertical(state, 1)); return; }
+    if (key.home) { setComposer((state) => moveLineStart(state)); return; }
+    if (key.end) { setComposer((state) => moveLineEnd(state)); return; }
+    if (key.delete) { setComposer((state) => deleteAfter(state)); return; }
+    // Readline/emacs chords: Ctrl+A/E line start/end, Ctrl+K/U/W kill to line
+    // end / line start / previous word.
+    if (key.ctrl && (input === "a" || input === "A" || input === "\u0001")) { setComposer((state) => moveLineStart(state)); return; }
+    if (key.ctrl && (input === "e" || input === "E" || input === "\u0005")) { setComposer((state) => moveLineEnd(state)); return; }
+    if (key.ctrl && (input === "k" || input === "K" || input === "\u000b")) { setComposer((state) => deleteToLineEnd(state)); return; }
+    if (key.ctrl && (input === "u" || input === "U" || input === "\u0015")) { setComposer((state) => deleteToLineStart(state)); return; }
+    if (key.ctrl && (input === "w" || input === "W" || input === "\u0017")) { setComposer((state) => deleteWordBefore(state)); return; }
+    // Word movement via Alt/Meta (Ink reports the Alt key as `meta`); Alt+B/F
+    // move by word, Alt+Backspace deletes the previous word like Ctrl+W.
+    if (key.meta && (input === "b" || input === "B")) { setComposer((state) => moveWordLeft(state)); return; }
+    if (key.meta && (input === "f" || input === "F")) { setComposer((state) => moveWordRight(state)); return; }
+    if (key.meta && key.backspace) { setComposer((state) => deleteWordBefore(state)); return; }
+    // Any other Ctrl/Meta/Escape chord is not an edit and is swallowed.
+    if (key.ctrl || key.meta || key.escape) return;
     if (input.length > 0) {
-      setComposer((value) => value + input);
+      setComposer((state) => insertText(state, input));
     }
   });
 
@@ -545,8 +592,15 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     threadId: view.threadId,
     usage: view.usage,
   });
-  const statusHint = view.running ? "Ctrl+C interrupts" : "Enter sends · Shift+Enter newline · Ctrl+R resume · /model · /attach <path> · /help";
+  const statusHint = view.running ? "Ctrl+C interrupts" : "Enter sends · Shift+Enter newline · Ctrl+R resume · /model · /attach <path> · /help · Ctrl+G focus";
   const statusLineText = modalStatus ?? [...statusItems, statusHint].join(" · ");
+
+  // Composer focus visuals: the border tone carries focus (approval overrides
+  // with warning), and the cursor glyph only blinks while the composer owns the
+  // keyboard. When a modal is open the glyph is hidden entirely.
+  const borderState = composerBorderState(view.approval !== null, modalOpen);
+  const composerBorderTone: TuiTone = borderState === "approval" ? "warning" : borderState === "unfocused" ? "muted" : theme.tone.header;
+  const composerCursorGlyph = modalOpen ? "" : cursorGlyph(frame.current, theme.color);
 
   return (
     <Box flexDirection="column">
@@ -732,12 +786,19 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
         </Box>
       )}
       <Box borderStyle="round" paddingX={1} width={Math.max(4, columns)}
-        {...(theme.color ? { borderColor: toneColors[view.approval !== null ? "warning" : view.running ? "muted" : theme.tone.header] } : {})}>
-        <Text>
-          {composer.length === 0 && !modalOpen
-            ? <><Text>{"> "}</Text><Text {...paint(theme, theme.tone.chrome)}>{view.running ? "working…" : "Ask nexora to do anything…"}</Text></>
-            : `> ${composer}${modalOpen ? "" : "▌"}`}
-        </Text>
+        {...(theme.color ? { borderColor: toneColors[composerBorderTone] } : {})}>
+        {composerText.length === 0 ? (
+          <Text>
+            {"> "}
+            {!modalOpen ? <Text {...paint(theme, theme.tone.chrome)}>{view.running ? "working…" : "Ask nexora to do anything…"}</Text> : null}
+          </Text>
+        ) : (
+          <Box flexDirection="column">
+            {composerLines(composer, composerCursorGlyph).map((line, index) => (
+              <Text key={index}>{index === 0 ? `> ${line}` : line}</Text>
+            ))}
+          </Box>
+        )}
       </Box>
       {suggestions.length === 0 ? null : (
         <Box flexDirection="column">

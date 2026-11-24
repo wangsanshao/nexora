@@ -315,7 +315,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
     }
   }, 60_000);
 
-  it("focuses, expands and exits a seeded tool entry with Ctrl+E/Enter/Esc", async () => {
+  it("focuses, expands and exits a seeded tool entry with Ctrl+G/Enter/Esc", async () => {
     const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-pty-focus-"));
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) {
@@ -330,7 +330,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
 
     // Seed a Thread carrying a read_file tool entry in-process (production
     // storage, no projection), then open that exact Thread in the TUI. F4 is
-    // not exposed by Ink's `useInput` (see app.tsx), so focus uses Ctrl+E.
+    // not exposed by Ink's `useInput` (see app.tsx), so focus uses Ctrl+G.
     const seedTools = new ToolRegistry();
     seedTools.register(createFakeReadFileTool({ files: { "prompt.txt": "hello world" } }));
     const seedClient = await AgentClient.open({
@@ -382,7 +382,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
       expect(stripAnsi(output)).toContain("▸ … 1 line");
       expect(stripAnsi(output)).not.toContain("    hello world");
 
-      term.write("\u0005"); // Ctrl+E enters focus
+      term.write("\u0007"); // Ctrl+G enters focus
       await waitFor((clean) => clean.includes("tool focus · j/k move"), "the focus footer");
       expect(stripAnsi(output)).toContain("› ✓ Called read_file prompt.txt");
 
@@ -405,6 +405,91 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
       await waitFor(() => stripAnsi(output.slice(beforeEsc)).includes("Enter sends"), "the idle footer after Esc");
 
       term.write("\u0003"); // Ctrl+C exits 130
+      expect((await exited).exitCode).toBe(130);
+    } finally {
+      if (exitRecord === null) term.kill();
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("moves the cursor, edits in place, then focuses a tool with Ctrl+G", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-pty-composer-"));
+    const env: Record<string, string> = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value !== undefined) env[key] = value;
+    }
+    delete env["CI"];
+    delete env["NEXORA_MODEL"];
+    env["HOME"] = stateRoot;
+    env["USERPROFILE"] = stateRoot;
+    env["FORCE_COLOR"] = "0";
+    env["NO_COLOR"] = "1";
+
+    const seedTools = new ToolRegistry();
+    seedTools.register(createFakeReadFileTool({ files: { "prompt.txt": "hello world" } }));
+    const seedClient = await AgentClient.open({
+      stateRoot,
+      threadId: threadId("thread-composer-edit"),
+      workspaceRoot: stateRoot,
+      provider: focusSeedProvider(),
+      tools: seedTools,
+      enableProjection: false,
+      idPrefix: "pty-composer",
+    });
+    await seedClient.runTurn("hello world");
+    await seedClient.close();
+
+    const term = spawnPty(process.execPath, [cliPath, "tui", "--thread", "thread-composer-edit", "--state-dir", stateRoot], {
+      name: "xterm-256color",
+      cols: 100,
+      rows: 30,
+      cwd: packageRoot,
+      env,
+    });
+    let output = "";
+    term.onData((data) => {
+      output += data;
+    });
+    let exitRecord: PtyExit | null = null;
+    const exited = new Promise<PtyExit>((resolve) => {
+      term.onExit((event) => {
+        exitRecord = event;
+        resolve(event);
+      });
+    });
+    const waitFor = async (predicate: (clean: string) => boolean, label: string): Promise<void> => {
+      const deadline = Date.now() + 20_000;
+      while (!predicate(stripAnsi(output))) {
+        if (exitRecord !== null) {
+          throw new Error(`the CLI exited before ${label}\n--- terminal output ---\n${stripAnsi(output)}`);
+        }
+        if (Date.now() > deadline) {
+          throw new Error(`timed out waiting for ${label}\n--- terminal output ---\n${stripAnsi(output)}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    };
+    try {
+      await waitFor((clean) => clean.includes("status: completed"), "the seeded transcript");
+
+      // Each key is sent and observed separately so the escape sequences never
+      // coalesce into one chunk (a merged "\x1b[DX" would lose the "X").
+      term.write("abc");
+      await waitFor((clean) => clean.includes("> abc▌"), "the typed text");
+      term.write("\u001b[D"); // left arrow
+      await waitFor((clean) => clean.includes("> ab▌c"), "the cursor moved left");
+      term.write("X");
+      await waitFor((clean) => clean.includes("> abX▌c"), "the middle insertion");
+      term.write("\u0005"); // Ctrl+E -> end of line
+      await waitFor((clean) => clean.includes("> abXc▌"), "the cursor at line end");
+      term.write("Y");
+      await waitFor((clean) => clean.includes("> abXcY▌"), "the text typed at line end");
+
+      term.write("\u0007"); // Ctrl+G enters tool focus
+      await waitFor((clean) => clean.includes("tool focus · j/k move"), "the focus footer");
+      expect(stripAnsi(output)).toContain("› ✓ Called read_file prompt.txt");
+
+      term.write("\u0003");
       expect((await exited).exitCode).toBe(130);
     } finally {
       if (exitRecord === null) term.kill();
