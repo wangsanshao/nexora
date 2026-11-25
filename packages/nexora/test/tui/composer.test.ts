@@ -148,16 +148,18 @@ describe("rendering", () => {
 });
 
 describe("cursor glyph", () => {
-  it("blinks by frame count when colour is on", () => {
+  it("blinks on a time cadence when colour is on", () => {
     expect(cursorGlyph(0, true)).toBe("▌");
-    expect(cursorGlyph(1, true)).toBe(" ");
-    expect(cursorGlyph(2, true)).toBe("▌");
+    expect(cursorGlyph(399, true)).toBe("▌");
+    expect(cursorGlyph(400, true)).toBe(" ");
+    expect(cursorGlyph(799, true)).toBe(" ");
+    expect(cursorGlyph(800, true)).toBe("▌");
   });
 
   it("degrades to a steady block when colour is off", () => {
     expect(cursorGlyph(0, false)).toBe("▌");
-    expect(cursorGlyph(1, false)).toBe("▌");
-    expect(cursorGlyph(5, false)).toBe("▌");
+    expect(cursorGlyph(400, false)).toBe("▌");
+    expect(cursorGlyph(5_000, false)).toBe("▌");
   });
 });
 

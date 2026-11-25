@@ -1660,4 +1660,67 @@ describe("TuiApp", () => {
       app.unmount();
     });
   });
+
+  describe("time-driven cursor blink", () => {
+    // The default test env forces FORCE_COLOR=0 (no colour), which degrades the
+    // cursor to a steady block. These tests opt into colour to exercise the
+    // blink, then restore the env so later tests stay colourless.
+    const withColor = async (run: () => Promise<void>): Promise<void> => {
+      const previous = process.env.FORCE_COLOR;
+      process.env.FORCE_COLOR = "1";
+      try {
+        await run();
+      } finally {
+        process.env.FORCE_COLOR = previous;
+      }
+    };
+
+    it("blinks by injected time, not by keystroke count", async () => {
+      await withColor(async () => {
+        const session = new FakeSession(baseView());
+        const app = render(<TuiApp session={session} onExit={() => undefined} now={() => 0} />);
+        app.stdin.write("a");
+        await flush();
+        app.stdin.write("b");
+        await flush();
+        app.stdin.write("c");
+        await flush();
+        // Three renders would flip a frame-counted glyph, but a fixed clock
+        // keeps the block steady the whole time.
+        expect(stripAnsi(app.lastFrame() ?? "")).toContain("> abc▌");
+        app.unmount();
+      });
+    });
+
+    it("hides the block when the injected clock is in the blank phase", async () => {
+      await withColor(async () => {
+        const session = new FakeSession(baseView());
+        const app = render(<TuiApp session={session} onExit={() => undefined} now={() => 400} />);
+        app.stdin.write("x");
+        await flush();
+        const frame = stripAnsi(app.lastFrame() ?? "");
+        expect(frame).toContain("> x");
+        expect(frame).not.toContain("▌");
+        app.unmount();
+      });
+    });
+
+    it("keeps repainting an idle composer so the blink does not freeze", async () => {
+      await withColor(async () => {
+        const session = new FakeSession(baseView());
+        const app = render(<TuiApp session={session} onExit={() => undefined} />);
+        app.stdin.write("x");
+        await flush();
+        const first = stripAnsi(app.lastFrame() ?? "");
+        await waitForFrame(() => stripAnsi(app.lastFrame() ?? "") !== first);
+        const second = stripAnsi(app.lastFrame() ?? "");
+        expect(first).toContain("> x");
+        expect(second).toContain("> x");
+        // The blink toggles block <-> blank, so exactly one of the two frames
+        // shows the block glyph.
+        expect([first, second].filter((frame) => frame.includes("▌"))).toHaveLength(1);
+        app.unmount();
+      });
+    });
+  });
 });

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { Box, Text, render, useApp, useInput, usePaste, useStdout } from "ink";
 
 import { buildWelcomeLines } from "./banner.js";
@@ -162,6 +162,8 @@ export interface TuiAppProps {
   readonly columns?: number;
   /** Ordered footer items; the default keeps the historical two-item line. */
   readonly statusLine?: readonly TuiStatusItem[];
+  /** Injectable clock for the cursor blink; tests pass a fixed clock. */
+  readonly now?: () => number;
 }
 
 const entryPrefixes: Readonly<Record<Exclude<TuiEntry["kind"], "tool_call">, string>> = {
@@ -218,7 +220,7 @@ function toolSummaryLine(entry: TuiEntry, columns: number, reserved: number): { 
   return { symbol, verb, summary: truncateToColumns(raw, budget) };
 }
 
-export function TuiApp({ session, onExit, onReady, columns: fixedColumns, statusLine, welcome }: TuiAppProps) {
+export function TuiApp({ session, onExit, onReady, columns: fixedColumns, statusLine, welcome, now = Date.now }: TuiAppProps) {
   const { exit } = useApp();
   const { stdout } = useStdout();
   const [view, setView] = useState<TuiSessionView>(() => session.view());
@@ -233,12 +235,26 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   // repaints for real, so an idle TUI never wakes up just to animate.
   const frame = useRef(0);
   frame.current += 1;
+  // The cursor blink is the one thing that is time-driven: a low-frequency clock
+  // re-renders an idle composer so the glyph keeps toggling. Colour off needs no
+  // clock (steady block), and the spinner above stays frame-driven.
+  const [, blink] = useReducer((tick: number) => tick + 1, 0);
   const picker = view.picker;
   // Highlight and Esc-dismissal belong to one composer text; any edit resets both.
   const [slashState, setSlashState] = useState<{ readonly text: string; readonly index: number; readonly dismissed: boolean }>(
     { text: "", index: 0, dismissed: false },
   );
   const modalOpen = view.modelPicker !== null || picker !== null || view.approval !== null || view.help !== null || view.mcpPanel !== null || view.skillPicker !== null || view.rulePanel !== null || view.toolFocus.active;
+
+  // Keep the blink alive while the composer owns the keyboard: a modal hides the
+  // glyph, and colour off means a steady block, so only repaint for a coloured
+  // idle composer.
+  useEffect(() => {
+    if (!theme.color || modalOpen) return;
+    const id = setInterval(blink, 200);
+    return () => clearInterval(id);
+  }, [theme.color, modalOpen, blink]);
+
   const slashCurrent = slashState.text === composerText ? slashState : { text: composerText, index: 0, dismissed: false };
   const suggestions = modalOpen || slashCurrent.dismissed
     ? []
@@ -597,10 +613,11 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
 
   // Composer focus visuals: the border tone carries focus (approval overrides
   // with warning), and the cursor glyph only blinks while the composer owns the
-  // keyboard. When a modal is open the glyph is hidden entirely.
+  // keyboard. When a modal is open the glyph is hidden entirely. The blink is
+  // time-driven (see `cursorGlyph`), so it does not flip on every keypress.
   const borderState = composerBorderState(view.approval !== null, modalOpen);
   const composerBorderTone: TuiTone = borderState === "approval" ? "warning" : borderState === "unfocused" ? "muted" : theme.tone.header;
-  const composerCursorGlyph = modalOpen ? "" : cursorGlyph(frame.current, theme.color);
+  const composerCursorGlyph = modalOpen ? "" : cursorGlyph(now(), theme.color);
 
   return (
     <Box flexDirection="column">

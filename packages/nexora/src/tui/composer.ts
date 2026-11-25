@@ -227,14 +227,18 @@ export function composerLines(state: ComposerState, cursorGlyph: string): readon
   );
 }
 
+/** How long each blink phase lasts: the block shows for 400ms, then blanks for 400ms. */
+export const CURSOR_BLINK_HALF_PERIOD_MS = 400;
+
 /**
- * The cursor glyph for the current frame. Blinking is driven by the frame count
- * (like the spinner in `theme.ts`) so an idle surface never repaints just to
- * animate; when colour is off the glyph degrades to a steady block.
+ * The cursor glyph at time `nowMs`. Blinking is time-driven, not frame-driven,
+ * so the glyph toggles on a steady cadence independent of how often the surface
+ * repaints: a keypress no longer flips it, and an idle composer keeps blinking
+ * as long as the app repaints on a clock. Colour off degrades to a steady block.
  */
-export function cursorGlyph(frame: number, colorEnabled: boolean): string {
+export function cursorGlyph(nowMs: number, colorEnabled: boolean): string {
   if (!colorEnabled) return CURSOR_BLOCK;
-  return frame % 2 === 0 ? CURSOR_BLOCK : " ";
+  return Math.floor(nowMs / CURSOR_BLINK_HALF_PERIOD_MS) % 2 === 0 ? CURSOR_BLOCK : " ";
 }
 
 /** Why the composer border takes a given tone, as a testable state. */
