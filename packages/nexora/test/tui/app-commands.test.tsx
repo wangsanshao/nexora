@@ -33,6 +33,7 @@ function view(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     skillPicker: null,
     rulePanel: null,
     toolFocus: { active: false, id: null },
+    skippedTools: [],
     ...overrides,
   };
 }

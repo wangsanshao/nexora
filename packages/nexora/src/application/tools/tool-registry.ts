@@ -67,6 +67,8 @@ export interface ToolRouterSnapshot {
   readonly visibleSpecsHash: string;
   readonly entries: readonly ResolvedToolRef[];
   readonly visibleSpecs: readonly CapturedToolSpec[];
+  /** Names of tools dropped by the snapshot cap; always empty when no cap is given. */
+  readonly skipped: readonly string[];
   resolve(name: string): RegisteredToolDefinition | null;
 }
 
@@ -89,8 +91,16 @@ export class ToolRegistry {
     this.#definitions.set(definition.name, normalizeToolDefinition(definition));
   }
 
-  snapshot(): ToolRouterSnapshot {
-    const tools = [...this.#definitions.values()].sort((left, right) => Buffer.compare(Buffer.from(left.name, "utf8"), Buffer.from(right.name, "utf8")));
+  snapshot(maxTools?: number): ToolRouterSnapshot {
+    const registered = [...this.#definitions.values()];
+    // The cap drops the tools registered last (MCP tools follow the built-ins),
+    // so a large catalog degrades to the built-ins plus the first servers rather
+    // than failing the Turn.
+    const skipped = maxTools !== undefined && registered.length > maxTools
+      ? registered.slice(maxTools).map(({ name }) => name)
+      : [];
+    const kept = skipped.length > 0 ? registered.slice(0, maxTools) : registered;
+    const tools = kept.sort((left, right) => Buffer.compare(Buffer.from(left.name, "utf8"), Buffer.from(right.name, "utf8")));
     const entries = tools.map(({ name, revision }) => ({ name, revision }));
     const visibleSpecs = tools.map(({ name, description, input }) => ({
       name,
@@ -112,6 +122,7 @@ export class ToolRegistry {
       visibleSpecsHash,
       entries,
       visibleSpecs,
+      skipped,
       resolve(name: string): RegisteredToolDefinition | null {
         return byName.get(name) ?? null;
       },

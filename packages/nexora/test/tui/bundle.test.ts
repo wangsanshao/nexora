@@ -31,6 +31,7 @@ function view(): TuiSessionView {
     skillPicker: null,
     rulePanel: null,
     toolFocus: { active: false, id: null },
+    skippedTools: [],
   };
 }
 

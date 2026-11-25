@@ -123,4 +123,27 @@ describe("ToolRegistry", () => {
     expect(oldSnapshot.entries.map(({ name }) => name)).toEqual(["fake_echo"]);
     expect(newSnapshot.entries.map(({ name }) => name)).toEqual(["fake_echo", "read_file"]);
   });
+
+  it("caps the snapshot and reports skipped tools in registration order", () => {
+    const registry = new ToolRegistry();
+    registry.register(metadataTool({ name: "builtin_first" }));
+    registry.register(metadataTool({ name: "builtin_second" }));
+    registry.register(metadataTool({ name: "mcp_late" }));
+
+    const snapshot = registry.snapshot(2);
+    expect(snapshot.entries.map(({ name }) => name)).toEqual(["builtin_first", "builtin_second"]);
+    expect(snapshot.skipped).toEqual(["mcp_late"]);
+    expect(snapshot.resolve("mcp_late")).toBeNull();
+    expect(snapshot.resolve("builtin_first")).not.toBeNull();
+  });
+
+  it("reports nothing skipped when the catalog fits the cap", () => {
+    const registry = new ToolRegistry();
+    registry.register(metadataTool({ name: "a" }));
+    registry.register(metadataTool({ name: "b" }));
+
+    const snapshot = registry.snapshot(8);
+    expect(snapshot.skipped).toEqual([]);
+    expect(snapshot.entries.map(({ name }) => name)).toEqual(["a", "b"]);
+  });
 });

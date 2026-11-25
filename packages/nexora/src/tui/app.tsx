@@ -609,7 +609,8 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     usage: view.usage,
   });
   const statusHint = view.running ? "Ctrl+C interrupts" : "Enter sends · Shift+Enter newline · Ctrl+R resume · /model · /attach <path> · /help · Ctrl+G focus";
-  const statusLineText = modalStatus ?? [...statusItems, statusHint].join(" · ");
+  const skippedToolsHint = view.skippedTools.length === 0 ? [] : [`${view.skippedTools.length} tools skipped (snapshot limit)`];
+  const statusLineText = modalStatus ?? [...skippedToolsHint, ...statusItems, statusHint].join(" · ");
 
   // Composer focus visuals: the border tone carries focus (approval overrides
   // with warning), and the cursor glyph only blinks while the composer owns the
@@ -807,7 +808,8 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
         {composerText.length === 0 ? (
           <Text>
             {"> "}
-            {!modalOpen ? <Text {...paint(theme, theme.tone.chrome)}>{view.running ? "working…" : "Ask nexora to do anything…"}</Text> : null}
+            {composerCursorGlyph}
+            {!modalOpen ? <Text {...paint(theme, theme.tone.chrome)}>{" "}{view.running ? "working…" : "Ask nexora to do anything…"}</Text> : null}
           </Text>
         ) : (
           <Box flexDirection="column">

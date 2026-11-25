@@ -16,6 +16,7 @@ import {
 } from "../../../src/application/actor/thread-actor.js";
 import {
   StepSnapshotCaptureError,
+  StepSnapshotLimitError,
   type StepSnapshotMaterialSource,
   type StepSnapshotMaterialSourceRequest,
 } from "../../../src/application/actor/step-snapshot-capture.js";
@@ -1084,7 +1085,7 @@ describe("ThreadActor", () => {
     });
     await actor.waitForTurnTask();
 
-    expect(captureError).toBeInstanceOf(RangeError);
+    expect(captureError).toBeInstanceOf(StepSnapshotLimitError);
     expect(failureHadNoStartedRecord).toBe(true);
     expect(pendingBeforeRetry).toEqual([steerId]);
     expect(successfulSnapshot?.context.consumedSteerItemIds).toEqual([steerId]);

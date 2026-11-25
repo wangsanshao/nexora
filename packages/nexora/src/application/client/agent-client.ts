@@ -229,7 +229,14 @@ export class AgentClient {
     this.#budget = options.contextBudget;
     this.#requestLimits = options.requestLimits ?? defaultRequestLimits;
     this.#instanceId = options.instanceId ?? randomUUID();
-    this.#router = options.tools.snapshot();
+    this.#router = options.tools.snapshot(RUNTIME_STEP_SNAPSHOT_LIMITS.maxTools);
+    if (this.#router.skipped.length > 0) {
+      this.#logger.warn("tools.skipped", {
+        skipped: this.#router.skipped.length,
+        limit: RUNTIME_STEP_SNAPSHOT_LIMITS.maxTools,
+        names: this.#router.skipped,
+      });
+    }
     // Command and Turn IDs must stay unique across client instances that share a Thread.
     const prefix = `${options.idPrefix ?? "agent"}-${this.#instanceId.slice(0, 8)}`;
     this.#ids = {
@@ -322,6 +329,11 @@ export class AgentClient {
 
   get modelName(): string {
     return this.#model.model;
+  }
+
+  /** Tools dropped by the snapshot cap; a surface can report them as a hint. */
+  skippedTools(): readonly string[] {
+    return this.#router.skipped;
   }
 
   /** Provider name the client was opened with, for display and switching. */

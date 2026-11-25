@@ -11,6 +11,7 @@ import { DeterministicToolScheduler, type ApprovalResolver, type ToolPolicy } fr
 import type { SideEffectSafetyGate } from "../tools/side-effect-safety-gate.js";
 import type { ToolExecutionContext, ToolRouterSnapshot } from "../tools/tool-registry.js";
 import { ContextBudgetError, contextBudgetFailureMessages } from "./context-budget.js";
+import { StepSnapshotLimitError } from "../actor/step-snapshot-capture.js";
 import type { ContextManager } from "./context-manager.js";
 import type { CompletedModelResponse } from "./model-response-collector.js";
 import { collectModelResponseWithRetry, type ModelRetryPolicy } from "./model-request-retry.js";
@@ -254,6 +255,7 @@ function samplingUsage(response: CompletedModelResponse): SamplingStepUsage | nu
 function failureFromError(error: unknown): DomainFailure {
   if (error instanceof ModelProviderError) return domainFailureFromProviderError(error);
   if (error instanceof ContextBudgetError) return { code: error.code, message: contextBudgetFailureMessages[error.code] };
+  if (error instanceof StepSnapshotLimitError) return { code: error.code, message: error.message };
   return { code: "turn_task_failed", message: error instanceof Error ? error.message : "Turn task failed" };
 }
 

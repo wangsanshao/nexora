@@ -4,6 +4,7 @@ import { render } from "ink-testing-library";
 import { render as renderInk } from "ink";
 
 import { renderTui, TuiApp, type TuiSessionPort } from "../../src/tui/app.js";
+import { CURSOR_BLINK_HALF_PERIOD_MS } from "../../src/tui/composer.js";
 import type { TuiSessionView, TuiRuleSummary, TuiSkillSummary } from "../../src/tui/session.js";
 import type { TuiMcpServerSummary } from "../../src/tui/mcp-panel.js";
 import type { TuiApprovalRequest } from "../../src/tui/approval-controller.js";
@@ -52,6 +53,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     skillPicker: null,
     rulePanel: null,
     toolFocus: { active: false, id: null },
+    skippedTools: [],
     ...overrides,
   };
 }
@@ -884,6 +886,11 @@ describe("TuiApp", () => {
       expect(stripAnsi(running.frames.at(-1) ?? "")).toContain("working…");
     });
 
+    it("shows the cursor block in the empty composer (no colour = steady)", () => {
+      const frame = stripAnsi(renderTerminal(baseView(), 100).stdout.frames.at(-1) ?? "");
+      expect(frame).toContain("> ▌ Ask nexora to do anything");
+    });
+
     it("hides the cursor and placeholder while a modal owns the keyboard", () => {
       const view = baseView({ approval: { title: "approval · apply_patch (write)", target: "src/a.ts" } as TuiApprovalRequest });
       const frame = stripAnsi(renderTerminal(view, 100).stdout.frames.at(-1) ?? "");
@@ -1695,7 +1702,7 @@ describe("TuiApp", () => {
     it("hides the block when the injected clock is in the blank phase", async () => {
       await withColor(async () => {
         const session = new FakeSession(baseView());
-        const app = render(<TuiApp session={session} onExit={() => undefined} now={() => 400} />);
+        const app = render(<TuiApp session={session} onExit={() => undefined} now={() => CURSOR_BLINK_HALF_PERIOD_MS} />);
         app.stdin.write("x");
         await flush();
         const frame = stripAnsi(app.lastFrame() ?? "");

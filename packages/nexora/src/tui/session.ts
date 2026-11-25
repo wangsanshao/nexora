@@ -57,6 +57,8 @@ export interface TuiSessionView {
   readonly rulePanel: readonly TuiRuleSummary[] | null;
   /** Tool focus mode over the transcript's tool entries (display-only). */
   readonly toolFocus: TuiToolFocusState;
+  /** Tool names dropped by the snapshot cap; empty means every tool is available. */
+  readonly skippedTools: readonly string[];
 }
 
 export interface TuiPickerState {
@@ -370,6 +372,7 @@ export class TuiSession {
       skillPicker: this.#skillPicker,
       rulePanel: this.#rulePanel,
       toolFocus: { active: this.#toolFocusActive, id: this.#focusedToolId },
+      skippedTools: this.#client.skippedTools(),
     };
   }
 
@@ -406,7 +409,11 @@ export class TuiSession {
         ...(images.length > 0 ? { images } : {}),
       });
       if (result.status === "failed") {
-        this.#notice = `Turn failed: ${result.failure?.code ?? "unknown"}`;
+        const code = result.failure?.code ?? "unknown";
+        const message = result.failure?.message;
+        this.#notice = message !== undefined && message.length > 0 && message !== code
+          ? `Turn failed: ${code} — ${message}`
+          : `Turn failed: ${code}`;
       } else if (result.status === "recoverable") {
         this.#notice = "Turn is recoverable; rerun 'nexora thread resume'";
       }

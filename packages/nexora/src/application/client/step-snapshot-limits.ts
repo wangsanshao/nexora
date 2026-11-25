@@ -16,14 +16,16 @@ import {
  * limits are sized so each can be reached on its own without hitting it:
  *
  *   fragments  96 KiB (32 x 32 KiB max)
- * + tools     160 KiB schemas + 64 x ~1 KiB descriptions + entries/hashes
+ * + tools     160 KiB schemas + 128 x ~1 KiB descriptions + entries/hashes
  * + items/env/params/envelope ~ 20 KiB
- * ~ 340 KiB typical worst case, bounded at 512 KiB (JSON escaping slack), which
- * leaves 512 KiB (50%) below the 1 MiB record ceiling.
+ * ~ 404 KiB typical worst case, bounded at 512 KiB (JSON escaping slack), which
+ * leaves ~512 KiB (~50%) below the 1 MiB record ceiling.
  */
 export const RUNTIME_STEP_SNAPSHOT_LIMITS: StepSnapshotLimits = deepFreeze({
-  // 8 -> 64: 3-4 built-in tools plus one MCP server (its own cap is 64 tools).
-  maxTools: 64,
+  // 8 -> 128: built-in tools plus several MCP servers (each server's own cap is
+  // 64 tools). A conversation must not hard-fail because the operator enabled
+  // two large servers; overflow above 128 degrades via ToolRegistry skipping.
+  maxTools: 128,
   // Unchanged: a conversation window is bounded by token compaction, not here.
   maxContextItems: 64,
   // 8 -> 32 fragments of at most 32 KiB, 96 KiB in total: room for rules,

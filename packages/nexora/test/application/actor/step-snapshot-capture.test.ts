@@ -2,6 +2,7 @@ import { describe, expect, expectTypeOf, it } from "vitest";
 
 import {
   StepSnapshotCaptureError,
+  StepSnapshotLimitError,
   captureStepSnapshot,
   type StepSnapshotMaterial,
   type StepSnapshotMaterialSource,
@@ -257,8 +258,23 @@ describe("captureStepSnapshot", () => {
     });
 
     expect(() => captureStepSnapshot(createRequest(state), material, TEST_STEP_SNAPSHOT_LIMITS)).toThrow(
-      RangeError,
+      StepSnapshotLimitError,
     );
+  });
+
+  it("wraps a limit violation in a specific failure code with the underlying message", () => {
+    const material = createCaptureMaterial({
+      parameters: { note: "x".repeat(TEST_STEP_SNAPSHOT_LIMITS.jsonValue.maxStringBytes + 1) },
+    });
+
+    try {
+      captureStepSnapshot(createRequest(createThreadState()), material, TEST_STEP_SNAPSHOT_LIMITS);
+      expect.unreachable("expected captureStepSnapshot to throw");
+    } catch (error) {
+      expect(error).toBeInstanceOf(StepSnapshotLimitError);
+      expect((error as StepSnapshotLimitError).code).toBe("step_snapshot_limit_exceeded");
+      expect((error as Error).message).toMatch(/exceeds/);
+    }
   });
 
   it("applies storage limits after runtime and state validation", () => {

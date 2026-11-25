@@ -227,8 +227,8 @@ export function composerLines(state: ComposerState, cursorGlyph: string): readon
   );
 }
 
-/** How long each blink phase lasts: the block shows for 400ms, then blanks for 400ms. */
-export const CURSOR_BLINK_HALF_PERIOD_MS = 400;
+/** How long each blink phase lasts: the block shows for 530ms, then blanks for 530ms. */
+export const CURSOR_BLINK_HALF_PERIOD_MS = 530;
 
 /**
  * The cursor glyph at time `nowMs`. Blinking is time-driven, not frame-driven,

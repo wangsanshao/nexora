@@ -49,6 +49,19 @@ export class StepSnapshotCaptureError extends Error {
   }
 }
 
+/**
+ * A snapshot was rejected by the runtime limits (e.g. too many tools, schemas
+ * or fragments). Carried through to the Turn runner so the failure can surface
+ * a specific, actionable code instead of the generic `turn_task_failed`.
+ */
+export class StepSnapshotLimitError extends Error {
+  readonly code = "step_snapshot_limit_exceeded";
+  constructor(message: string) {
+    super(message);
+    this.name = "StepSnapshotLimitError";
+  }
+}
+
 export function captureStepSnapshot(
   request: StepSnapshotMaterialSourceRequest,
   material: StepSnapshotMaterial,
@@ -56,27 +69,33 @@ export function captureStepSnapshot(
 ): ValidatedStepSnapshot {
   assertCaptureRequest(request);
 
-  const runtimeSnapshot = parseStepSnapshot(
-    {
-      id: request.stepId,
-      capturedAt: request.capturedAt,
-      model: material.model,
-      tools: material.tools,
-      environment: material.environment,
-      context: {
-        windowId: material.context.windowId,
-        itemIds: material.context.itemIds,
-        consumedSteerItemIds: request.state.pendingSteers.map(({ itemId }) => itemId),
-        // The single place fragment order is decided; materials may list them in any order.
-        fragments: orderContextFragments(material.context.fragments),
-        estimatedTokens: material.context.estimatedTokens,
-        compactionCheckpointId: material.context.compactionCheckpointId,
+  let runtimeSnapshot: ReturnType<typeof parseStepSnapshot>;
+  try {
+    runtimeSnapshot = parseStepSnapshot(
+      {
+        id: request.stepId,
+        capturedAt: request.capturedAt,
+        model: material.model,
+        tools: material.tools,
+        environment: material.environment,
+        context: {
+          windowId: material.context.windowId,
+          itemIds: material.context.itemIds,
+          consumedSteerItemIds: request.state.pendingSteers.map(({ itemId }) => itemId),
+          // The single place fragment order is decided; materials may list them in any order.
+          fragments: orderContextFragments(material.context.fragments),
+          estimatedTokens: material.context.estimatedTokens,
+          compactionCheckpointId: material.context.compactionCheckpointId,
+        },
+        configRevision: material.configRevision ?? request.state.thread.configRevision,
+        policyRevision: material.policyRevision,
       },
-      configRevision: material.configRevision ?? request.state.thread.configRevision,
-      policyRevision: material.policyRevision,
-    },
-    limits,
-  );
+      limits,
+    );
+  } catch (error) {
+    if (error instanceof RangeError) throw new StepSnapshotLimitError(error.message);
+    throw error;
+  }
   assertStepSnapshotMatchesThreadState(runtimeSnapshot, request.state, request.turnId);
   return parseStoredStepSnapshot(runtimeSnapshot);
 }
