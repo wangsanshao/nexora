@@ -415,6 +415,53 @@ describe("createProviderRuntime", () => {
       .rejects.toMatchObject({ failure: { code: "provider_unknown" } });
   });
 
+  it("binds a switched provider to its own credential environment variable", async () => {
+    server = await startFakeSseServer([{ chunks: [
+      `data: {"type":"response.created","response":{"id":"resp-tokenlink"}}\n\n`,
+      `data: {"type":"response.output_text.done","item_id":"text-tokenlink","text":"tokenlink ok"}\n\n`,
+      `data: {"type":"response.completed","response":{"id":"resp-tokenlink","status":"completed"}}\n\n`,
+    ] }]);
+    const deepseekKey = "sk-deepseek-fixture";
+    const tokenlinkKey = "sk-tokenlink-fixture";
+    const runtime = await createProviderRuntime({
+      ...runtimeInput({
+        model: { provider: "deepseek", id: "deepseek-flash" },
+        providers: {
+          deepseek: {
+            kind: "openai-chat", baseUrl: "https://api.deepseek.example/v1",
+            credential: { env: "DEEPSEEK_API_KEY" }, models: [{ id: "deepseek-flash" }],
+          },
+          tokenlink: {
+            kind: "openai-responses", baseUrl: server!.baseUrl,
+            credential: { env: "TOKENLINK_API_KEY" }, models: [{ id: "hy4" }],
+          },
+        },
+      }),
+      environment: { DEEPSEEK_API_KEY: deepseekKey, TOKENLINK_API_KEY: tokenlinkKey },
+    });
+    const alternate = await runtime.resolveModelProvider({ provider: "tokenlink", id: "hy4" });
+    expect(await alternate.resolveModel("hy4")).toMatchObject({ model: "hy4" });
+
+    const base = requestFixture();
+    const router = runtime.tools.snapshot();
+    const request = createModelRequest({
+      ...base,
+      snapshot: parseStepSnapshot({
+        ...base.snapshot,
+        model: { ...base.snapshot.model, ...await alternate.resolveModel("hy4"), parameters: runtime.modelParameters },
+        tools: { catalogRevision: router.catalogRevision, visibleSpecsHash: router.visibleSpecsHash, entries: router.entries, visibleSpecs: router.visibleSpecs },
+      }, STORED_STEP_SNAPSHOT_LIMITS),
+    });
+
+    const collected: ModelStreamEvent[] = [];
+    for await (const event of alternate.sample(request, new AbortController().signal)) collected.push(event);
+
+    expect(collected).toContainEqual({ type: "output_text.done", providerItemId: "text-tokenlink", text: "tokenlink ok" });
+    expect(server!.requests).toHaveLength(1);
+    expect(server!.requests[0]!.headers.authorization).toBe(`Bearer ${tokenlinkKey}`);
+    expect(server!.requests[0]!.headers.authorization).not.toContain(deepseekKey);
+  });
+
   it("builds a chat-completions provider for an openai-chat kind", async () => {
     const runtime = await createProviderRuntime({
       ...runtimeInput({
