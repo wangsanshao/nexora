@@ -116,6 +116,35 @@ describe("domainFailureFromProviderError", () => {
   it("keeps the existing kind-based code for other failures", () => {
     expect(
       domainFailureFromProviderError(errorWith({ kind: "http", status: 500, retryable: true, requestId: "r1" })),
-    ).toEqual({ code: "model_http", message: "provider failed" });
+    ).toEqual({ code: "model_http", message: "provider failed (HTTP 500)" });
+  });
+
+  it("appends status and providerCode for http failures", () => {
+    expect(
+      domainFailureFromProviderError(
+        errorWith({ kind: "http", status: 403, retryable: false, requestId: "r1", providerCode: "model_not_allowed" }),
+      ),
+    ).toEqual({ code: "model_http", message: "provider failed (HTTP 403 model_not_allowed)" });
+  });
+
+  it("appends only the status for http failures without a providerCode", () => {
+    expect(
+      domainFailureFromProviderError(errorWith({ kind: "http", status: 500, retryable: true, requestId: "r1" })),
+    ).toEqual({ code: "model_http", message: "provider failed (HTTP 500)" });
+  });
+
+  it("appends the providerCode for stream_failed failures", () => {
+    expect(
+      domainFailureFromProviderError(errorWith({ kind: "stream_failed", providerCode: "rate_limit_exceeded", requestId: null })),
+    ).toEqual({ code: "model_stream_failed", message: "provider failed (rate_limit_exceeded)" });
+  });
+
+  it("keeps the original message for failures without provider details", () => {
+    expect(
+      domainFailureFromProviderError(errorWith({ kind: "timeout", requestId: null })),
+    ).toEqual({ code: "model_timeout", message: "provider failed" });
+    expect(
+      domainFailureFromProviderError(errorWith({ kind: "stream_failed", providerCode: null, requestId: null })),
+    ).toEqual({ code: "model_stream_failed", message: "provider failed" });
   });
 });

@@ -3,7 +3,7 @@ import { commandId, samplingStepId } from "../../domain/model.js";
 import type { IdSource } from "../../ports/id-source.js";
 import { nullLogger, type Logger } from "../../ports/logger.js";
 import { nullTelemetry, type Telemetry, type TelemetrySpan } from "../../ports/telemetry.js";
-import { ModelProviderError, classifyModelProviderFailure, type ModelProvider } from "../../ports/model-provider.js";
+import { ModelProviderError, classifyModelProviderFailure, type ModelProvider, type ModelProviderFailure } from "../../ports/model-provider.js";
 import type { CommittedCommandResult } from "../actor/thread-actor.js";
 import type { ThreadCommand, ThreadCommandSubmission } from "../actor/thread-command.js";
 import type { TurnTaskContext, TurnTaskOutcome, TurnTaskRunner } from "../actor/turn-task.js";
@@ -263,5 +263,28 @@ export function domainFailureFromProviderError(error: ModelProviderError): Domai
   if (classifyModelProviderFailure(error.failure) === "context_limit") {
     return { code: "context_window_exceeded", message: "Model provider rejected the request as exceeding its context window" };
   }
-  return { code: `model_${error.failure.kind}`, message: error.message };
+  return { code: `model_${error.failure.kind}`, message: providerFailureMessage(error) };
+}
+
+/**
+ * Appends the stable, machine-readable provider details to the message when the
+ * failure kind carries them. Only the already-sanitized `providerCode` and the
+ * integer `status` are used; the provider's free-form message is never quoted.
+ */
+function providerFailureMessage(error: ModelProviderError): string {
+  const suffix = providerFailureSuffix(error.failure);
+  return suffix === null ? error.message : `${error.message} ${suffix}`;
+}
+
+function providerFailureSuffix(failure: ModelProviderFailure): string | null {
+  switch (failure.kind) {
+    case "http": {
+      const code = typeof failure.providerCode === "string" ? ` ${failure.providerCode}` : "";
+      return `(HTTP ${failure.status}${code})`;
+    }
+    case "stream_failed":
+      return typeof failure.providerCode === "string" ? `(${failure.providerCode})` : null;
+    default:
+      return null;
+  }
 }
