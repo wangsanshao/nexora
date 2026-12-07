@@ -1674,11 +1674,17 @@ describe("TuiApp", () => {
     // blink, then restore the env so later tests stay colourless.
     const withColor = async (run: () => Promise<void>): Promise<void> => {
       const previous = process.env.FORCE_COLOR;
+      const previousNoColor = process.env.NO_COLOR;
       process.env.FORCE_COLOR = "1";
+      // NO_COLOR wins over FORCE_COLOR in theme.ts, and pnpm sets it when the
+      // suite runs with piped output (git hooks), so it must be cleared too.
+      delete process.env.NO_COLOR;
       try {
         await run();
       } finally {
         process.env.FORCE_COLOR = previous;
+        if (previousNoColor === undefined) delete process.env.NO_COLOR;
+        else process.env.NO_COLOR = previousNoColor;
       }
     };
 
