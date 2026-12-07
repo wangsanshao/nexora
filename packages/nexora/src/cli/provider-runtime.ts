@@ -132,7 +132,26 @@ export async function createProviderRuntime(input: {
       const code = error instanceof CredentialProviderError ? error.code : "candidate_failure";
       throw protocolFailure(`credential_${code}`);
     }
+    // Each provider owns its own environment variable and keychain entry, so a
+    // model switch must build credentials bound to the target it actually
+    // resolves; reusing the startup provider's credential would send one
+    // provider's key to another provider's gateway.
+    const credentialsFor = (resolved: ResolvedProviderTarget): SafeCredentialProvider => {
+      const ref = resolved.provider;
+      const envNames = { [ref]: resolved.credential.env };
+      const source = input.overrides?.credentialProvider ?? new SafeCredentialProvider({
+        env: environment,
+        envNames,
+        fallback: input.overrides?.credentialFallback ?? new KeychainCredentialSource({ env: environment }),
+      });
+      return new SafeCredentialProvider({
+        env: {},
+        envNames,
+        injected: (signal) => source.resolve(ref, signal),
+      });
+    };
     const buildProvider = (resolved: ResolvedProviderTarget): ModelProvider => {
+      const credentials = credentialsFor(resolved);
       if (resolved.kind === "openai-responses") {
         const client = input.overrides?.createOpenAiStreamClient?.(credentials)
           ?? new OpenAiResponsesSdkClient({ baseUrl: resolved.baseUrl, credentialProvider: credentials });
