@@ -16,9 +16,23 @@ describe("six-layer configuration resolver", () => {
     expect(defaults).toEqual({ provider: "scripted", stateDir: "/tmp/nexora-config-test", modelName: "scripted-chat", modelParameters: {},
       retryPolicy: { maxAttempts: 3, baseDelayMs: 500, maxDelayMs: 8_000, jitterRatio: 0.2 },
       contextBudget: { contextWindowTokens: 128_000, reserveOutputTokens: 8_192, compactAtRatio: 0.8 },
+      maxSamplingSteps: 100,
       permissionProfile: "untrusted", approvalMode: "on-risk" });
     expect(Object.isFrozen(defaults.retryPolicy)).toBe(true);
     expect(() => createDefaultConfig({ stateDir: "\0" })).toThrow(ConfigError);
+  });
+
+  it("defaults maxSamplingSteps to 100 and lets any layer override it", () => {
+    expect(resolveConfig({ defaults }).config.maxSamplingSteps).toBe(100);
+    const user = resolveConfig({ defaults, user: { maxSamplingSteps: 250 } });
+    expect(user.config.maxSamplingSteps).toBe(250);
+    expect(user.origins.maxSamplingSteps).toEqual({ layer: "user" });
+    // The CLI `-c maxSamplingSteps=N` override is the `cli` layer.
+    const cli = resolveConfig({ defaults, user: { maxSamplingSteps: 250 }, cli: { maxSamplingSteps: 1_000 } });
+    expect(cli.config.maxSamplingSteps).toBe(1_000);
+    expect(cli.origins.maxSamplingSteps).toEqual({ layer: "cli" });
+    // An omitted override keeps the default origin.
+    expect(resolveConfig({ defaults }).origins.maxSamplingSteps).toEqual({ layer: "defaults" });
   });
 
   it("requires materialized provider and tracks allowed provider origins and revisions", () => {

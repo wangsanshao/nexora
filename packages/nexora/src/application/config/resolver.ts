@@ -39,6 +39,14 @@ export interface ResolvedConfig {
   readonly profile?: SelectedProfile;
 }
 
+/**
+ * Default upper bound on model-tool loop rounds per Turn. Far above what a
+ * normal task needs, so the limit only ever trips on a genuinely runaway loop,
+ * while still providing a bounded fallback. Callers that compose an
+ * `AgentClient` without an explicit value use this same default.
+ */
+export const defaultMaxSamplingSteps = 100;
+
 export function createDefaultConfig(options: { readonly stateDir: string; readonly modelName?: string }): EffectiveConfig {
   return requireEffectiveConfig({
     provider: "scripted",
@@ -47,6 +55,7 @@ export function createDefaultConfig(options: { readonly stateDir: string; readon
     modelParameters: {},
     retryPolicy: defaultModelRetryPolicy,
     contextBudget: { contextWindowTokens: 128_000, reserveOutputTokens: 8_192, compactAtRatio: 0.8 },
+    maxSamplingSteps: defaultMaxSamplingSteps,
     permissionProfile: "untrusted",
     approvalMode: "on-risk",
   });
@@ -219,7 +228,8 @@ function requireEffectiveConfig(value: unknown): EffectiveConfig {
     || patch.retryPolicy?.maxAttempts === undefined || patch.retryPolicy.baseDelayMs === undefined
     || patch.retryPolicy.maxDelayMs === undefined || patch.retryPolicy.jitterRatio === undefined
     || patch.contextBudget?.contextWindowTokens === undefined || patch.contextBudget.reserveOutputTokens === undefined
-    || (patch.contextBudget.compactAtRatio === undefined && patch.contextBudget.compactAtTokens === undefined)) {
+    || (patch.contextBudget.compactAtRatio === undefined && patch.contextBudget.compactAtTokens === undefined)
+    || patch.maxSamplingSteps === undefined) {
     throw new ConfigError();
   }
   return patch as EffectiveConfig;

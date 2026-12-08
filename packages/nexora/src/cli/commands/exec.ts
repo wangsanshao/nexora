@@ -9,6 +9,7 @@ import { createNodeReadFileTool } from "../../adapters/tools/node-read-file-tool
 import { createNodeSearchTextTool } from "../../adapters/tools/node-search-text-tool.js";
 import { copyImageInputs } from "../../application/agent/image-input.js";
 import { AgentClient } from "../../application/client/agent-client.js";
+import { defaultMaxSamplingSteps } from "../../application/config/resolver.js";
 import { createAutoApproveResolver } from "../../application/tools/auto-approve-resolver.js";
 import { PolicyEngine } from "../../application/tools/policy-engine.js";
 import { createWriteToolGate } from "../../application/tools/side-effect-safety-gate.js";
@@ -248,7 +249,7 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
       ...(effective ? { retryPolicy: effective.config.retryPolicy } : {}),
       contextBudget: effective ? { estimator: tokenEstimator, ...effective.config.contextBudget } : cliContextBudget,
       requestLimits,
-      maxSamplingSteps: 4,
+      maxSamplingSteps: effective?.config.maxSamplingSteps ?? defaultMaxSamplingSteps,
       mailboxCapacity: 64,
       idPrefix: `cli-${kind}`,
       enableProjection: runOptions.projection?.enabled !== false,

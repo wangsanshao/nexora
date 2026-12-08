@@ -90,6 +90,8 @@ describe("configuration schema", () => {
     { contextBudget: { contextWindowTokens: 0 } }, { contextBudget: { contextWindowTokens: 1_048_577 } },
     { contextBudget: { reserveOutputTokens: -1 } }, { contextBudget: { compactAtRatio: 0 } },
     { contextBudget: { compactAtRatio: 1.1 } }, { permissionProfile: "root" }, { approvalMode: "auto" },
+    { maxSamplingSteps: 0 }, { maxSamplingSteps: -1 }, { maxSamplingSteps: 1.5 },
+    { maxSamplingSteps: 1_000_001 }, { maxSamplingSteps: "100" },
   ])("rejects an illegal numeric or enum leaf %#", (patch) => {
     expect(() => parseConfigPatch(patch)).toThrow(ConfigError);
   });
@@ -101,6 +103,14 @@ describe("configuration schema", () => {
     expect(() => parseConfigPatch({ retryPolicy: { baseDelayMs: 2, maxDelayMs: 1 } })).toThrow(ConfigError);
     expect(() => parseConfigPatch({ contextBudget: { contextWindowTokens: 2, reserveOutputTokens: 2 } })).toThrow(ConfigError);
     expect(parseConfigPatch({ retryPolicy: { baseDelayMs: 60_000 }, contextBudget: { reserveOutputTokens: 1_048_575 } })).toBeDefined();
+  });
+
+  it("accepts a positive maxSamplingSteps and publishes it in the schema", () => {
+    expect(parseConfigPatch({ maxSamplingSteps: 1 })).toEqual({ maxSamplingSteps: 1 });
+    expect(parseConfigPatch({ maxSamplingSteps: 1_000_000 })).toEqual({ maxSamplingSteps: 1_000_000 });
+    expect(parseConfigPatch(parseConfigPatch({ maxSamplingSteps: 100 }))).toEqual({ maxSamplingSteps: 100 });
+    const properties = (configSchema as unknown as { properties: Record<string, Record<string, unknown>> }).properties;
+    expect(properties.maxSamplingSteps).toMatchObject({ type: "integer", minimum: 1, maximum: 1_000_000 });
   });
 
   it("accepts an MCP block and is idempotent for an already parsed value", () => {
