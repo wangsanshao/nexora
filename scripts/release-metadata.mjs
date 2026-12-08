@@ -32,6 +32,7 @@ export const runtimeDependencies = Object.freeze({
   "@anthropic-ai/sdk": "1.5.0",
   "@modelcontextprotocol/sdk": "1.32.2",
   ajv: "8.20.0",
+  execa: "10.0.1",
   openai: "7.51.0",
 });
 

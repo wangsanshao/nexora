@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
+import { ExecaProcessExecBackend } from "../../../src/adapters/process/execa-process-exec-backend.js";
 import { createNodeExecTool } from "../../../src/adapters/tools/node-exec-tool.js";
 import { executeToolWithEnvelope } from "../../../src/application/tools/tool-execution-envelope.js";
 import { ToolRegistry } from "../../../src/application/tools/tool-registry.js";
@@ -114,6 +115,16 @@ describe("createNodeExecTool", () => {
       concurrency: "exclusive",
       backend: { kind: "process", revision: "execa:v2" },
     });
+  });
+
+  it("runs a light real command end-to-end through the execa backend", async () => {
+    const root = workspace();
+    const tool = createNodeExecTool({ workspaceRoot: root, backend: new ExecaProcessExecBackend() });
+
+    const output = await tool.execute({ program: process.execPath, argv: ["--version"], cwd: ".", timeoutMs: 5000 }, { signal: new AbortController().signal });
+
+    expect(output).toMatchObject({ status: "completed", exitCode: 0 });
+    expect((output as { stdout: string }).stdout.trim()).toMatch(/^v\d+\./);
   });
 
   it("executes structured argv through the backend", async () => {

@@ -20,6 +20,7 @@ const optionsSection = `Options:
   --image <path>  Attach a bounded PNG/JPEG/WebP file to this Turn (repeatable, OpenAI only)
   --allow-apply-patch  Register the apply_patch tool (requires --accept-process-crash-durability)
   --dangerously-bypass-approvals  DANGEROUS: auto-approve every tool call with no confirmation, no sandbox isolation, possibly irreversible side effects. Codex equivalent: --dangerously-bypass-approvals-and-sandbox (also accepted as an alias). Never persisted; does not register apply_patch by itself
+  --allow-node-exec  Register the structured node_exec tool (shell:false argv, bounded output/timeout; requires dangerous-host-access and per-call approval)
   --accept-process-crash-durability  Acknowledge that only process crashes are covered, not OS crashes or power loss
   --accept-metadata-loss  Acknowledge that file ACL/xattr/timestamps may change when applying a patch
   --allow-mcp-network  Permit MCP servers reached over HTTP(S) (or persist network_access: true in the user config)`;
@@ -33,15 +34,19 @@ const configSection = `Config:
   syntax, and flags such as --model or --sandbox) rank above the environment.
   Two of them that disagree about one setting are an error. -c cannot set consent (use the dedicated
   flags). --allow-apply-patch implies workspace-write and conflicts with a
-  different --sandbox. Codex values nexora lacks (--ask-for-approval never)
-  fail with CONFIG_UNSUPPORTED_KEY. --dangerously-bypass-approvals is an
-  invocation-only consent, never persisted and never settable by a project
+  different --sandbox. --allow-node-exec implies dangerous-host-access and
+  conflicts with a --sandbox below that tier; combining both flags keeps the
+  higher dangerous-host-access tier. Codex values nexora lacks
+  (--ask-for-approval never) fail with CONFIG_UNSUPPORTED_KEY.
+  --dangerously-bypass-approvals is an invocation-only consent, never persisted and never settable by a project
   config; it forces the policy to dangerous-host-access and auto-approves every
   tool call but does not register apply_patch (that still needs --allow-apply-patch
   and --accept-process-crash-durability). It is not an OS sandbox.`;
 
+
+
 /** A note about flag combinations, not a command, so it follows the generated rows. */
-const commandsNote = "  --allow-apply-patch with --scripted-tool-call previews apply_patch and fails closed without verified durability";
+const commandsNote = "  --allow-apply-patch with --scripted-tool-call previews apply_patch and fails closed without verified durability\n  --allow-node-exec gates registration only; execution still needs dangerous-host-access plus on-risk approval (see --ask-for-approval)";
 
 const closingSections = `Exit codes (candidate until 1.0):
   0    success
@@ -49,7 +54,10 @@ const closingSections = `Exit codes (candidate until 1.0):
   2    usage or validation error
   130  interrupted by Ctrl+C
 
-File policy is not an OS sandbox. Host process execution is not exposed.
+File policy is not an OS sandbox. Host process execution is opt-in
+(--allow-node-exec) and never exposed by default; it runs a structured
+shell:false argv with bounded output/timeout and process-tree teardown, but
+there is no OS isolation, so every call still requires human approval.
 Persistent state requires private permissions; Windows requires verified ACL enforcement.
 Ctrl+C interrupts the current Turn; a second Ctrl+C requests resource shutdown.
 `;

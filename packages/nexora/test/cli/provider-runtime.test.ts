@@ -129,6 +129,37 @@ describe("createProviderRuntime", () => {
       .toEqual({ outcome: "deny", reasonCode: "duplicate_guard_missing" });
   });
 
+  it("registers node_exec and a process-capable gate only when the invocation allows it", async () => {
+    const readOnly = await createProviderRuntime({
+      ...liveInput(),
+      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
+    });
+    expect(readOnly.tools.snapshot().entries.map((entry) => entry.name)).not.toContain("node_exec");
+    expect(readOnly.sideEffectSafetyGate).toBeUndefined();
+
+    const execEnabled = await createProviderRuntime({
+      ...liveInput(),
+      allowNodeExec: true,
+      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
+    });
+    expect(execEnabled.tools.snapshot().entries.map((entry) => entry.name)).toEqual([
+      "list_files", "node_exec", "read_file", "read_user_content", "search_text",
+    ]);
+    const tool = execEnabled.tools.snapshot().resolve("node_exec");
+    expect(tool).toMatchObject({ sideEffect: "process", concurrency: "exclusive", backend: { kind: "process", revision: "execa:v3" } });
+    // `process` is delegated to the policy layer and passes the gate even at a
+    // durability tier that would deny a write tool.
+    const noDurabilityGate = execEnabled.sideEffectSafetyGate?.({ tier: "none", reasonCode: "production_durability_unverified" });
+    expect(noDurabilityGate!.decide({ tool: { name: "node_exec", sideEffect: "process" } })).toEqual({ outcome: "allow" });
+
+    const gate = execEnabled.sideEffectSafetyGate?.({ tier: "process-crash", reasonCode: null });
+    expect(gate).toBeDefined();
+    expect(gate!.decide({ tool: { name: "node_exec", sideEffect: "process" } })).toEqual({ outcome: "allow" });
+    // Without the write flag, write tools stay closed even though the gate exists.
+    expect(gate!.decide({ tool: { name: "apply_patch", sideEffect: "write", duplicateExecutionGuard: "preimage" } }))
+      .toEqual({ outcome: "deny", reasonCode: "write_tool_not_allowed" });
+  });
+
   it("rejects missing network consent before touching credential or stream seams", async () => {
     const input = { ...liveInput(), allowModelNetwork: false };
     const credentials = credentialSource();

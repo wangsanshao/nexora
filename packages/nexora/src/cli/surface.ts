@@ -28,6 +28,7 @@ export interface SurfaceCommandArgs {
   readonly stateRoot: string;
   readonly thread: ThreadId | null;
   readonly allowApplyPatch: boolean;
+  readonly allowNodeExec: boolean;
 }
 
 export function parseSurfaceArgs(
@@ -40,6 +41,7 @@ export function parseSurfaceArgs(
   let stateRoot = configuredStateRoot ?? process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), `nexora-${command}-state`);
   let thread: ThreadId | null = null;
   let allowApplyPatch = false;
+  let allowNodeExec = false;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
     if (arg === "--workspace" || arg === "--cwd" || arg === "--state-dir" || arg === "--thread") {
@@ -54,11 +56,13 @@ export function parseSurfaceArgs(
       }
     } else if (arg === "--allow-apply-patch") {
       allowApplyPatch = true;
+    } else if (arg === "--allow-node-exec") {
+      allowNodeExec = true;
     } else {
       return { ok: false, error: `Unknown ${command} option` };
     }
   }
-  return { workspaceRoot: path.resolve(workspaceRoot), cwd, stateRoot: path.resolve(stateRoot), thread, allowApplyPatch };
+  return { workspaceRoot: path.resolve(workspaceRoot), cwd, stateRoot: path.resolve(stateRoot), thread, allowApplyPatch, allowNodeExec };
 }
 
 /**
@@ -82,6 +86,7 @@ export async function surfaceOptions(
     scriptedProvider: createScriptedChatProvider, signal,
     allowWriteTools: parsed.allowApplyPatch && options.durabilityAcceptance === true,
     dangerouslyBypassApprovals: bypassApprovals,
+    allowNodeExec: parsed.allowNodeExec,
     ...(mcpTools.length === 0 ? {} : { extraTools: mcpTools }),
     ...(options.configuration?.environment ? { environment: options.configuration.environment } : {}),
     ...(options.providerRuntime ? { overrides: options.providerRuntime } : {}),

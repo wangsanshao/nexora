@@ -93,7 +93,7 @@ describe("release metadata gate", () => {
         .map(([name, version]) => dependencyPurl(name, version))
         .sort(),
     );
-    expect(sbom.components).toHaveLength(4);
+    expect(sbom.components).toHaveLength(Object.keys(allowedDependencies).length);
     expect(sbom.metadata.timestamp).toBe("2026-11-04T00:00:00.000Z");
     expect(sbom.metadata.component).toMatchObject({
       type: "library",

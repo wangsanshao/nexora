@@ -97,6 +97,7 @@ export const commands: readonly CliCommand[] = Object.freeze([
         "exec --provider openai --model <id> --allow-model-network --image <path> [--image <path>] [<task>]",
         "exec [--workspace <path>] [--cwd <path>] [--state-dir <path>] <path>",
         "exec --allow-apply-patch --scripted-tool-call <json> [--workspace <path>] [--cwd <path>] [--state-dir <path>]",
+        "exec --allow-node-exec <task>",
       ],
       entries: [
         { label: "exec --jsonl", text: "Stream stable-candidate jsonl/v1 lines before the final result line" },

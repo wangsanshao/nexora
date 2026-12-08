@@ -72,6 +72,7 @@ describe("maxSamplingSteps wiring", () => {
       stateRoot,
       thread: null,
       allowApplyPatch: false,
+      allowNodeExec: false,
     };
     const built = await surfaceOptions(
       parsed,

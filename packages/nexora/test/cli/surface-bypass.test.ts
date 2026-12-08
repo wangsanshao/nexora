@@ -27,6 +27,7 @@ async function surface(bypass: boolean) {
     stateRoot: path.join(root, "state"),
     thread: null,
     allowApplyPatch: false,
+    allowNodeExec: false,
   };
   const options: CliRunOptions = {
     resolvedConfig,
