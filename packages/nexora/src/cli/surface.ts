@@ -95,7 +95,7 @@ export async function surfaceOptions(
     approvalResolver: approvals.resolver,
     configRevision: effective.revision,
     requestLimits,
-    maxSamplingSteps: 4,
+    maxSamplingSteps: effective.config.maxSamplingSteps,
     mailboxCapacity: 64,
     idPrefix,
     enableProjection: options.projection?.enabled !== false,

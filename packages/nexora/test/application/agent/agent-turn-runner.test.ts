@@ -826,4 +826,63 @@ describe("AgentTurnRunner", () => {
     expect(state?.modelItems.some((item) => item.type === "assistant_message")).toBe(false);
     await actor.stop();
   });
+
+  it("stops at the configured limit and fails with max_sampling_steps_exceeded", async () => {
+    const registry = new ToolRegistry();
+    registry.register(createFakeReadFileTool({ files: { "a.txt": "hello" } }));
+    const router = registry.snapshot();
+    const actor = createActor(THREAD_ID, materialSourceFor(router));
+    // Every response asks for another tool call, so the loop never finishes on its own.
+    const provider: ModelProvider = {
+      id: "scripted",
+      async resolveModel() {
+        return resolvedModel();
+      },
+      sample() {
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: "response.started", responseId: "response-1", requestId: "req-1" } satisfies ModelStreamEvent;
+            yield { type: "tool_call.started", providerItemId: "provider-tool-1", providerCallId: "provider-call-1", providerOutputIndex: 0, name: "read_file" } satisfies ModelStreamEvent;
+            yield { type: "tool_call.done", providerItemId: "provider-tool-1", providerCallId: "provider-call-1", providerOutputIndex: 0, name: "read_file", argumentsJson: '{"path":"a.txt"}' } satisfies ModelStreamEvent;
+            yield { type: "response.completed", responseId: "response-1" } satisfies ModelStreamEvent;
+          },
+        };
+      },
+    };
+
+    await actor.start();
+    await prepareTurn(actor);
+    await actor.startTurnTask(
+      TURN_ID,
+      CORRELATION_ID,
+      new AgentTurnRunner({
+        threadId: THREAD_ID,
+        actor,
+        provider,
+        contextManager: new ContextManager({ limits: requestLimits }),
+        toolRouter: router,
+        ids: {
+          samplingStepIds: new DeterministicIdSource("step", 1),
+          commandIds: new DeterministicIdSource("command", 100),
+          modelItemIds: new DeterministicIdSource("model", 100),
+          agentItemIds: new DeterministicIdSource("agent", 100),
+          toolCallIds: new DeterministicIdSource("call", 100),
+        },
+        correlationId: CORRELATION_ID,
+        maxSamplingSteps: 3,
+      }),
+    );
+    await actor.waitForTurnTask();
+
+    const state = actor.state();
+    expect(state?.turns[0]?.status).toBe("failed");
+    expect(state?.turns[0]?.terminalFailure).toEqual({
+      code: "max_sampling_steps_exceeded",
+      message: "Model-tool loop exceeded max sampling steps (exceeded 3 sampling steps)",
+    });
+    // The loop stops at the limit: exactly three sampling steps and three tool runs.
+    expect(state?.samplingSteps).toHaveLength(3);
+    expect(state?.toolExecutions).toHaveLength(3);
+    await actor.stop();
+  });
 });

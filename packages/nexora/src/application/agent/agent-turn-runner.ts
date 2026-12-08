@@ -196,7 +196,11 @@ export class AgentTurnRunner implements TurnTaskRunner {
         return context.signal.aborted ? { type: "cancelled" } : { type: "failed", failure };
       }
     }
-    return { type: "failed", failure: { code: "max_sampling_steps_exceeded", message: "Model-tool loop exceeded max sampling steps" } };
+    this.#logger.warn("sampling.steps.exceeded", { maxSamplingSteps: this.#options.maxSamplingSteps });
+    return {
+      type: "failed",
+      failure: { code: "max_sampling_steps_exceeded", message: `Model-tool loop exceeded max sampling steps (exceeded ${this.#options.maxSamplingSteps} sampling steps)` },
+    };
   }
 
   #scheduler(context: TurnTaskContext): DeterministicToolScheduler {

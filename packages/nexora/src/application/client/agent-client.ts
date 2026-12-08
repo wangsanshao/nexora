@@ -42,7 +42,7 @@ import type { SideEffectSafetyGate } from "../tools/side-effect-safety-gate.js";
 import { ToolRegistry } from "../tools/tool-registry.js";
 import type { ToolExecutionContext } from "../tools/tool-registry.js";
 import { cloneJsonValue, deepFreeze, type JsonObject } from "../../domain/json-value.js";
-import { createDefaultConfig, resolveConfig } from "../config/resolver.js";
+import { createDefaultConfig, defaultMaxSamplingSteps, resolveConfig } from "../config/resolver.js";
 import type { ConfigModelSelection, ConfigPatch } from "../config/schema.js";
 import { hashCanonicalJson } from "../../domain/canonical-hash.js";
 import { ModelProviderError, parseResolvedModel, type ModelProvider, type ModelRequestLimits, type ResolvedModel } from "../../ports/model-provider.js";
@@ -554,7 +554,7 @@ export class AgentClient {
           approvalIds: this.#ids.approvalIds,
         },
         correlationId: correlation,
-        maxSamplingSteps: this.#options.maxSamplingSteps ?? 8,
+        maxSamplingSteps: this.#options.maxSamplingSteps ?? defaultMaxSamplingSteps,
         onDelta: (delta) => this.#emitDelta(delta),
       }));
       runnerStarted = true;

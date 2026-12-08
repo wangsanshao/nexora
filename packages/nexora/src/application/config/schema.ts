@@ -151,6 +151,8 @@ export interface ConfigPatch {
   readonly modelParameters?: ConfigModelParameters;
   readonly retryPolicy?: Partial<ModelRetryPolicy>;
   readonly contextBudget?: Partial<ConfigContextBudget>;
+  /** Upper bound on model-tool loop rounds per Turn (one round = one model request plus its tool calls). */
+  readonly maxSamplingSteps?: number;
   readonly permissionProfile?: PermissionProfile;
   readonly approvalMode?: ApprovalMode;
   /**
@@ -231,6 +233,7 @@ export interface EffectiveConfig {
   readonly modelParameters: ConfigModelParameters;
   readonly retryPolicy: ModelRetryPolicy;
   readonly contextBudget: ConfigContextBudget;
+  readonly maxSamplingSteps: number;
   readonly permissionProfile: PermissionProfile;
   readonly approvalMode: ApprovalMode;
   readonly mcp?: McpConfig;
@@ -808,6 +811,7 @@ const fields: Readonly<Record<string, Definition>> = {
       compactAtTokens: { type: "integer", minimum: 1, maximum: 1_048_576 },
     },
   },
+  maxSamplingSteps: { type: "integer", minimum: 1, maximum: 1_000_000 },
   permissionProfile: { type: "string", enum: ["untrusted", "workspace-write", "dangerous-host-access"] },
   approvalMode: { type: "string", enum: ["always", "on-risk", "never"] },
   sandbox_mode: { type: "string", enum: ["read-only", "workspace-write", "danger-full-access"] },
