@@ -5,6 +5,7 @@ import { ImageFileError, readImageFiles, type ReadImageFile } from "../../adapte
 import type { McpToolSource } from "../../adapters/mcp/stdio-mcp-tool-source.js";
 import { createNodeApplyPatchTool } from "../../adapters/tools/node-apply-patch-tool.js";
 import { createNodeListFilesTool } from "../../adapters/tools/node-list-files-tool.js";
+import { createNodeExecTool } from "../../adapters/tools/node-exec-tool.js";
 import { createNodeReadFileTool } from "../../adapters/tools/node-read-file-tool.js";
 import { createNodeSearchTextTool } from "../../adapters/tools/node-search-text-tool.js";
 import { copyImageInputs } from "../../application/agent/image-input.js";
@@ -12,6 +13,7 @@ import { AgentClient } from "../../application/client/agent-client.js";
 import { PolicyEngine } from "../../application/tools/policy-engine.js";
 import { createWriteToolGate } from "../../application/tools/side-effect-safety-gate.js";
 import { createFakeReadFileTool } from "../../application/tools/fake-tools.js";
+import { ExecaProcessExecBackend } from "../../adapters/process/execa-process-exec-backend.js";
 import { ToolRegistry } from "../../application/tools/tool-registry.js";
 import { assertNoCredentialFields } from "../../domain/credential-fields.js";
 import { cloneJsonValue, type JsonValue } from "../../domain/json-value.js";
@@ -40,6 +42,7 @@ export async function runExecCommand(args: readonly string[], io: CliIo, options
       if (arg === "--workspace" || arg === "--state-dir") { index += 1; continue; }
       if (arg === "--image") { io.stderr.write("Fake exec does not accept images\n"); return 2; }
       if (arg === "--allow-apply-patch") { io.stderr.write("Fake exec does not accept apply_patch\n"); return 2; }
+      if (arg === "--allow-node-exec") { io.stderr.write("Fake exec does not accept node_exec\n"); return 2; }
       if (arg !== "--fake") promptParts.push(arg);
     }
     const prompt = promptParts.join(" ");
@@ -70,6 +73,7 @@ interface ReadonlyExecArgs {
   readonly cwd: string;
   readonly stateRoot: string | null;
   readonly allowApplyPatch: boolean;
+  readonly allowNodeExec: boolean;
   readonly scriptedToolCall: ScriptedToolCall | null;
   readonly imagePaths: readonly string[];
 }
@@ -79,6 +83,7 @@ function parseReadonlyExecArgs(args: readonly string[]): ReadonlyExecArgs | { re
   let cwd = ".";
   let stateRoot: string | null = null;
   let allowApplyPatch = false;
+  let allowNodeExec = false;
   let scriptedToolCall: ScriptedToolCall | null = null;
   const promptParts: string[] = [];
   const imagePaths: string[] = [];
@@ -96,6 +101,8 @@ function parseReadonlyExecArgs(args: readonly string[]): ReadonlyExecArgs | { re
       imagePaths.push(value);
     } else if (arg === "--allow-apply-patch") {
       allowApplyPatch = true;
+    } else if (arg === "--allow-node-exec") {
+      allowNodeExec = true;
     } else if (arg === "--scripted-tool-call") {
       const value = args[++index];
       if (!value) return { ok: false, error: "--scripted-tool-call requires JSON" };
@@ -119,7 +126,7 @@ function parseReadonlyExecArgs(args: readonly string[]): ReadonlyExecArgs | { re
   }
   // An image-only Turn has no prompt; a scripted tool call keeps its placeholder.
   const effectivePrompt = prompt || (scriptedToolCall ? "apply_patch scripted call" : "");
-  return { ok: true, prompt: effectivePrompt, workspaceRoot: path.resolve(workspaceRoot), cwd, stateRoot, allowApplyPatch, scriptedToolCall, imagePaths };
+  return { ok: true, prompt: effectivePrompt, workspaceRoot: path.resolve(workspaceRoot), cwd, stateRoot, allowApplyPatch, allowNodeExec, scriptedToolCall, imagePaths };
 }
 
 function parseScriptedToolCall(value: string): { readonly ok: true; readonly call: ScriptedToolCall } | { readonly ok: false; readonly error: string } {
@@ -209,6 +216,7 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
       registry.register(createNodeListFilesTool({ workspaceRoot, cwd: options.cwd }));
       registry.register(createNodeSearchTextTool({ workspaceRoot, cwd: options.cwd }));
       if (options.allowApplyPatch) registry.register(createNodeApplyPatchTool({ workspaceRoot, cwd: options.cwd }));
+      if (options.allowNodeExec) registry.register(createNodeExecTool({ workspaceRoot, cwd: options.cwd, backend: new ExecaProcessExecBackend() }));
       io.stderr.write("Execution backend: file (scripted preview)\nOS isolation: unavailable\nPolicy and approval are active, but this is not an OS sandbox.\n");
     } else {
       registry.register(createFakeReadFileTool({ files: { "prompt.txt": prompt } }));
@@ -221,6 +229,7 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
       homeDirectory: runOptions.configuration?.homeDirectory ?? homedir(),
       scriptedProvider: () => createFakeExecProvider(),
       allowWriteTools: options?.allowApplyPatch === true && runOptions.durabilityAcceptance === true,
+      allowNodeExec: options?.allowNodeExec === true,
       ...(mcpSource === null ? {} : { extraTools: mcpSource.tools }),
       ...(runOptions.configuration?.environment ? { environment: runOptions.configuration.environment } : {}),
       ...(runOptions.providerRuntime ? { overrides: runOptions.providerRuntime } : {}),
@@ -250,16 +259,18 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
       idPrefix: `cli-${kind}`,
       enableProjection: runOptions.projection?.enabled !== false,
       onProjectionUnavailable: () => io.stderr.write("Projection: unavailable (sqlite_projection_unavailable)\n"),
-      toolPolicy: new PolicyEngine({ policyRevision: effective?.revision ?? "policy-1", permissionProfile: effective?.config.permissionProfile ?? (options?.allowApplyPatch ? "workspace-write" : "untrusted"), approvalMode: effective?.config.approvalMode ?? "on-risk" }),
+      toolPolicy: new PolicyEngine({ policyRevision: effective?.revision ?? "policy-1", permissionProfile: effective?.config.permissionProfile ?? (options?.allowNodeExec ? "dangerous-host-access" : options?.allowApplyPatch ? "workspace-write" : "untrusted"), approvalMode: effective?.config.approvalMode ?? "on-risk" }),
       ...(openai && runtime ? {
         ...runtime,
         approvalResolver: createCliApprovalResolver({
           allowApplyPatch: options?.allowApplyPatch === true,
+          allowNodeExec: options?.allowNodeExec === true,
           allowMetadataLoss: runOptions.metadataLossAcceptance === true,
         }),
       } : options ? {
         approvalResolver: createCliApprovalResolver({
           allowApplyPatch: options.allowApplyPatch,
+          allowNodeExec: options.allowNodeExec,
           allowMetadataLoss: runOptions.metadataLossAcceptance === true,
         }),
         sideEffectSafetyGate: createWriteToolGate({

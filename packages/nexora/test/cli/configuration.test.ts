@@ -310,6 +310,24 @@ describe("provider configuration and invocation-only consent", () => {
       .not.toThrow();
   });
 
+  it("forces dangerous-host-access for --allow-node-exec and conflicts with a lower sandbox", () => {
+    const options = fixture();
+
+    const nodeExec = read(options, ["--allow-node-exec"]);
+    expect(nodeExec.config.permissionProfile).toBe("dangerous-host-access");
+    expect(nodeExec.args).toContain("--allow-node-exec");
+    expect(() => requireRunnableConfiguration(nodeExec, "exec")).not.toThrow();
+
+    // The flag implies the host-access tier; a lower explicit tier is a conflict.
+    expect(() => read(options, ["--allow-node-exec", "--sandbox", "workspace-write"])).toThrow("allow_node_exec_sandbox_conflict");
+    expect(() => read(options, ["--allow-node-exec", "--sandbox", "read-only"])).toThrow("allow_node_exec_sandbox_conflict");
+    // An explicit full-access tier agrees with the flag.
+    expect(read(options, ["--allow-node-exec", "--sandbox", "danger-full-access"]).config.permissionProfile).toBe("dangerous-host-access");
+
+    // Both write and process flags keep the higher host-access tier.
+    expect(read(options, ["--allow-apply-patch", "--allow-node-exec"]).config.permissionProfile).toBe("dangerous-host-access");
+  });
+
   it("rejects OpenAI scripted tool calls before provider startup", () => {
     const options = fixture();
     const configuration = read(options, ["--provider", "openai", "--model", "fixture-model", "--allow-model-network", "--scripted-tool-call"]);

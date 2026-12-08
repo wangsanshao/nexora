@@ -543,6 +543,35 @@ describe("runCli", () => {
     expect(output.stderr()).toContain("--scripted-tool-call only supports apply_patch");
   });
 
+  it("does not expose node_exec through scripted tool calls even with --allow-node-exec", async () => {
+    const output = createIo();
+    const root = mkdtempSync(path.join(tmpdir(), "nexora-cli-node-exec-flag-"));
+
+    // The flag gates registration, not the scripted-tool-call parser, which stays apply_patch-only.
+    expect(await runCli([
+      "exec",
+      "--workspace",
+      root,
+      "--allow-node-exec",
+      "--scripted-tool-call",
+      JSON.stringify({ name: "node_exec", arguments: { program: process.execPath, argv: ["--version"] } }),
+    ], output.io, "0.0.0")).toBe(2);
+    expect(output.stderr()).toContain("--scripted-tool-call only supports apply_patch");
+  });
+
+  it("accepts --allow-node-exec for a scripted read-only preview without failing closed", async () => {
+    const output = createIo();
+    const root = mkdtempSync(path.join(tmpdir(), "nexora-cli-node-exec-preview-"));
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-cli-node-exec-preview-state-"));
+    writeFileSync(path.join(root, "prompt.txt"), "hello node exec");
+    try {
+      expect(await runCli(["exec", "--workspace", root, "--state-dir", stateRoot, "--allow-node-exec", "prompt.txt"], output.io, "0.0.0")).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
   it("rejects malformed exec arguments", async () => {
     const output = createIo();
 

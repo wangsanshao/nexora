@@ -37,11 +37,19 @@ export function readCliConfiguration(
   if (fake && parsed.patch.modelName !== undefined && parsed.patch.modelName !== "fake-exec-model") {
     throw new Error("fake_model_conflict");
   }
-  // `--allow-apply-patch` implies workspace-write at the CLI layer. An explicit
-  // `--sandbox` / `-c` choice that says otherwise is a conflict, not a tie-break.
+  // `--allow-apply-patch` implies workspace-write at the CLI layer; `--allow-node-exec`
+  // implies dangerous-host-access (a structured `node_exec` process has no file
+  // preimage, so it is gated behind the host-access tier plus on-risk approval).
+  // An explicit `--sandbox` / `-c` choice that differs from the flag's implied
+  // tier is a conflict, not a tie-break. Both flags together still resolve to
+  // the higher dangerous-host-access.
   const allowApplyPatch = parsed.args.includes("--allow-apply-patch");
+  const allowNodeExec = parsed.args.includes("--allow-node-exec");
   if (allowApplyPatch && parsed.patch.permissionProfile !== undefined && parsed.patch.permissionProfile !== "workspace-write") {
     throw new Error("allow_apply_patch_sandbox_conflict");
+  }
+  if (allowNodeExec && parsed.patch.permissionProfile !== undefined && parsed.patch.permissionProfile !== "dangerous-host-access") {
+    throw new Error("allow_node_exec_sandbox_conflict");
   }
   const resolved = resolveConfig({
     defaults,
@@ -51,7 +59,7 @@ export function readCliConfiguration(
     cli: {
       ...parsed.patch,
       ...(fake ? { provider: "scripted" as const, modelName: "fake-exec-model" } : {}),
-      ...(allowApplyPatch ? { permissionProfile: "workspace-write" as const } : {}),
+      ...(allowNodeExec ? { permissionProfile: "dangerous-host-access" as const } : allowApplyPatch ? { permissionProfile: "workspace-write" as const } : {}),
     },
   });
   // Network consent is an invocation acknowledgement that only the user layer
@@ -189,7 +197,7 @@ export function configFailureMessage(error: unknown): string {
   if (error instanceof Error && [
     "project_config_untrusted", "configured_model_not_supported_by_scripted_surface",
     "model_network_not_allowed", "openai_model_required", "fake_provider_conflict",
-    "fake_model_conflict", "openai_scripted_options_conflict", "cli_override_conflict", "allow_apply_patch_sandbox_conflict", "openai_write_tools_require_durability_acceptance",
+    "fake_model_conflict", "openai_scripted_options_conflict", "cli_override_conflict", "allow_apply_patch_sandbox_conflict", "allow_node_exec_sandbox_conflict", "openai_write_tools_require_durability_acceptance",
   ].includes(error.message)) return error.message;
   return "configuration_unavailable";
 }

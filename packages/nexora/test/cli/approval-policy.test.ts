@@ -5,7 +5,7 @@ import { approvalId } from "../../src/domain/model.js";
 
 const signal = () => new AbortController().signal;
 
-function resolve(options: { allowApplyPatch?: boolean; allowMetadataLoss?: boolean }, input: {
+function resolve(options: { allowApplyPatch?: boolean; allowNodeExec?: boolean; allowMetadataLoss?: boolean }, input: {
   name: string;
   risk: "none" | "read" | "write" | "network" | "dangerous-host-access";
   backend?: { kind: string; revision: string };
@@ -14,6 +14,7 @@ function resolve(options: { allowApplyPatch?: boolean; allowMetadataLoss?: boole
 }) {
   const resolver = createCliApprovalResolver({
     allowApplyPatch: options.allowApplyPatch === true,
+    ...(options.allowNodeExec === undefined ? {} : { allowNodeExec: options.allowNodeExec }),
     ...(options.allowMetadataLoss === undefined ? {} : { allowMetadataLoss: options.allowMetadataLoss }),
   });
   const controller = new AbortController();
@@ -59,6 +60,17 @@ describe("CLI approval policy", () => {
     await expect(resolve({ allowApplyPatch: true }, { name: "apply_patch", risk: "write", backend })).resolves.toEqual({ status: "approved" });
     await expect(resolve({}, { name: "apply_patch", risk: "write", backend })).resolves.toEqual({ status: "denied", reason: "cli_exec_denied" });
     await expect(resolve({ allowApplyPatch: true }, { name: "apply_patch", risk: "write", backend: { kind: "file", revision: "other" } }))
+      .resolves.toEqual({ status: "denied", reason: "cli_exec_denied" });
+  });
+
+  it("approves node_exec only with the flag and the exact execa process backend", async () => {
+    const backend = { kind: "process", revision: "execa:v3" };
+    await expect(resolve({ allowNodeExec: true }, { name: "node_exec", risk: "dangerous-host-access", backend })).resolves.toEqual({ status: "approved" });
+    await expect(resolve({}, { name: "node_exec", risk: "dangerous-host-access", backend })).resolves.toEqual({ status: "denied", reason: "cli_exec_denied" });
+    await expect(resolve({ allowNodeExec: true }, { name: "node_exec", risk: "dangerous-host-access", backend: { kind: "process", revision: "other" } }))
+      .resolves.toEqual({ status: "denied", reason: "cli_exec_denied" });
+    // A write-tier backend must not satisfy the process approval, and vice versa.
+    await expect(resolve({ allowApplyPatch: true }, { name: "node_exec", risk: "dangerous-host-access", backend: { kind: "file", revision: "node-file-patch:v2" } }))
       .resolves.toEqual({ status: "denied", reason: "cli_exec_denied" });
   });
 

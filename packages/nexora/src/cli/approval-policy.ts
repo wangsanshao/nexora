@@ -2,6 +2,7 @@ import type { ApprovalResolver } from "../application/tools/deterministic-tool-s
 
 export interface CliApprovalPolicyOptions {
   readonly allowApplyPatch: boolean;
+  readonly allowNodeExec?: boolean;
   readonly allowMetadataLoss?: boolean;
 }
 
@@ -32,6 +33,10 @@ export function createCliApprovalResolver(options: CliApprovalPolicyOptions): Ap
       if (decision.risk === "read" && intent.backend.kind === "mcp") return { status: "approved" };
       if (options.allowApplyPatch && intent.tool.name === "apply_patch" && decision.risk === "write"
         && intent.backend.kind === "file" && intent.backend.revision === "node-file-patch:v2") {
+        return { status: "approved" };
+      }
+      if (options.allowNodeExec && intent.tool.name === "node_exec" && decision.risk === "dangerous-host-access"
+        && intent.backend.kind === "process" && intent.backend.revision === "execa:v3") {
         return { status: "approved" };
       }
       return { status: "denied", reason: "cli_exec_denied" };

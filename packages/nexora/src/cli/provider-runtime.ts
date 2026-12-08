@@ -15,8 +15,10 @@ import {
   type AnthropicMessagesStreamClient,
 } from "../adapters/model/anthropic-messages-model-provider.js";
 import { OpenAiResponsesModelProvider, type OpenAiResponsesStreamClient } from "../adapters/model/openai-responses-model-provider.js";
+import { ExecaProcessExecBackend } from "../adapters/process/execa-process-exec-backend.js";
 import { createNodeApplyPatchTool } from "../adapters/tools/node-apply-patch-tool.js";
 import { createNodeListFilesTool } from "../adapters/tools/node-list-files-tool.js";
+import { createNodeExecTool } from "../adapters/tools/node-exec-tool.js";
 import { createNodeReadFileTool } from "../adapters/tools/node-read-file-tool.js";
 import { createNodeReadUserContentTool } from "../adapters/tools/node-read-user-content-tool.js";
 import { createNodeSearchTextTool } from "../adapters/tools/node-search-text-tool.js";
@@ -78,6 +80,8 @@ export async function createProviderRuntime(input: {
   readonly overrides?: ProviderRuntimeOverrides;
   /** Registers write tools; the caller must also have accepted the durability tier. */
   readonly allowWriteTools?: boolean;
+  /** Registers the structured `node_exec` process tool (opt-in; requires dangerous-host-access + on-risk approval). */
+  readonly allowNodeExec?: boolean;
   /** Tools assembled outside the built-ins, such as MCP servers. */
   readonly extraTools?: readonly ToolDefinition[];
   /** User home directory for read_user_content; defaults to the process home. */
@@ -220,6 +224,14 @@ export async function createProviderRuntime(input: {
   if (writeToolsEnabled) {
     tools.register(createNodeApplyPatchTool({ workspaceRoot: input.workspaceRoot, cwd: input.cwd }));
   }
+  const processToolsEnabled = input.allowNodeExec === true;
+  if (processToolsEnabled) {
+    tools.register(createNodeExecTool({
+      workspaceRoot: input.workspaceRoot,
+      cwd: input.cwd,
+      backend: new ExecaProcessExecBackend(),
+    }));
+  }
   for (const tool of input.extraTools ?? []) tools.register(tool);
   assertNotAborted(input.signal);
   return {
@@ -236,8 +248,8 @@ export async function createProviderRuntime(input: {
     retryPolicy: effective.retryPolicy,
     contextBudget: { estimator: new HeuristicTokenEstimator(), ...effective.contextBudget },
     resolveModelProvider,
-    ...(writeToolsEnabled
-      ? { sideEffectSafetyGate: (durability) => new ProductionSideEffectSafetyGate({ durability, allowedWriteTools: ["apply_patch"] }) }
+    ...(writeToolsEnabled || processToolsEnabled
+      ? { sideEffectSafetyGate: (durability) => new ProductionSideEffectSafetyGate({ durability, allowedWriteTools: writeToolsEnabled ? ["apply_patch"] : [] }) }
       : {}),
   };
 }
