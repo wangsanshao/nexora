@@ -30,6 +30,8 @@ export interface CliRunOptions {
   readonly durabilityAcceptance?: boolean;
   /** Per-invocation acknowledgement that file metadata may change. */
   readonly metadataLossAcceptance?: boolean;
+  /** Per-invocation consent to auto-approve every tool call without confirmation. */
+  readonly dangerouslyBypassApprovals?: boolean;
   /** Explicit MCP server configuration; never read from project configuration. */
   readonly mcpConfigPath?: string;
   /** Per-invocation consent for MCP servers reached over the network. */

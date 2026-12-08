@@ -206,6 +206,21 @@ describe("prepareCommand", () => {
     expect(prepared.options.resolvedConfig?.config.modelParameters).toMatchObject({ temperature: 0.2 });
   });
 
+  it("folds the bypass flag from the CLI into the options, ignoring a caller-supplied value", () => {
+    const output = capture();
+    const workspace = tempDirectory();
+    const prepared = prepareCommand(
+      commandNamed("exec"),
+      ["--dangerously-bypass-approvals", "--workspace", workspace, "--fake", "hi"],
+      output.io,
+      { ...isolated(), dangerouslyBypassApprovals: false },
+    );
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) return;
+    expect(prepared.args).not.toContain("--dangerously-bypass-approvals");
+    expect(prepared.options.dangerouslyBypassApprovals).toBe(true);
+  });
+
   it("lets a caller-supplied network override win over the configuration", () => {
     const output = capture();
     const prepared = prepareCommand(commandNamed("exec"), ["--fake", "hi"], output.io, { ...isolated(), allowModelNetwork: true });

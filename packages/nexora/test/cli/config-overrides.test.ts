@@ -372,10 +372,19 @@ describe("help", () => {
     expect(HELP_TEXT).toContain("-c, --config <key=value>");
     expect(HELP_TEXT).toContain("--sandbox <read-only|workspace-write|danger-full-access>");
     expect(HELP_TEXT).toContain("--ask-for-approval <untrusted|on-request|on-failure>");
-    expect(HELP_TEXT).toContain("  nexora exec [-c <key=value>] [--sandbox <mode>] [--ask-for-approval <policy>] [--profile <name>] ...");
+    expect(HELP_TEXT).toContain("  nexora exec [-c <key=value>] [--sandbox <mode>] [--ask-for-approval <policy>] [--profile <name>] [--dangerously-bypass-approvals] ...");
     expect(HELP_TEXT).toContain("  nexora tui [-c <key=value>]");
     expect(HELP_TEXT).toContain("  nexora app-server [-c <key=value>]");
     expect(HELP_TEXT).toContain("--allow-apply-patch implies workspace-write and conflicts with a");
     expect(HELP_TEXT).toContain("mcp status --config <path>");
+  });
+
+  it("documents the bypass flag as dangerous, never persisted, and distinct from apply_patch", () => {
+    expect(HELP_TEXT).toContain("--dangerously-bypass-approvals  DANGEROUS: auto-approve every tool call");
+    expect(HELP_TEXT).toContain("--dangerously-bypass-approvals-and-sandbox");
+    expect(HELP_TEXT).toContain("no sandbox isolation");
+    expect(HELP_TEXT).toContain("irreversible side effects");
+    expect(HELP_TEXT).toContain("never persisted and never settable by a project");
+    expect(HELP_TEXT).toContain("does not register apply_patch");
   });
 });

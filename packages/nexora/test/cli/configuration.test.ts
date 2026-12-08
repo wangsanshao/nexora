@@ -331,6 +331,40 @@ describe("provider configuration and invocation-only consent", () => {
     expect(() => requireRunnableConfiguration(accepted, "exec")).not.toThrow();
   });
 
+  it("parses --dangerously-bypass-approvals (and its Codex alias) as invocation consent that is never persisted", () => {
+    expect(parseConfigurationArgs(["--dangerously-bypass-approvals", "hello"]))
+      .toMatchObject({ args: ["hello"], dangerouslyBypassApprovals: true });
+    expect(parseConfigurationArgs(["--dangerously-bypass-approvals-and-sandbox", "hello"]))
+      .toMatchObject({ args: ["hello"], dangerouslyBypassApprovals: true });
+
+    const options = fixture();
+    const without = read(options);
+    const withBypass = read(options, ["--dangerously-bypass-approvals"]);
+    expect(without.dangerouslyBypassApprovals).toBe(false);
+    expect(withBypass.dangerouslyBypassApprovals).toBe(true);
+    // Consent never reaches the effective config, its origins, or the revision.
+    expect(withBypass.config).not.toHaveProperty("dangerouslyBypassApprovals");
+    expect(withBypass.origins).not.toHaveProperty("dangerouslyBypassApprovals");
+    expect(withBypass.revision).toBe(without.revision);
+    // The policy forcing happens at wiring time, not in the effective config.
+    expect(withBypass.config.permissionProfile).toBe(without.config.permissionProfile);
+    expect(withBypass.config.approvalMode).toBe(without.config.approvalMode);
+    expect(withBypass.args).not.toContain("--dangerously-bypass-approvals");
+  });
+
+  it("rejects duplicate bypass flags and cannot be triggered by a project config", () => {
+    for (const args of [
+      ["--dangerously-bypass-approvals", "--dangerously-bypass-approvals"],
+      ["--dangerously-bypass-approvals", "--dangerously-bypass-approvals-and-sandbox"],
+    ]) {
+      expect(() => parseConfigurationArgs(args)).toThrow(ConfigError);
+    }
+    const options = fixture();
+    // The flag has no config key at all; a project cannot grant it.
+    writeConfig(options.workspaceRoot, { dangerouslyBypassApprovals: true });
+    expect(() => read(options)).toThrow(ConfigError);
+  });
+
   it.each([
     { args: ["--provider"] }, { args: ["--provider", "OpenAI"] }, { args: ["--provider", "--allow-model-network"] },
     { args: ["--provider", "scripted", "--provider", "openai"] },

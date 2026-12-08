@@ -78,6 +78,12 @@ export async function createProviderRuntime(input: {
   readonly overrides?: ProviderRuntimeOverrides;
   /** Registers write tools; the caller must also have accepted the durability tier. */
   readonly allowWriteTools?: boolean;
+  /**
+   * Forces the policy engine to `dangerous-host-access` / `on-risk` so the
+   * profile never denies and every risky tool flows to the (auto-approve)
+   * resolver. Set only when `--dangerously-bypass-approvals` was passed.
+   */
+  readonly dangerouslyBypassApprovals?: boolean;
   /** Tools assembled outside the built-ins, such as MCP servers. */
   readonly extraTools?: readonly ToolDefinition[];
   /** User home directory for read_user_content; defaults to the process home. */
@@ -228,8 +234,8 @@ export async function createProviderRuntime(input: {
     tools,
     toolPolicy: new PolicyEngine({
       policyRevision: input.config.revision,
-      permissionProfile: effective.permissionProfile,
-      approvalMode: effective.approvalMode,
+      permissionProfile: input.dangerouslyBypassApprovals === true ? "dangerous-host-access" : effective.permissionProfile,
+      approvalMode: input.dangerouslyBypassApprovals === true ? "on-risk" : effective.approvalMode,
     }),
     policyRevision: input.config.revision,
     modelParameters: { ...effective.modelParameters },

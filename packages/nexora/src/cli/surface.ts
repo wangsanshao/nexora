@@ -5,6 +5,7 @@ import { openProductionThreadProjection } from "../adapters/persistence/producti
 import type { SqliteProjectionStore } from "../adapters/persistence/sqlite-projection-store.js";
 import type { AppServerThreadSummary } from "../app-server/server.js";
 import type { ApprovalQueue } from "../application/approval/approval-queue.js";
+import { createAutoApproveResolver } from "../application/tools/auto-approve-resolver.js";
 import type { ToolDefinition } from "../application/tools/tool-registry.js";
 import { threadId, type ThreadId } from "../domain/model.js";
 import { toThreadSummary, type ThreadCatalog } from "../tui/catalog.js";
@@ -73,12 +74,14 @@ export async function surfaceOptions(
   mcpTools: readonly ToolDefinition[] = [],
 ) {
   const effective = options.resolvedConfig!;
+  const bypassApprovals = options.dangerouslyBypassApprovals === true;
   const runtime = await createProviderRuntime({
     config: effective, allowModelNetwork: options.allowModelNetwork === true,
     workspaceRoot: parsed.workspaceRoot, cwd: parsed.cwd,
     homeDirectory: options.configuration?.homeDirectory ?? homedir(),
     scriptedProvider: createScriptedChatProvider, signal,
     allowWriteTools: parsed.allowApplyPatch && options.durabilityAcceptance === true,
+    dangerouslyBypassApprovals: bypassApprovals,
     ...(mcpTools.length === 0 ? {} : { extraTools: mcpTools }),
     ...(options.configuration?.environment ? { environment: options.configuration.environment } : {}),
     ...(options.providerRuntime ? { overrides: options.providerRuntime } : {}),
@@ -92,7 +95,9 @@ export async function surfaceOptions(
     ...(options.logger ? { logger: options.logger } : {}),
     ...(options.telemetry ? { telemetry: options.telemetry } : {}),
     ...runtime,
-    approvalResolver: approvals.resolver,
+    // `--dangerously-bypass-approvals` replaces the interactive queue with an
+    // auto-approve resolver so TUI/app-server never queue a request.
+    approvalResolver: bypassApprovals ? createAutoApproveResolver() : approvals.resolver,
     configRevision: effective.revision,
     requestLimits,
     maxSamplingSteps: 4,

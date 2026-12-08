@@ -9,6 +9,7 @@ import { createNodeReadFileTool } from "../../adapters/tools/node-read-file-tool
 import { createNodeSearchTextTool } from "../../adapters/tools/node-search-text-tool.js";
 import { copyImageInputs } from "../../application/agent/image-input.js";
 import { AgentClient } from "../../application/client/agent-client.js";
+import { createAutoApproveResolver } from "../../application/tools/auto-approve-resolver.js";
 import { PolicyEngine } from "../../application/tools/policy-engine.js";
 import { createWriteToolGate } from "../../application/tools/side-effect-safety-gate.js";
 import { createFakeReadFileTool } from "../../application/tools/fake-tools.js";
@@ -214,6 +215,7 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
       registry.register(createFakeReadFileTool({ files: { "prompt.txt": prompt } }));
     }
     const effective = runOptions.resolvedConfig;
+    const bypass = runOptions.dangerouslyBypassApprovals === true;
     const stateRoot = effective?.config.stateDir ?? options?.stateRoot ?? process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), options ? "nexora-readonly-state" : "nexora-stage2-state");
     const runtime = openai ? await createProviderRuntime({
       config: effective!, allowModelNetwork: runOptions.allowModelNetwork === true,
@@ -221,6 +223,7 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
       homeDirectory: runOptions.configuration?.homeDirectory ?? homedir(),
       scriptedProvider: () => createFakeExecProvider(),
       allowWriteTools: options?.allowApplyPatch === true && runOptions.durabilityAcceptance === true,
+      dangerouslyBypassApprovals: bypass,
       ...(mcpSource === null ? {} : { extraTools: mcpSource.tools }),
       ...(runOptions.configuration?.environment ? { environment: runOptions.configuration.environment } : {}),
       ...(runOptions.providerRuntime ? { overrides: runOptions.providerRuntime } : {}),
@@ -250,15 +253,15 @@ async function runExecPreview(prompt: string, options: ReadonlyExecArgs | null, 
       idPrefix: `cli-${kind}`,
       enableProjection: runOptions.projection?.enabled !== false,
       onProjectionUnavailable: () => io.stderr.write("Projection: unavailable (sqlite_projection_unavailable)\n"),
-      toolPolicy: new PolicyEngine({ policyRevision: effective?.revision ?? "policy-1", permissionProfile: effective?.config.permissionProfile ?? (options?.allowApplyPatch ? "workspace-write" : "untrusted"), approvalMode: effective?.config.approvalMode ?? "on-risk" }),
+      toolPolicy: new PolicyEngine({ policyRevision: effective?.revision ?? "policy-1", permissionProfile: bypass ? "dangerous-host-access" : effective?.config.permissionProfile ?? (options?.allowApplyPatch ? "workspace-write" : "untrusted"), approvalMode: bypass ? "on-risk" : effective?.config.approvalMode ?? "on-risk" }),
       ...(openai && runtime ? {
         ...runtime,
-        approvalResolver: createCliApprovalResolver({
+        approvalResolver: bypass ? createAutoApproveResolver() : createCliApprovalResolver({
           allowApplyPatch: options?.allowApplyPatch === true,
           allowMetadataLoss: runOptions.metadataLossAcceptance === true,
         }),
       } : options ? {
-        approvalResolver: createCliApprovalResolver({
+        approvalResolver: bypass ? createAutoApproveResolver() : createCliApprovalResolver({
           allowApplyPatch: options.allowApplyPatch,
           allowMetadataLoss: runOptions.metadataLossAcceptance === true,
         }),

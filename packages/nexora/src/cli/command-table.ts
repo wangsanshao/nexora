@@ -91,7 +91,7 @@ export const commands: readonly CliCommand[] = Object.freeze([
     config: { phase: "surface", mode: "exec" },
     help: {
       usage: [
-        "exec [-c <key=value>] [--sandbox <mode>] [--ask-for-approval <policy>] [--profile <name>] ...",
+        "exec [-c <key=value>] [--sandbox <mode>] [--ask-for-approval <policy>] [--profile <name>] [--dangerously-bypass-approvals] ...",
         "exec --fake <prompt>",
         "exec --provider openai --model <id> --allow-model-network [--workspace <path>] <task>",
         "exec --provider openai --model <id> --allow-model-network --image <path> [--image <path>] [<task>]",
@@ -111,7 +111,7 @@ export const commands: readonly CliCommand[] = Object.freeze([
     config: { phase: "surface", mode: "tui" },
     help: {
       usage: [
-        "tui [-c <key=value>] [--sandbox <mode>] [--ask-for-approval <policy>] [--profile <name>] ...",
+        "tui [-c <key=value>] [--sandbox <mode>] [--ask-for-approval <policy>] [--profile <name>] [--dangerously-bypass-approvals] ...",
         "tui --provider openai --model <id> --allow-model-network [--workspace <path>]",
         "tui [--workspace <path>] [--cwd <path>] [--state-dir <path>] [--thread <id>]",
       ],
@@ -124,7 +124,7 @@ export const commands: readonly CliCommand[] = Object.freeze([
     config: { phase: "surface", mode: "app-server" },
     help: {
       usage: [
-        "app-server [-c <key=value>] [--sandbox <mode>] [--ask-for-approval <policy>] [--profile <name>] ...",
+        "app-server [-c <key=value>] [--sandbox <mode>] [--ask-for-approval <policy>] [--profile <name>] [--dangerously-bypass-approvals] ...",
         "app-server --provider openai --model <id> --allow-model-network [--workspace <path>]",
         "app-server [--workspace <path>] [--cwd <path>] [--state-dir <path>] [--thread <id>]",
       ],
@@ -302,6 +302,9 @@ export function prepareCommand(
           allowModelNetwork: options.allowModelNetwork === true || configuration.allowModelNetwork,
           durabilityAcceptance: configuration.durabilityAcceptance,
           metadataLossAcceptance: configuration.metadataLossAcceptance,
+          // Strictly CLI-flag driven: never inheritable from a caller or config,
+          // and never persisted. A caller override is intentionally ignored.
+          dangerouslyBypassApprovals: configuration.dangerouslyBypassApprovals,
           ...(configuration.mcpConfigPath ? { mcpConfigPath: configuration.mcpConfigPath } : {}),
           allowMcpNetwork: options.allowMcpNetwork === true || configuration.allowMcpNetwork,
         },

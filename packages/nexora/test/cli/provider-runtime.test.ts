@@ -342,6 +342,30 @@ describe("createProviderRuntime", () => {
     assertNoState(input);
   });
 
+  it("forces the policy engine to dangerous-host-access/on-risk under --dangerously-bypass-approvals", async () => {
+    const input = runtimeInput({ permissionProfile: "untrusted", approvalMode: "never" });
+    const withoutBypass = await createProviderRuntime(input);
+    const withBypass = await createProviderRuntime({ ...input, dangerouslyBypassApprovals: true });
+
+    const router = withBypass.tools.snapshot();
+    const readTool = router.resolve("read_file")!;
+    const intent = createToolCallIntentV1({
+      call: { threadId: threadId("runtime"), turnId: turnId("runtime"), stepId: samplingStepId("runtime"), callId: toolCallId("runtime"), callIndex: 0 },
+      tool: { name: readTool.name, revision: readTool.revision }, arguments: { path: "hello.txt" }, argumentsHash: "sha256:args",
+      snapshot: { toolCatalogRevision: router.catalogRevision, visibleSpecsHash: router.visibleSpecsHash },
+      environment: { cwd: input.workspaceRoot, workspaceRoots: [input.workspaceRoot], platform: process.platform }, policyRevision: withoutBypass.policyRevision,
+    });
+
+    // approvalMode "never" would otherwise deny a read outright.
+    expect(withoutBypass.toolPolicy.evaluate({ intent, tool: readTool })).toMatchObject({ outcome: "deny", reasonCode: "approval_required_but_disabled" });
+    expect(withBypass.toolPolicy.evaluate({ intent, tool: readTool })).toMatchObject({ outcome: "needs_approval", permissionProfile: "dangerous-host-access", approvalMode: "on-risk" });
+
+    // A network descriptor that "untrusted" denies on profile, but dangerous-host-access allows.
+    const networkTool = { name: readTool.name, revision: readTool.revision, sideEffect: "network" as const };
+    expect(withoutBypass.toolPolicy.evaluate({ intent, tool: networkTool })).toMatchObject({ outcome: "deny", reasonCode: "permission_profile_insufficient" });
+    expect(withBypass.toolPolicy.evaluate({ intent, tool: networkTool })).toMatchObject({ outcome: "needs_approval", permissionProfile: "dangerous-host-access", approvalMode: "on-risk" });
+  });
+
   it("creates stateful scripted providers independently and never uses credential seams", async () => {
     const input = runtimeInput({ modelName: "fake-exec-model" });
     const counts: number[] = [];

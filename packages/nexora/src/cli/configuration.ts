@@ -70,6 +70,7 @@ export function readCliConfiguration(
     allowModelNetwork: parsed.allowModelNetwork || user?.allowModelNetwork === true,
     durabilityAcceptance: parsed.durabilityAcceptance,
     metadataLossAcceptance: parsed.metadataLossAcceptance,
+    dangerouslyBypassApprovals: parsed.dangerouslyBypassApprovals,
     ...(parsed.mcpConfigPath === undefined ? {} : { mcpConfigPath: parsed.mcpConfigPath }),
     allowMcpNetwork: parsed.allowMcpNetwork || user?.allowMcpNetwork === true || user?.network_access === true,
   };
@@ -106,6 +107,7 @@ export function parseConfigurationArgs(args: readonly string[]) {
   let metadataLossAcceptance = false;
   let mcpConfigPath: string | undefined;
   let allowMcpNetwork = false;
+  let dangerouslyBypassApprovals = false;
   const consumed = new Set<string>();
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
@@ -113,6 +115,11 @@ export function parseConfigurationArgs(args: readonly string[]) {
       if (consumed.has(arg)) throw new ConfigError();
       consumed.add(arg);
       allowModelNetwork = true;
+    } else if (arg === "--dangerously-bypass-approvals" || arg === "--dangerously-bypass-approvals-and-sandbox") {
+      // Invocation consent only: auto-approve every tool call. The Codex full
+      // name is accepted as an alias. Never persisted to configuration.
+      if (dangerouslyBypassApprovals) throw new ConfigError();
+      dangerouslyBypassApprovals = true;
     } else if (arg === "--accept-process-crash-durability") {
       // Not a config value: it is a per-invocation risk acknowledgement.
       if (consumed.has(arg)) throw new ConfigError();
@@ -172,6 +179,7 @@ export function parseConfigurationArgs(args: readonly string[]) {
     metadataLossAcceptance,
     mcpConfigPath,
     allowMcpNetwork,
+    dangerouslyBypassApprovals,
   };
 }
 
