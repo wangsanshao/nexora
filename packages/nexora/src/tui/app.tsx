@@ -85,6 +85,9 @@ const LARGE_PASTE_CHAR_THRESHOLD = 1000;
  */
 const VIEWPORT_SAFETY_ROWS = 1;
 
+/** Indent applied to a tool entry's diff details and output preview lines. */
+const BODY_INDENT = "    ";
+
 /** A cleared composer; shared so every reset lands on the same shape. */
 const EMPTY_COMPOSER: ComposerState = Object.freeze({ text: "", cursor: 0 });
 
@@ -258,14 +261,141 @@ export function entryLineCount(entry: TuiEntry, columns: number): number {
   if (entry.kind === "tool_call") {
     let rows = 1;
     if (entry.expanded === true) {
-      for (const detail of entry.details ?? []) rows += wrappedLineCount(`    ${detail}`, columns);
-      for (const output of entry.outputLines ?? []) rows += wrappedLineCount(`    ${output}`, columns);
+      for (const detail of entry.details ?? []) rows += wrappedLineCount(`${BODY_INDENT}${detail}`, columns);
+      for (const output of entry.outputLines ?? []) rows += wrappedLineCount(`${BODY_INDENT}${output}`, columns);
     }
     return rows;
   }
   let rows = wrappedLineCount(`${entryPrefixes[entry.kind]}${entry.text}`, columns);
-  for (const detail of entry.details ?? []) rows += wrappedLineCount(`    ${detail}`, columns);
+  for (const detail of entry.details ?? []) rows += wrappedLineCount(`${BODY_INDENT}${detail}`, columns);
   return rows;
+}
+
+/**
+ * One-line truncation notice rendered when a single entry is taller than its
+ * row budget. It says how many source lines were dropped (above, for tail-kept
+ * content; below, for head-kept content).
+ */
+function truncationHint(hidden: number): string {
+  return `… ${hidden} line${hidden === 1 ? "" : "s"} hidden`;
+}
+
+/** Rows one indented tool body line (diff detail or output preview) occupies. */
+function bodyLineRows(line: string, columns: number): number {
+  return wrappedLineCount(`${BODY_INDENT}${line}`, columns);
+}
+
+/**
+ * Keeps the newest (`tail` true) or oldest (`tail` false) source lines so the
+ * wrapped row count — each line prefixed by `indent` — fits within `maxRows`.
+ * A single over-wide line is clipped to the remaining rows (with a trailing
+ * `…`). Returns the kept lines and the number of source lines dropped.
+ */
+function truncateLines(
+  lines: readonly string[],
+  indent: string,
+  columns: number,
+  maxRows: number,
+  tail: boolean,
+): { readonly lines: readonly string[]; readonly hidden: number } {
+  const budget = Math.max(0, Math.floor(maxRows));
+  if (lines.length === 0) return { lines, hidden: 0 };
+  let total = 0;
+  for (const line of lines) total += wrappedLineCount(`${indent}${line}`, columns);
+  if (total <= budget) return { lines, hidden: 0 };
+
+  const width = Math.max(1, Math.floor(columns));
+  const indentCols = displayWidth(indent);
+  const kept: string[] = [];
+  let used = 0;
+  const take = (line: string): boolean => {
+    const cost = wrappedLineCount(`${indent}${line}`, columns);
+    if (cost <= budget - used) {
+      kept.push(line);
+      used += cost;
+      return true;
+    }
+    const remaining = budget - used;
+    if (remaining <= 0) return false;
+    kept.push(truncateToColumns(line, Math.max(0, remaining * width - indentCols)));
+    used = budget;
+    return true;
+  };
+
+  if (tail) {
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      if (!take(lines[index]!)) break;
+    }
+    kept.reverse();
+  } else {
+    for (let index = 0; index < lines.length; index += 1) {
+      if (!take(lines[index]!)) break;
+    }
+  }
+  return { lines: kept, hidden: lines.length - kept.length };
+}
+
+/**
+ * Truncates a text entry (user/agent/reasoning) so its rendered rows fit
+ * within `budget`, keeping the newest (tail) content. The one-line truncation
+ * notice is folded into the text as its first hard line when lines are dropped.
+ */
+function truncateTextEntry(entry: TuiEntry, columns: number, budget: number): TuiEntry {
+  // Only non-tool entries reach here; the caller narrows on `kind === "tool_call"`.
+  const prefix = entryPrefixes[entry.kind as Exclude<TuiEntry["kind"], "tool_call">];
+  const details = entry.details ?? [];
+  let detailsRows = 0;
+  for (const detail of details) detailsRows += bodyLineRows(detail, columns);
+  // Details (image placeholders) are only kept when the text still gets a row.
+  const keepDetails = detailsRows < budget;
+  const textRows = keepDetails ? budget - detailsRows : budget;
+  const contentRows = Math.max(0, textRows - 1); // reserve one row for the notice
+  const truncated = truncateLines(entry.text.split("\n"), prefix, columns, contentRows, true);
+  const text = truncated.hidden > 0
+    ? [truncationHint(truncated.hidden), ...truncated.lines].join("\n")
+    : truncated.lines.join("\n");
+  return { ...entry, text, ...(keepDetails ? { details } : { details: [] }) };
+}
+
+/**
+ * Truncates an expanded tool's body (diff details + output preview) so the
+ * entry fits within `budget`. The summary row is always kept; diff details
+ * keep their head and the output preview keeps its tail (the newest lines).
+ */
+function truncateExpandedTool(entry: TuiEntry, columns: number, budget: number): TuiEntry {
+  if (budget <= 1) return { ...entry, details: [], outputLines: [] };
+  const details = entry.details ?? [];
+  const outputLines = entry.outputLines ?? [];
+  const bodyBudget = budget - 1;
+  const detailsRows = details.reduce((sum, detail) => sum + bodyLineRows(detail, columns), 0);
+  const contentBudget = Math.max(0, bodyBudget - 1); // reserve one row for the notice
+  if (detailsRows <= contentBudget) {
+    const outBudget = contentBudget - detailsRows;
+    const out = truncateLines(outputLines, BODY_INDENT, columns, outBudget, true);
+    const keptOutput = out.hidden > 0 ? [truncationHint(out.hidden), ...out.lines] : out.lines;
+    return { ...entry, details, outputLines: keptOutput };
+  }
+  const det = truncateLines(details, BODY_INDENT, columns, contentBudget, false);
+  const keptDetails = det.hidden > 0 ? [...det.lines, truncationHint(det.hidden)] : det.lines;
+  return { ...entry, details: keptDetails, outputLines: [] };
+}
+
+/**
+ * Returns `entry` unchanged when it already fits within `maxRows` display
+ * rows, otherwise a copy truncated so `entryLineCount` never exceeds `maxRows`
+ * (clamped to at least one visible row). This is the per-entry counterpart to
+ * the entry-count virtualization: windowing decides *which* entries to show,
+ * this decides *how much* of a single entry to show.
+ */
+export function truncateEntryToRows(entry: TuiEntry, columns: number, maxRows: number): TuiEntry {
+  const budget = Math.max(1, Math.floor(maxRows));
+  if (entryLineCount(entry, columns) <= budget) return entry;
+  if (entry.kind === "tool_call") {
+    return entry.expanded === true
+      ? truncateExpandedTool(entry, columns, budget)
+      : entry; // a folded tool is one summary row and already fits
+  }
+  return truncateTextEntry(entry, columns, budget);
 }
 
 /**
@@ -298,7 +428,11 @@ export function windowTranscriptEntries(
     used += cost;
     start = index;
   }
-  if (start === end) start = end - 1; // keep at least the newest visible entry
+  if (start === end) {
+    // Keep at least the newest visible entry, truncated to fit the budget
+    // instead of rendering it whole and overflowing the frame.
+    return [truncateEntryToRows(entries[end - 1]!, columns, maxRows)];
+  }
   if (start === 0 && end === count) return entries;
   return entries.slice(start, end);
 }
@@ -325,7 +459,10 @@ export function windowEntriesFrom(
     used += cost;
     end = index + 1;
   }
-  if (end === startIndex) end = startIndex + 1; // keep at least the anchored entry
+  if (end === startIndex) {
+    // Keep at least the anchored entry, truncated to fit the budget.
+    return [truncateEntryToRows(entries[startIndex]!, columns, maxRows)];
+  }
   return entries.slice(startIndex, end);
 }
 

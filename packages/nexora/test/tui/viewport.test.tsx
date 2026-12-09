@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { render as renderInk } from "ink";
 
-import { TuiApp, entryLineCount, windowEntriesFrom, windowTranscriptEntries, wrappedLineCount } from "../../src/tui/app.js";
+import { TuiApp, entryLineCount, truncateEntryToRows, windowEntriesFrom, windowTranscriptEntries, wrappedLineCount } from "../../src/tui/app.js";
 import type { TuiSessionPort } from "../../src/tui/app.js";
 import type { TuiSessionView } from "../../src/tui/session.js";
 import type { TuiEntry } from "../../src/tui/transcript.js";
@@ -187,6 +187,70 @@ describe("windowTranscriptEntries", () => {
     // Same offset now ends at index 4, so the older window is still on screen.
     expect(windowTranscriptEntries(after, 2, 80, 2).map((entry) => entry.id)).toEqual(["2", "3"]);
   });
+
+  it("truncates only the newest entry's own height, not how far history scrolls", () => {
+    const long = agent("long", Array.from({ length: 40 }, (_, index) => `x${index}`).join("\n"));
+    const entries = [agent("0", "m0"), agent("1", "m1"), long];
+    // Following the newest entry truncates it to fit the budget.
+    const follow = windowTranscriptEntries(entries, 10, 80, 0);
+    expect(follow.map((entry) => entry.id)).toEqual(["long"]);
+    expect(entryLineCount(follow[0]!, 80)).toBeLessThanOrEqual(10);
+    // Scrolling up still pages back to the older entries unaffected.
+    expect(windowTranscriptEntries(entries, 10, 80, 1).map((entry) => entry.id)).toEqual(["0", "1"]);
+  });
+});
+
+describe("truncateEntryToRows", () => {
+  const longText = (lines: number): string => Array.from({ length: lines }, (_, index) => `line-${index}`).join("\n");
+
+  it("leaves an entry unchanged when it already fits", () => {
+    const entry = agent("a", "hello");
+    expect(truncateEntryToRows(entry, 80, 10)).toBe(entry);
+  });
+
+  it("truncates an over-tall agent entry to the budget, keeping the newest lines", () => {
+    const entry = agent("a", longText(89));
+    const truncated = truncateEntryToRows(entry, 80, 37);
+    expect(entryLineCount(truncated, 80)).toBeLessThanOrEqual(37);
+    // The newest content is kept, the oldest dropped, and a notice is shown.
+    expect(truncated.text).toContain("line-88");
+    expect(truncated.text).not.toContain("line-0");
+    expect(truncated.text).toContain("53 lines hidden");
+  });
+
+  it("never truncates an entry below one visible row", () => {
+    const truncated = truncateEntryToRows(agent("a", longText(89)), 80, 1);
+    expect(entryLineCount(truncated, 80)).toBe(1);
+  });
+
+  it("truncates a tool output preview by rows, adding a notice", () => {
+    const entry: TuiEntry = {
+      id: "t", kind: "tool_call", title: "run", text: "", expanded: true,
+      details: [], outputLines: longText(89).split("\n"),
+    };
+    const truncated = truncateEntryToRows(entry, 80, 37);
+    expect(entryLineCount(truncated, 80)).toBeLessThanOrEqual(37);
+    expect(truncated.outputLines?.[0]).toContain("lines hidden");
+    expect(truncated.outputLines).toContain("line-88");
+    expect(truncated.outputLines).not.toContain("line-0");
+  });
+
+  it("bounds an expanded tool's diff details and output preview together", () => {
+    const entry: TuiEntry = {
+      id: "t", kind: "tool_call", title: "apply_patch", text: "", expanded: true,
+      details: Array.from({ length: 20 }, (_, index) => `- diff ${index}`),
+      outputLines: Array.from({ length: 20 }, (_, index) => `out ${index}`),
+    };
+    const truncated = truncateEntryToRows(entry, 80, 12);
+    expect(entryLineCount(truncated, 80)).toBeLessThanOrEqual(12);
+  });
+
+  it("clips a single over-wide line so it wraps to at most the budget", () => {
+    // One line with no newlines that would wrap far beyond the budget.
+    const entry = agent("a", "x".repeat(1000));
+    const truncated = truncateEntryToRows(entry, 80, 5);
+    expect(entryLineCount(truncated, 80)).toBeLessThanOrEqual(5);
+  });
 });
 
 describe("windowEntriesFrom", () => {
@@ -316,6 +380,35 @@ describe("transcript viewport virtualization", () => {
     const content = stripAnsi(stdout.frames.find((frame) => stripAnsi(frame).includes("message-1")) ?? "");
     expect(content).toContain("message-1");
     expect(content).toContain("Ask nexora");
+
+    instance.unmount();
+    await instance.waitUntilExit();
+    instance.cleanup();
+  });
+
+  it("truncates a single over-tall entry so the frame stays within the terminal", async () => {
+    const text = Array.from({ length: 89 }, (_, index) => `line-${String(index).padStart(2, "0")}`).join("\n");
+    const entries = [agent("agent-0", text)];
+    const session = {
+      view: () => baseView({ entries }),
+      onChange: () => () => undefined,
+    } as unknown as TuiSessionPort;
+    const { instance, stdout } = renderViewport(59, session);
+
+    await instance.waitUntilRenderFlush();
+    await waitForFrame(() => stdout.frames.some((frame) => stripAnsi(frame).includes("line-88")));
+    await flush();
+
+    const content = stripAnsi(stdout.frames.find((frame) => stripAnsi(frame).includes("line-88")) ?? "");
+    // The newest line is kept, the oldest is truncated away, and a notice shows.
+    expect(content).toContain("line-88");
+    expect(content).not.toContain("line-00");
+    expect(content).toContain("lines hidden");
+    // The frame stays at or below the terminal height, so Ink never takes its
+    // fullscreen overflow clear path.
+    expect(content.replace(/\n$/, "").split("\n").length).toBeLessThanOrEqual(59);
+    const clearTerminal = "\u001b[2J\u001b[3J\u001b[H";
+    expect(stdout.frames.some((frame) => frame.includes(clearTerminal))).toBe(false);
 
     instance.unmount();
     await instance.waitUntilExit();
