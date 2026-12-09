@@ -141,6 +141,13 @@ export interface ConfigCommands {
 export interface ConfigTui {
   /** Ordered footer items; absent means the default list. */
   readonly statusLine?: readonly TuiStatusItem[];
+  /**
+   * Enter the terminal's alternate screen buffer while the TUI runs (Codex
+   * `alternate_screen`). Absent means on; set `false` to keep the terminal's
+   * scrollback, at the cost of Ink's bottom-anchored repaints drifting when the
+   * operator scrolls.
+   */
+  readonly alternateScreen?: boolean;
 }
 
 export interface ConfigPatch {
@@ -520,6 +527,9 @@ const tuiJsonSchema: JsonValue = {
     statusLine: statusLineJsonSchema,
     // Codex spelling of `statusLine`; the entry vocabulary is still nexora's.
     status_line: statusLineJsonSchema,
+    alternateScreen: { type: "boolean" },
+    // Codex spelling of `alternateScreen`.
+    alternate_screen: { type: "boolean" },
   },
 };
 
@@ -539,7 +549,7 @@ function parseStatusLine(raw: unknown): TuiStatusItem[] {
 function parseTuiField(value: unknown): ConfigTui {
   const record = requireRecord(value);
   for (const key of Object.keys(record)) {
-    if (key === "statusLine" || key === "status_line") continue;
+    if (key === "statusLine" || key === "status_line" || key === "alternateScreen" || key === "alternate_screen") continue;
     // Recognised Codex keys get their own code; anything else is a typo.
     if (codexUnsupportedTuiKeys.has(key)) throw unsupportedKey(`tui.${key}`);
     throw new ConfigError();
@@ -548,7 +558,16 @@ function parseTuiField(value: unknown): ConfigTui {
   const snake = record["status_line"] === undefined ? undefined : parseStatusLine(record["status_line"]);
   if (camel !== undefined && snake !== undefined && camel.join("\0") !== snake.join("\0")) throw new ConfigError();
   const items = camel ?? snake;
-  return items === undefined ? freeze({}) : freeze({ statusLine: items });
+  const alternateCamel = record["alternateScreen"];
+  const alternateSnake = record["alternate_screen"];
+  if (alternateCamel !== undefined && typeof alternateCamel !== "boolean") throw new ConfigError();
+  if (alternateSnake !== undefined && typeof alternateSnake !== "boolean") throw new ConfigError();
+  if (alternateCamel !== undefined && alternateSnake !== undefined && alternateCamel !== alternateSnake) throw new ConfigError();
+  const alternate = alternateCamel ?? alternateSnake;
+  return freeze({
+    ...(items === undefined ? {} : { statusLine: items }),
+    ...(alternate === undefined ? {} : { alternateScreen: alternate }),
+  });
 }
 
 const commandsJsonSchema: JsonValue = {

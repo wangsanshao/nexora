@@ -333,6 +333,45 @@ describe("TuiApp", () => {
     expect(await running).toBe(130);
     expect(stdin.isRaw).toBe(false);
   });
+
+  it("enters the alternate screen before rendering and leaves it after exit", async () => {
+    const session = new FakeSession(baseView());
+    const stdin = new FakeStdin();
+    const stdout = new FakeStdout(80);
+    let ready!: () => void;
+    const mounted = new Promise<void>((resolve) => { ready = resolve; });
+    const running = renderTui({ session, interactive: true, patchConsole: false,
+      stdin: stdin as unknown as NodeJS.ReadStream, stdout: stdout as unknown as NodeJS.WriteStream,
+      stderr: new FakeStdout(80) as unknown as NodeJS.WriteStream,
+      onReady: ready,
+    });
+    await mounted;
+    stdin.feed("\u0003");
+    expect(await running).toBe(130);
+    // Enter precedes every Ink frame (and its bracketed-paste toggle), and exit
+    // trails Ink's own cleanup, so the screen is private for the whole session.
+    expect(stdout.protocol).toContain("\u001b[?1049h");
+    expect(stdout.protocol).toContain("\u001b[?1049l");
+    expect(stdout.protocol.indexOf("\u001b[?1049h")).toBeLessThan(stdout.protocol.indexOf("\u001b[?1049l"));
+  });
+
+  it("skips the alternate screen when alternateScreen is false", async () => {
+    const session = new FakeSession(baseView());
+    const stdin = new FakeStdin();
+    const stdout = new FakeStdout(80);
+    let ready!: () => void;
+    const mounted = new Promise<void>((resolve) => { ready = resolve; });
+    const running = renderTui({ session, interactive: true, patchConsole: false, alternateScreen: false,
+      stdin: stdin as unknown as NodeJS.ReadStream, stdout: stdout as unknown as NodeJS.WriteStream,
+      stderr: new FakeStdout(80) as unknown as NodeJS.WriteStream,
+      onReady: ready,
+    });
+    await mounted;
+    stdin.feed("\u0003");
+    expect(await running).toBe(130);
+    expect(stdout.protocol).not.toContain("\u001b[?1049h");
+    expect(stdout.protocol).not.toContain("\u001b[?1049l");
+  });
   it("renders the transcript, composer and degraded sandbox notice", () => {
     const session = new FakeSession(
       baseView({

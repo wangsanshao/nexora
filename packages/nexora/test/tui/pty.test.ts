@@ -152,6 +152,8 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
       expect(harness.clean()).toContain("Ask nexora to do anything");
       expect(harness.clean()).toContain("ready · scripted-chat · Enter sends");
       expect(harness.raw()).toContain("\u001b[?25l");
+      // The TUI owns a private screen so scrollback can not offset Ink's repaints.
+      expect(harness.raw()).toContain("\u001b[?1049h");
 
       const beforeResize = harness.raw().length;
       harness.term.resize(120, 30);
@@ -164,6 +166,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
       const exit = await harness.exited;
       expect(exit.exitCode).toBe(130);
       expect(harness.raw()).toContain("\u001b[?25h");
+      expect(harness.raw()).toContain("\u001b[?1049l");
     } finally {
       harness.dispose();
     }

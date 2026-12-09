@@ -875,7 +875,17 @@ export interface RenderTuiOptions {
   /** Ordered footer items from configuration; absent keeps the default. */
   readonly statusLine?: readonly TuiStatusItem[];
   readonly welcome?: TuiWelcome;
+  /**
+   * Enter the terminal's alternate screen buffer for the lifetime of the TUI
+   * (Codex `alternate_screen`). Absent means on. When off, the terminal keeps
+   * its scrollback and Ink's bottom-anchored repaints drift if the operator
+   * scrolls; when on, the TUI owns a private screen that restores on exit.
+   */
+  readonly alternateScreen?: boolean;
 }
+
+const ALT_SCREEN_ENTER = "\u001b[?1049h";
+const ALT_SCREEN_EXIT = "\u001b[?1049l";
 
 function resolveColumns(columns: number | undefined): number {
   if (typeof columns === "number" && Number.isFinite(columns) && columns > 0) return Math.floor(columns);
@@ -886,6 +896,11 @@ export async function renderTui(options: RenderTuiOptions): Promise<number> {
   if (options.startupSignal?.aborted) return 130;
   const result = { code: 0 };
   let instance: ReturnType<typeof render> | undefined;
+  const stdout = options.stdout ?? process.stdout;
+  // The alternate screen only makes sense on a real terminal, and the operator
+  // can opt back into the scrollback-backed default (Codex `alternate_screen`).
+  const enterAltScreen = options.alternateScreen !== false && stdout.isTTY === true;
+  if (enterAltScreen) stdout.write(ALT_SCREEN_ENTER);
   const onAbort = (): void => {
     result.code = 130;
     instance?.unmount();
@@ -917,6 +932,9 @@ export async function renderTui(options: RenderTuiOptions): Promise<number> {
     await instance.waitUntilExit();
     return result.code;
   } finally {
+    // Restore the screen on every exit path (normal, Ctrl+C, abort, or a render
+    // that threw before mounting), after Ink has flushed its own cleanup.
+    if (enterAltScreen) stdout.write(ALT_SCREEN_EXIT);
     options.startupSignal?.removeEventListener("abort", onAbort);
   }
 }

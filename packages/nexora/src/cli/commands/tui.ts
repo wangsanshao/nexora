@@ -203,6 +203,9 @@ export async function runTuiCommand(args: readonly string[], io: CliIo, options:
       ...(options.resolvedConfig?.config.tui?.statusLine === undefined
         ? {}
         : { statusLine: options.resolvedConfig.config.tui.statusLine }),
+      ...(options.resolvedConfig?.config.tui?.alternateScreen === undefined
+        ? {}
+        : { alternateScreen: options.resolvedConfig.config.tui.alternateScreen }),
       stdin,
     });
   } catch (error) {

@@ -369,8 +369,16 @@ describe("tui", () => {
     expect(resolveConfig({ defaults, project: parseConfigPatch({ tui: { status_line: ["model"] } }) }).config.tui).toEqual({ statusLine: ["model"] });
   });
 
+  it("accepts Codex's alternate_screen switch", () => {
+    expect(parseConfigPatch({ tui: { alternate_screen: false } })).toEqual({ tui: { alternateScreen: false } });
+    expect(parseConfigPatch({ tui: { alternate_screen: true } })).toEqual({ tui: { alternateScreen: true } });
+    expect(resolveConfig({ defaults, user: parseConfigPatch({ tui: { alternate_screen: false } }) }).config.tui)
+      .toEqual({ alternateScreen: false });
+    expect(codeOf(() => parseConfigPatch({ tui: { alternate_screen: "no" } }))).toBe("CONFIG_INVALID");
+  });
+
   it("reports every other recognised Codex tui key as unsupported and unknown ones as invalid", () => {
-    expect(codexUnsupportedTuiKeys.size).toBe(36);
+    expect(codexUnsupportedTuiKeys.size).toBe(35);
     for (const key of codexUnsupportedTuiKeys) {
       const error = errorOf(() => parseConfigPatch({ tui: { [key]: secret } }));
       expect(error.code, key).toBe("CONFIG_UNSUPPORTED_KEY");

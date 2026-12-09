@@ -14,6 +14,8 @@ export class FakeStdout extends EventEmitter {
   rows = 24;
   isTTY = true;
   readonly frames: string[] = [];
+  /** Terminal protocol control writes, kept apart from render frames. */
+  readonly protocol: string[] = [];
 
   constructor(columns: number) {
     super();
@@ -21,10 +23,14 @@ export class FakeStdout extends EventEmitter {
   }
 
   write(frame: string): boolean {
-    // Ink's bracketed-paste mode toggles (from `usePaste`) are terminal
-    // protocol control writes, not render output, so they must not count as
-    // frames.
-    if (frame === "\u001B[?2004h" || frame === "\u001B[?2004l") return true;
+    // Terminal protocol control writes (bracketed-paste mode toggles from
+    // `usePaste`, alternate-screen enter/exit from `renderTui`) are not render
+    // output, so they must not count as frames.
+    if (frame === "\u001B[?2004h" || frame === "\u001B[?2004l"
+      || frame === "\u001B[?1049h" || frame === "\u001B[?1049l") {
+      this.protocol.push(frame);
+      return true;
+    }
     this.frames.push(String(frame));
     return true;
   }

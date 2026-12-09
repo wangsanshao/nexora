@@ -18,6 +18,8 @@ export interface RunTuiOptions {
   readonly openThread?: (threadId: ThreadId) => Promise<AgentClient>;
   /** Ordered footer items from configuration. */
   readonly statusLine?: readonly TuiStatusItem[];
+  /** Enter the terminal's alternate screen buffer; absent means on (Codex `alternate_screen`). */
+  readonly alternateScreen?: boolean;
   /** Models reachable through `/model`, with the one the client opened with. */
   readonly models?: {
     readonly current: { readonly provider: string; readonly id: string };
@@ -93,6 +95,7 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
       ...(options.startupSignal ? { startupSignal: options.startupSignal } : {}),
       ...(options.onReady ? { onReady: options.onReady } : {}),
       ...(options.statusLine ? { statusLine: options.statusLine } : {}),
+      ...(options.alternateScreen === undefined ? {} : { alternateScreen: options.alternateScreen }),
       ...(options.welcome ? { welcome: options.welcome } : {}),
     });
   } finally {

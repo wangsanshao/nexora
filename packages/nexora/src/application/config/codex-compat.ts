@@ -74,13 +74,13 @@ const unsupportedTopLevel = [
 
 export const codexUnsupportedTopLevelKeys: ReadonlySet<string> = new Set(unsupportedTopLevel);
 
-/** `[tui]` keys other than the one nexora implements (`status_line`). */
+/** `[tui]` keys other than the ones nexora implements (`status_line`, `alternate_screen`). */
 const unsupportedTuiKeys = [
   "default_hosts", "notifications", "notification_method", "notification_condition", "animations",
   "screen_reader_detection_done", "effects", "rendering", "show_tooltips", "show_server_version_notice",
   "auto_recap", "disable_paste_burst", "vim_mode_default", "question_esc_back", "raw_output_mode",
   "fullscreen_transcript", "collapse_turn_details", "sidebar_width_percent", "mouse_scroll_speed",
-  "copy_on_select", "copy_on_select_clear_selection", "right_click_paste", "alternate_screen",
+  "copy_on_select", "copy_on_select_clear_selection", "right_click_paste",
   "status_line_provider", "status_line_use_colors", "terminal_title", "theme", "pet", "pet_anchor",
   "session_picker_view", "agents_overview_grouping", "resume_cwd", "keymap", "presets",
   "model_availability_nux", "terminal_resize_reflow_max_rows",
