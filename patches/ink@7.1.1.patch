@@ -1,0 +1,293 @@
+diff --git a/build/log-update.js b/build/log-update.js
+index cdb5fc41f158304c4c4f230a765065ab1fe0a2f7..b03b3db8d8a03c24bad7dd657cd7f50a9d1cd680 100644
+--- a/build/log-update.js
++++ b/build/log-update.js
+@@ -1,6 +1,8 @@
++import process from 'node:process';
+ import ansiEscapes from 'ansi-escapes';
+ import cliCursor from 'cli-cursor';
+ import { cursorPositionChanged, buildCursorSuffix, buildCursorOnlySequence, buildReturnToBottomPrefix, hideCursorEscape, } from './cursor-helpers.js';
++import { ansiCodesToString, diffAnsiCodes, styledCharsFromTokens, styledCharsToString, tokenize, } from '@alcalzone/ansi-tokenize';
+ // Count visible lines in a string, ignoring the trailing empty element
+ // that `split('\n')` produces when the string ends with '\n'.
+ const visibleLineCount = (lines, str) => str.endsWith('\n') ? lines.length - 1 : lines.length;
+@@ -243,8 +245,279 @@ const createIncremental = (stream, { showCursor = false } = {}) => {
+     render.willRender = (str) => hasChanges(str, getActiveCursor());
+     return render;
+ };
++// ---------------------------------------------------------------------------
++// NEXORA FORK: cell-level diff with a front/back double buffer.
++//
++// `createIncremental` above only compares whole lines (`nextLines[i] ===
++// previousLines[i]`) and rewrites a changed line in full with
++// `cursorTo(0) + line + eraseEndLine`. This fork adds a cell-level engine that
++// re-tokenizes Ink's ANSI output back into per-cell styled chars (the exact
++// inverse of `output.js`, via the same `@alcalzone/ansi-tokenize` package) and
++// writes only the cells that changed, with minimal SGR transitions via
++// `diffAnsiCodes`. Two buffers are kept: `previousCells` (back frame, what is
++// on screen) and `nextCells` (front frame, the target); after each render the
++// front frame becomes the back frame.
++//
++// Enabled only for the incremental path, gated by `NEXORA_TUI_CELL_DIFF`
++// (default on; set `NEXORA_TUI_CELL_DIFF=0` to fall back to stock Ink).
++// ---------------------------------------------------------------------------
++const resetStyleEscape = '\u001B[0m';
++const stylesEqual = (a, b) => {
++    if (a.length !== b.length) {
++        return false;
++    }
++    for (let i = 0; i < a.length; i++) {
++        if (a[i].code !== b[i].code || a[i].endCode !== b[i].endCode) {
++            return false;
++        }
++    }
++    return true;
++};
++const cellsEqual = (a, b) => {
++    if (a === undefined || b === undefined) {
++        return a === b;
++    }
++    return (a.value === b.value &&
++        a.fullWidth === b.fullWidth &&
++        stylesEqual(a.styles, b.styles));
++};
++// Tokenize the frame string into per-row arrays of styled cells. `visibleCount`
++// drops the trailing empty element produced by the frame's trailing newline.
++const tokenizeFrame = (str, visibleCount) => {
++    const lines = str.split('\n');
++    const rows = [];
++    for (let i = 0; i < visibleCount; i++) {
++        rows.push(styledCharsFromTokens(tokenize(lines[i] ?? '')));
++    }
++    return rows;
++};
++const rowHasWideChar = (row) => row.some((cell) => cell.fullWidth);
++const wholeLine = (nextRow, isLastLine, hasTrailingNewline) => {
++    return (ansiEscapes.cursorTo(0) +
++        styledCharsToString(nextRow) +
++        ansiEscapes.eraseEndLine +
++        (isLastLine && !hasTrailingNewline ? '' : '\n'));
++};
++// Cell-level diff of a single row. Only the ASCII path below does a true
++// cell-by-cell diff; wide-char rows and rows where most cells changed fall back
++// to a whole-line rewrite (the line-level engine's behavior), because a dense
++// change means the previous and next rows are unrelated (e.g. a layout shift
++// moved a completely different line into this row) and skipping "matching"
++// cells is then unsound.
++const diffRow = (prevRow, nextRow, isLastLine, hasTrailingNewline) => {
++    if (rowHasWideChar(prevRow) || rowHasWideChar(nextRow)) {
++        return wholeLine(nextRow, isLastLine, hasTrailingNewline);
++    }
++    const width = Math.max(prevRow.length, nextRow.length);
++    let changed = 0;
++    for (let column = 0; column < width; column++) {
++        if (!cellsEqual(prevRow[column], nextRow[column])) {
++            changed += 1;
++        }
++    }
++    if (changed * 2 > width) {
++        return wholeLine(nextRow, isLastLine, hasTrailingNewline);
++    }
++    const parts = [];
++    // Anchor the cursor at column 0 of the row. A bare `\n` from the previous
++    // row's line feed keeps the column on terminals without ONLCR (e.g. pty),
++    // so without this the first changed cell would land on the wrong column.
++    parts.push(ansiEscapes.cursorTo(0));
++    // Reset to a known SGR baseline: the previous row's last write may have
++    // left the terminal in a non-default style, and `diffAnsiCodes` needs a
++    // reliable `from` state to compute minimal transitions.
++    parts.push(resetStyleEscape);
++    let style = [];
++    let cursorColumn = 0;
++    for (let column = 0; column < width; column++) {
++        const prevCell = prevRow[column];
++        const nextCell = nextRow[column];
++        const targetStyle = nextCell ? nextCell.styles : [];
++        // Style transitions are emitted even across unchanged cells so the
++        // terminal SGR stays aligned with the on-screen cells.
++        if (!stylesEqual(style, targetStyle)) {
++            parts.push(ansiCodesToString(diffAnsiCodes(style, targetStyle)));
++            style = targetStyle;
++        }
++        if (!cellsEqual(prevCell, nextCell)) {
++            if (cursorColumn !== column) {
++                parts.push(ansiEscapes.cursorTo(column));
++                cursorColumn = column;
++            }
++            if (nextCell) {
++                parts.push(nextCell.value);
++                cursorColumn = column + 1;
++            }
++        }
++    }
++    // Erase leftover columns when the row shrank.
++    if (nextRow.length < prevRow.length) {
++        parts.push(ansiEscapes.cursorTo(nextRow.length) + ansiEscapes.eraseEndLine);
++    }
++    if (!isLastLine || hasTrailingNewline) {
++        parts.push('\n');
++    }
++    return parts.join('');
++};
++const createCellDiff = (stream, { showCursor = false } = {}) => {
++    let previousLines = [];
++    let previousCells = [];
++    let previousOutput = '';
++    let hasHiddenCursor = false;
++    let cursorPosition;
++    let cursorDirty = false;
++    let previousCursorPosition;
++    let cursorWasShown = false;
++    const getActiveCursor = () => (cursorDirty ? cursorPosition : undefined);
++    const hasChanges = (str, activeCursor) => {
++        const cursorChanged = cursorPositionChanged(activeCursor, previousCursorPosition);
++        return str !== previousOutput || cursorChanged;
++    };
++    const render = (str) => {
++        if (!showCursor && !hasHiddenCursor) {
++            cliCursor.hide(stream);
++            hasHiddenCursor = true;
++        }
++        const activeCursor = getActiveCursor();
++        cursorDirty = false;
++        const cursorChanged = cursorPositionChanged(activeCursor, previousCursorPosition);
++        if (!hasChanges(str, activeCursor)) {
++            return false;
++        }
++        const nextLines = str.split('\n');
++        const visibleCount = visibleLineCount(nextLines, str);
++        const previousVisible = visibleLineCount(previousLines, previousOutput);
++        if (str === previousOutput && cursorChanged) {
++            stream.write(buildCursorOnlySequence({
++                cursorWasShown,
++                previousLineCount: previousLines.length,
++                previousCursorPosition,
++                visibleLineCount: visibleCount,
++                cursorPosition: activeCursor,
++            }));
++            previousCursorPosition = activeCursor ? { ...activeCursor } : undefined;
++            cursorWasShown = activeCursor !== undefined;
++            return true;
++        }
++        const returnPrefix = buildReturnToBottomPrefix(cursorWasShown, previousLines.length, previousCursorPosition);
++        // First frame (or after a clear): full write, no diff possible.
++        if (str === '\n' || previousOutput.length === 0) {
++            const cursorSuffix = buildCursorSuffix(visibleCount, activeCursor);
++            stream.write(returnPrefix +
++                ansiEscapes.eraseLines(previousLines.length) +
++                str +
++                cursorSuffix);
++            previousOutput = str;
++            previousLines = nextLines;
++            previousCells = tokenizeFrame(str, visibleCount);
++            previousCursorPosition = activeCursor ? { ...activeCursor } : undefined;
++            cursorWasShown = activeCursor !== undefined;
++            return true;
++        }
++        const hasTrailingNewline = str.endsWith('\n');
++        const buffer = [];
++        buffer.push(returnPrefix);
++        // Row navigation is identical to the line-level engine: `eraseLines`
++        // for a shrinking frame, otherwise `cursorUp` to the first line.
++        if (visibleCount < previousVisible) {
++            const previousHadTrailingNewline = previousOutput.endsWith('\n');
++            const extraSlot = previousHadTrailingNewline ? 1 : 0;
++            buffer.push(ansiEscapes.eraseLines(previousVisible - visibleCount + extraSlot), ansiEscapes.cursorUp(visibleCount));
++        }
++        else {
++            buffer.push(ansiEscapes.cursorUp(previousLines.length - 1));
++        }
++        const nextCells = tokenizeFrame(str, visibleCount);
++        // When the frame grows or shrinks the rows are no longer aligned with
++        // the previous frame (a line inserted or removed shifts everything
++        // below it), so per-cell comparison is unsound. Rewrite every changed
++        // row in full, exactly like the line-level engine, and reserve the
++        // cell-level diff for same-height frames (streaming, blink, edits).
++        const lineCountChanged = visibleCount !== previousVisible;
++        for (let i = 0; i < visibleCount; i++) {
++            const isLastLine = i === visibleCount - 1;
++            if (nextLines[i] === previousLines[i]) {
++                if (!isLastLine || hasTrailingNewline) {
++                    buffer.push(ansiEscapes.cursorNextLine);
++                }
++                continue;
++            }
++            if (lineCountChanged) {
++                buffer.push(wholeLine(nextCells[i] ?? [], isLastLine, hasTrailingNewline));
++            }
++            else {
++                buffer.push(diffRow(previousCells[i] ?? [], nextCells[i] ?? [], isLastLine, hasTrailingNewline));
++            }
++        }
++        const cursorSuffix = buildCursorSuffix(visibleCount, activeCursor);
++        buffer.push(cursorSuffix);
++        stream.write(buffer.join(''));
++        previousOutput = str;
++        previousLines = nextLines;
++        // Double buffer swap: the front frame becomes the back frame.
++        previousCells = nextCells;
++        previousCursorPosition = activeCursor ? { ...activeCursor } : undefined;
++        cursorWasShown = activeCursor !== undefined;
++        return true;
++    };
++    render.clear = () => {
++        const prefix = buildReturnToBottomPrefix(cursorWasShown, previousLines.length, previousCursorPosition);
++        stream.write(prefix + ansiEscapes.eraseLines(previousLines.length));
++        previousOutput = '';
++        previousLines = [];
++        previousCells = [];
++        previousCursorPosition = undefined;
++        cursorWasShown = false;
++    };
++    render.done = () => {
++        previousOutput = '';
++        previousLines = [];
++        previousCells = [];
++        previousCursorPosition = undefined;
++        cursorWasShown = false;
++        if (!showCursor) {
++            cliCursor.show(stream);
++            hasHiddenCursor = false;
++        }
++    };
++    render.reset = () => {
++        previousOutput = '';
++        previousLines = [];
++        previousCells = [];
++        previousCursorPosition = undefined;
++        cursorWasShown = false;
++    };
++    render.sync = (str) => {
++        const activeCursor = cursorDirty ? cursorPosition : undefined;
++        cursorDirty = false;
++        const lines = str.split('\n');
++        const count = visibleLineCount(lines, str);
++        previousOutput = str;
++        previousLines = lines;
++        previousCells = tokenizeFrame(str, count);
++        if (!activeCursor && cursorWasShown) {
++            stream.write(hideCursorEscape);
++        }
++        if (activeCursor) {
++            stream.write(buildCursorSuffix(count, activeCursor));
++        }
++        previousCursorPosition = activeCursor ? { ...activeCursor } : undefined;
++        cursorWasShown = activeCursor !== undefined;
++    };
++    render.setCursorPosition = (position) => {
++        cursorPosition = position;
++        cursorDirty = true;
++    };
++    render.isCursorDirty = () => cursorDirty;
++    render.willRender = (str) => hasChanges(str, getActiveCursor());
++    return render;
++};
++const isCellDiffEnabled = () => process.env['NEXORA_TUI_CELL_DIFF'] !== '0';
+ const create = (stream, { showCursor = false, incremental = false } = {}) => {
+     if (incremental) {
++        if (isCellDiffEnabled()) {
++            return createCellDiff(stream, { showCursor });
++        }
+         return createIncremental(stream, { showCursor });
+     }
+     return createStandard(stream, { showCursor });

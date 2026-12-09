@@ -4,6 +4,9 @@ settings:
   autoInstallPeers: false
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  ink@7.1.1: 6b3d5a1eb25b8e21b33bb698459b93701f96af9899bf6949b9168b712a59e148
+
 importers:
 
   .:
@@ -31,7 +34,7 @@ importers:
         version: 4.9.0
       ink:
         specifier: 7.1.1
-        version: 7.1.1(@types/react@19.2.18)(react@19.2.8)
+        version: 7.1.1(patch_hash=6b3d5a1eb25b8e21b33bb698459b93701f96af9899bf6949b9168b712a59e148)(@types/react@19.2.18)(react@19.2.8)
       ink-testing-library:
         specifier: 4.0.0
         version: 4.0.0(@types/react@19.2.18)
@@ -2348,7 +2351,7 @@ snapshots:
     optionalDependencies:
       '@types/react': 19.2.18
 
-  ink@7.1.1(@types/react@19.2.18)(react@19.2.8):
+  ink@7.1.1(patch_hash=6b3d5a1eb25b8e21b33bb698459b93701f96af9899bf6949b9168b712a59e148)(@types/react@19.2.18)(react@19.2.8):
     dependencies:
       '@alcalzone/ansi-tokenize': 0.3.0
       ansi-escapes: 7.3.0
