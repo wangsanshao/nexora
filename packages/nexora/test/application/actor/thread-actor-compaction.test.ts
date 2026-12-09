@@ -18,6 +18,7 @@ import {
   turnId,
 } from "../../../src/domain/model.js";
 import { ContextBudgetError } from "../../../src/application/agent/context-budget.js";
+import { StepSnapshotLimitError } from "../../../src/application/actor/step-snapshot-capture.js";
 import { hashText } from "../../../src/domain/canonical-hash.js";
 import { STORED_STEP_SNAPSHOT_LIMITS } from "../../../src/domain/step-snapshot.js";
 import type { ThreadRecord } from "../../../src/domain/records.js";
@@ -555,3 +556,118 @@ class BarrierFailingCheckpointJournal implements ThreadJournal {
     return this.delegate.close();
   }
 }
+
+/** 1 token per item keeps a large window far below any token threshold. */
+const tinyEstimator: TokenEstimator = {
+  estimateText: () => 0,
+  estimateItem: () => 1,
+  estimateItems: (items) => items.length,
+  estimateFragments: () => 0,
+  estimateToolSpecs: () => 0,
+};
+
+function createItemCountActor(
+  journal: ThreadJournal,
+  maxContextItems: number,
+  extraBudget: { readonly keepLatestItems?: number } = {},
+): ThreadActor {
+  return new ThreadActor({
+    threadId: THREAD_ID,
+    mailboxCapacity: 16,
+    completedResultCapacity: 16,
+    journal,
+    clock: new FakeClock("2026-01-01T00:00:00.000Z"),
+    recordIds: new DeterministicIdSource("record", 1),
+    internalCommandIds: new DeterministicIdSource("internal-command", 1),
+    stepSnapshotMaterialSource: materialSource,
+    stepSnapshotLimits: { ...STORED_STEP_SNAPSHOT_LIMITS, maxContextItems },
+    maxPendingSteerItems: 4,
+    maxPendingSteerBytes: 1024,
+    maxSteerItemBytes: 256,
+    contextBudget: {
+      estimator: tinyEstimator,
+      contextWindowTokens: 1_000_000,
+      reserveOutputTokens: 0,
+      compactAtRatio: 0.8,
+      ...(extraBudget.keepLatestItems === undefined ? {} : { keepLatestItems: extraBudget.keepLatestItems }),
+    },
+  });
+}
+
+/** Appends many tiny assistant messages before capturing the second step, then reports any capture error. */
+async function runManyItemTurn(actor: ThreadActor, itemCount: number): Promise<unknown> {
+  let captured: unknown = null;
+  await actor.startTurnTask(TURN_ID, CORRELATION, {
+    run: async ({ startSamplingStep, completeSamplingStep, commandSink }: TurnTaskContext) => {
+      await startSamplingStep(STEP_ONE, 1);
+      for (let index = 0; index < itemCount; index += 1) {
+        await commandSink.submit({
+          commandId: commandId(`append-${index}`),
+          causationId: null,
+          correlationId: CORRELATION,
+          command: {
+            type: "modelItem.append",
+            item: {
+              itemType: "assistant_message",
+              itemId: modelItemId(`assistant-${index}`),
+              threadId: THREAD_ID,
+              turnId: TURN_ID,
+              stepId: STEP_ONE,
+              text: `reply ${index}`,
+            },
+          },
+        });
+      }
+      await completeSamplingStep(STEP_ONE, null, null);
+      try {
+        await startSamplingStep(STEP_TWO, 2);
+      } catch (error) {
+        captured = error;
+      }
+      return { type: "failed", failure: { code: "done", message: "fixture complete" } };
+    },
+  });
+  await actor.waitForTurnTask();
+  return captured;
+}
+
+describe("ThreadActor item-count-driven compaction", () => {
+  it("compacts on item count alone when many tiny items fill the window below the token threshold", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const actor = createItemCountActor(journal, 10);
+    await prepareTurn(actor);
+    const error = await runManyItemTurn(actor, 30);
+
+    // The second capture succeeds (no step_snapshot_limit_exceeded) because the
+    // item count alone triggered a compaction first.
+    expect(error).toBeNull();
+    expect(journal.readAll().some((record) => record.payload.type === "context.compacted")).toBe(true);
+    const stepTwo = actor.state()!.samplingSteps[1]!.snapshot;
+    expect(stepTwo.context.itemIds.length).toBeLessThanOrEqual(10);
+    await actor.stop();
+  });
+
+  it("does not compact a window that fits the item cap", async () => {
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const actor = createItemCountActor(journal, 100);
+    await prepareTurn(actor);
+    const error = await runManyItemTurn(actor, 3);
+
+    expect(error).toBeNull();
+    expect(journal.readAll().some((record) => record.payload.type === "context.compacted")).toBe(false);
+    await actor.stop();
+  });
+
+  it("still hard-fails with step_snapshot_limit_exceeded when retention cannot fit the cap", async () => {
+    // maxContextItems=4 but keepLatestItems=10 forces the plan to retain more
+    // items than the snapshot cap, so the cap remains a true last line of defense.
+    const journal = new InMemoryThreadJournal(THREAD_ID);
+    const actor = createItemCountActor(journal, 4, { keepLatestItems: 10 });
+    await prepareTurn(actor);
+    const error = await runManyItemTurn(actor, 20);
+
+    expect(error).toBeInstanceOf(StepSnapshotLimitError);
+    expect(error).toMatchObject({ code: "step_snapshot_limit_exceeded" });
+    await actor.stop();
+  });
+});

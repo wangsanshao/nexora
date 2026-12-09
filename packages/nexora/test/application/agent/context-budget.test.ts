@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { assertContextBudgetPolicy, decideContextBudget } from "../../../src/application/agent/context-budget.js";
+import { assertContextBudgetPolicy, decideContextBudget, resolveContextItemCompactionThreshold } from "../../../src/application/agent/context-budget.js";
 import type { TokenEstimator } from "../../../src/ports/token-estimator.js";
 
 const estimator: TokenEstimator = {
@@ -25,6 +25,21 @@ describe("assertContextBudgetPolicy", () => {
     expect(() =>
       assertContextBudgetPolicy({ estimator, contextWindowTokens: 100, compactOnModelSwitch: true }),
     ).not.toThrow();
+  });
+});
+
+describe("resolveContextItemCompactionThreshold", () => {
+  it("resolves the item-count compaction threshold as 80% of the context item cap", () => {
+    expect(resolveContextItemCompactionThreshold(1_024)).toBe(819);
+    expect(resolveContextItemCompactionThreshold(10)).toBe(8);
+    expect(resolveContextItemCompactionThreshold(4)).toBe(3);
+    expect(resolveContextItemCompactionThreshold(1)).toBe(1);
+  });
+
+  it("rejects an invalid context item cap", () => {
+    for (const maxContextItems of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => resolveContextItemCompactionThreshold(maxContextItems)).toThrow(RangeError);
+    }
   });
 });
 

@@ -55,6 +55,7 @@ import {
   ContextBudgetError,
   assertContextBudgetPolicy,
   decideContextBudget,
+  resolveContextItemCompactionThreshold,
   type ThreadContextBudgetPolicy,
 } from "../agent/context-budget.js";
 import { planContextCompaction } from "../agent/context-compaction.js";
@@ -968,7 +969,14 @@ export class ThreadActor {
       context: { ...material.context, estimatedTokens: estimatedBefore },
     };
     const modelSwitch = isModelSwitch(request.state, material);
-    const shouldCompact = imageExceeded || decision.outcome !== "ok" || (modelSwitch && policy.compactOnModelSwitch === true);
+    // A window of many tiny items can outgrow the snapshot's item cap while its
+    // token estimate stays far below the compaction threshold. Compact on item
+    // count too so the serialized sanity cap never hard-fails a normal Turn.
+    const itemCompactionThreshold = resolveContextItemCompactionThreshold(
+      this.#stepSnapshotLimits.maxContextItems,
+    );
+    const itemCountExceeded = windowItems.length > itemCompactionThreshold;
+    const shouldCompact = imageExceeded || decision.outcome !== "ok" || (modelSwitch && policy.compactOnModelSwitch === true) || itemCountExceeded;
     if (!shouldCompact) {
       return { request, material: withEstimate };
     }
@@ -982,6 +990,7 @@ export class ThreadActor {
       targetTokens: Math.max(1, targetTokens - fixedTokens),
       estimator: policy.estimator,
       keepLatestItems: policy.keepLatestItems ?? 2,
+      maxRetainedItems: itemCompactionThreshold,
       requiredItemIds: [
         ...request.state.pendingSteers.map(({ itemId }) => itemId),
         ...windowItems.filter((item) => item.type === "user_message" && item.turnId === request.turnId

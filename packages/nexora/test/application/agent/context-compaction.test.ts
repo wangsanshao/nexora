@@ -141,6 +141,50 @@ describe("planContextCompaction", () => {
     expect(plan?.droppedItemIds).toEqual([items[0]!.id]);
   });
 
+  it("caps the retained window by item count even when tokens still fit", () => {
+    const items = Array.from({ length: 10 }, (_, index) => assistantMessageFixture(`reply-${index}`));
+    const plan = planContextCompaction({
+      items,
+      targetTokens: 100,
+      estimator: unitEstimator,
+      keepLatestItems: 2,
+      maxRetainedItems: 4,
+    });
+
+    expect(plan).not.toBeNull();
+    expect(plan!.retainedItemIds).toEqual(ids(items.slice(6)));
+    expect(plan!.droppedItemIds).toEqual(ids(items.slice(0, 6)));
+    expect(plan!.estimatedTokens).toBe(4);
+    expect(plan!.strategy).toBe("drop_oldest");
+  });
+
+  it("lets required items exceed the item cap, since the cap is a soft ceiling", () => {
+    const required = userMessageFixture("required");
+    const items = [required, ...Array.from({ length: 6 }, (_, index) => assistantMessageFixture(`reply-${index}`))];
+    const plan = planContextCompaction({
+      items,
+      targetTokens: 100,
+      estimator: unitEstimator,
+      keepLatestItems: 2,
+      maxRetainedItems: 3,
+      requiredItemIds: [required.id],
+    });
+
+    // The required item is retained first, then the two newest assistants.
+    expect(plan?.retainedItemIds).toEqual([required.id, ...ids(items.slice(-2))]);
+    expect(plan?.droppedItemIds).toEqual(ids(items.slice(1, -2)));
+  });
+
+  it("rejects an invalid maxRetainedItems", () => {
+    const items = [userMessageFixture("one")];
+    expect(() =>
+      planContextCompaction({ items, targetTokens: 10, estimator: unitEstimator, maxRetainedItems: 0 }),
+    ).toThrow(RangeError);
+    expect(() =>
+      planContextCompaction({ items, targetTokens: 10, estimator: unitEstimator, maxRetainedItems: -1 }),
+    ).toThrow(RangeError);
+  });
+
   it("rejects invalid targets and retention counts", () => {
     const items = [userMessageFixture("one")];
     expect(() => planContextCompaction({ items, targetTokens: -1, estimator: unitEstimator })).toThrow(RangeError);

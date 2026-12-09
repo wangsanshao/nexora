@@ -110,6 +110,15 @@ describe("runtime StepSnapshot limits", () => {
     expect(limits.maxToolSchemaBytes).toBeGreaterThanOrEqual(16 * 1_024);
   });
 
+  it("keeps the context item cap far above a normal tool loop but below the storage ceiling", () => {
+    // Item count is now a compaction trigger, not an early hard cut: the cap must
+    // be high enough that normal many-tool turns never reach it, yet it stays a
+    // sanity value far below the storage schema v1 ceiling and the JSON array cap.
+    expect(limits.maxContextItems).toBeGreaterThanOrEqual(512);
+    expect(limits.maxContextItems).toBeLessThan(STORED_STEP_SNAPSHOT_LIMITS.maxContextItems);
+    expect(limits.maxContextItems).toBeLessThanOrEqual(limits.jsonValue.maxArrayItems);
+  });
+
   it("keeps the serialized-snapshot cap at most half of the 1 MiB record ceiling", () => {
     expect(limits.jsonValue.maxTotalBytes * 2).toBeLessThanOrEqual(MAX_DURABLE_RECORD_BYTES);
   });

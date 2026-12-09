@@ -13,6 +13,14 @@ export interface ContextCompactionInput {
   readonly requiredItemIds?: readonly ModelItemId[];
   /** Hard image limits override soft newest-item retention. */
   readonly imageBudget?: ImageInputBudget;
+  /**
+   * Cap on the number of retained items, independent of the token budget. The
+   * oldest items beyond this cap are dropped even when their tokens still fit,
+   * so a window of many tiny items can be shrunk before it hits the snapshot's
+   * `maxContextItems` hard limit. Newest/required items always win, so this is
+   * a soft ceiling, not a guarantee the retained count never exceeds it.
+   */
+  readonly maxRetainedItems?: number;
 }
 
 export interface ContextCompactionPlan {
@@ -36,6 +44,9 @@ export function planContextCompaction(input: ContextCompactionInput): ContextCom
   const keepLatestItems = input.keepLatestItems ?? defaultKeepLatestItems;
   if (!Number.isSafeInteger(keepLatestItems) || keepLatestItems < 0) {
     throw new RangeError("keepLatestItems must be a non-negative safe integer");
+  }
+  if (input.maxRetainedItems !== undefined && (!Number.isSafeInteger(input.maxRetainedItems) || input.maxRetainedItems < 1)) {
+    throw new RangeError("maxRetainedItems must be a positive safe integer");
   }
   const items = input.items;
   if (items.length === 0) {
@@ -79,6 +90,10 @@ export function planContextCompaction(input: ContextCompactionInput): ContextCom
     const cost = input.estimator.estimateItem(item) + (dependency ? input.estimator.estimateItem(dependency) : 0);
     const mustRetain = items.length - index <= minimumRetained;
     if (!mustRetain && estimatedTokens + cost > input.targetTokens) {
+      break;
+    }
+    const addedCount = 1 + (dependency ? 1 : 0);
+    if (!mustRetain && input.maxRetainedItems !== undefined && retained.size + addedCount > input.maxRetainedItems) {
       break;
     }
     const addedSizes = item.type === "user_message" ? (item.images ?? []).map((image) => image.artifact.sizeBytes) : [];

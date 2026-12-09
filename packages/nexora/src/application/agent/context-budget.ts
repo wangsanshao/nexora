@@ -79,6 +79,22 @@ export type ContextBudgetDecision =
 
 const defaultCompactAtRatio = 0.8;
 
+/**
+ * Fraction of the snapshot's `maxContextItems` at which the context item count
+ * alone triggers compaction. The token budget normally bounds the window, but a
+ * stream of tiny items (e.g. many tool call/output pairs) can exhaust the item
+ * count long before tokens; this keeps the window below the hard item cap.
+ */
+export const contextItemCompactionRatio = 0.8;
+
+/** Item-count compaction threshold for a given `maxContextItems` cap. */
+export function resolveContextItemCompactionThreshold(maxContextItems: number): number {
+  if (!Number.isSafeInteger(maxContextItems) || maxContextItems <= 0) {
+    throw new RangeError("maxContextItems must be a positive safe integer");
+  }
+  return Math.max(1, Math.floor(maxContextItems * contextItemCompactionRatio));
+}
+
 export function assertContextBudgetPolicy(policy: ThreadContextBudgetPolicy): void {
   const decision = decideContextBudget({ estimatedTokens: 0, budget: policy });
   if (policy.targetTokens !== undefined) {

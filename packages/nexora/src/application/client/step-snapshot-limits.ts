@@ -26,8 +26,12 @@ export const RUNTIME_STEP_SNAPSHOT_LIMITS: StepSnapshotLimits = deepFreeze({
   // 64 tools). A conversation must not hard-fail because the operator enabled
   // two large servers; overflow above 128 degrades via ToolRegistry skipping.
   maxTools: 128,
-  // Unchanged: a conversation window is bounded by token compaction, not here.
-  maxContextItems: 64,
+  // 64 -> 1024: a window is normally bounded by token compaction, but a long
+  // stream of tiny items (many tool call/output pairs) can outgrow a small item
+  // cap first. This is now a sanity "last line of defense": the actor compacts
+  // on item count (at 0.8x of this value) before the cap is ever reached, and
+  // it still sits far below the storage ceiling (32768) and the JSON array cap.
+  maxContextItems: 1_024,
   // 8 -> 32 fragments of at most 32 KiB, 96 KiB in total: room for rules,
   // skill metadata and one compaction summary without a Step copying a megabyte.
   maxContextFragments: 32,
