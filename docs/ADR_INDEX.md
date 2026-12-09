@@ -66,6 +66,7 @@
 | [ADR-0052](./adr/ADR-0052-skills.md) | Skills 作为受限上下文（Phase 1：目录常驻 + 显式 `$name` 全文注入） | Proposed | 9 | 一期只做用户层 `~/.nexora/skills/<name>/SKILL.md`；目录 fragment（key `skill:catalog`、role system、priority 200、8000 字符 name-first 裁剪）；显式 `$name`/`[$name](path)` 提及注入 `<skill>` 正文（priority 300、8000 字节 UTF-8 边界截断，排除环境变量名）；目录/全文计入预算超限 fail closed；项目层与隐式读文件留后续 |
 | [ADR-0053](./adr/ADR-0053-mcp-write-approval.md) | 放开 MCP 写工具：process 副作用改走审批路径 | Proposed | 7 | gate 放开 process（放弃崩溃恢复幂等保证、靠人工审批兜底），network 仍 deny；policy 层 process→dangerous-host-access+on-risk 审批；敏感工具名黑名单（token/secret/credential/authorization/api_key/private_key，注册期跳过、只记工具名与 reason、无覆盖手段） |
 | [ADR-0054](./adr/ADR-0054-tui-render-anti-flicker.md) | TUI 渲染防闪烁：增量 diff + 视口虚拟化 + 备用屏 | Accepted | 5 | `incrementalRendering`（行级 diff）+ transcript 按 `stdout.rows` 虚拟化（帧高恒低于终端，规避 overflow clearTerminal）+ 备用屏；不换 Ink 追平 ratatui 单元格级 diff；blink 200ms 采样与 resize/modal 的一次性全清经源码核实为最优，无必要改动 |
+| [ADR-0055](./adr/ADR-0055-tui-architecture-positioning-and-cell-diff.md) | TUI 渲染架构定位：page CLI / Ink 路线与 cell 级 diff 差距 | Accepted | 5 | 定位为 page CLI 全屏 TUI、声明式 Ink/React、同族 Claude Code；三方案对比（Claude Code fork Ink cell 级 diff / Codex Ratatui / nexora stock Ink 行级 diff）；沉淀闪烁问题链与 stock Ink 行级 diff 的因果；结论短期维持 stock Ink、触发式 fork Ink、长期仅战略需要才换 Ratatui |
 
 ## 阶段 2 当前实施状态
 
