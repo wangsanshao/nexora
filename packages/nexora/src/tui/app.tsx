@@ -57,6 +57,14 @@ import {
   startTuiRenderDiagnostics,
   type TuiRenderDiagnostics,
 } from "./render-diagnostics.js";
+import {
+  MOUSE_REPORT_DISABLE,
+  MOUSE_REPORT_ENABLE,
+  MOUSE_WHEEL_DOWN,
+  MOUSE_WHEEL_UP,
+  parseMouseSequence,
+  type TuiMouseEvent,
+} from "./mouse.js";
 
 /** Semantic tones map onto terminal colours Ink/chalk actually know. */
 const toneColors: Readonly<Record<TuiTone, string | undefined>> = Object.freeze({
@@ -75,6 +83,9 @@ function paint(theme: TuiTheme, tone: TuiTone): { readonly color?: string } {
 
 /** Pastes larger than this are collapsed to a placeholder instead of rendering inline. */
 const LARGE_PASTE_CHAR_THRESHOLD = 1000;
+
+/** Transcript entries paged by one mouse wheel / touchpad scroll notch. */
+const WHEEL_SCROLL_ENTRIES = 3;
 
 /**
  * Rows kept off the transcript budget as insurance against small differences
@@ -468,7 +479,30 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     }
   };
 
+  // Wheel / touchpad scroll the transcript history; the release half of a wheel
+  // report carries no action, and any other button is ignored this round (a
+  // scrollbar click/drag is not implemented yet).
+  const handleMouseEvent = (event: TuiMouseEvent): void => {
+    if (event.kind !== "press") return;
+    const maxOffset = Math.max(0, view.entries.length - 1);
+    if (event.button === MOUSE_WHEEL_UP) {
+      if (view.scrollOffset < maxOffset) {
+        session.scrollTranscript?.(Math.min(WHEEL_SCROLL_ENTRIES, maxOffset - view.scrollOffset));
+      }
+    } else if (event.button === MOUSE_WHEEL_DOWN) {
+      session.scrollTranscript?.(-WHEEL_SCROLL_ENTRIES);
+    }
+  };
+
   useInput((input, key) => {
+    // SGR mouse reports arrive through useInput as `[<b;x;yM`/`m` (Ink strips
+    // the leading ESC). Handle them before any keyboard branch so a wheel event
+    // never leaks into the composer as text.
+    const mouse = parseMouseSequence(input);
+    if (mouse !== null) {
+      handleMouseEvent(mouse);
+      return;
+    }
     if (key.ctrl && input === "c") {
       if (view.running) {
         void session.interrupt();
@@ -802,6 +836,10 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   // stops Ink's `shouldClearTerminalForFrame` from erasing the whole screen each
   // time the transcript overflows.
   const terminalRows = typeof stdout?.rows === "number" && stdout.rows > 0 ? Math.floor(stdout.rows) : undefined;
+  // History longer than one entry reserves the rightmost column for a scrollbar
+  // indicator; the transcript wraps one column earlier so the two stay aligned.
+  const showScrollbar = view.entries.length > 1;
+  const transcriptColumns = showScrollbar ? Math.max(1, columns - 1) : columns;
   let visibleEntries = view.entries;
   if (terminalRows !== undefined && view.entries.length > 0) {
     const chromeRows = chromeRowCount(view, composer, composerCursorGlyph, suggestions, slashIndex, columns, usageBar, usageLine, compactionLine);
@@ -812,19 +850,26 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       // off-screen entry and the frame still fits.
       const focusIndex = view.entries.findIndex((entry) => entry.id === view.toolFocus.id);
       visibleEntries = focusIndex === -1
-        ? windowTranscriptEntries(view.entries, budget, columns, view.scrollOffset)
-        : windowEntriesFrom(view.entries, focusIndex, budget, columns);
+        ? windowTranscriptEntries(view.entries, budget, transcriptColumns, view.scrollOffset)
+        : windowEntriesFrom(view.entries, focusIndex, budget, transcriptColumns);
     } else {
-      visibleEntries = windowTranscriptEntries(view.entries, budget, columns, view.scrollOffset);
+      visibleEntries = windowTranscriptEntries(view.entries, budget, transcriptColumns, view.scrollOffset);
     }
   }
   visiblePageRef.current = visibleEntries.length;
+
+  // Rows the visible transcript occupies this frame; also the scrollbar's height.
+  const transcriptRows = visibleEntries.reduce((sum, entry) => sum + entryLineCount(entry, transcriptColumns), 0);
+  // Scrollbar thumb: bottom while following the newest entry, top at the oldest.
+  const maxOffset = Math.max(0, view.entries.length - 1);
+  const scrollbarThumbIndex = !showScrollbar || maxOffset === 0 || transcriptRows <= 1
+    ? 0
+    : Math.round((1 - Math.min(view.scrollOffset, maxOffset) / maxOffset) * (transcriptRows - 1));
 
   // Render diagnostics (opt-in only): report the frame's size estimate so an
   // overflow that would trip Ink's fullscreen clear is visible in the log.
   if (diagnostics !== noopTuiRenderDiagnostics) {
     const chromeRows = chromeRowCount(view, composer, composerCursorGlyph, suggestions, slashIndex, columns, usageBar, usageLine, compactionLine);
-    const transcriptRows = visibleEntries.reduce((sum, entry) => sum + entryLineCount(entry, columns), 0);
     diagnostics.frame({
       frame: frame.current,
       columns,
@@ -861,55 +906,68 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           ))}
         </Box>
       )}
-      {visibleEntries.map((entry) => {
-        if (entry.kind === "tool_call") {
-          const focused = view.toolFocus.active && view.toolFocus.id === entry.id;
-          const focusPrefix = view.toolFocus.active ? (focused ? "› " : "  ") : "";
-          const suffix = toolSummarySuffix(entry);
-          const reserved = (focusPrefix.length === 0 ? 0 : displayWidth(focusPrefix))
-            + (suffix.length === 0 ? 0 : displayWidth(suffix) + 1);
-          const line = toolSummaryLine(entry, columns, reserved);
-          const expanded = entry.expanded === true;
-          return (
-            <Box key={entry.id} flexDirection="column">
-              <Text inverse={theme.color && focused}>
-                {focusPrefix.length === 0 ? null : <Text {...paint(theme, focused ? "accent" : "plain")}>{focusPrefix}</Text>}
-                <Text {...paint(theme, toolStatusTone(entry.status))}>{`${line.symbol} `}</Text>
-                <Text bold>{`${line.verb} `}</Text>
-                <Text bold {...paint(theme, "accent")}>{entry.title}</Text>
-                {line.summary.length === 0 ? null : <Text {...paint(theme, "muted")}>{` ${line.summary}`}</Text>}
-                {suffix.length === 0 ? null : <Text {...paint(theme, "muted")}>{` ${suffix}`}</Text>}
-              </Text>
-              {!expanded ? null : (
-                <>
-                  {(entry.details ?? []).map((detail, index) => (
-                    <Text key={`${entry.id}-detail-${index}`} {...paint(theme, diffTone(detail))}>
-                      {`    ${detail}`}
-                    </Text>
-                  ))}
-                  {(entry.outputLines ?? []).map((outputLine, index) => (
-                    <Text key={`${entry.id}-output-${index}`} {...paint(theme, "muted")}>
-                      {`    ${outputLine}`}
-                    </Text>
-                  ))}
-                </>
-              )}
-            </Box>
-          );
-        }
-        return (
-          <Box key={entry.id} flexDirection="column">
-            <Text {...paint(theme, theme.tone[entry.kind])} bold={theme.bold[entry.kind]}>
-              {`${entryPrefixes[entry.kind]}${entry.text}`}
-            </Text>
-            {(entry.details ?? []).map((line, index) => (
-              <Text key={`${entry.id}-detail-${index}`} {...paint(theme, diffTone(line))}>
-                {`    ${line}`}
+      <Box flexDirection="row">
+        <Box flexDirection="column" flexGrow={1}>
+          {visibleEntries.map((entry) => {
+            if (entry.kind === "tool_call") {
+              const focused = view.toolFocus.active && view.toolFocus.id === entry.id;
+              const focusPrefix = view.toolFocus.active ? (focused ? "› " : "  ") : "";
+              const suffix = toolSummarySuffix(entry);
+              const reserved = (focusPrefix.length === 0 ? 0 : displayWidth(focusPrefix))
+                + (suffix.length === 0 ? 0 : displayWidth(suffix) + 1);
+              const line = toolSummaryLine(entry, transcriptColumns, reserved);
+              const expanded = entry.expanded === true;
+              return (
+                <Box key={entry.id} flexDirection="column">
+                  <Text inverse={theme.color && focused}>
+                    {focusPrefix.length === 0 ? null : <Text {...paint(theme, focused ? "accent" : "plain")}>{focusPrefix}</Text>}
+                    <Text {...paint(theme, toolStatusTone(entry.status))}>{`${line.symbol} `}</Text>
+                    <Text bold>{`${line.verb} `}</Text>
+                    <Text bold {...paint(theme, "accent")}>{entry.title}</Text>
+                    {line.summary.length === 0 ? null : <Text {...paint(theme, "muted")}>{` ${line.summary}`}</Text>}
+                    {suffix.length === 0 ? null : <Text {...paint(theme, "muted")}>{` ${suffix}`}</Text>}
+                  </Text>
+                  {!expanded ? null : (
+                    <>
+                      {(entry.details ?? []).map((detail, index) => (
+                        <Text key={`${entry.id}-detail-${index}`} {...paint(theme, diffTone(detail))}>
+                          {`    ${detail}`}
+                        </Text>
+                      ))}
+                      {(entry.outputLines ?? []).map((outputLine, index) => (
+                        <Text key={`${entry.id}-output-${index}`} {...paint(theme, "muted")}>
+                          {`    ${outputLine}`}
+                        </Text>
+                      ))}
+                    </>
+                  )}
+                </Box>
+              );
+            }
+            return (
+              <Box key={entry.id} flexDirection="column">
+                <Text {...paint(theme, theme.tone[entry.kind])} bold={theme.bold[entry.kind]}>
+                  {`${entryPrefixes[entry.kind]}${entry.text}`}
+                </Text>
+                {(entry.details ?? []).map((line, index) => (
+                  <Text key={`${entry.id}-detail-${index}`} {...paint(theme, diffTone(line))}>
+                    {`    ${line}`}
+                  </Text>
+                ))}
+              </Box>
+            );
+          })}
+        </Box>
+        {showScrollbar ? (
+          <Box flexDirection="column" width={1}>
+            {Array.from({ length: transcriptRows }, (_, index) => (
+              <Text key={`scroll-${index}`} {...paint(theme, index === scrollbarThumbIndex ? "accent" : theme.tone.chrome)}>
+                {index === scrollbarThumbIndex ? "█" : "│"}
               </Text>
             ))}
           </Box>
-        );
-      })}
+        ) : null}
+      </Box>
       {view.notice === null ? null : (
         <Text {...paint(theme, theme.tone.notice)}>{truncateToColumns(`! ${view.notice}`, columns)}</Text>
       )}
@@ -1126,6 +1184,11 @@ export async function renderTui(options: RenderTuiOptions): Promise<number> {
     isTTY: stdout.isTTY === true,
   });
   if (enterAltScreen) stdout.write(ALT_SCREEN_ENTER);
+  // SGR mouse reporting lets the TUI receive wheel / touchpad / button events
+  // on the input stream. Only a real TTY reports them, so the sequences are
+  // written just once per session and undone on every exit path below.
+  const enterMouseReport = stdout.isTTY === true;
+  if (enterMouseReport) stdout.write(MOUSE_REPORT_ENABLE);
   const onAbort = (): void => {
     result.code = 130;
     instance?.unmount();
@@ -1162,8 +1225,10 @@ export async function renderTui(options: RenderTuiOptions): Promise<number> {
     await instance.waitUntilExit();
     return result.code;
   } finally {
-    // Restore the screen on every exit path (normal, Ctrl+C, abort, or a render
-    // that threw before mounting), after Ink has flushed its own cleanup.
+    // Restore the screen and mouse mode on every exit path (normal, Ctrl+C,
+    // abort, or a render that threw before mounting), after Ink has flushed its
+    // own cleanup, so no terminal behaviour leaks past the session.
+    if (enterMouseReport) stdout.write(MOUSE_REPORT_DISABLE);
     if (enterAltScreen) stdout.write(ALT_SCREEN_EXIT);
     diagnosticsHandle?.close();
     options.startupSignal?.removeEventListener("abort", onAbort);

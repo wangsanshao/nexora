@@ -24,10 +24,12 @@ export class FakeStdout extends EventEmitter {
 
   write(frame: string): boolean {
     // Terminal protocol control writes (bracketed-paste mode toggles from
-    // `usePaste`, alternate-screen enter/exit from `renderTui`) are not render
-    // output, so they must not count as frames.
+    // `usePaste`, alternate-screen and SGR mouse-report toggles from
+    // `renderTui`) are not render output, so they must not count as frames.
     if (frame === "\u001B[?2004h" || frame === "\u001B[?2004l"
-      || frame === "\u001B[?1049h" || frame === "\u001B[?1049l") {
+      || frame === "\u001B[?1049h" || frame === "\u001B[?1049l"
+      || frame === "\u001B[?1006h\u001B[?1000h\u001B[?1002h"
+      || frame === "\u001B[?1000l\u001B[?1002l\u001B[?1006l") {
       this.protocol.push(frame);
       return true;
     }
