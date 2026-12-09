@@ -12,6 +12,7 @@ import type { TuiThreadSummary } from "../../src/tui/catalog.js";
 import type { TuiEntry } from "../../src/tui/transcript.js";
 import { displayWidth } from "../../src/tui/status.js";
 import { threadId } from "../../src/domain/model.js";
+import type { TuiFrameMetrics, TuiRenderDiagnostics } from "../../src/tui/render-diagnostics.js";
 import { FakeStdin, FakeStdout, stripAnsi, waitForFrame } from "./render-harness.js";
 
 /** Ink throttles its output, so frames need a real timer flush, not a microtask. */
@@ -414,6 +415,44 @@ describe("TuiApp", () => {
     expect(frame).not.toContain("OS isolation");
     expect(frame).not.toContain("\u001b[");
     app.unmount();
+  });
+
+  it("reports frame metrics to the render diagnostics without changing output", async () => {
+    const session = new FakeSession(
+      baseView({
+        entries: [
+          { id: "user-1", kind: "user", title: "user", text: "hello" },
+          { id: "agent-1", kind: "agent", title: "agent", text: "world" },
+        ],
+      }),
+    );
+    const stdout = new FakeStdout(80);
+    const stdin = new FakeStdin();
+    const frames: TuiFrameMetrics[] = [];
+    const diagnostics: TuiRenderDiagnostics = {
+      config: () => undefined,
+      frame: (metrics) => { frames.push(metrics); },
+      resize: () => undefined,
+    };
+    const instance = renderInk(
+      <TuiApp session={session} onExit={() => undefined} diagnostics={diagnostics} />,
+      {
+        exitOnCtrlC: false,
+        interactive: true,
+        patchConsole: false,
+        stdin: stdin as unknown as NodeJS.ReadStream,
+        stdout: stdout as unknown as NodeJS.WriteStream,
+        stderr: new FakeStdout(80) as unknown as NodeJS.WriteStream,
+      },
+    );
+    await waitForFrame(() => frames.length > 0);
+    expect(frames.length).toBeGreaterThan(0);
+    expect(frames[0]).toMatchObject({ columns: 80, rows: 24, entryCount: 2, visibleEntries: 2 });
+    expect(frames[0]!.estimatedFrameHeight).toBeGreaterThan(0);
+    // The diagnostics prop only observes; it never leaks into the frame itself.
+    const frame = stdout.lastFrame();
+    expect(frame).not.toContain("\u001b[");
+    instance.unmount();
   });
 
   it("shows status glyphs and verbs per paired status without colour", () => {

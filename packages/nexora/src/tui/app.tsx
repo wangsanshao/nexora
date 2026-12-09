@@ -52,6 +52,11 @@ import {
   type ComposerState,
 } from "./composer.js";
 import { createTheme, diffTone, runningFrame, type TuiTheme, type TuiTone } from "./theme.js";
+import {
+  noopTuiRenderDiagnostics,
+  startTuiRenderDiagnostics,
+  type TuiRenderDiagnostics,
+} from "./render-diagnostics.js";
 
 /** Semantic tones map onto terminal colours Ink/chalk actually know. */
 const toneColors: Readonly<Record<TuiTone, string | undefined>> = Object.freeze({
@@ -175,6 +180,8 @@ export interface TuiAppProps {
   readonly statusLine?: readonly TuiStatusItem[];
   /** Injectable clock for the cursor blink; tests pass a fixed clock. */
   readonly now?: () => number;
+  /** Opt-in rendering diagnostics (NEXORA_TUI_DEBUG=1); absent means no-op. */
+  readonly diagnostics?: TuiRenderDiagnostics;
 }
 
 const entryPrefixes: Readonly<Record<Exclude<TuiEntry["kind"], "tool_call">, string>> = {
@@ -322,7 +329,50 @@ export function windowEntriesFrom(
   return entries.slice(startIndex, end);
 }
 
-export function TuiApp({ session, onExit, onReady, columns: fixedColumns, statusLine, welcome, now = Date.now }: TuiAppProps) {
+/**
+ * Estimated fixed chrome rows: header, separator(s), any open modal, the
+ * composer, slash suggestions, attachments and the status footer. This is the
+ * same estimate the viewport budget subtracts before windowing the transcript,
+ * factored out so the render diagnostics can report it without duplicating the
+ * accounting (and without changing what the budget subtracts).
+ */
+function chromeRowCount(
+  view: TuiSessionView,
+  composer: ComposerState,
+  composerCursorGlyph: string,
+  suggestions: readonly SlashCommand[],
+  slashIndex: number,
+  columns: number,
+  usageBar: string | null,
+  usageLine: string | null,
+  compactionLine: string | null,
+): number {
+  let chromeRows = 2; // header + separator
+  if (view.notice !== null) chromeRows += 1;
+  chromeRows += 1; // separator below the transcript / notice
+  if (view.approval !== null) chromeRows += view.approval.target === null ? 2 : 3;
+  else if (view.modelPicker !== null) chromeRows += view.modelPicker.items.length + 2;
+  else if (view.skillPicker !== null) chromeRows += 2 + Math.max(1, view.skillPicker.items.length);
+  else if (view.help !== null) chromeRows += view.help.length + 1;
+  else if (view.mcpPanel !== null) chromeRows += 2 + Math.max(1, view.mcpPanel.length);
+  else if (view.rulePanel !== null) chromeRows += 2 + Math.max(1, view.rulePanel.length);
+  else if (view.picker !== null) chromeRows += view.picker.items.length + 2;
+  // Composer: a bordered box with one column of horizontal padding per side.
+  chromeRows += 2 + composerLines(composer, composerCursorGlyph)
+    .reduce((sum, line) => sum + wrappedLineCount(line, Math.max(1, columns - 4)), 0);
+  if (suggestions.length > 0) {
+    chromeRows += formatSlashRows(suggestions, slashIndex, columns).length;
+    if (formatSlashFooter(suggestions.length, slashIndex, columns) !== null) chromeRows += 1;
+  }
+  if (view.attachments.length > 0) chromeRows += 1;
+  chromeRows += 3; // status line, status details, context line
+  if (usageBar !== null) chromeRows += 1;
+  if (usageLine !== null) chromeRows += 1;
+  if (compactionLine !== null) chromeRows += 1;
+  return chromeRows;
+}
+
+export function TuiApp({ session, onExit, onReady, columns: fixedColumns, statusLine, welcome, now = Date.now, diagnostics = noopTuiRenderDiagnostics }: TuiAppProps) {
   const { exit } = useApp();
   const { stdout } = useStdout();
   const [view, setView] = useState<TuiSessionView>(() => session.view());
@@ -376,12 +426,15 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
 
   useEffect(() => {
     if (fixedColumns !== undefined || !stdout?.on) return;
-    const onResize = () => setTerminalColumns(resolveColumns(stdout.columns));
+    const onResize = () => {
+      setTerminalColumns(resolveColumns(stdout.columns));
+      diagnostics.resize(stdout.columns, stdout.rows);
+    };
     stdout.on("resize", onResize);
     return () => {
       stdout.off?.("resize", onResize);
     };
-  }, [stdout, fixedColumns]);
+  }, [stdout, fixedColumns, diagnostics]);
 
   const columns = fixedColumns ?? terminalColumns;
   const separator = "─".repeat(separatorWidth(columns));
@@ -751,28 +804,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const terminalRows = typeof stdout?.rows === "number" && stdout.rows > 0 ? Math.floor(stdout.rows) : undefined;
   let visibleEntries = view.entries;
   if (terminalRows !== undefined && view.entries.length > 0) {
-    let chromeRows = 2; // header + separator
-    if (view.notice !== null) chromeRows += 1;
-    chromeRows += 1; // separator below the transcript / notice
-    if (view.approval !== null) chromeRows += view.approval.target === null ? 2 : 3;
-    else if (view.modelPicker !== null) chromeRows += view.modelPicker.items.length + 2;
-    else if (view.skillPicker !== null) chromeRows += 2 + Math.max(1, view.skillPicker.items.length);
-    else if (view.help !== null) chromeRows += view.help.length + 1;
-    else if (view.mcpPanel !== null) chromeRows += 2 + Math.max(1, view.mcpPanel.length);
-    else if (view.rulePanel !== null) chromeRows += 2 + Math.max(1, view.rulePanel.length);
-    else if (picker !== null) chromeRows += picker.items.length + 2;
-    // Composer: a bordered box with one column of horizontal padding per side.
-    chromeRows += 2 + composerLines(composer, composerCursorGlyph)
-      .reduce((sum, line) => sum + wrappedLineCount(line, Math.max(1, columns - 4)), 0);
-    if (suggestions.length > 0) {
-      chromeRows += formatSlashRows(suggestions, slashIndex, columns).length;
-      if (formatSlashFooter(suggestions.length, slashIndex, columns) !== null) chromeRows += 1;
-    }
-    if (view.attachments.length > 0) chromeRows += 1;
-    chromeRows += 3; // status line, status details, context line
-    if (usageBar !== null) chromeRows += 1;
-    if (usageLine !== null) chromeRows += 1;
-    if (compactionLine !== null) chromeRows += 1;
+    const chromeRows = chromeRowCount(view, composer, composerCursorGlyph, suggestions, slashIndex, columns, usageBar, usageLine, compactionLine);
     const budget = terminalRows - chromeRows - VIEWPORT_SAFETY_ROWS;
     if (view.toolFocus.active && view.toolFocus.id !== null) {
       // Tool focus owns the viewport: anchor the focused entry at the top and
@@ -787,6 +819,22 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     }
   }
   visiblePageRef.current = visibleEntries.length;
+
+  // Render diagnostics (opt-in only): report the frame's size estimate so an
+  // overflow that would trip Ink's fullscreen clear is visible in the log.
+  if (diagnostics !== noopTuiRenderDiagnostics) {
+    const chromeRows = chromeRowCount(view, composer, composerCursorGlyph, suggestions, slashIndex, columns, usageBar, usageLine, compactionLine);
+    const transcriptRows = visibleEntries.reduce((sum, entry) => sum + entryLineCount(entry, columns), 0);
+    diagnostics.frame({
+      frame: frame.current,
+      columns,
+      rows: terminalRows,
+      chromeRows,
+      entryCount: view.entries.length,
+      visibleEntries: visibleEntries.length,
+      estimatedFrameHeight: chromeRows + transcriptRows,
+    });
+  }
 
   return (
     <Box flexDirection="column">
@@ -1065,9 +1113,18 @@ export async function renderTui(options: RenderTuiOptions): Promise<number> {
   const result = { code: 0 };
   let instance: ReturnType<typeof render> | undefined;
   const stdout = options.stdout ?? process.stdout;
+  // Opt-in rendering diagnostics wrap `stdout.write` before the alternate
+  // screen is entered, so the enter/exit bytes and any Ink fullscreen clear are
+  // captured in the log without touching the frame itself.
+  const diagnosticsHandle = startTuiRenderDiagnostics({ stdout });
   // The alternate screen only makes sense on a real terminal, and the operator
   // can opt back into the scrollback-backed default (Codex `alternate_screen`).
   const enterAltScreen = options.alternateScreen !== false && stdout.isTTY === true;
+  diagnosticsHandle?.diagnostics.config({
+    alternateScreen: options.alternateScreen ?? null,
+    enterAltScreen,
+    isTTY: stdout.isTTY === true,
+  });
   if (enterAltScreen) stdout.write(ALT_SCREEN_ENTER);
   const onAbort = (): void => {
     result.code = 130;
@@ -1087,6 +1144,7 @@ export async function renderTui(options: RenderTuiOptions): Promise<number> {
         onReady={onReady}
         {...(options.statusLine === undefined ? {} : { statusLine: options.statusLine })}
         {...(options.welcome === undefined ? {} : { welcome: options.welcome })}
+        {...(diagnosticsHandle === null ? {} : { diagnostics: diagnosticsHandle.diagnostics })}
       />,
       {
       exitOnCtrlC: false,
@@ -1107,6 +1165,7 @@ export async function renderTui(options: RenderTuiOptions): Promise<number> {
     // Restore the screen on every exit path (normal, Ctrl+C, abort, or a render
     // that threw before mounting), after Ink has flushed its own cleanup.
     if (enterAltScreen) stdout.write(ALT_SCREEN_EXIT);
+    diagnosticsHandle?.close();
     options.startupSignal?.removeEventListener("abort", onAbort);
   }
 }
