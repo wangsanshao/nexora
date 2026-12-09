@@ -71,6 +71,15 @@ function paint(theme: TuiTheme, tone: TuiTone): { readonly color?: string } {
 /** Pastes larger than this are collapsed to a placeholder instead of rendering inline. */
 const LARGE_PASTE_CHAR_THRESHOLD = 1000;
 
+/**
+ * Rows kept off the transcript budget as insurance against small differences
+ * between this estimate and Ink's own Yoga layout (border/padding accounting,
+ * empty-composer placeholder wrapping). The margin errs on hiding one more
+ * entry rather than letting a frame reach the terminal height and trigger
+ * Ink's fullscreen overflow clear.
+ */
+const VIEWPORT_SAFETY_ROWS = 1;
+
 /** A cleared composer; shared so every reset lands on the same shape. */
 const EMPTY_COMPOSER: ComposerState = Object.freeze({ text: "", cursor: 0 });
 
@@ -218,6 +227,54 @@ function toolSummaryLine(entry: TuiEntry, columns: number, reserved: number): { 
   if (raw.length === 0) return { symbol, verb, summary: "" };
   const budget = Math.max(0, columns - reserved - displayWidth(symbol) - 1 - displayWidth(verb) - 1 - displayWidth(entry.title) - 1);
   return { symbol, verb, summary: truncateToColumns(raw, budget) };
+}
+
+/** Display rows `text` occupies after wrapping at `columns`; each hard `\n` starts a new row. */
+export function wrappedLineCount(text: string, columns: number): number {
+  const width = Math.max(1, Math.floor(columns));
+  let rows = 0;
+  for (const line of text.split("\n")) {
+    rows += Math.max(1, Math.ceil(displayWidth(line) / width));
+  }
+  return rows;
+}
+
+/**
+ * Estimated display rows one transcript entry occupies in the frame. Tool
+ * entries are a single (truncated) summary row while folded; expanded tools add
+ * their diff details and output preview. Text entries count the prefix line plus
+ * any attached detail rows, wrapping at the terminal width.
+ */
+export function entryLineCount(entry: TuiEntry, columns: number): number {
+  if (entry.kind === "tool_call") {
+    let rows = 1;
+    if (entry.expanded === true) {
+      for (const detail of entry.details ?? []) rows += wrappedLineCount(`    ${detail}`, columns);
+      for (const output of entry.outputLines ?? []) rows += wrappedLineCount(`    ${output}`, columns);
+    }
+    return rows;
+  }
+  let rows = wrappedLineCount(`${entryPrefixes[entry.kind]}${entry.text}`, columns);
+  for (const detail of entry.details ?? []) rows += wrappedLineCount(`    ${detail}`, columns);
+  return rows;
+}
+
+/**
+ * The newest transcript entries that fit within `maxRows` display rows,
+ * preserving chronological order. Returns the input array unchanged when
+ * everything fits so React keeps the same reference across frames.
+ */
+export function fitTranscriptEntries(entries: readonly TuiEntry[], maxRows: number, columns: number): readonly TuiEntry[] {
+  if (maxRows <= 0) return [];
+  let used = 0;
+  let kept = 0;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const cost = entryLineCount(entries[index]!, columns);
+    if (used + cost > maxRows) break;
+    used += cost;
+    kept += 1;
+  }
+  return kept === entries.length ? entries : entries.slice(entries.length - kept);
 }
 
 export function TuiApp({ session, onExit, onReady, columns: fixedColumns, statusLine, welcome, now = Date.now }: TuiAppProps) {
@@ -620,6 +677,47 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const composerBorderTone: TuiTone = borderState === "approval" ? "warning" : borderState === "unfocused" ? "muted" : theme.tone.header;
   const composerCursorGlyph = modalOpen ? "" : cursorGlyph(now(), theme.color);
 
+  // Viewport budgeting: render only the newest transcript entries that fit in
+  // the rows left after the fixed chrome (header, separators, any open modal,
+  // composer, slash suggestions, attachments and the status footer). Keeping the
+  // frame below the terminal height is what stops Ink's `shouldClearTerminalForFrame`
+  // from erasing the whole screen each time the transcript overflows.
+  const terminalRows = typeof stdout?.rows === "number" && stdout.rows > 0 ? Math.floor(stdout.rows) : undefined;
+  let visibleEntries = view.entries;
+  if (terminalRows !== undefined && view.entries.length > 0) {
+    let chromeRows = 2; // header + separator
+    if (view.notice !== null) chromeRows += 1;
+    chromeRows += 1; // separator below the transcript / notice
+    if (view.approval !== null) chromeRows += view.approval.target === null ? 2 : 3;
+    else if (view.modelPicker !== null) chromeRows += view.modelPicker.items.length + 2;
+    else if (view.skillPicker !== null) chromeRows += 2 + Math.max(1, view.skillPicker.items.length);
+    else if (view.help !== null) chromeRows += view.help.length + 1;
+    else if (view.mcpPanel !== null) chromeRows += 2 + Math.max(1, view.mcpPanel.length);
+    else if (view.rulePanel !== null) chromeRows += 2 + Math.max(1, view.rulePanel.length);
+    else if (picker !== null) chromeRows += picker.items.length + 2;
+    // Composer: a bordered box with one column of horizontal padding per side.
+    chromeRows += 2 + composerLines(composer, composerCursorGlyph)
+      .reduce((sum, line) => sum + wrappedLineCount(line, Math.max(1, columns - 4)), 0);
+    if (suggestions.length > 0) {
+      chromeRows += formatSlashRows(suggestions, slashIndex, columns).length;
+      if (formatSlashFooter(suggestions.length, slashIndex, columns) !== null) chromeRows += 1;
+    }
+    if (view.attachments.length > 0) chromeRows += 1;
+    chromeRows += 3; // status line, status details, context line
+    if (usageBar !== null) chromeRows += 1;
+    if (usageLine !== null) chromeRows += 1;
+    if (compactionLine !== null) chromeRows += 1;
+    visibleEntries = fitTranscriptEntries(view.entries, terminalRows - chromeRows - VIEWPORT_SAFETY_ROWS, columns);
+    // Tool focus must keep the focused entry visible even when it is older than
+    // the viewport window; include it and everything after it so navigation
+    // never points at an off-screen entry.
+    if (view.toolFocus.active && view.toolFocus.id !== null
+      && !visibleEntries.some((entry) => entry.id === view.toolFocus.id)) {
+      const focusIndex = view.entries.findIndex((entry) => entry.id === view.toolFocus.id);
+      if (focusIndex !== -1) visibleEntries = view.entries.slice(focusIndex);
+    }
+  }
+
   return (
     <Box flexDirection="column">
       {welcomeLines === null ? (
@@ -645,7 +743,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           ))}
         </Box>
       )}
-      {view.entries.map((entry) => {
+      {visibleEntries.map((entry) => {
         if (entry.kind === "tool_call") {
           const focused = view.toolFocus.active && view.toolFocus.id === entry.id;
           const focusPrefix = view.toolFocus.active ? (focused ? "› " : "  ") : "";
@@ -922,6 +1020,10 @@ export async function renderTui(options: RenderTuiOptions): Promise<number> {
       />,
       {
       exitOnCtrlC: false,
+      // Incremental rendering rewrites only the lines that changed instead of
+      // erasing and redrawing the whole frame on every repaint, which is what
+      // made streaming tokens and the cursor blink visibly flash.
+      incrementalRendering: true,
       ...(options.patchConsole === undefined ? {} : { patchConsole: options.patchConsole }),
       ...(options.interactive === undefined ? {} : { interactive: options.interactive }),
       ...(options.stdin ? { stdin: options.stdin } : {}),
