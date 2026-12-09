@@ -32,6 +32,7 @@ function view(): TuiSessionView {
     rulePanel: null,
     toolFocus: { active: false, id: null },
     skippedTools: [],
+    scrollOffset: 0,
   };
 }
 

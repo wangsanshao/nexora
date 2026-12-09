@@ -59,6 +59,12 @@ export interface TuiSessionView {
   readonly toolFocus: TuiToolFocusState;
   /** Tool names dropped by the snapshot cap; empty means every tool is available. */
   readonly skippedTools: readonly string[];
+  /**
+   * How many transcript entries the operator scrolled up from the newest;
+   * 0 means the viewport follows the newest entry. Session-level so a repaint
+   * (streaming delta) keeps the operator's place while reading history.
+   */
+  readonly scrollOffset: number;
 }
 
 export interface TuiPickerState {
@@ -295,6 +301,8 @@ export class TuiSession {
   #toolFocusActive = false;
   /** The focused tool entry id while focus mode is active; null when none. */
   #focusedToolId: string | null = null;
+  /** How many entries the operator scrolled up from the newest; 0 = follow. */
+  #scrollOffset = 0;
   /**
    * True from the moment a submit starts until its Turn ends. It covers the gap
    * before the Turn exists, so a second submit in that gap is refused; it is not
@@ -373,6 +381,7 @@ export class TuiSession {
       rulePanel: this.#rulePanel,
       toolFocus: { active: this.#toolFocusActive, id: this.#focusedToolId },
       skippedTools: this.#client.skippedTools(),
+      scrollOffset: this.#scrollOffset,
     };
   }
 
@@ -399,6 +408,8 @@ export class TuiSession {
     this.#notice = options.notice ?? null;
     // Set before the first await, so a second submit in the same tick is refused.
     this.#submitting = true;
+    // A new Turn follows the newest entry even if the operator was reading history.
+    this.#scrollOffset = 0;
     this.#notify();
     try {
       // The selection only takes effect for Turns submitted after it changed.
@@ -628,6 +639,18 @@ export class TuiSession {
     if (this.#closed || !this.#toolFocusActive) return;
     this.#toolFocusActive = false;
     this.#focusedToolId = null;
+    this.#notify();
+  }
+
+  /**
+   * Scrolls the transcript viewport up (positive `delta`) or down (negative)
+   * by whole entries. The upper bound is applied when the window is computed
+   * (it depends on the row budget and entry count); here the offset is only
+   * kept from going below "follow the newest entry".
+   */
+  scrollTranscript(delta: number): void {
+    if (this.#closed) return;
+    this.#scrollOffset = Math.max(0, this.#scrollOffset + delta);
     this.#notify();
   }
 
@@ -1006,6 +1029,7 @@ export class TuiSession {
     this.#toolFocusActive = false;
     this.#focusedToolId = null;
     this.#expandedTools.clear();
+    this.#scrollOffset = 0;
     this.#notify();
     return true;
   }

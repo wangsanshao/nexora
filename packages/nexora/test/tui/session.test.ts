@@ -1151,3 +1151,35 @@ describe("TuiSession tool focus", () => {
     }
   }, 30_000);
 });
+
+describe("TuiSession transcript scroll", () => {
+  it("scrolls the offset up and clamps at follow-the-newest", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false });
+    try {
+      expect(session.view().scrollOffset).toBe(0);
+      session.scrollTranscript(3);
+      expect(session.view().scrollOffset).toBe(3);
+      session.scrollTranscript(1);
+      expect(session.view().scrollOffset).toBe(4);
+      // A negative delta that overshoots clamps back to following the newest.
+      session.scrollTranscript(-10);
+      expect(session.view().scrollOffset).toBe(0);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("resets the scroll offset when a new Turn is submitted", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false });
+    try {
+      session.scrollTranscript(4);
+      expect(session.view().scrollOffset).toBe(4);
+      await session.submit("hi");
+      expect(session.view().scrollOffset).toBe(0);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+});

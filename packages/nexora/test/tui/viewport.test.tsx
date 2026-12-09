@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { render as renderInk } from "ink";
 
-import { TuiApp, entryLineCount, fitTranscriptEntries, wrappedLineCount } from "../../src/tui/app.js";
+import { TuiApp, entryLineCount, windowEntriesFrom, windowTranscriptEntries, wrappedLineCount } from "../../src/tui/app.js";
 import type { TuiSessionPort } from "../../src/tui/app.js";
 import type { TuiSessionView } from "../../src/tui/session.js";
 import type { TuiEntry } from "../../src/tui/transcript.js";
@@ -35,12 +35,69 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     rulePanel: null,
     toolFocus: { active: false, id: null },
     skippedTools: [],
+    scrollOffset: 0,
     ...overrides,
   };
 }
 
 function agent(id: string, text: string): TuiEntry {
   return { id, kind: "agent", title: "agent", text };
+}
+
+/** A minimal stateful port so render tests can drive PgUp/PgDn scrolling. */
+function scrollSession(entries: readonly TuiEntry[]): { session: TuiSessionPort; view: () => TuiSessionView } {
+  let view = baseView({ entries });
+  const listeners = new Set<() => void>();
+  const session = {
+    view: () => view,
+    onChange: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    scrollTranscript: (delta: number) => {
+      view = { ...view, scrollOffset: Math.max(0, view.scrollOffset + delta) };
+      for (const listener of listeners) listener();
+    },
+    submit: () => undefined,
+    interrupt: () => undefined,
+    approve: () => undefined,
+    deny: () => undefined,
+    openPicker: () => undefined,
+    movePicker: () => false,
+    closePicker: () => undefined,
+    confirmPicker: () => false,
+    close: () => undefined,
+  } as unknown as TuiSessionPort;
+  return { session, view: () => view };
+}
+
+/** The shared render options for a fixed-size fake terminal. */
+function renderViewport(rows: number, session: TuiSessionPort) {
+  const stdout = new FakeStdout(80);
+  stdout.rows = rows;
+  const stdin = new FakeStdin();
+  const stderr = new FakeStdout(80);
+  const instance = renderInk(
+    <TuiApp session={session} onExit={() => undefined} />,
+    {
+      exitOnCtrlC: false,
+      interactive: true,
+      patchConsole: false,
+      stdin: stdin as unknown as NodeJS.ReadStream,
+      stdout: stdout as unknown as NodeJS.WriteStream,
+      stderr: stderr as unknown as NodeJS.WriteStream,
+    },
+  );
+  return { instance, stdout, stdin };
+}
+
+/** The most recent non-empty rendered frame, for "currently on screen" checks. */
+function lastContentFrame(stdout: FakeStdout): string {
+  for (let index = stdout.frames.length - 1; index >= 0; index -= 1) {
+    const stripped = stripAnsi(stdout.frames[index] ?? "");
+    if (stripped.length > 0) return stripped;
+  }
+  return "";
 }
 
 describe("wrappedLineCount", () => {
@@ -81,19 +138,73 @@ describe("entryLineCount", () => {
   });
 });
 
-describe("fitTranscriptEntries", () => {
-  it("keeps the newest entries when the row budget is limited", () => {
+describe("windowTranscriptEntries", () => {
+  it("keeps the newest entries when the row budget is limited at offset 0", () => {
     const entries = [agent("0", "m0"), agent("1", "m1"), agent("2", "m2"), agent("3", "m3")];
-    expect(fitTranscriptEntries(entries, 2, 80).map((entry) => entry.id)).toEqual(["2", "3"]);
+    expect(windowTranscriptEntries(entries, 2, 80, 0).map((entry) => entry.id)).toEqual(["2", "3"]);
   });
 
-  it("returns the same array when everything fits", () => {
+  it("returns the same array when everything fits at offset 0", () => {
     const entries = [agent("0", "m0"), agent("1", "m1")];
-    expect(fitTranscriptEntries(entries, 10, 80)).toBe(entries);
+    expect(windowTranscriptEntries(entries, 10, 80, 0)).toBe(entries);
   });
 
-  it("drops everything when the budget is non-positive", () => {
-    expect(fitTranscriptEntries([agent("0", "m0")], 0, 80)).toEqual([]);
+  it("keeps the newest entry when the budget is non-positive instead of clearing", () => {
+    expect(windowTranscriptEntries([agent("0", "m0")], 0, 80, 0).map((entry) => entry.id)).toEqual(["0"]);
+    const entries = [agent("0", "m0"), agent("1", "m1")];
+    expect(windowTranscriptEntries(entries, 0, 80, 0).map((entry) => entry.id)).toEqual(["1"]);
+  });
+
+  it("scrolling up by `offset` entries reveals older history", () => {
+    const entries = Array.from({ length: 6 }, (_, index) => agent(String(index), `m${index}`));
+    // One entry per row: offset 0 shows the last 3, offset 2 shows [1,2,3].
+    expect(windowTranscriptEntries(entries, 3, 80, 0).map((entry) => entry.id)).toEqual(["3", "4", "5"]);
+    expect(windowTranscriptEntries(entries, 3, 80, 2).map((entry) => entry.id)).toEqual(["1", "2", "3"]);
+  });
+
+  it("clamps the offset so the oldest entry is reachable and never empties", () => {
+    const entries = [agent("0", "m0"), agent("1", "m1"), agent("2", "m2")];
+    // offset beyond the top clamps to the top entry.
+    expect(windowTranscriptEntries(entries, 1, 80, 99).map((entry) => entry.id)).toEqual(["0"]);
+    // A negative offset behaves like follow-the-newest.
+    expect(windowTranscriptEntries(entries, 1, 80, -5).map((entry) => entry.id)).toEqual(["2"]);
+    expect(windowTranscriptEntries([], 1, 80, 0)).toEqual([]);
+  });
+
+  it("follows the newest entry as new entries are appended at offset 0", () => {
+    const before = [agent("0", "m0"), agent("1", "m1"), agent("2", "m2")];
+    expect(windowTranscriptEntries(before, 2, 80, 0).map((entry) => entry.id)).toEqual(["1", "2"]);
+    const after = [...before, agent("3", "m3")];
+    // Offset still 0: the window advances to the newest entry.
+    expect(windowTranscriptEntries(after, 2, 80, 0).map((entry) => entry.id)).toEqual(["2", "3"]);
+  });
+
+  it("keeps the operator's place when scrolled up while entries stream in", () => {
+    const before = [agent("0", "m0"), agent("1", "m1"), agent("2", "m2"), agent("3", "m3")];
+    // Scrolled up two entries: window ends at index 2.
+    expect(windowTranscriptEntries(before, 2, 80, 2).map((entry) => entry.id)).toEqual(["0", "1"]);
+    const after = [...before, agent("4", "m4"), agent("5", "m5")];
+    // Same offset now ends at index 4, so the older window is still on screen.
+    expect(windowTranscriptEntries(after, 2, 80, 2).map((entry) => entry.id)).toEqual(["2", "3"]);
+  });
+});
+
+describe("windowEntriesFrom", () => {
+  it("anchors the focused entry at the top and drops the overflowing tail", () => {
+    const entries = Array.from({ length: 5 }, (_, index) => agent(String(index), `m${index}`));
+    expect(windowEntriesFrom(entries, 2, 2, 80).map((entry) => entry.id)).toEqual(["2", "3"]);
+  });
+
+  it("keeps the anchored entry even when the budget cannot hold it", () => {
+    const entries = [agent("0", "m0"), agent("1", "m1")];
+    expect(windowEntriesFrom(entries, 0, 0, 80).map((entry) => entry.id)).toEqual(["0"]);
+  });
+
+  it("returns empty for an out-of-range start index", () => {
+    const entries = [agent("0", "m0")];
+    expect(windowEntriesFrom(entries, 5, 10, 80)).toEqual([]);
+    expect(windowEntriesFrom(entries, -1, 10, 80)).toEqual([]);
+    expect(windowEntriesFrom([], 0, 10, 80)).toEqual([]);
   });
 });
 
@@ -148,6 +259,95 @@ describe("transcript viewport virtualization", () => {
     expect(content.replace(/\n$/, "").split("\n").length).toBeLessThanOrEqual(12);
     const clearTerminal = "\u001b[2J\u001b[3J\u001b[H";
     expect(stdout.frames.some((frame) => frame.includes(clearTerminal))).toBe(false);
+
+    instance.unmount();
+    await instance.waitUntilExit();
+    instance.cleanup();
+  });
+
+  it("pages back through history with PgUp and returns to the newest with PgDn", async () => {
+    const entries = Array.from({ length: 8 }, (_, index) =>
+      agent(`agent-${String(index).padStart(2, "0")}`, `message-${String(index).padStart(2, "0")}`),
+    );
+    const { session } = scrollSession(entries);
+    const { instance, stdout, stdin } = renderViewport(12, session);
+
+    await instance.waitUntilRenderFlush();
+    await waitForFrame(() => stdout.frames.some((frame) => stripAnsi(frame).includes("message-07")));
+    await flush();
+
+    // PgUp reveals the oldest entries; the newest scrolls out of the window.
+    for (let i = 0; i < 8 && !lastContentFrame(stdout).includes("message-00"); i += 1) {
+      stdin.feed("\u001b[5~");
+      await flush();
+    }
+    const up = lastContentFrame(stdout);
+    expect(up).toContain("message-00");
+    expect(up).not.toContain("message-07");
+
+    // PgDn returns to the newest; the oldest scrolls out again.
+    for (let i = 0; i < 8 && !lastContentFrame(stdout).includes("message-07"); i += 1) {
+      stdin.feed("\u001b[6~");
+      await flush();
+    }
+    const down = lastContentFrame(stdout);
+    expect(down).toContain("message-07");
+    expect(down).not.toContain("message-00");
+
+    instance.unmount();
+    await instance.waitUntilExit();
+    instance.cleanup();
+  });
+
+  it("keeps the newest entry and the composer when the chrome fills the terminal", async () => {
+    const entries = [agent("agent-0", "message-0"), agent("agent-1", "message-1")];
+    const session = {
+      view: () => baseView({ entries }),
+      onChange: () => () => undefined,
+    } as unknown as TuiSessionPort;
+    const { instance, stdout } = renderViewport(9, session);
+
+    await instance.waitUntilRenderFlush();
+    await waitForFrame(() => stdout.frames.some((frame) => stripAnsi(frame).includes("message-1")));
+    await flush();
+
+    // A full chrome must not clear the transcript: the newest entry stays and
+    // the composer/status footer remain below it.
+    const content = stripAnsi(stdout.frames.find((frame) => stripAnsi(frame).includes("message-1")) ?? "");
+    expect(content).toContain("message-1");
+    expect(content).toContain("Ask nexora");
+
+    instance.unmount();
+    await instance.waitUntilExit();
+    instance.cleanup();
+  });
+
+  it("keeps a focused tool visible even when it falls outside the scroll window", async () => {
+    const tool: TuiEntry = { id: "tool-old", kind: "tool_call", title: "read_file", text: "", status: "ok", summary: "old.txt" };
+    const entries = [
+      agent("a-0", "m0"),
+      agent("a-1", "m1"),
+      tool,
+      agent("a-2", "m2"),
+      agent("a-3", "m3"),
+      agent("a-4", "m4"),
+    ];
+    const session = {
+      view: () => baseView({ entries, toolFocus: { active: true, id: "tool-old" } }),
+      onChange: () => () => undefined,
+    } as unknown as TuiSessionPort;
+    const { instance, stdout } = renderViewport(12, session);
+
+    await instance.waitUntilRenderFlush();
+    await waitForFrame(() => stdout.frames.some((frame) => stripAnsi(frame).includes("read_file")));
+    await flush();
+
+    const content = stripAnsi(stdout.frames.find((frame) => stripAnsi(frame).includes("read_file")) ?? "");
+    // The focused tool (older than the newest entries) is anchored on screen,
+    // and the frame still stays within the terminal height.
+    expect(content).toContain("read_file");
+    expect(content).toContain("›");
+    expect(content.replace(/\n$/, "").split("\n").length).toBeLessThanOrEqual(12);
 
     instance.unmount();
     await instance.waitUntilExit();

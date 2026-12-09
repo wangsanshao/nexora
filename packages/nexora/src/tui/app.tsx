@@ -141,6 +141,8 @@ export interface TuiSessionPort {
   moveToolFocus?(delta: number): boolean | void;
   toggleFocusedTool?(): boolean | void;
   closeToolFocus?(): void;
+  /** Scrolls the transcript viewport up (positive) or down (negative) by entries. */
+  scrollTranscript?(delta: number): void;
   /** `sent`: expanded and submitted; `rejected`: refused with a notice; `unknown`: not a custom command. */
   runCommand?(text: string): "sent" | "rejected" | "unknown";
   /** Optional so read-only render fakes do not need attachments. */
@@ -260,21 +262,64 @@ export function entryLineCount(entry: TuiEntry, columns: number): number {
 }
 
 /**
- * The newest transcript entries that fit within `maxRows` display rows,
- * preserving chronological order. Returns the input array unchanged when
- * everything fits so React keeps the same reference across frames.
+ * The transcript entries to render for a viewport of `maxRows` display rows,
+ * scrolled up from the newest entry by `offset` entries (0 = follow the
+ * newest). The window is a contiguous, chronological slice ending at the
+ * newest visible entry; older entries that do not fit above it are hidden, not
+ * dropped, so the operator can page back through history.
+ *
+ * The newest visible entry is always kept, even when the row budget is
+ * exhausted or non-positive, so a full chrome never clears the transcript.
+ * Returns the input array unchanged when everything fits at offset 0 so React
+ * keeps the same reference across frames.
  */
-export function fitTranscriptEntries(entries: readonly TuiEntry[], maxRows: number, columns: number): readonly TuiEntry[] {
-  if (maxRows <= 0) return [];
+export function windowTranscriptEntries(
+  entries: readonly TuiEntry[],
+  maxRows: number,
+  columns: number,
+  offset: number,
+): readonly TuiEntry[] {
+  const count = entries.length;
+  if (count === 0) return [];
+  const clampedOffset = Math.max(0, Math.min(offset, count - 1));
+  const end = count - clampedOffset; // exclusive; end >= 1
   let used = 0;
-  let kept = 0;
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
+  let start = end;
+  for (let index = end - 1; index >= 0; index -= 1) {
     const cost = entryLineCount(entries[index]!, columns);
     if (used + cost > maxRows) break;
     used += cost;
-    kept += 1;
+    start = index;
   }
-  return kept === entries.length ? entries : entries.slice(entries.length - kept);
+  if (start === end) start = end - 1; // keep at least the newest visible entry
+  if (start === 0 && end === count) return entries;
+  return entries.slice(start, end);
+}
+
+/**
+ * The transcript entries from `startIndex` (inclusive) onward that fit within
+ * `maxRows` display rows, dropping the tail that does not fit. Tool focus
+ * anchors the focused entry at the top of the viewport, so navigation never
+ * points at an off-screen entry while the frame still stays within budget.
+ */
+export function windowEntriesFrom(
+  entries: readonly TuiEntry[],
+  startIndex: number,
+  maxRows: number,
+  columns: number,
+): readonly TuiEntry[] {
+  const count = entries.length;
+  if (count === 0 || startIndex < 0 || startIndex >= count) return [];
+  let used = 0;
+  let end = startIndex;
+  for (let index = startIndex; index < count; index += 1) {
+    const cost = entryLineCount(entries[index]!, columns);
+    if (used + cost > maxRows) break;
+    used += cost;
+    end = index + 1;
+  }
+  if (end === startIndex) end = startIndex + 1; // keep at least the anchored entry
+  return entries.slice(startIndex, end);
 }
 
 export function TuiApp({ session, onExit, onReady, columns: fixedColumns, statusLine, welcome, now = Date.now }: TuiAppProps) {
@@ -292,6 +337,9 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   // repaints for real, so an idle TUI never wakes up just to animate.
   const frame = useRef(0);
   frame.current += 1;
+  // Number of transcript entries rendered this frame; a PgUp/PgDn page is one
+  // viewport of entries. Kept in a ref so the key handler can size its page.
+  const visiblePageRef = useRef(1);
   // The cursor blink is the one thing that is time-driven: a low-frequency clock
   // re-renders an idle composer so the glyph keeps toggling. Colour off needs no
   // clock (steady block), and the spinner above stays frame-driven.
@@ -607,6 +655,22 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     if (key.home) { setComposer((state) => moveLineStart(state)); return; }
     if (key.end) { setComposer((state) => moveLineEnd(state)); return; }
     if (key.delete) { setComposer((state) => deleteAfter(state)); return; }
+    // PgUp/PgDn page the transcript history without touching the composer. Arrow
+    // keys already move the composer cursor and slash-candidate list, so page
+    // keys stay clear of those and of tool focus (which owns the keyboard above).
+    if (key.pageUp) {
+      const maxOffset = Math.max(0, view.entries.length - 1);
+      // Only page up when there is hidden history above and the top is not
+      // reached; the delta is clamped so the offset stays within [0, maxOffset].
+      if (visiblePageRef.current < view.entries.length && view.scrollOffset < maxOffset) {
+        session.scrollTranscript?.(Math.min(visiblePageRef.current, maxOffset - view.scrollOffset));
+      }
+      return;
+    }
+    if (key.pageDown) {
+      session.scrollTranscript?.(-visiblePageRef.current);
+      return;
+    }
     // Readline/emacs chords: Ctrl+A/E line start/end, Ctrl+K/U/W kill to line
     // end / line start / previous word.
     if (key.ctrl && (input === "a" || input === "A" || input === "\u0001")) { setComposer((state) => moveLineStart(state)); return; }
@@ -677,11 +741,13 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const composerBorderTone: TuiTone = borderState === "approval" ? "warning" : borderState === "unfocused" ? "muted" : theme.tone.header;
   const composerCursorGlyph = modalOpen ? "" : cursorGlyph(now(), theme.color);
 
-  // Viewport budgeting: render only the newest transcript entries that fit in
-  // the rows left after the fixed chrome (header, separators, any open modal,
-  // composer, slash suggestions, attachments and the status footer). Keeping the
-  // frame below the terminal height is what stops Ink's `shouldClearTerminalForFrame`
-  // from erasing the whole screen each time the transcript overflows.
+  // Viewport budgeting: render a window of transcript entries that fit in the
+  // rows left after the fixed chrome (header, separators, any open modal,
+  // composer, slash suggestions, attachments and the status footer). The window
+  // is scrollable via `scrollOffset`, so history stays reachable rather than
+  // being truncated away. Keeping the frame below the terminal height is what
+  // stops Ink's `shouldClearTerminalForFrame` from erasing the whole screen each
+  // time the transcript overflows.
   const terminalRows = typeof stdout?.rows === "number" && stdout.rows > 0 ? Math.floor(stdout.rows) : undefined;
   let visibleEntries = view.entries;
   if (terminalRows !== undefined && view.entries.length > 0) {
@@ -707,16 +773,20 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     if (usageBar !== null) chromeRows += 1;
     if (usageLine !== null) chromeRows += 1;
     if (compactionLine !== null) chromeRows += 1;
-    visibleEntries = fitTranscriptEntries(view.entries, terminalRows - chromeRows - VIEWPORT_SAFETY_ROWS, columns);
-    // Tool focus must keep the focused entry visible even when it is older than
-    // the viewport window; include it and everything after it so navigation
-    // never points at an off-screen entry.
-    if (view.toolFocus.active && view.toolFocus.id !== null
-      && !visibleEntries.some((entry) => entry.id === view.toolFocus.id)) {
+    const budget = terminalRows - chromeRows - VIEWPORT_SAFETY_ROWS;
+    if (view.toolFocus.active && view.toolFocus.id !== null) {
+      // Tool focus owns the viewport: anchor the focused entry at the top and
+      // show what follows within budget, so navigation never points at an
+      // off-screen entry and the frame still fits.
       const focusIndex = view.entries.findIndex((entry) => entry.id === view.toolFocus.id);
-      if (focusIndex !== -1) visibleEntries = view.entries.slice(focusIndex);
+      visibleEntries = focusIndex === -1
+        ? windowTranscriptEntries(view.entries, budget, columns, view.scrollOffset)
+        : windowEntriesFrom(view.entries, focusIndex, budget, columns);
+    } else {
+      visibleEntries = windowTranscriptEntries(view.entries, budget, columns, view.scrollOffset);
     }
   }
+  visiblePageRef.current = visibleEntries.length;
 
   return (
     <Box flexDirection="column">
