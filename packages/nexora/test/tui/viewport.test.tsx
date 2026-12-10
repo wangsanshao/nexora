@@ -121,6 +121,26 @@ describe("wrappedLineCount", () => {
   it("never reports fewer than one row", () => {
     expect(wrappedLineCount("", 80)).toBe(1);
   });
+
+  it("word-wraps at spaces instead of packing greedily by width", () => {
+    // 11 columns wide, width 6: ceil(11/6)=2, but wrap-ansi breaks at words.
+    expect(wrappedLineCount("aaa bbb ccc", 6)).toBe(3);
+  });
+
+  it("hard-breaks an over-wide word across rows", () => {
+    expect(wrappedLineCount("a".repeat(25), 10)).toBe(3);
+    expect(wrappedLineCount("你".repeat(6), 10)).toBe(2);
+  });
+
+  it("wraps a wide glyph that cannot fit the row tail", () => {
+    // 9 single columns + a 2-wide glyph = 11 columns: the glyph wraps whole.
+    expect(wrappedLineCount("aaaaaaaaa你", 10)).toBe(2);
+  });
+
+  it("wraps a whole word to the next row when it does not fit", () => {
+    // "hello" (5) then "world" (5): "hello world" is 11 > 10, so two rows.
+    expect(wrappedLineCount("hello world", 10)).toBe(2);
+  });
 });
 
 describe("entryLineCount", () => {

@@ -85,13 +85,17 @@ function paint(theme: TuiTheme, tone: TuiTone): { readonly color?: string } {
 const LARGE_PASTE_CHAR_THRESHOLD = 1000;
 
 /**
- * Rows kept off the transcript budget as insurance against small differences
- * between this estimate and Ink's own Yoga layout (border/padding accounting,
- * empty-composer placeholder wrapping). The margin errs on hiding one more
- * entry rather than letting a frame reach the terminal height and trigger
- * Ink's fullscreen overflow clear.
+ * Rows kept off the transcript budget as insurance against differences between
+ * this estimate and Ink's own Yoga layout (border/padding accounting,
+ * word-boundary wrapping, empty-composer placeholder wrapping). A diagnostic
+ * run showed the estimate running 2+ rows low and Ink's fullscreen overflow
+ * clear firing 103 times on a 59-row terminal, so the margin was raised from 1
+ * to 4. The margin errs on hiding a few more entries rather than ever letting
+ * a frame reach the terminal height; on small terminals this means fewer
+ * visible transcript rows (an accepted tradeoff over the scrollbar flash and
+ * fullscreen jump an overflow causes).
  */
-const VIEWPORT_SAFETY_ROWS = 1;
+const VIEWPORT_SAFETY_ROWS = 4;
 
 /** Indent applied to a tool entry's diff details and output preview lines. */
 const BODY_INDENT = "    ";
@@ -253,12 +257,60 @@ function toolSummaryLine(entry: TuiEntry, columns: number, reserved: number): { 
   return { symbol, verb, summary: truncateToColumns(raw, budget) };
 }
 
-/** Display rows `text` occupies after wrapping at `columns`; each hard `\n` starts a new row. */
+/**
+ * Display rows `text` occupies after wrapping at `columns`.
+ *
+ * Mirrors Ink's actual layout (Yoga + `wrap-ansi`): text word-wraps at spaces
+ * and an over-wide word is hard-broken grapheme by grapheme. The previous
+ * `Math.ceil(displayWidth / columns)` lower bound ignored both word-boundary
+ * waste and wide-glyph wrap-around, so a frame could render 2+ rows taller than
+ * estimated and trip Ink's fullscreen clear.
+ */
 export function wrappedLineCount(text: string, columns: number): number {
   const width = Math.max(1, Math.floor(columns));
   let rows = 0;
   for (const line of text.split("\n")) {
-    rows += Math.max(1, Math.ceil(displayWidth(line) / width));
+    rows += wrappedRowsForLine(line, width);
+  }
+  return rows;
+}
+
+/** Rows one hard line occupies after word wrapping at `width`. */
+function wrappedRowsForLine(line: string, width: number): number {
+  let rows = 1;
+  let rowLength = 0;
+  const words = line.split(" ");
+  for (let index = 0; index < words.length; index += 1) {
+    const word = words[index]!;
+    const wordWidth = displayWidth(word);
+    if (index > 0) {
+      // The separating space always counts (wrap-ansi runs with trim:false) and
+      // wraps to a fresh row once the current row is already full.
+      if (rowLength >= width) {
+        rows += 1;
+        rowLength = 0;
+      }
+      rowLength += 1;
+    }
+    if (wordWidth > width) {
+      // An over-wide word hard-breaks; lay its graphemes out greedily so a wide
+      // glyph that cannot fit the tail wraps instead of overflowing the row.
+      for (const grapheme of word) {
+        const glyphWidth = displayWidth(grapheme);
+        if (glyphWidth <= 0) continue;
+        if (rowLength > 0 && rowLength + glyphWidth > width) {
+          rows += 1;
+          rowLength = 0;
+        }
+        rowLength += glyphWidth;
+      }
+    } else if (wordWidth > 0 && rowLength > 0 && rowLength + wordWidth > width) {
+      // A word that fits its own row but not the current one wraps whole.
+      rows += 1;
+      rowLength = wordWidth;
+    } else {
+      rowLength += wordWidth;
+    }
   }
   return rows;
 }
@@ -592,6 +644,32 @@ export function windowEntriesFrom(
   return entries.slice(startIndex, end);
 }
 
+/** Placeholder hint shown in an empty composer. */
+function composerPlaceholder(running: boolean): string {
+  return running ? "working…" : "Ask nexora to do anything…";
+}
+
+/**
+ * Display rows the composer's content occupies, mirroring the JSX: the first
+ * line carries the `> ` prompt and an empty composer shows the cursor glyph plus
+ * the placeholder hint. The border (2 rows) is added by the caller; here we only
+ * count content wrapped at the inner width (columns minus the 2 border columns
+ * and the 2 `paddingX` columns).
+ */
+function composerContentRows(
+  composer: ComposerState,
+  cursorGlyph: string,
+  columns: number,
+  modalOpen: boolean,
+  running: boolean,
+): number {
+  const contentWidth = Math.max(1, columns - 4);
+  const lines = composer.text.length === 0
+    ? [`> ${cursorGlyph}${modalOpen ? "" : ` ${composerPlaceholder(running)}`}`]
+    : composerLines(composer, cursorGlyph).map((line, index) => (index === 0 ? `> ${line}` : line));
+  return lines.reduce((sum, line) => sum + wrappedLineCount(line, contentWidth), 0);
+}
+
 /**
  * Estimated fixed chrome rows: header, separator(s), any open modal, the
  * composer, slash suggestions, attachments and the status footer. This is the
@@ -603,6 +681,7 @@ function chromeRowCount(
   view: TuiSessionView,
   composer: ComposerState,
   composerCursorGlyph: string,
+  modalOpen: boolean,
   suggestions: readonly SlashCommand[],
   slashIndex: number,
   columns: number,
@@ -620,9 +699,8 @@ function chromeRowCount(
   else if (view.mcpPanel !== null) chromeRows += 2 + Math.max(1, view.mcpPanel.length);
   else if (view.rulePanel !== null) chromeRows += 2 + Math.max(1, view.rulePanel.length);
   else if (view.picker !== null) chromeRows += view.picker.items.length + 2;
-  // Composer: a bordered box with one column of horizontal padding per side.
-  chromeRows += 2 + composerLines(composer, composerCursorGlyph)
-    .reduce((sum, line) => sum + wrappedLineCount(line, Math.max(1, columns - 4)), 0);
+  // Composer: a bordered box (2 rows) plus its wrapped content.
+  chromeRows += 2 + composerContentRows(composer, composerCursorGlyph, columns, modalOpen, view.running);
   if (suggestions.length > 0) {
     chromeRows += formatSlashRows(suggestions, slashIndex, columns).length;
     if (formatSlashFooter(suggestions.length, slashIndex, columns) !== null) chromeRows += 1;
@@ -1116,7 +1194,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   // indicator; the transcript wraps one column earlier so the two stay aligned.
   const showScrollbar = view.entries.length > 1;
   const transcriptColumns = showScrollbar ? Math.max(1, columns - 1) : columns;
-  const chromeRows = chromeRowCount(view, composer, composerCursorGlyph, suggestions, slashIndex, columns, usageBar, usageLine, compactionLine);
+  const chromeRows = chromeRowCount(view, composer, composerCursorGlyph, modalOpen, suggestions, slashIndex, columns, usageBar, usageLine, compactionLine);
   let visibleEntries = view.entries;
   let maxScrollLines = 0;
   if (terminalRows !== undefined && view.entries.length > 0) {
@@ -1367,7 +1445,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           <Text>
             {"> "}
             {composerCursorGlyph}
-            {!modalOpen ? <Text {...paint(theme, theme.tone.chrome)}>{" "}{view.running ? "working…" : "Ask nexora to do anything…"}</Text> : null}
+            {!modalOpen ? <Text {...paint(theme, theme.tone.chrome)}>{" "}{composerPlaceholder(view.running)}</Text> : null}
           </Text>
         ) : (
           <Box flexDirection="column">

@@ -102,8 +102,13 @@ export function startTuiRenderDiagnostics(
   });
   const logger = fileLogger.logger;
 
+  // The most recent estimated frame height, so a fullscreen clear can report
+  // the estimate next to the actual frame height it overflowed by. This is the
+  // calibration signal that shows how far the estimate runs low.
+  let lastEstimatedFrameHeight: number | null = null;
+
   const restore = wrapStdoutWrite(options.stdout, (chunk) => {
-    analyzeWrite(chunk, options.stdout, logger);
+    analyzeWrite(chunk, options.stdout, logger, () => lastEstimatedFrameHeight);
   });
 
   const stdout = options.stdout;
@@ -120,6 +125,7 @@ export function startTuiRenderDiagnostics(
       logger.debug("tui.config", fields);
     },
     frame(metrics) {
+      lastEstimatedFrameHeight = metrics.estimatedFrameHeight;
       const overflow = metrics.rows !== undefined && metrics.estimatedFrameHeight >= metrics.rows;
       (overflow ? logger.warn : logger.debug)("tui.frame", {
         frame: metrics.frame,
@@ -193,7 +199,12 @@ function wrapStdoutWrite(
 }
 
 /** Scans one written chunk and emits a log event per significant control sequence. */
-function analyzeWrite(chunk: string, stdout: NodeJS.WriteStream, logger: Logger): void {
+function analyzeWrite(
+  chunk: string,
+  stdout: NodeJS.WriteStream,
+  logger: Logger,
+  lastEstimatedFrameHeight: () => number | null,
+): void {
   const altEnter = count(chunk, ALT_SCREEN_ENTER);
   const altExit = count(chunk, ALT_SCREEN_EXIT);
   const eraseScreen = count(chunk, ERASE_SCREEN);
@@ -207,13 +218,15 @@ function analyzeWrite(chunk: string, stdout: NodeJS.WriteStream, logger: Logger)
   if (eraseScreen > 0) {
     // Ink's clearTerminal is `\x1b[2J\x1b[3J\x1b[H`; a full-frame fallback write
     // carries the whole frame, so its newline count approximates the frame
-    // height that overflowed.
+    // height that overflowed. Reporting the last estimate next to it surfaces
+    // how far the estimate ran low.
     const rows = typeof stdout.rows === "number" && stdout.rows > 0 ? Math.floor(stdout.rows) : undefined;
     logger.warn("tui.clear_terminal", {
       eraseScreen,
       eraseScrollback,
       newlines: countNewlines(chunk),
       rows: rows ?? null,
+      estimatedFrameHeight: lastEstimatedFrameHeight(),
     });
   }
 

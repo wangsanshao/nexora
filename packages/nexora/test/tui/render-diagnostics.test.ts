@@ -114,6 +114,30 @@ describe("render diagnostics", () => {
     }
   });
 
+  it("reports the last estimated frame height alongside a fullscreen clear", () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "nexora-tui-diag-"));
+    const stream = new FakeStream();
+    try {
+      const handle = startTuiRenderDiagnostics({ stdout: stream as unknown as NodeJS.WriteStream, env: { NEXORA_TUI_DEBUG: "1" }, directory })!;
+      handle.diagnostics.frame({
+        frame: 7,
+        columns: 80,
+        rows: 59,
+        chromeRows: 10,
+        entryCount: 40,
+        visibleEntries: 38,
+        estimatedFrameHeight: 55,
+      });
+      stream.write("\u001b[2J\u001b[3J\u001b[H" + "x".repeat(40) + "\n");
+      handle.close();
+      const clear = readLogLines(directory).find((line) => line.event === "tui.clear_terminal")!;
+      // The estimate at the time of the overflow is attached for calibration.
+      expect(clear.estimatedFrameHeight).toBe(55);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("logs a non-overflow frame at debug level", () => {
     const directory = mkdtempSync(path.join(tmpdir(), "nexora-tui-diag-"));
     const stream = new FakeStream();
