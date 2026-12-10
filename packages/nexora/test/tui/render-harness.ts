@@ -102,3 +102,98 @@ export function stripAnsi(value: string): string {
   // eslint-disable-next-line no-control-regex
   return value.replace(/\u001B\[[0-9;?]*[ -/]*[@-~]/g, "");
 }
+
+/**
+ * Reconstructs the visible screen text from a raw terminal byte stream.
+ *
+ * `stripAnsi` only removes escape sequences; it leaves the cursor-movement
+ * bytes' surrounding text in place, which only matches the final screen when
+ * every changed line is rewritten in full (stock Ink's line-level diff). The
+ * cell-level diff writes only changed cells plus `cursorTo`/`erase` escapes, so
+ * a faithful assertion needs a small ANSI terminal emulator: track a cursor and
+ * a grid, apply cursor/erase sequences, and ignore SGR/mode sequences.
+ *
+ * Handles the subset of CSI sequences Ink/nexora emit: cursor up/down/column/
+ * next-line, erase line/end-line/display, `\r`/`\n`, and mode/SGR (ignored).
+ */
+export function renderScreen(bytes: string): string {
+  const grid: string[][] = [];
+  let row = 0;
+  let col = 0;
+  const ensureRow = (r: number): void => {
+    while (grid.length <= r) grid.push([]);
+  };
+  const put = (ch: string): void => {
+    ensureRow(row);
+    grid[row]![col] = ch;
+    col += 1;
+  };
+
+  for (let i = 0; i < bytes.length; i += 1) {
+    const ch = bytes[i]!;
+    if (ch === "\u001b") {
+      if (bytes[i + 1] === "[") {
+        let j = i + 2;
+        let params = "";
+        while (j < bytes.length && /[0-9;?]/.test(bytes[j]!)) {
+          params += bytes[j];
+          j += 1;
+        }
+        const final = bytes[j];
+        i = j;
+        const nums = params.split(";").map((n) => Number.parseInt(n, 10) || 0);
+        const n = nums[0] || 1;
+        if (final === "A") {
+          row = Math.max(0, row - n);
+        } else if (final === "B") {
+          row += n;
+        } else if (final === "C") {
+          col += n;
+        } else if (final === "D") {
+          col = Math.max(0, col - n);
+        } else if (final === "G") {
+          col = n - 1;
+        } else if (final === "H" || final === "f") {
+          row = (nums[0] || 1) - 1;
+          col = (nums[1] || 1) - 1;
+        } else if (final === "E") {
+          row += 1;
+          col = 0;
+        } else if (final === "F") {
+          row = Math.max(0, row - 1);
+          col = 0;
+        } else if (final === "K") {
+          ensureRow(row);
+          const kind = nums[0] || 0;
+          if (kind === 0 || kind === 2) {
+            for (let c = kind === 2 ? 0 : col; c < grid[row]!.length; c += 1) grid[row]![c] = " ";
+          } else if (kind === 1) {
+            for (let c = 0; c <= col; c += 1) grid[row]![c] = " ";
+          }
+        } else if (final === "J") {
+          if ((nums[0] || 0) === 2) {
+            grid.length = 0;
+            row = 0;
+            col = 0;
+          }
+        } else if (final === "m" || final === "h" || final === "l") {
+          // SGR / mode set / mode reset: no effect on the visible text.
+        }
+      }
+      // Other ESC sequences (e.g. ESC c, ESC 7/8) are not emitted by Ink.
+      continue;
+    }
+    if (ch === "\r") {
+      col = 0;
+    } else if (ch === "\n") {
+      row += 1;
+      col = 0;
+    } else {
+      put(ch);
+    }
+  }
+
+  return grid
+    .map((r) => r.map((c) => (c === undefined ? " " : c)).join("").replace(/\s+$/, ""))
+    .join("\n");
+}

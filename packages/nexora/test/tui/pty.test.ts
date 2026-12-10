@@ -12,7 +12,7 @@ import { ToolRegistry } from "../../src/application/tools/tool-registry.js";
 import { threadId } from "../../src/domain/model.js";
 import type { ModelProvider, ModelRequest, ModelStreamEvent } from "../../src/ports/model-provider.js";
 import { installCodexPromptSamples } from "../fixtures/command-home.js";
-import { stripAnsi } from "./render-harness.js";
+import { renderScreen, stripAnsi } from "./render-harness.js";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const cliPath = path.join(packageRoot, "dist", "bin", "nexora.js");
@@ -119,15 +119,15 @@ function spawnTui(columns: number, configured = false, prepare?: (home: string) 
     stateRoot,
     exited,
     raw: () => output,
-    clean: () => stripAnsi(output),
+    clean: () => renderScreen(output),
     async waitFor(predicate, label, timeoutMs = 20_000) {
       const deadline = Date.now() + timeoutMs;
-      while (!predicate(stripAnsi(output))) {
+      while (!predicate(renderScreen(output))) {
         if (readExit() !== null) {
-          throw new Error(`the CLI exited before ${label}\n--- terminal output ---\n${stripAnsi(output)}`);
+          throw new Error(`the CLI exited before ${label}\n--- terminal output ---\n${renderScreen(output)}`);
         }
         if (Date.now() > deadline) {
-          throw new Error(`timed out waiting for ${label}\n--- terminal output ---\n${stripAnsi(output)}`);
+          throw new Error(`timed out waiting for ${label}\n--- terminal output ---\n${renderScreen(output)}`);
         }
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
@@ -155,10 +155,9 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
       // The TUI owns a private screen so scrollback can not offset Ink's repaints.
       expect(harness.raw()).toContain("\u001b[?1049h");
 
-      const beforeResize = harness.raw().length;
       harness.term.resize(120, 30);
       await harness.waitFor(
-        () => harness.raw().slice(beforeResize).includes("─".repeat(118)),
+        () => renderScreen(harness.raw()).includes("─".repeat(118)),
         "the 120-column frame after resize",
       );
 
@@ -368,12 +367,12 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
     });
     const waitFor = async (predicate: (clean: string) => boolean, label: string): Promise<void> => {
       const deadline = Date.now() + 20_000;
-      while (!predicate(stripAnsi(output))) {
+      while (!predicate(renderScreen(output))) {
         if (exitRecord !== null) {
-          throw new Error(`the CLI exited before ${label}\n--- terminal output ---\n${stripAnsi(output)}`);
+          throw new Error(`the CLI exited before ${label}\n--- terminal output ---\n${renderScreen(output)}`);
         }
         if (Date.now() > deadline) {
-          throw new Error(`timed out waiting for ${label}\n--- terminal output ---\n${stripAnsi(output)}`);
+          throw new Error(`timed out waiting for ${label}\n--- terminal output ---\n${renderScreen(output)}`);
         }
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
@@ -381,13 +380,13 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
     try {
       await waitFor((clean) => clean.includes("status: completed"), "the seeded transcript");
       // Folded by default: summary line plus disclosure suffix, output preview hidden.
-      expect(stripAnsi(output)).toContain("✓ Called read_file prompt.txt");
-      expect(stripAnsi(output)).toContain("▸ … 1 line");
-      expect(stripAnsi(output)).not.toContain("    hello world");
+      expect(renderScreen(output)).toContain("✓ Called read_file prompt.txt");
+      expect(renderScreen(output)).toContain("▸ … 1 line");
+      expect(renderScreen(output)).not.toContain("    hello world");
 
       term.write("\u0007"); // Ctrl+G enters focus
       await waitFor((clean) => clean.includes("tool focus · j/k move"), "the focus footer");
-      expect(stripAnsi(output)).toContain("› ✓ Called read_file prompt.txt");
+      expect(renderScreen(output)).toContain("› ✓ Called read_file prompt.txt");
 
       // j/k are handled in focus mode (single tool: they wrap in place, so the
       // focused row and footer are unchanged). Multi-tool cyclic movement is
@@ -395,11 +394,11 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
       term.write("j");
       term.write("k");
       await new Promise((resolve) => setTimeout(resolve, 60));
-      expect(stripAnsi(output)).toContain("› ✓ Called read_file prompt.txt");
+      expect(renderScreen(output)).toContain("› ✓ Called read_file prompt.txt");
 
       term.write("\r"); // Enter expands the focused tool
       await waitFor((clean) => clean.includes("    hello world"), "the expanded output preview");
-      expect(stripAnsi(output)).toContain("▾");
+      expect(renderScreen(output)).toContain("▾");
 
       // Esc exits focus. The exit is observed on the fresh frame that follows
       // the key, so the next Ctrl+C cannot merge with the pending Escape byte.
@@ -462,12 +461,12 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
     });
     const waitFor = async (predicate: (clean: string) => boolean, label: string): Promise<void> => {
       const deadline = Date.now() + 20_000;
-      while (!predicate(stripAnsi(output))) {
+      while (!predicate(renderScreen(output))) {
         if (exitRecord !== null) {
-          throw new Error(`the CLI exited before ${label}\n--- terminal output ---\n${stripAnsi(output)}`);
+          throw new Error(`the CLI exited before ${label}\n--- terminal output ---\n${renderScreen(output)}`);
         }
         if (Date.now() > deadline) {
-          throw new Error(`timed out waiting for ${label}\n--- terminal output ---\n${stripAnsi(output)}`);
+          throw new Error(`timed out waiting for ${label}\n--- terminal output ---\n${renderScreen(output)}`);
         }
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
@@ -490,7 +489,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
 
       term.write("\u0007"); // Ctrl+G enters tool focus
       await waitFor((clean) => clean.includes("tool focus · j/k move"), "the focus footer");
-      expect(stripAnsi(output)).toContain("› ✓ Called read_file prompt.txt");
+      expect(renderScreen(output)).toContain("› ✓ Called read_file prompt.txt");
 
       term.write("\u0003");
       expect((await exited).exitCode).toBe(130);
