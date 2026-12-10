@@ -37,6 +37,8 @@ export interface RunTuiOptions {
   readonly skills?: readonly TuiSkillSummary[];
   /** User rules snapshot for `/rule`; absent means none were discovered. */
   readonly rules?: readonly TuiRuleSummary[];
+  /** Wheel scroll rows per notch; seeds the session value `/scroll-speed` adjusts. */
+  readonly scrollSpeed?: number;
   /** Receives that a command ran, its source and size; never its name, arguments or text. */
   readonly logger?: Logger;
   /** Startup card content; absent keeps the one-line header. */
@@ -88,6 +90,7 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     ...(options.loginMcp ? { loginMcp: options.loginMcp } : {}),
     ...(options.skills === undefined ? {} : { skills: options.skills }),
     ...(options.rules === undefined ? {} : { rules: options.rules }),
+    ...(options.scrollSpeed === undefined ? {} : { scrollSpeed: options.scrollSpeed }),
     ...(options.logger ? { logger: options.logger } : {}),
   });
   try {

@@ -16,6 +16,7 @@ import { builtinSlashNames } from "../../tui/slash-commands.js";
 import { runTui } from "../../tui/index.js";
 import type { TuiMcpServerSummary } from "../../tui/mcp-panel.js";
 import type { TuiModelOption, TuiMcpLoginOutcome } from "../../tui/session.js";
+import { parseScrollSpeed } from "../../tui/session.js";
 import { CliInterruptCoordinator } from "../interrupt-coordinator.js";
 import { openInvocationMcp } from "../mcp-invocation.js";
 import { formatCliError } from "../output.js";
@@ -45,6 +46,23 @@ function tuiCredentialStatus(options: CliRunOptions): (provider: string) => bool
     const status = source.status(provider).status;
     return status !== "missing" && status !== "invalid";
   };
+}
+
+/**
+ * Seeds the TUI wheel scroll speed from the environment. `NEXORA_SCROLL_SPEED`
+ * wins over `CLAUDE_CODE_SCROLL_SPEED` (the Claude Code-compatible name) when
+ * both are set; either must parse as an in-bounds integer, and an invalid value
+ * is ignored so startup never fails over a bad env var. Returns undefined so
+ * the session keeps its default.
+ */
+function readScrollSpeedEnv(environment: Readonly<Record<string, string | undefined>>): number | undefined {
+  for (const name of ["NEXORA_SCROLL_SPEED", "CLAUDE_CODE_SCROLL_SPEED"]) {
+    const value = environment[name];
+    if (value === undefined || value.trim() === "") continue;
+    const parsed = parseScrollSpeed(value);
+    if (parsed !== null) return parsed;
+  }
+  return undefined;
 }
 
 /**
@@ -178,6 +196,8 @@ export async function runTuiCommand(args: readonly string[], io: CliIo, options:
       const lines = stderr.trim().split("\n").filter((line) => line.length > 0);
       return { ok: false, code: lines.at(-1) ?? "mcp_login_failed" };
     };
+    const environment = options.configuration?.environment ?? process.env;
+    const scrollSpeed = readScrollSpeedEnv(environment);
     return await runTui({
       commands,
       codexPrompts,
@@ -185,6 +205,7 @@ export async function runTuiCommand(args: readonly string[], io: CliIo, options:
       loginMcp,
       skills,
       rules,
+      ...(scrollSpeed === undefined ? {} : { scrollSpeed }),
       ...(options.logger ? { logger: options.logger } : {}),
       startupSignal: startup.signal,
       onReady: () => startup.dispose(),

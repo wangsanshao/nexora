@@ -17,7 +17,7 @@ import { createScriptedChatProvider } from "../../src/cli/scripted-chat-provider
 import { threadId } from "../../src/domain/model.js";
 import { InProcessApprovalController } from "../../src/tui/approval-controller.js";
 import type { TuiMcpServerSummary } from "../../src/tui/mcp-panel.js";
-import { TuiSession, type TuiDeltaScheduler } from "../../src/tui/session.js";
+import { TuiSession, type TuiDeltaScheduler, defaultScrollSpeed, parseScrollSpeed } from "../../src/tui/session.js";
 import type { ModelProvider, ModelRequest, ModelStreamEvent, ResolvedModel } from "../../src/ports/model-provider.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "../adapters/persistence/test-state-directory-hooks.js";
 import { approvalResolverInput } from "./approval-fixture.js";
@@ -1182,4 +1182,76 @@ describe("TuiSession transcript scroll", () => {
       await session.close();
     }
   }, 30_000);
+
+  it("jumps to the newest entry from any scrolled position", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false });
+    try {
+      session.scrollTranscript(9);
+      expect(session.view().scrollOffset).toBe(9);
+      session.jumpToBottom();
+      expect(session.view().scrollOffset).toBe(0);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("seeds scrollSpeed from options and defaults to 3", async () => {
+    const client = await openClient(tempRoot());
+    const seeded = new TuiSession(client, { projection: false, scrollSpeed: 7 });
+    const plain = new TuiSession(client, { projection: false });
+    try {
+      expect(seeded.view().scrollSpeed).toBe(7);
+      expect(plain.view().scrollSpeed).toBe(defaultScrollSpeed);
+    } finally {
+      await seeded.close();
+      await plain.close();
+    }
+  }, 30_000);
+
+  it("applies /scroll-speed, reports the value, and refuses invalid input", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false });
+    try {
+      expect(session.applyScrollSpeed("/scroll-speed")).toBe(true);
+      expect(session.view().notice).toContain("3");
+
+      expect(session.applyScrollSpeed("/scroll-speed 12")).toBe(true);
+      expect(session.view().scrollSpeed).toBe(12);
+      expect(session.view().notice).toContain("12");
+
+      expect(session.applyScrollSpeed("/scroll-speed nope")).toBe(true);
+      expect(session.view().scrollSpeed).toBe(12);
+      expect(session.view().notice).toContain("whole number");
+
+      expect(session.applyScrollSpeed("/scroll-speed 0")).toBe(true);
+      expect(session.view().scrollSpeed).toBe(12);
+
+      expect(session.applyScrollSpeed("/scroll-speed 1001")).toBe(true);
+      expect(session.view().scrollSpeed).toBe(12);
+
+      // Not a scroll-speed command.
+      expect(session.applyScrollSpeed("/model")).toBe(false);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+});
+
+describe("parseScrollSpeed", () => {
+  it("parses an in-bounds integer", () => {
+    expect(parseScrollSpeed("3")).toBe(3);
+    expect(parseScrollSpeed(" 10 ")).toBe(10);
+    expect(parseScrollSpeed("1000")).toBe(1000);
+  });
+
+  it("rejects non-numeric and out-of-range values", () => {
+    expect(parseScrollSpeed("")).toBeNull();
+    expect(parseScrollSpeed("abc")).toBeNull();
+    expect(parseScrollSpeed("3.5")).toBeNull();
+    expect(parseScrollSpeed("-1")).toBeNull();
+    expect(parseScrollSpeed("0")).toBeNull();
+    expect(parseScrollSpeed("1001")).toBeNull();
+    expect(parseScrollSpeed("1e3")).toBeNull();
+  });
 });

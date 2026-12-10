@@ -60,11 +60,13 @@ export interface TuiSessionView {
   /** Tool names dropped by the snapshot cap; empty means every tool is available. */
   readonly skippedTools: readonly string[];
   /**
-   * How many transcript entries the operator scrolled up from the newest;
-   * 0 means the viewport follows the newest entry. Session-level so a repaint
-   * (streaming delta) keeps the operator's place while reading history.
+   * How many transcript rows (display lines) the operator scrolled up from the
+   * newest; 0 means the viewport follows the newest entry. Session-level so a
+   * repaint (streaming delta) keeps the operator's place while reading history.
    */
   readonly scrollOffset: number;
+  /** How many rows one wheel notch scrolls; adjustable via `/scroll-speed`. */
+  readonly scrollSpeed: number;
 }
 
 export interface TuiPickerState {
@@ -148,6 +150,11 @@ export interface TuiSessionOptions {
   readonly deltaScheduler?: TuiDeltaScheduler;
   readonly maxEntries?: number;
   readonly maxTextChars?: number;
+  /**
+   * How many transcript rows one wheel notch scrolls; seeds the in-session
+   * value that `/scroll-speed` adjusts. Defaults to 3 (Claude Code default).
+   */
+  readonly scrollSpeed?: number;
   /**
    * Models the operator can switch to, with the one the client was opened
    * with. Absent means `/model` reports that switching is unavailable.
@@ -243,6 +250,25 @@ const maxPartialChars = 8_000;
 const maxPartials = 8;
 const defaultNotifyIntervalMs = 16;
 
+/** Default wheel scroll speed in rows, aligned with Claude Code's `scroll-speed=3`. */
+export const defaultScrollSpeed = 3;
+/** Inclusive bounds for `/scroll-speed`; out-of-range or non-numeric values are refused. */
+export const scrollSpeedMin = 1;
+export const scrollSpeedMax = 1_000;
+
+/**
+ * Parses a `/scroll-speed` argument or the `CLAUDE_CODE_SCROLL_SPEED` value.
+ * Returns null for anything that is not a plain integer within bounds, so both
+ * the command and the env-var seed share one rejection rule.
+ */
+export function parseScrollSpeed(value: string): number | null {
+  const trimmed = value.trim();
+  if (!/^\d+$/u.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < scrollSpeedMin || parsed > scrollSpeedMax) return null;
+  return parsed;
+}
+
 function createTimerScheduler(intervalMs: number): TuiDeltaScheduler {
   let timer: ReturnType<typeof setTimeout> | null = null;
   return {
@@ -301,8 +327,10 @@ export class TuiSession {
   #toolFocusActive = false;
   /** The focused tool entry id while focus mode is active; null when none. */
   #focusedToolId: string | null = null;
-  /** How many entries the operator scrolled up from the newest; 0 = follow. */
+  /** How many transcript rows the operator scrolled up from the newest; 0 = follow. */
   #scrollOffset = 0;
+  /** Rows per wheel notch; session-mutable via `/scroll-speed`, never persisted. */
+  #scrollSpeed: number;
   /**
    * True from the moment a submit starts until its Turn ends. It covers the gap
    * before the Turn exists, so a second submit in that gap is refused; it is not
@@ -328,6 +356,7 @@ export class TuiSession {
     this.#readImages = options.readImages ?? defaultReadImages;
     this.#readClipboardImage = options.readClipboardImage ?? createClipboardImageReader();
     this.#deltaScheduler = options.deltaScheduler ?? createTimerScheduler(options.notifyIntervalMs ?? defaultNotifyIntervalMs);
+    this.#scrollSpeed = options.scrollSpeed ?? defaultScrollSpeed;
     this.#approvalUnsubscribe = this.#options.approval?.onChange(() => this.#notify()) ?? null;
     this.#bindTransport();
   }
@@ -382,6 +411,7 @@ export class TuiSession {
       toolFocus: { active: this.#toolFocusActive, id: this.#focusedToolId },
       skippedTools: this.#client.skippedTools(),
       scrollOffset: this.#scrollOffset,
+      scrollSpeed: this.#scrollSpeed,
     };
   }
 
@@ -644,14 +674,48 @@ export class TuiSession {
 
   /**
    * Scrolls the transcript viewport up (positive `delta`) or down (negative)
-   * by whole entries. The upper bound is applied when the window is computed
-   * (it depends on the row budget and entry count); here the offset is only
-   * kept from going below "follow the newest entry".
+   * by display rows. The upper bound is applied when the window is computed
+   * (it depends on the row budget and the entries' line heights); here the
+   * offset is only kept from going below "follow the newest entry".
    */
   scrollTranscript(delta: number): void {
     if (this.#closed) return;
     this.#scrollOffset = Math.max(0, this.#scrollOffset + delta);
     this.#notify();
+  }
+
+  /** Returns to the newest entry (offset 0), used by Ctrl+End and the jump-to-bottom hint. */
+  jumpToBottom(): void {
+    if (this.#closed || this.#scrollOffset === 0) return;
+    this.#scrollOffset = 0;
+    this.#notify();
+  }
+
+  /**
+   * Handles `/scroll-speed` and `/scroll-speed <n>`. A bare command reports the
+   * current value; an argument sets it when it parses to an in-bounds integer,
+   * otherwise a notice explains the rejection. Always returns true (the command
+   * is ours even when the value was refused).
+   */
+  applyScrollSpeed(text: string): boolean {
+    const trimmed = text.trim();
+    if (/^\S+/u.exec(trimmed)?.[0] !== "/scroll-speed") return false;
+    const rest = trimmed.slice("/scroll-speed".length).trim();
+    if (rest.length === 0) {
+      this.#notice = `Scroll speed: ${this.#scrollSpeed} line${this.#scrollSpeed === 1 ? "" : "s"} per notch`;
+      this.#notify();
+      return true;
+    }
+    const parsed = parseScrollSpeed(rest);
+    if (parsed === null) {
+      this.#notice = `Scroll speed must be a whole number between ${scrollSpeedMin} and ${scrollSpeedMax}`;
+      this.#notify();
+      return true;
+    }
+    this.#scrollSpeed = parsed;
+    this.#notice = `Scroll speed: ${parsed} line${parsed === 1 ? "" : "s"} per notch`;
+    this.#notify();
+    return true;
   }
 
   /** True when a modal owns the keyboard, so focus mode must not start. */

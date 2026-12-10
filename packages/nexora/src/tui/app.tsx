@@ -84,9 +84,6 @@ function paint(theme: TuiTheme, tone: TuiTone): { readonly color?: string } {
 /** Pastes larger than this are collapsed to a placeholder instead of rendering inline. */
 const LARGE_PASTE_CHAR_THRESHOLD = 1000;
 
-/** Transcript entries paged by one mouse wheel / touchpad scroll notch. */
-const WHEEL_SCROLL_ENTRIES = 3;
-
 /**
  * Rows kept off the transcript budget as insurance against small differences
  * between this estimate and Ink's own Yoga layout (border/padding accounting,
@@ -160,8 +157,12 @@ export interface TuiSessionPort {
   moveToolFocus?(delta: number): boolean | void;
   toggleFocusedTool?(): boolean | void;
   closeToolFocus?(): void;
-  /** Scrolls the transcript viewport up (positive) or down (negative) by entries. */
+  /** Scrolls the transcript viewport up (positive) or down (negative) by rows. */
   scrollTranscript?(delta: number): void;
+  /** Jumps back to the newest entry; used by Ctrl+End and the jump-to-bottom hint. */
+  jumpToBottom?(): void;
+  /** Handles `/scroll-speed [n]`; optional so read-only render fakes stay small. */
+  applyScrollSpeed?(text: string): boolean;
   /** `sent`: expanded and submitted; `rejected`: refused with a notice; `unknown`: not a custom command. */
   runCommand?(text: string): "sent" | "rejected" | "unknown";
   /** Optional so read-only render fakes do not need attachments. */
@@ -410,42 +411,156 @@ export function truncateEntryToRows(entry: TuiEntry, columns: number, maxRows: n
 }
 
 /**
- * The transcript entries to render for a viewport of `maxRows` display rows,
- * scrolled up from the newest entry by `offset` entries (0 = follow the
- * newest). The window is a contiguous, chronological slice ending at the
- * newest visible entry; older entries that do not fit above it are hidden, not
- * dropped, so the operator can page back through history.
- *
- * The newest visible entry is always kept, even when the row budget is
- * exhausted or non-positive, so a full chrome never clears the transcript.
- * Returns the input array unchanged when everything fits at offset 0 so React
- * keeps the same reference across frames.
+ * Keeps the oldest (head) source lines of a text entry so its wrapped row count
+ * fits within `maxRows`, dropping the newest lines. The mirror of
+ * `truncateTextEntry` above, which keeps the newest lines instead.
  */
-export function windowTranscriptEntries(
+function truncateTextEntryKeepHead(entry: TuiEntry, columns: number, maxRows: number): TuiEntry {
+  const prefix = entryPrefixes[entry.kind as Exclude<TuiEntry["kind"], "tool_call">];
+  const contentRows = Math.max(0, Math.floor(maxRows) - 1); // reserve one row for the notice
+  const truncated = truncateLines(entry.text.split("\n"), prefix, columns, contentRows, false);
+  const text = truncated.hidden > 0
+    ? [...truncated.lines, truncationHint(truncated.hidden)].join("\n")
+    : truncated.lines.join("\n");
+  // Details (image placeholders) render below the text, so under head-keeping
+  // they are the newest content and drop first.
+  return { ...entry, text, details: [] };
+}
+
+/**
+ * Slices a list of source lines (each rendered prefixed by `indent`) to the
+ * wrapped rows `[skipRows, skipRows + keepRows)`. Whole source lines are kept
+ * and the boundary line is clipped, mirroring `truncateLines` but allowing a
+ * non-zero head offset, so a single over-tall entry can be scrolled through.
+ */
+function sliceLinesMiddle(
+  lines: readonly string[],
+  indent: string,
+  columns: number,
+  skipRows: number,
+  keepRows: number,
+): { readonly lines: readonly string[]; readonly hiddenHead: number; readonly hiddenTail: number } {
+  const budget = Math.max(0, Math.floor(keepRows));
+  const skip = Math.max(0, Math.floor(skipRows));
+  const width = Math.max(1, Math.floor(columns));
+  const indentCols = displayWidth(indent);
+  const cost = (line: string): number => wrappedLineCount(`${indent}${line}`, columns);
+
+  let start = 0;
+  let skipped = 0;
+  while (start < lines.length && skipped + cost(lines[start]!) <= skip) {
+    skipped += cost(lines[start]!);
+    start += 1;
+  }
+  const hiddenHead = start;
+
+  const kept: string[] = [];
+  let used = 0;
+  let index = start;
+  for (; index < lines.length; index += 1) {
+    const c = cost(lines[index]!);
+    if (c <= budget - used) {
+      kept.push(lines[index]!);
+      used += c;
+    } else {
+      const remaining = budget - used;
+      if (remaining <= 0) break;
+      kept.push(truncateToColumns(lines[index]!, Math.max(0, remaining * width - indentCols)));
+      used = budget;
+      index += 1;
+      break;
+    }
+  }
+  const hiddenTail = lines.length - index;
+  return { lines: kept, hiddenHead, hiddenTail };
+}
+
+/**
+ * Keeps a middle slice of a text entry: `skipRows` wrapped rows are dropped
+ * from the head and up to `keepRows` are kept, with a truncation notice on each
+ * side where lines were dropped. Only reached when a single entry is taller
+ * than the whole viewport, so the entry can be scrolled through row by row.
+ */
+function truncateTextEntryMiddle(entry: TuiEntry, columns: number, skipRows: number, keepRows: number): TuiEntry {
+  const prefix = entryPrefixes[entry.kind as Exclude<TuiEntry["kind"], "tool_call">];
+  const contentRows = Math.max(0, Math.floor(keepRows) - 2); // reserve two rows for the notices
+  const sliced = sliceLinesMiddle(entry.text.split("\n"), prefix, columns, skipRows, contentRows);
+  const parts: string[] = [];
+  if (sliced.hiddenHead > 0) parts.push(truncationHint(sliced.hiddenHead));
+  parts.push(...sliced.lines);
+  if (sliced.hiddenTail > 0) parts.push(truncationHint(sliced.hiddenTail));
+  return { ...entry, text: parts.join("\n"), details: [] };
+}
+
+/**
+ * The transcript entries to render for a viewport of `maxRows` display rows,
+ * scrolled up from the newest entry by `offsetLines` rows (0 = follow the
+ * newest). The offset is row-granular: a window can cut into the middle of a
+ * tall entry, truncating that entry from the top (newest lines kept) or the
+ * bottom (oldest lines kept) as needed, so one long output scrolls smoothly
+ * instead of jumping by whole entries.
+ *
+ * The newest visible content is always kept, even when the row budget is
+ * exhausted or non-positive, so a full chrome never clears the transcript.
+ * Returns the input array unchanged when everything fits so React keeps the
+ * same reference across frames.
+ */
+export function windowTranscriptByLines(
   entries: readonly TuiEntry[],
   maxRows: number,
   columns: number,
-  offset: number,
+  offsetLines: number,
 ): readonly TuiEntry[] {
   const count = entries.length;
   if (count === 0) return [];
-  const clampedOffset = Math.max(0, Math.min(offset, count - 1));
-  const end = count - clampedOffset; // exclusive; end >= 1
-  let used = 0;
-  let start = end;
-  for (let index = end - 1; index >= 0; index -= 1) {
-    const cost = entryLineCount(entries[index]!, columns);
-    if (used + cost > maxRows) break;
-    used += cost;
-    start = index;
+  const budget = Math.max(1, Math.floor(maxRows));
+
+  const heights = entries.map((entry) => entryLineCount(entry, columns));
+  const totalLines = heights.reduce((sum, height) => sum + height, 0);
+  if (totalLines <= budget) return entries;
+  const maxOffset = Math.max(0, totalLines - budget);
+  const offset = Math.max(0, Math.min(Math.floor(offsetLines), maxOffset));
+
+  // `offset` counts rows scrolled up from the bottom: 0 shows the newest rows
+  // (window bottom aligned to the newest line), the maximum shows the oldest.
+  const windowBottom = totalLines - offset; // exclusive, rows from the oldest line
+  const windowTop = windowBottom - budget; // inclusive
+
+  const result: TuiEntry[] = [];
+  let position = 0;
+  for (let index = 0; index < count; index += 1) {
+    const entry = entries[index]!;
+    const height = heights[index]!;
+    const entryTop = position;
+    const entryBottom = position + height;
+    position = entryBottom;
+    if (entryBottom <= windowTop || entryTop >= windowBottom) continue;
+
+    const visibleTop = Math.max(entryTop, windowTop);
+    const visibleBottom = Math.min(entryBottom, windowBottom);
+    const visibleRows = visibleBottom - visibleTop;
+    const headHidden = visibleTop - entryTop; // oldest rows of the entry hidden above
+    const tailHidden = entryBottom - visibleBottom; // newest rows hidden below
+
+    if (headHidden === 0 && tailHidden === 0) {
+      result.push(entry);
+    } else if (entry.kind === "tool_call" && entry.expanded === true) {
+      // An expanded tool keeps its summary row and truncates its body; tools
+      // are bounded to a handful of rows so the newest-kept approximation is
+      // visually indistinguishable from a precise slice.
+      result.push(truncateEntryToRows(entry, columns, visibleRows));
+    } else if (tailHidden === 0) {
+      // Cut at the top: keep the entry's newest lines.
+      result.push(truncateEntryToRows(entry, columns, visibleRows));
+    } else if (headHidden === 0) {
+      // Cut at the bottom: keep the entry's oldest lines.
+      result.push(truncateTextEntryKeepHead(entry, columns, visibleRows));
+    } else {
+      // The entry spans the whole window: keep its middle.
+      result.push(truncateTextEntryMiddle(entry, columns, headHidden, visibleRows));
+    }
   }
-  if (start === end) {
-    // Keep at least the newest visible entry, truncated to fit the budget
-    // instead of rendering it whole and overflowing the frame.
-    return [truncateEntryToRows(entries[end - 1]!, columns, maxRows)];
-  }
-  if (start === 0 && end === count) return entries;
-  return entries.slice(start, end);
+  return result;
 }
 
 /**
@@ -535,9 +650,12 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   // repaints for real, so an idle TUI never wakes up just to animate.
   const frame = useRef(0);
   frame.current += 1;
-  // Number of transcript entries rendered this frame; a PgUp/PgDn page is one
-  // viewport of entries. Kept in a ref so the key handler can size its page.
+  // Half-screen page size in rows: a PgUp/PgDn page is half the visible rows.
+  // Kept in a ref so the key handler can size its page without re-reading rows.
   const visiblePageRef = useRef(1);
+  // Maximum scrollable rows this frame (total rows - viewport budget), so wheel
+  // and PgUp can clamp without recomputing line heights in the key handler.
+  const maxScrollRef = useRef(0);
   // The cursor blink is the one thing that is time-driven: a low-frequency clock
   // re-renders an idle composer so the glyph keeps toggling. Colour off needs no
   // clock (steady block), and the spinner above stays frame-driven.
@@ -621,13 +739,13 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   // scrollbar click/drag is not implemented yet).
   const handleMouseEvent = (event: TuiMouseEvent): void => {
     if (event.kind !== "press") return;
-    const maxOffset = Math.max(0, view.entries.length - 1);
+    const speed = view.scrollSpeed;
     if (event.button === MOUSE_WHEEL_UP) {
-      if (view.scrollOffset < maxOffset) {
-        session.scrollTranscript?.(Math.min(WHEEL_SCROLL_ENTRIES, maxOffset - view.scrollOffset));
+      if (view.scrollOffset < maxScrollRef.current) {
+        session.scrollTranscript?.(Math.min(speed, maxScrollRef.current - view.scrollOffset));
       }
     } else if (event.button === MOUSE_WHEEL_DOWN) {
-      session.scrollTranscript?.(-WHEEL_SCROLL_ENTRIES);
+      session.scrollTranscript?.(-speed);
     }
   };
 
@@ -738,6 +856,12 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       return;
     }
     if (key.return || input.includes("\r") || input.includes("\n")) {
+      // While scrolled up, Enter on an empty composer jumps back to the newest
+      // entry instead of submitting, matching the jump-to-bottom hint below.
+      if (key.return && composerText.length === 0 && view.attachments.length === 0 && view.scrollOffset > 0) {
+        session.jumpToBottom?.();
+        return;
+      }
       // A raw (non-bracketed) chunk containing a linefeed is a multi-line
       // paste; keep every line instead of truncating to the first. Bracketed
       // pastes are handled by usePaste and never reach this branch.
@@ -770,6 +894,11 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
         if (slash.name === "/model" || slash.name === "/provider") {
           if (session.applyModelCommand?.(text) === true) setComposer(EMPTY_COMPOSER);
           else keepInput("Model switching is unavailable");
+          return;
+        }
+        if (slash.name === "/scroll-speed") {
+          if (session.applyScrollSpeed?.(text) === true) setComposer(EMPTY_COMPOSER);
+          else keepInput("Scroll speed is unavailable");
           return;
         }
         if (slash.name === "/detach") {
@@ -876,6 +1005,17 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     if (key.rightArrow) { setComposer((state) => moveRight(state)); return; }
     if (key.upArrow) { setComposer((state) => moveVertical(state, -1)); return; }
     if (key.downArrow) { setComposer((state) => moveVertical(state, 1)); return; }
+    // Ctrl+Home jumps to the oldest line, Ctrl+End to the newest. Plain Home/End
+    // (handled below) keep moving the composer cursor; Ctrl+A/E stay line start/end.
+    if (key.ctrl && key.home) {
+      const delta = maxScrollRef.current - view.scrollOffset;
+      if (delta > 0) session.scrollTranscript?.(delta);
+      return;
+    }
+    if (key.ctrl && key.end) {
+      session.jumpToBottom?.();
+      return;
+    }
     if (key.home) { setComposer((state) => moveLineStart(state)); return; }
     if (key.end) { setComposer((state) => moveLineEnd(state)); return; }
     if (key.delete) { setComposer((state) => deleteAfter(state)); return; }
@@ -883,11 +1023,10 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     // keys already move the composer cursor and slash-candidate list, so page
     // keys stay clear of those and of tool focus (which owns the keyboard above).
     if (key.pageUp) {
-      const maxOffset = Math.max(0, view.entries.length - 1);
-      // Only page up when there is hidden history above and the top is not
-      // reached; the delta is clamped so the offset stays within [0, maxOffset].
-      if (visiblePageRef.current < view.entries.length && view.scrollOffset < maxOffset) {
-        session.scrollTranscript?.(Math.min(visiblePageRef.current, maxOffset - view.scrollOffset));
+      // Half-screen page: scroll up by the visible rows / 2, clamped so the
+      // offset stays within [0, maxScrollRef.current].
+      if (view.scrollOffset < maxScrollRef.current) {
+        session.scrollTranscript?.(Math.min(visiblePageRef.current, maxScrollRef.current - view.scrollOffset));
       }
       return;
     }
@@ -977,36 +1116,41 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   // indicator; the transcript wraps one column earlier so the two stay aligned.
   const showScrollbar = view.entries.length > 1;
   const transcriptColumns = showScrollbar ? Math.max(1, columns - 1) : columns;
+  const chromeRows = chromeRowCount(view, composer, composerCursorGlyph, suggestions, slashIndex, columns, usageBar, usageLine, compactionLine);
   let visibleEntries = view.entries;
+  let maxScrollLines = 0;
   if (terminalRows !== undefined && view.entries.length > 0) {
-    const chromeRows = chromeRowCount(view, composer, composerCursorGlyph, suggestions, slashIndex, columns, usageBar, usageLine, compactionLine);
-    const budget = terminalRows - chromeRows - VIEWPORT_SAFETY_ROWS;
+    // One extra row is reserved for the jump-to-bottom hint so the scrollable
+    // range stays stable whether or not the hint is currently visible.
+    const budget = terminalRows - chromeRows - VIEWPORT_SAFETY_ROWS - 1;
     if (view.toolFocus.active && view.toolFocus.id !== null) {
       // Tool focus owns the viewport: anchor the focused entry at the top and
       // show what follows within budget, so navigation never points at an
       // off-screen entry and the frame still fits.
       const focusIndex = view.entries.findIndex((entry) => entry.id === view.toolFocus.id);
       visibleEntries = focusIndex === -1
-        ? windowTranscriptEntries(view.entries, budget, transcriptColumns, view.scrollOffset)
+        ? windowTranscriptByLines(view.entries, budget, transcriptColumns, view.scrollOffset)
         : windowEntriesFrom(view.entries, focusIndex, budget, transcriptColumns);
     } else {
-      visibleEntries = windowTranscriptEntries(view.entries, budget, transcriptColumns, view.scrollOffset);
+      visibleEntries = windowTranscriptByLines(view.entries, budget, transcriptColumns, view.scrollOffset);
     }
+    const totalLines = view.entries.reduce((sum, entry) => sum + entryLineCount(entry, transcriptColumns), 0);
+    maxScrollLines = Math.max(0, totalLines - Math.max(1, budget));
   }
-  visiblePageRef.current = visibleEntries.length;
+  maxScrollRef.current = maxScrollLines;
 
   // Rows the visible transcript occupies this frame; also the scrollbar's height.
   const transcriptRows = visibleEntries.reduce((sum, entry) => sum + entryLineCount(entry, transcriptColumns), 0);
+  // PgUp/PgDn page by half a screen of visible rows.
+  visiblePageRef.current = Math.max(1, Math.floor(transcriptRows / 2));
   // Scrollbar thumb: bottom while following the newest entry, top at the oldest.
-  const maxOffset = Math.max(0, view.entries.length - 1);
-  const scrollbarThumbIndex = !showScrollbar || maxOffset === 0 || transcriptRows <= 1
+  const scrollbarThumbIndex = !showScrollbar || maxScrollLines === 0 || transcriptRows <= 1
     ? 0
-    : Math.round((1 - Math.min(view.scrollOffset, maxOffset) / maxOffset) * (transcriptRows - 1));
+    : Math.round((1 - Math.min(view.scrollOffset, maxScrollLines) / maxScrollLines) * (transcriptRows - 1));
 
   // Render diagnostics (opt-in only): report the frame's size estimate so an
   // overflow that would trip Ink's fullscreen clear is visible in the log.
   if (diagnostics !== noopTuiRenderDiagnostics) {
-    const chromeRows = chromeRowCount(view, composer, composerCursorGlyph, suggestions, slashIndex, columns, usageBar, usageLine, compactionLine);
     diagnostics.frame({
       frame: frame.current,
       columns,
@@ -1105,6 +1249,9 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           </Box>
         ) : null}
       </Box>
+      {view.scrollOffset === 0 ? null : (
+        <Text {...paint(theme, "accent")}>{truncateToColumns("↑ Jump to bottom (Enter)", columns)}</Text>
+      )}
       {view.notice === null ? null : (
         <Text {...paint(theme, theme.tone.notice)}>{truncateToColumns(`! ${view.notice}`, columns)}</Text>
       )}

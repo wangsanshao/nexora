@@ -56,6 +56,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     toolFocus: { active: false, id: null },
     skippedTools: [],
     scrollOffset: 0,
+    scrollSpeed: 3,
     ...overrides,
   };
 }

@@ -40,6 +40,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     toolFocus: { active: false, id: null },
     skippedTools: [],
     scrollOffset: 0,
+    scrollSpeed: 3,
     ...overrides,
   };
 }
@@ -103,10 +104,13 @@ describe("parseMouseSequence", () => {
 });
 
 describe("TuiApp mouse scrolling", () => {
-  it("scrolls history up on wheel-up and down on wheel-down", async () => {
+  it("scrolls history up on wheel-up and down on wheel-down by rows", async () => {
+    // 8 one-row entries in a short viewport (12 rows): total 8 rows, budget 2,
+    // so maxScrollLines is 6. The wheel scrolls `scrollSpeed` (3) rows per notch.
     const entries = Array.from({ length: 8 }, (_, index) => agent(`a${index}`, `m${index}`));
     const { session } = scrollSession(entries);
     const stdout = new FakeStdout(80);
+    stdout.rows = 12;
     const stdin = new FakeStdin();
     const stderr = new FakeStdout(80);
     const instance = renderInk(
@@ -125,7 +129,7 @@ describe("TuiApp mouse scrolling", () => {
     await instance.waitUntilRenderFlush();
     await flush();
 
-    // Wheel up: page toward older history by WHEEL_SCROLL_ENTRIES at a time.
+    // Wheel up: page toward older history by `scrollSpeed` (3) rows at a time.
     stdin.feed("\u001b[<64;10;20M");
     await flush();
     expect(session.view().scrollOffset).toBe(3);
@@ -134,12 +138,12 @@ describe("TuiApp mouse scrolling", () => {
     await flush();
     expect(session.view().scrollOffset).toBe(6);
 
-    // Clamped at the oldest entry: 8 entries -> maxOffset 7.
+    // Clamped at the oldest row: 8 rows - 1 budget = 7.
     stdin.feed("\u001b[<64;10;20M");
     await flush();
     expect(session.view().scrollOffset).toBe(7);
 
-    // Wheel down returns toward the newest entry.
+    // Wheel down returns toward the newest row.
     stdin.feed("\u001b[<65;10;20M");
     await flush();
     expect(session.view().scrollOffset).toBe(4);

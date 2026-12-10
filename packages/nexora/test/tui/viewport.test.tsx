@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { render as renderInk } from "ink";
 
-import { TuiApp, entryLineCount, truncateEntryToRows, windowEntriesFrom, windowTranscriptEntries, wrappedLineCount } from "../../src/tui/app.js";
+import { TuiApp, entryLineCount, truncateEntryToRows, windowEntriesFrom, windowTranscriptByLines, wrappedLineCount } from "../../src/tui/app.js";
 import type { TuiSessionPort } from "../../src/tui/app.js";
 import type { TuiSessionView } from "../../src/tui/session.js";
 import type { TuiEntry } from "../../src/tui/transcript.js";
@@ -36,6 +36,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     toolFocus: { active: false, id: null },
     skippedTools: [],
     scrollOffset: 0,
+    scrollSpeed: 3,
     ...overrides,
   };
 }
@@ -56,6 +57,10 @@ function scrollSession(entries: readonly TuiEntry[]): { session: TuiSessionPort;
     },
     scrollTranscript: (delta: number) => {
       view = { ...view, scrollOffset: Math.max(0, view.scrollOffset + delta) };
+      for (const listener of listeners) listener();
+    },
+    jumpToBottom: () => {
+      view = { ...view, scrollOffset: 0 };
       for (const listener of listeners) listener();
     },
     submit: () => undefined,
@@ -138,65 +143,108 @@ describe("entryLineCount", () => {
   });
 });
 
-describe("windowTranscriptEntries", () => {
-  it("keeps the newest entries when the row budget is limited at offset 0", () => {
+describe("windowTranscriptByLines", () => {
+  it("keeps the newest rows when the budget is limited at offset 0", () => {
     const entries = [agent("0", "m0"), agent("1", "m1"), agent("2", "m2"), agent("3", "m3")];
-    expect(windowTranscriptEntries(entries, 2, 80, 0).map((entry) => entry.id)).toEqual(["2", "3"]);
+    // 4 rows, budget 2: offset 0 shows the newest two rows [2,3].
+    expect(windowTranscriptByLines(entries, 2, 80, 0).map((entry) => entry.id)).toEqual(["2", "3"]);
   });
 
-  it("returns the same array when everything fits at offset 0", () => {
+  it("returns the same array when everything fits", () => {
     const entries = [agent("0", "m0"), agent("1", "m1")];
-    expect(windowTranscriptEntries(entries, 10, 80, 0)).toBe(entries);
+    expect(windowTranscriptByLines(entries, 10, 80, 0)).toBe(entries);
   });
 
   it("keeps the newest entry when the budget is non-positive instead of clearing", () => {
-    expect(windowTranscriptEntries([agent("0", "m0")], 0, 80, 0).map((entry) => entry.id)).toEqual(["0"]);
+    expect(windowTranscriptByLines([agent("0", "m0")], 0, 80, 0).map((entry) => entry.id)).toEqual(["0"]);
     const entries = [agent("0", "m0"), agent("1", "m1")];
-    expect(windowTranscriptEntries(entries, 0, 80, 0).map((entry) => entry.id)).toEqual(["1"]);
+    expect(windowTranscriptByLines(entries, 0, 80, 0).map((entry) => entry.id)).toEqual(["1"]);
   });
 
-  it("scrolling up by `offset` entries reveals older history", () => {
+  it("scrolling up by rows reveals older history", () => {
     const entries = Array.from({ length: 6 }, (_, index) => agent(String(index), `m${index}`));
-    // One entry per row: offset 0 shows the last 3, offset 2 shows [1,2,3].
-    expect(windowTranscriptEntries(entries, 3, 80, 0).map((entry) => entry.id)).toEqual(["3", "4", "5"]);
-    expect(windowTranscriptEntries(entries, 3, 80, 2).map((entry) => entry.id)).toEqual(["1", "2", "3"]);
+    // One row per entry: offset 0 shows the last 3, offset 2 shows [1,2,3].
+    expect(windowTranscriptByLines(entries, 3, 80, 0).map((entry) => entry.id)).toEqual(["3", "4", "5"]);
+    expect(windowTranscriptByLines(entries, 3, 80, 2).map((entry) => entry.id)).toEqual(["1", "2", "3"]);
   });
 
-  it("clamps the offset so the oldest entry is reachable and never empties", () => {
+  it("clamps the offset so the oldest row is reachable and never empties", () => {
     const entries = [agent("0", "m0"), agent("1", "m1"), agent("2", "m2")];
-    // offset beyond the top clamps to the top entry.
-    expect(windowTranscriptEntries(entries, 1, 80, 99).map((entry) => entry.id)).toEqual(["0"]);
+    // offset beyond the top clamps to the top row.
+    expect(windowTranscriptByLines(entries, 1, 80, 99).map((entry) => entry.id)).toEqual(["0"]);
     // A negative offset behaves like follow-the-newest.
-    expect(windowTranscriptEntries(entries, 1, 80, -5).map((entry) => entry.id)).toEqual(["2"]);
-    expect(windowTranscriptEntries([], 1, 80, 0)).toEqual([]);
+    expect(windowTranscriptByLines(entries, 1, 80, -5).map((entry) => entry.id)).toEqual(["2"]);
+    expect(windowTranscriptByLines([], 1, 80, 0)).toEqual([]);
   });
 
-  it("follows the newest entry as new entries are appended at offset 0", () => {
+  it("follows the newest rows as new entries are appended at offset 0", () => {
     const before = [agent("0", "m0"), agent("1", "m1"), agent("2", "m2")];
-    expect(windowTranscriptEntries(before, 2, 80, 0).map((entry) => entry.id)).toEqual(["1", "2"]);
+    expect(windowTranscriptByLines(before, 2, 80, 0).map((entry) => entry.id)).toEqual(["1", "2"]);
     const after = [...before, agent("3", "m3")];
-    // Offset still 0: the window advances to the newest entry.
-    expect(windowTranscriptEntries(after, 2, 80, 0).map((entry) => entry.id)).toEqual(["2", "3"]);
+    // Offset still 0: the window advances to the newest rows.
+    expect(windowTranscriptByLines(after, 2, 80, 0).map((entry) => entry.id)).toEqual(["2", "3"]);
   });
 
   it("keeps the operator's place when scrolled up while entries stream in", () => {
     const before = [agent("0", "m0"), agent("1", "m1"), agent("2", "m2"), agent("3", "m3")];
-    // Scrolled up two entries: window ends at index 2.
-    expect(windowTranscriptEntries(before, 2, 80, 2).map((entry) => entry.id)).toEqual(["0", "1"]);
+    // Scrolled up two rows (of four): the window shows the rows that are two up.
+    expect(windowTranscriptByLines(before, 2, 80, 2).map((entry) => entry.id)).toEqual(["0", "1"]);
     const after = [...before, agent("4", "m4"), agent("5", "m5")];
-    // Same offset now ends at index 4, so the older window is still on screen.
-    expect(windowTranscriptEntries(after, 2, 80, 2).map((entry) => entry.id)).toEqual(["2", "3"]);
+    // Six rows total, offset still 2: window bottom = 6-2 = 4, so rows [2,4) = [2,3].
+    expect(windowTranscriptByLines(after, 2, 80, 2).map((entry) => entry.id)).toEqual(["2", "3"]);
   });
 
-  it("truncates only the newest entry's own height, not how far history scrolls", () => {
+  it("truncates a single over-tall entry at its head while following, keeping within budget", () => {
     const long = agent("long", Array.from({ length: 40 }, (_, index) => `x${index}`).join("\n"));
     const entries = [agent("0", "m0"), agent("1", "m1"), long];
-    // Following the newest entry truncates it to fit the budget.
-    const follow = windowTranscriptEntries(entries, 10, 80, 0);
+    // Following the newest: the tall entry's newest rows are kept, truncated to fit.
+    const follow = windowTranscriptByLines(entries, 10, 80, 0);
     expect(follow.map((entry) => entry.id)).toEqual(["long"]);
     expect(entryLineCount(follow[0]!, 80)).toBeLessThanOrEqual(10);
-    // Scrolling up still pages back to the older entries unaffected.
-    expect(windowTranscriptEntries(entries, 10, 80, 1).map((entry) => entry.id)).toEqual(["0", "1"]);
+    // Scrolling up one row keeps the same tall entry visible (now middle-sliced).
+    expect(windowTranscriptByLines(entries, 10, 80, 1).map((entry) => entry.id)).toEqual(["long"]);
+  });
+
+  it("cuts a tall entry at the top while scrolling up through it", () => {
+    const long = agent("long", Array.from({ length: 6 }, (_, index) => `line-${index}`).join("\n"));
+    const entries = [long, agent("b", "m1"), agent("c", "m2")];
+    // totalLines = 8, budget 3 => maxOffset 5. Offset 1: window bottom = 7, top = 4.
+    // long [0,6): visible rows [4,6), head hidden, tail kept; b [6,7) fully visible.
+    const window = windowTranscriptByLines(entries, 3, 80, 1);
+    expect(window.map((entry) => entry.id)).toEqual(["long", "b"]);
+    // The tall entry is head-truncated: its newest lines survive, the oldest drop.
+    const longVisible = window.find((entry) => entry.id === "long")!;
+    expect(longVisible.text).toContain("line-5");
+    expect(longVisible.text).not.toContain("line-0");
+    expect(entryLineCount(longVisible, 80)).toBeLessThanOrEqual(2);
+  });
+
+  it("cuts a tall entry at the bottom when scrolled to the oldest rows", () => {
+    const long = agent("long", Array.from({ length: 6 }, (_, index) => `line-${index}`).join("\n"));
+    const entries = [long, agent("tail", "m1")];
+    // totalLines = 7, budget 3 => maxOffset 4. Offset 4 (top): window [0,3).
+    const window = windowTranscriptByLines(entries, 3, 80, 4);
+    expect(window.map((entry) => entry.id)).toEqual(["long"]);
+    // Tail-truncated: the oldest lines of the entry survive, the newest drop.
+    const longVisible = window[0]!;
+    expect(longVisible.text).toContain("line-0");
+    expect(longVisible.text).not.toContain("line-5");
+    expect(entryLineCount(longVisible, 80)).toBeLessThanOrEqual(3);
+  });
+
+  it("keeps a middle slice when a single entry is taller than the whole viewport", () => {
+    const long = agent("long", Array.from({ length: 40 }, (_, index) => `line-${index}`).join("\n"));
+    const entries = [long];
+    // One 40-row entry, budget 10 => maxOffset 30. Offset 10 keeps the middle.
+    const window = windowTranscriptByLines(entries, 10, 80, 10);
+    expect(window.map((entry) => entry.id)).toEqual(["long"]);
+    const sliced = window[0]!;
+    expect(entryLineCount(sliced, 80)).toBeLessThanOrEqual(10);
+    // The exact middle is not asserted (wrapping granularity); both the first
+    // and last source lines are dropped and a notice is present on each side.
+    expect(sliced.text).toContain("lines hidden");
+    expect(sliced.text).not.toContain("line-0");
+    expect(sliced.text).not.toContain("line-39");
   });
 });
 
@@ -441,6 +489,89 @@ describe("transcript viewport virtualization", () => {
     expect(content).toContain("read_file");
     expect(content).toContain("›");
     expect(content.replace(/\n$/, "").split("\n").length).toBeLessThanOrEqual(12);
+
+    instance.unmount();
+    await instance.waitUntilExit();
+    instance.cleanup();
+  });
+});
+
+describe("transcript jump and page controls", () => {
+  it("jumps to the oldest rows with Ctrl+Home and the newest with Ctrl+End", async () => {
+    const entries = Array.from({ length: 8 }, (_, index) => agent(`a${index}`, `m${index}`));
+    const { session } = scrollSession(entries);
+    const { instance, stdout, stdin } = renderViewport(12, session);
+
+    await instance.waitUntilRenderFlush();
+    await waitForFrame(() => stdout.frames.some((frame) => stripAnsi(frame).includes("m7")));
+    await flush();
+
+    // Ctrl+Home: jump to the oldest rows (8 rows - 1 budget = 7).
+    stdin.feed("\u001b[1;5H");
+    await flush();
+    expect(session.view().scrollOffset).toBe(7);
+    expect(lastContentFrame(stdout)).toContain("m0");
+    expect(lastContentFrame(stdout)).not.toContain("m7");
+
+    // Ctrl+End: jump back to the newest rows.
+    stdin.feed("\u001b[1;5F");
+    await flush();
+    expect(session.view().scrollOffset).toBe(0);
+    expect(lastContentFrame(stdout)).toContain("m7");
+
+    instance.unmount();
+    await instance.waitUntilExit();
+    instance.cleanup();
+  });
+
+  it("shows the jump-to-bottom hint while scrolled up and Enter returns to the newest", async () => {
+    const entries = Array.from({ length: 8 }, (_, index) => agent(`a${index}`, `m${index}`));
+    const { session } = scrollSession(entries);
+    const { instance, stdout, stdin } = renderViewport(12, session);
+
+    await instance.waitUntilRenderFlush();
+    await waitForFrame(() => stdout.frames.some((frame) => stripAnsi(frame).includes("m7")));
+    await flush();
+
+    // Not scrolled: no hint.
+    expect(lastContentFrame(stdout)).not.toContain("Jump to bottom");
+
+    // Scroll up a page; the hint appears.
+    stdin.feed("\u001b[5~");
+    await flush();
+    expect(session.view().scrollOffset).toBeGreaterThan(0);
+    expect(lastContentFrame(stdout)).toContain("Jump to bottom");
+
+    // Enter on an empty composer jumps back, clearing the hint.
+    stdin.feed("\r");
+    await flush();
+    expect(session.view().scrollOffset).toBe(0);
+    expect(lastContentFrame(stdout)).not.toContain("Jump to bottom");
+
+    instance.unmount();
+    await instance.waitUntilExit();
+    instance.cleanup();
+  });
+
+  it("pages up and down by half the visible rows", async () => {
+    const entries = Array.from({ length: 12 }, (_, index) => agent(`a${index}`, `m${index}`));
+    const { session } = scrollSession(entries);
+    const { instance, stdout, stdin } = renderViewport(12, session);
+
+    await instance.waitUntilRenderFlush();
+    await waitForFrame(() => stdout.frames.some((frame) => stripAnsi(frame).includes("m11")));
+    await flush();
+
+    // A 12-row terminal leaves a 2-row transcript budget, so PgUp pages by 1.
+    expect(session.view().scrollOffset).toBe(0);
+    stdin.feed("\u001b[5~");
+    await flush();
+    const afterUp = session.view().scrollOffset;
+    expect(afterUp).toBeGreaterThan(0);
+
+    stdin.feed("\u001b[6~");
+    await flush();
+    expect(session.view().scrollOffset).toBe(0);
 
     instance.unmount();
     await instance.waitUntilExit();

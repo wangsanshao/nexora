@@ -57,7 +57,7 @@ export function looksLikePath(name: string): boolean {
 }
 
 /** Commands the surface handles itself; custom commands can never take these names. */
-export const builtinSlashNames: readonly string[] = Object.freeze(["/model", "/provider", "/attach", "/detach", "/paste-image", "/help", "/mcp", "/skill", "/rule"]);
+export const builtinSlashNames: readonly string[] = Object.freeze(["/model", "/provider", "/attach", "/detach", "/paste-image", "/help", "/mcp", "/skill", "/rule", "/scroll-speed"]);
 
 export const slashCommands: readonly SlashCommand[] = Object.freeze([
   { name: "/model", description: "switch the model for the next Turn", takesArgument: true },
@@ -68,6 +68,7 @@ export const slashCommands: readonly SlashCommand[] = Object.freeze([
   { name: "/mcp", description: "list MCP servers, or /mcp login <name> to authorize", takesArgument: true },
   { name: "/skill", description: "insert a skill by name", takesArgument: false },
   { name: "/rule", description: "list rules from ~/.nexora/rules", takesArgument: false },
+  { name: "/scroll-speed", description: "set wheel scroll rows per notch: /scroll-speed <n>", takesArgument: true },
 ]);
 
 /** A custom command as a candidate; the catalog already left out names a built-in owns. */
