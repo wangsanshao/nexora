@@ -132,5 +132,9 @@ function toolEntry(call: ToolCallItem, output: ToolOutputItem | undefined): TuiE
 
 function truncate(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
-  return `${text.slice(0, maxChars)}…`;
+  // Keep the newest characters (the conclusion of a reply) and mark the older
+  // content with a leading ellipsis. Keeping the head instead would drop the
+  // tail, so a long reply would end in a bare "…" exactly where the newest
+  // content should be — the "bottom cut off" symptom.
+  return `…${text.slice(text.length - maxChars)}`;
 }

@@ -144,11 +144,14 @@ describe("buildTranscript", () => {
     }
   }, 30_000);
 
-  it("truncates long text and keeps the newest entries", async () => {
+  it("truncates long text keeping the newest characters and the newest entries", async () => {
     const state = await completedTurnState();
 
+    // Character truncation keeps the tail (the newest content), marking the
+    // dropped head with a leading ellipsis, so a long reply never loses its
+    // conclusion ("bottom cut off" symptom).
     const truncated = buildTranscript(state, { maxTextChars: 4 });
-    expect(truncated[0]?.text).toBe("read…");
+    expect(truncated[0]?.text).toBe("…ompt");
 
     const newest = buildTranscript(state, { maxEntries: 2 });
     expect(newest.map((entry) => entry.kind)).toEqual(["tool_call", "agent"]);

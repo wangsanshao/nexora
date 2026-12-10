@@ -260,11 +260,57 @@ describe("windowTranscriptByLines", () => {
     expect(window.map((entry) => entry.id)).toEqual(["long"]);
     const sliced = window[0]!;
     expect(entryLineCount(sliced, 80)).toBeLessThanOrEqual(10);
-    // The exact middle is not asserted (wrapping granularity); both the first
-    // and last source lines are dropped and a notice is present on each side.
+    // A single top notice marks the hidden head; the first source line is
+    // dropped and the notice is present. The last line is still reachable by
+    // scrolling further (it is not shown in this window slice).
     expect(sliced.text).toContain("lines hidden");
     expect(sliced.text).not.toContain("line-0");
     expect(sliced.text).not.toContain("line-39");
+  });
+
+  it("scrolls a single tall entry by exactly one row per step without jumping", () => {
+    const long = agent("long", Array.from({ length: 100 }, (_, index) => `line-${index}`).join("\n"));
+    const entries = [long];
+    // Following the newest (offset 0) keeps the tail: the newest line is on the
+    // bottom row and the top row is the truncation notice.
+    const atBottom = windowTranscriptByLines(entries, 10, 80, 0)[0]!;
+    expect(atBottom.text).toContain("line-99");
+    expect(atBottom.text).toContain("lines hidden");
+
+    // Scrolling up by one row must shift the content by exactly one row, not
+    // jump two rows when the "… N lines hidden" notice switches sides.
+    const oneUp = windowTranscriptByLines(entries, 10, 80, 1)[0]!;
+    const twoUp = windowTranscriptByLines(entries, 10, 80, 2)[0]!;
+    const threeUp = windowTranscriptByLines(entries, 10, 80, 3)[0]!;
+
+    // Each frame keeps exactly one notice line and moves the newest visible
+    // content up by exactly one source row per offset step.
+    for (const [offset, frame] of [[1, oneUp], [2, twoUp], [3, threeUp]] as const) {
+      const lines = frame.text.split("\n");
+      expect(lines.filter((line) => line.includes("hidden"))).toHaveLength(1);
+      expect(lines.at(-1)).toBe(`line-${100 - 1 - offset}`);
+    }
+  });
+
+  it("keeps the tail of the newest partial entry when following a growing stream", () => {
+    // A streaming assistant reply is the last entry and grows past the budget;
+    // following (offset 0) must keep its tail (newest lines) on screen, with
+    // the truncation notice at the top — never cutting the bottom.
+    const make = (lines: number) => [
+      agent("user", "prompt"),
+      agent("partial", Array.from({ length: lines }, (_, index) => `line-${index}`).join("\n")),
+    ];
+    for (const size of [5, 12, 40]) {
+      const window = windowTranscriptByLines(make(size), 8, 80, 0);
+      const partial = window.find((entry) => entry.id === "partial");
+      expect(partial).toBeDefined();
+      const lines = partial!.text.split("\n");
+      // The newest line is always the last rendered line (bottom anchored).
+      expect(lines.at(-1)).toBe(`line-${size - 1}`);
+      // The notice (when present) sits at the top, not the bottom.
+      const noticeIndex = lines.findIndex((line) => line.includes("hidden"));
+      if (noticeIndex !== -1) expect(noticeIndex).toBe(0);
+    }
   });
 });
 

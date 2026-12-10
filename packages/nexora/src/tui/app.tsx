@@ -463,20 +463,33 @@ export function truncateEntryToRows(entry: TuiEntry, columns: number, maxRows: n
 }
 
 /**
- * Keeps the oldest (head) source lines of a text entry so its wrapped row count
- * fits within `maxRows`, dropping the newest lines. The mirror of
- * `truncateTextEntry` above, which keeps the newest lines instead.
+ * Slices a text entry to the `visibleRows`-row window [visibleTop, visibleBottom),
+ * where `headHidden` rows of the entry are above the window and `tailHidden`
+ * below it. Exactly one truncation notice is rendered — above the content when
+ * the head is cut (`headHidden > 0`), below it when only the tail is cut — so
+ * the notice budget stays a constant one row across the whole scroll through a
+ * single tall entry. A variable budget (one notice at the top, then two in the
+ * middle) made the "… N lines hidden" line appear and disappear as the window
+ * re-anchored, shifting every content row by an extra line on each transition.
  */
-function truncateTextEntryKeepHead(entry: TuiEntry, columns: number, maxRows: number): TuiEntry {
+function sliceTextEntryWindow(
+  entry: TuiEntry,
+  columns: number,
+  headHidden: number,
+  tailHidden: number,
+  visibleRows: number,
+): TuiEntry {
   const prefix = entryPrefixes[entry.kind as Exclude<TuiEntry["kind"], "tool_call">];
-  const contentRows = Math.max(0, Math.floor(maxRows) - 1); // reserve one row for the notice
-  const truncated = truncateLines(entry.text.split("\n"), prefix, columns, contentRows, false);
-  const text = truncated.hidden > 0
-    ? [...truncated.lines, truncationHint(truncated.hidden)].join("\n")
-    : truncated.lines.join("\n");
-  // Details (image placeholders) render below the text, so under head-keeping
-  // they are the newest content and drop first.
-  return { ...entry, text, details: [] };
+  const contentRows = Math.max(0, Math.floor(visibleRows) - 1); // one notice row
+  if (headHidden > 0) {
+    // Cut at the top: skip the hidden head plus the notice slot, keep the newest
+    // rows of the window (the entry's tail survives when the window is bottom-anchored).
+    const sliced = sliceLinesMiddle(entry.text.split("\n"), prefix, columns, headHidden + 1, contentRows);
+    return { ...entry, text: [truncationHint(sliced.hiddenHead), ...sliced.lines].join("\n"), details: [] };
+  }
+  // Cut at the bottom only: keep the oldest rows of the window, notice below.
+  const sliced = sliceLinesMiddle(entry.text.split("\n"), prefix, columns, 0, contentRows);
+  return { ...entry, text: [...sliced.lines, truncationHint(sliced.hiddenTail)].join("\n"), details: [] };
 }
 
 /**
@@ -525,23 +538,6 @@ function sliceLinesMiddle(
   }
   const hiddenTail = lines.length - index;
   return { lines: kept, hiddenHead, hiddenTail };
-}
-
-/**
- * Keeps a middle slice of a text entry: `skipRows` wrapped rows are dropped
- * from the head and up to `keepRows` are kept, with a truncation notice on each
- * side where lines were dropped. Only reached when a single entry is taller
- * than the whole viewport, so the entry can be scrolled through row by row.
- */
-function truncateTextEntryMiddle(entry: TuiEntry, columns: number, skipRows: number, keepRows: number): TuiEntry {
-  const prefix = entryPrefixes[entry.kind as Exclude<TuiEntry["kind"], "tool_call">];
-  const contentRows = Math.max(0, Math.floor(keepRows) - 2); // reserve two rows for the notices
-  const sliced = sliceLinesMiddle(entry.text.split("\n"), prefix, columns, skipRows, contentRows);
-  const parts: string[] = [];
-  if (sliced.hiddenHead > 0) parts.push(truncationHint(sliced.hiddenHead));
-  parts.push(...sliced.lines);
-  if (sliced.hiddenTail > 0) parts.push(truncationHint(sliced.hiddenTail));
-  return { ...entry, text: parts.join("\n"), details: [] };
 }
 
 /**
@@ -602,14 +598,12 @@ export function windowTranscriptByLines(
       // visually indistinguishable from a precise slice.
       result.push(truncateEntryToRows(entry, columns, visibleRows));
     } else if (tailHidden === 0) {
-      // Cut at the top: keep the entry's newest lines.
+      // Cut at the top: keep the entry's newest lines (and any detail rows).
       result.push(truncateEntryToRows(entry, columns, visibleRows));
-    } else if (headHidden === 0) {
-      // Cut at the bottom: keep the entry's oldest lines.
-      result.push(truncateTextEntryKeepHead(entry, columns, visibleRows));
     } else {
-      // The entry spans the whole window: keep its middle.
-      result.push(truncateTextEntryMiddle(entry, columns, headHidden, visibleRows));
+      // The entry extends below the window (head cut or mid-entry): slice it
+      // with a single notice so the notice budget never changes while scrolling.
+      result.push(sliceTextEntryWindow(entry, columns, headHidden, tailHidden, visibleRows));
     }
   }
   return result;

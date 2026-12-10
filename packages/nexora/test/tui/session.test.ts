@@ -17,7 +17,7 @@ import { createScriptedChatProvider } from "../../src/cli/scripted-chat-provider
 import { threadId } from "../../src/domain/model.js";
 import { InProcessApprovalController } from "../../src/tui/approval-controller.js";
 import type { TuiMcpServerSummary } from "../../src/tui/mcp-panel.js";
-import { TuiSession, type TuiDeltaScheduler, defaultScrollSpeed, parseScrollSpeed } from "../../src/tui/session.js";
+import { TuiSession, capPartialText, type TuiDeltaScheduler, defaultScrollSpeed, parseScrollSpeed } from "../../src/tui/session.js";
 import type { ModelProvider, ModelRequest, ModelStreamEvent, ResolvedModel } from "../../src/ports/model-provider.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "../adapters/persistence/test-state-directory-hooks.js";
 import { approvalResolverInput } from "./approval-fixture.js";
@@ -1254,4 +1254,71 @@ describe("parseScrollSpeed", () => {
     expect(parseScrollSpeed("1001")).toBeNull();
     expect(parseScrollSpeed("1e3")).toBeNull();
   });
+});
+
+describe("capPartialText", () => {
+  it("returns text unchanged when it fits", () => {
+    expect(capPartialText("hello", 10)).toBe("hello");
+    expect(capPartialText("hello", 5)).toBe("hello");
+  });
+
+  it("keeps the newest characters and marks the dropped head with a leading ellipsis", () => {
+    // The tail (newest content) survives; the ellipsis sits at the top so the
+    // bottom never freezes into a bare "…" while a reply keeps streaming.
+    expect(capPartialText("abcdefghij", 5)).toBe("…fghij");
+    expect(capPartialText("a".repeat(9), 5)).toBe(`…${"a".repeat(5)}`);
+  });
+
+  it("slides a prior ellipsis out of the kept tail without doubling it", () => {
+    // A capped partial already starts with "…"; accumulating a new delta and
+    // re-capping must keep exactly one ellipsis at the newest cut point.
+    const first = capPartialText("abcdefghij", 5); // "…fghij"
+    const second = capPartialText(`${first}klmno`, 5);
+    // The five newest raw characters ("klmno") survive; the prior "…fghij" is
+    // dropped and a single fresh ellipsis marks the cut.
+    expect(second).toBe("…klmno");
+    expect(second.startsWith("…")).toBe(true);
+    expect(second.slice(1).includes("…")).toBe(false);
+  });
+});
+
+describe("TuiSession stream partial cap direction", () => {
+  it("keeps the tail of a partial that grows past the cap while streaming", async () => {
+    // A reply longer than the 8000-char partial cap must keep its newest content
+    // (the tail), never drop it into a trailing "…". This is the rendering-side
+    // counterpart to the viewport's tail-keeping: it proves the "bottom cut off"
+    // symptom is our truncation direction, not the model's maxOutputTokens.
+    const head = "H".repeat(8_000);
+    const tail = "TAIL-SENTINEL";
+    const gate = deferred();
+    const provider = gatedTextProvider([head, tail], `${head}${tail}`, gate.promise);
+    const client = await AgentClient.open({
+      stateRoot: tempRoot(),
+      threadId: threadId("thread-tui-partial-cap"),
+      workspaceRoot: tempRoot(),
+      provider,
+      tools: new ToolRegistry(),
+      stateDirectoryHooks: testStateDirectoryHooks,
+      durabilityHooks: testDurabilityHooks,
+      enableProjection: false,
+      idPrefix: "tui-partial-cap",
+    });
+    const session = new TuiSession(client, { projection: false });
+    try {
+      const submitted = session.submit("go");
+      await until(() => session.view().entries.some((entry) => entry.pending === true && entry.text.includes("TAIL-SENTINEL")));
+
+      const partial = session.view().entries.find((entry) => entry.pending === true);
+      expect(partial).toBeDefined();
+      // The newest content (the sentinel) is preserved at the tail, with the
+      // ellipsis marking the cut point at the head — not a trailing "…".
+      expect(partial!.text.endsWith("TAIL-SENTINEL")).toBe(true);
+      expect(partial!.text.startsWith("…")).toBe(true);
+
+      gate.release();
+      await submitted;
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
 });

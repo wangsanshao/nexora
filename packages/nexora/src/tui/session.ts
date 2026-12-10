@@ -248,6 +248,18 @@ const activeStatuses: ReadonlySet<TurnStatus> = new Set<TurnStatus>([
 
 const maxPartialChars = 8_000;
 const maxPartials = 8;
+
+/**
+ * Caps a streaming partial to its newest `maxChars` characters, marking any
+ * dropped older content with a leading ellipsis. Streaming must keep the tail
+ * (the newest tokens) so the bottom never freezes into a bare "…" while the
+ * reply keeps growing; the ellipsis marks the cut point at the top instead.
+ */
+export function capPartialText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `…${text.slice(text.length - maxChars)}`;
+}
+
 const defaultNotifyIntervalMs = 16;
 
 /** Default wheel scroll speed in rows, aligned with Claude Code's `scroll-speed=3`. */
@@ -1155,11 +1167,11 @@ export class TuiSession {
       const oldest = this.#partials.keys().next().value;
       if (oldest !== undefined) this.#partials.delete(oldest);
     }
-    const text = `${existing?.text ?? ""}${delta.delta}`;
+    const text = capPartialText(`${existing?.text ?? ""}${delta.delta}`, maxPartialChars);
     this.#partials.set(key, {
       turnId: delta.turnId,
       kind: delta.kind,
-      text: text.length > maxPartialChars ? `${text.slice(0, maxPartialChars)}…` : text,
+      text,
     });
     this.#scheduleNotify();
   }
