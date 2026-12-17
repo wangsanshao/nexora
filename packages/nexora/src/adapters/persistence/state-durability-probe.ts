@@ -1,9 +1,10 @@
 import { mkdirSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-import { isLocalFilesystem, type DurabilityCapability } from "../../domain/durability.js";
+import { isLocalFilesystem, type CrashInjectionEvidence, type DurabilityCapability } from "../../domain/durability.js";
 
 import { type DurabilitySyncHooks, renameStrict, syncDirectoryStrict, syncFileStrict } from "./durability-sync.js";
+import { osCrashEvidenceFor } from "./os-crash-evidence.js";
 import { ensureStateDirectory, type StateDirectoryPlatformHooks } from "./state-directory.js";
 
 export interface StateDurabilityProbeResult {
@@ -13,6 +14,12 @@ export interface StateDurabilityProbeResult {
   readonly directorySyncVerified: boolean;
   readonly atomicRenameVerified: boolean;
   readonly reasonCode?: string;
+  /**
+   * Present when the primitives passed on a local whitelisted filesystem:
+   * the matched os-crash evidence, or `null` when the combination stays at
+   * `process-crash` because no crash-injection evidence has been recorded.
+   */
+  readonly osCrashEvidence?: CrashInjectionEvidence | null;
 }
 
 export interface StateDurabilityCapability extends DurabilityCapability {
@@ -44,6 +51,7 @@ function filesystemType(stateRoot: string, read: ProbeStateDurabilityCapabilityO
 export function probeStateDurabilityCapability(options: ProbeStateDurabilityCapabilityOptions): StateDurabilityCapability {
   const stateRoot = path.resolve(options.stateRoot);
   const hooks = options.hooks ?? {};
+  const platform = options.platform ?? process.platform;
   let fileSyncVerified = false;
   let directorySyncVerified = false;
   let atomicRenameVerified = false;
@@ -63,16 +71,12 @@ export function probeStateDurabilityCapability(options: ProbeStateDurabilityCapa
     atomicRenameVerified = true;
     syncDirectoryStrict(probeDirectory, hooks);
     rmSync(finalPath, { force: true });
-    const local = isLocalFilesystem(
-      options.platform ?? process.platform,
-      filesystemType(stateRoot, options.readFilesystemType),
-    );
     return capability(stateRoot, {
       primitiveProbeVerified: true,
       fileSyncVerified,
       directorySyncVerified,
       atomicRenameVerified,
-    }, local ? null : nonLocalReasonCode);
+    }, { platform, filesystemType: filesystemType(stateRoot, options.readFilesystemType) });
   } catch (error) {
     rmSync(tempPath, { force: true });
     rmSync(finalPath, { force: true });
@@ -82,25 +86,54 @@ export function probeStateDurabilityCapability(options: ProbeStateDurabilityCapa
       fileSyncVerified,
       directorySyncVerified,
       atomicRenameVerified,
-    }, reasonCode);
+    }, { reasonCode });
   }
+}
+
+interface CapabilityDecision {
+  /** Set when the primitive probe threw; the tier is `none`. */
+  readonly reasonCode?: string;
+  /** Set when the primitive probe passed. */
+  readonly platform?: NodeJS.Platform;
+  readonly filesystemType?: number | null;
 }
 
 function capability(
   stateRoot: string,
-  result: Omit<StateDurabilityProbeResult, "stateRoot" | "reasonCode">,
-  reasonCode: string | null,
+  result: Omit<StateDurabilityProbeResult, "stateRoot" | "reasonCode" | "osCrashEvidence">,
+  decision: CapabilityDecision,
 ): StateDurabilityCapability {
+  if (decision.reasonCode !== undefined) {
+    return {
+      tier: "none",
+      reasonCode: decision.reasonCode,
+      statePathProbe: { stateRoot, ...result, reasonCode: decision.reasonCode },
+    };
+  }
+  const platform = decision.platform!;
+  const filesystemType = decision.filesystemType ?? null;
+  if (!isLocalFilesystem(platform, filesystemType)) {
+    return {
+      tier: "none",
+      reasonCode: nonLocalReasonCode,
+      statePathProbe: { stateRoot, ...result, reasonCode: nonLocalReasonCode },
+    };
+  }
+  // Primitives passed on a local filesystem. Whether this is os-crash or only
+  // process-crash is decided by the crash-injection evidence matrix, never by
+  // the probe alone: SIGKILL-style probes cannot prove power-loss safety.
+  const evidence = osCrashEvidenceFor(platform, filesystemType);
+  if (evidence !== null) {
+    return {
+      tier: "os-crash",
+      reasonCode: null,
+      statePathProbe: { stateRoot, ...result, osCrashEvidence: evidence },
+    };
+  }
   return {
-    // Primitive success plus a local filesystem is process-crash evidence, not
-    // OS-crash evidence: no crash injection has been run for any combination.
-    tier: reasonCode === null ? "process-crash" : "none",
-    reasonCode,
-    statePathProbe: {
-      stateRoot,
-      ...result,
-      ...(reasonCode === null ? {} : { reasonCode }),
-    },
+    tier: "process-crash",
+    reasonCode: null,
+    statePathProbe: { stateRoot, ...result, osCrashEvidence: null },
   };
 }
 

@@ -6,6 +6,8 @@ Accepted
 
 GitHub Actions runs `33180866893` 和 `33183557946` 已在六格矩阵通过 process-crash、lock/fencing、file sync、目录 capability、rename、artifact ordering 和 fail-closed contract。当前没有任何组合获得 OS-crash 或断电级真实副作用资格。阶段 6 按下面的「Tier P 范围」开放了单一 write 工具（`apply_patch`）的进程崩溃级使用；`process`、`network` 与 OS-crash 级承诺仍然关闭。
 
+**阶段 6 OS-crash 证据更新（2026-12-17）**：macOS + APFS 已取得 `os-crash` 档——证据为 libuv `uv__fs_fsync` 在 darwin 上发 `fcntl(F_FULLFSYNC)` 的源码级追溯 + Apple `fsync(2)` 文档对 F_FULLFSYNC 的定义 + SIGKILL 注入 harness（恢复路径正确性）。声明机制与证据边界见 [ADR-0057](./ADR-0057-macos-apfs-os-crash-evidence.md)；本 ADR 的「真实副作用最低要求 OS-crash 级」结论不变，`process`/`network` 仍单独决策。
+
 ## Windows 目录同步补充（2026-11-02，已实现）
 
 Windows 没有 Node 可用的目录句柄。实现位于 `adapters/persistence/windows-durability.ts`：

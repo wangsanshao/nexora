@@ -23,13 +23,39 @@ function tempRoot(): string {
 }
 
 describe("probeStateDurabilityCapability", () => {
-  it("claims process-crash durability on a verified local filesystem", () => {
+  it("claims os-crash durability on macOS APFS with crash-injection evidence", () => {
     const capability = probeStateDurabilityCapability({
       stateRoot: tempRoot(),
       hooks: testDurabilityHooks,
       stateDirectoryHooks: testStateDirectoryHooks,
       platform: "darwin",
       readFilesystemType: () => 0x1a,
+    });
+
+    expect(capability).toMatchObject({
+      tier: "os-crash",
+      reasonCode: null,
+      statePathProbe: {
+        primitiveProbeVerified: true,
+        fileSyncVerified: true,
+        directorySyncVerified: true,
+        atomicRenameVerified: true,
+        osCrashEvidence: {
+          platform: "darwin",
+          filesystemType: 0x1a,
+          tier: "os-crash",
+        },
+      },
+    });
+  });
+
+  it("claims process-crash durability on a local filesystem without os-crash evidence", () => {
+    const capability = probeStateDurabilityCapability({
+      stateRoot: tempRoot(),
+      hooks: testDurabilityHooks,
+      stateDirectoryHooks: testStateDirectoryHooks,
+      platform: "linux",
+      readFilesystemType: () => 0xef53,
     });
 
     expect(capability).toMatchObject({
@@ -40,6 +66,7 @@ describe("probeStateDurabilityCapability", () => {
         fileSyncVerified: true,
         directorySyncVerified: true,
         atomicRenameVerified: true,
+        osCrashEvidence: null,
       },
     });
   });

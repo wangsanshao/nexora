@@ -1,6 +1,6 @@
 # Nexora Durability Contract
 
-> 状态：Accepted。六格 process-crash 与 fail-closed contract 已验证；当前无 OS-crash/断电支持组合，真实副作用全部禁止，直到支持矩阵通过新证据扩展。
+> 状态：Accepted。六格 process-crash 与 fail-closed contract 已验证；macOS + APFS 已取得 `os-crash` 档（ADR-0057：libuv `uv__fs_fsync` 在 darwin 上发 `F_FULLFSYNC` 的源码级证据 + SIGKILL 注入 harness），Linux/Windows 保持 `process-crash`。真实副作用门槛仍按 ADR-0031 独立决策，不因 os-crash 档自动放开 `process`/`network`。
 >
 > 本文受 [ROADMAP.md](./ROADMAP.md) 和 [TECHNICAL_DESIGN.md](./TECHNICAL_DESIGN.md) 约束。它定义可对外依赖的持久性语义与验收标准，不包含生产实现。
 

@@ -14,7 +14,7 @@
 | 3 生产工具、安全与取消 | 完成 | 无 |
 | 4 持久化、恢复与 Context 治理 | 完成 | 无 |
 | 5 产品 Surface | 完成 | 无 |
-| 6 OpenAI 完整化与运维 | 进行中 | Alpha 验收未开展；OS-crash/断电级 durability 证据缺失 |
+| 6 OpenAI 完整化与运维 | 进行中 | Alpha 验收未开展；OS-crash/断电级 durability 证据部分落地（macOS APFS 已获 os-crash 档，Linux/Windows 待证据） |
 | 7 MCP 扩展 | 进行中 | MCP OAuth 真实环境未验收；未对接真实第三方 MCP server/真实厂商 API |
 | 8 稳定化与正式发布 | 未启动 | 全部交付与退出条件 |
 | 9 后续增强 | 部分提前 | Skills、Plugins、native sandbox、PTY、app-server daemon、多 Agent、远程执行 |
@@ -36,7 +36,7 @@
 
 ## 硬缺口（1.0 前必须）
 
-- **OS-crash/断电级 durability 证据**：当前只有 process-crash 档（Tier P），`apply_patch` 之外的真实写副作用仍被拒绝。
+- **OS-crash/断电级 durability 证据**：macOS + APFS 已取得 `os-crash` 档（ADR-0057，F_FULLFSYNC 源码级证据 + SIGKILL 注入 harness）；Linux（ext4/xfs/btrfs）待 dm-flakey 证据，Windows 无目录同步原语仍为 `none`。`apply_patch` 之外的真实写副作用仍被拒绝。
 - **发布门槛**：license 决定、真实版本号、CHANGELOG、npm OIDC trusted publisher 绑定、SBOM 归档、npm 真实发布。
 - **migration/rollback 演练**（阶段 8）：storage/config 升级与回滚流程未演练。
 - **package provenance 可验证**：`publishConfig.provenance` 已设置，但真实发布未执行。

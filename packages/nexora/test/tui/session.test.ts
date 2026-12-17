@@ -209,7 +209,9 @@ describe("TuiSession", () => {
       expect(view.entries[1]?.text).toBe("Echo: hi");
       expect(view.notice).toBeNull();
       expect(view.projection).toBe(false);
-      expect(view.durabilityVerified).toBe(false);
+      // durabilityVerified is `tier === "os-crash"`: true on macOS APFS (ADR-0057),
+      // false on platforms still at process-crash/none.
+      expect(view.durabilityVerified).toBe(view.durabilityTier === "os-crash");
     } finally {
       await session.close();
     }

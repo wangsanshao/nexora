@@ -91,9 +91,10 @@ describe("createProductionThreadStorage", () => {
       directorySyncVerified: true,
       atomicRenameVerified: true,
     });
-    // A local whitelisted filesystem claims process-crash only; anything else
-    // must stay at `none` with a reason rather than guessing.
-    if (storage.durability.tier === "process-crash") {
+    // A local whitelisted filesystem claims process-crash (or os-crash when
+    // crash-injection evidence exists, e.g. macOS APFS); anything else must
+    // stay at `none` with a reason rather than guessing.
+    if (storage.durability.tier === "process-crash" || storage.durability.tier === "os-crash") {
       expect(storage.durability.reasonCode).toBeNull();
     } else {
       expect(storage.durability).toMatchObject({ tier: "none", reasonCode: "durability_local_filesystem_unverified" });

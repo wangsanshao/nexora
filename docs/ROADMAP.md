@@ -296,7 +296,7 @@
 >
 > 已完成：OpenAI 真实传输、usage/retry/structured output/图片输入、六层 JSONC 配置与 CredentialProvider、产品入口统一、结构化日志、完整 doctor、OTel 遥测、协议 schema、Keychain、pack/provenance、Tier P 写工具、MCP 全套接入（stdio/HTTP/校验/白名单/policy/取消/断流恢复/catalog 刷新/配置迁入）、受控依赖集（逐批见 [CHANGELOG.md](./CHANGELOG.md)）。
 >
-> 剩余：Alpha 退出条件尚未正式验收（内部团队可持续用于真实仓库、无未解决 P0）；OS-crash/断电级 durability 证据缺失；发布门槛留阶段 8。
+> 剩余：Alpha 退出条件尚未正式验收（内部团队可持续用于真实仓库、无未解决 P0）；OS-crash/断电级 durability 证据部分落地（macOS APFS 已获 os-crash 档，见 ADR-0057；Linux 待 dm-flakey）；发布门槛留阶段 8。
 
 ### 目标
 

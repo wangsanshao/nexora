@@ -47,3 +47,31 @@ export interface DurabilityCapability {
   /** Null when `tier` is `process-crash` or `os-crash`. */
   readonly reasonCode: string | null;
 }
+
+/**
+ * Crash-injection evidence for one platform + filesystem combination.
+ *
+ * `os-crash` is claimable only when two independent layers both hold:
+ *
+ * 1. **Primitive semantics**: the barrier primitives (file fsync, directory
+ *    fsync, atomic rename) are backed by a power-loss-safe sync primitive on
+ *    that platform. On macOS every Node fsync goes through libuv's
+ *    `uv__fs_fsync`, which issues `fcntl(fd, F_FULLFSYNC)` (ADR-0057), so a
+ *    successful barrier has flushed to stable media.
+ * 2. **Fault-injection evidence**: the journal recovery code path survives a
+ *    real injected crash and replays the longest contiguous valid prefix
+ *    (verified by `test/adapters/persistence/crash-injection.test.ts`).
+ *
+ * SIGKILL injection alone proves only the recovery code path, not OS-crash
+ * safety: it leaves the page cache intact. The primitive-semantics layer is
+ * the load-bearing half and must be cited from source, not timing.
+ */
+export interface CrashInjectionEvidence {
+  readonly platform: NodeJS.Platform;
+  readonly filesystemType: number;
+  readonly tier: "os-crash";
+  /** How the evidence was produced: the sync primitive plus the injection method. */
+  readonly method: string;
+  /** What the evidence covers. */
+  readonly scope: string;
+}
