@@ -8,7 +8,7 @@ Accepted
 
 ## 实施状态
 
-`nexora doctor` 已扩展为 17 项只读检查：node、platform、state-dir、storage、journal（manifest + 末段尾部）、thread-lock、projection、disk、config（分层来源与项目 trust）、credential、credential-source、keychain、logs、search（rg）、git、sandbox、tui-runtime。
+`nexora doctor` 已扩展为 20 项只读检查：node、platform、state-dir、storage、journal（manifest + 末段尾部）、thread-lock、projection、disk、config（分层来源与项目 trust）、credential、credential-source、keychain、mcp（配置解析与形状）、mcp-servers（name/kind/readOnly/timeout/白名单形状）、mcp-oauth（OAuth 凭据文件状态，只输出计数不泄露 token/路径）、logs、search（rg）、git、sandbox、tui-runtime。
 
 输出支持默认的机器行（`nexora.public.draft`）、`--human` 可读排版，以及 `--bundle <path>` 写出 0600 的 `nexora.doctor.bundle`。bundle 的日志部分读取最近的本地日志文件，并用 ADR-0041 的 `doctor-bundle` 投影二次过滤：只保留 `invocationId`、事件名、级别、白名单操作字段与 `errorCode`。
 
@@ -76,7 +76,7 @@ bundle 结构固定为 `protocol/schemaVersion/createdAt/version/environment/con
 
 ## 验证
 
-1. `test/cli/doctor.test.ts`：17 项检查的 id/status、`--human` 排版、未信任项目配置只警告且不应用、非法配置以 exit 1 + `config: fail` 报告、健康/损坏/legacy journal、held lock 只警告、bundle 内容与 0600 权限、bundle 写入失败只失败该检查。
+1. `test/cli/doctor.test.ts`：20 项检查的 id/status、`--human` 排版、未信任项目配置只警告且不应用、非法配置以 exit 1 + `config: fail` 报告、健康/损坏/legacy journal、held lock 只警告、bundle 内容与 0600 权限、bundle 写入失败只失败该检查；以及「doctor MCP checks」用例组（无配置、显式 `--mcp-config` 解析与不泄露、不可读/非法文档固定码、OAuth 凭据状态不泄露 token/路径、用户层 `mcp` 检测）。
 2. `test/cli-commands.test.ts`：既有 doctor 契约（只读、凭据元数据、缺失 state 目录、未知参数）保持通过。
 3. `pnpm verify:pack` 仍以空缓存离线安装通过（doctor 不引入依赖）。
 

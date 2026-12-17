@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { runCli, type CliRunOptions } from "../../src/cli/run-cli.js";
+import { deriveMcpOAuthKey } from "../../src/adapters/mcp/oauth/oauth-store.js";
 import { OutputSink } from "../app-server/harness.js";
 
 const roots: string[] = [];
@@ -233,5 +234,111 @@ describe("doctor diagnostics", () => {
     expect(code).toBe(1);
     expect(check(parsed, "bundle")).toMatchObject({ status: "fail", detail: "doctor_bundle_unavailable" });
     expect(check(parsed, "state-dir")?.status).toBe("ok");
+  }, 20_000);
+});
+
+describe("doctor MCP checks", () => {
+  it("reports mcp, mcp-servers and mcp-oauth as none when no MCP is configured", async () => {
+    const env = fixture();
+    const { code, parsed } = await doctor(env);
+
+    expect(code).toBe(0);
+    expect(check(parsed, "mcp")).toMatchObject({ status: "ok", detail: "none" });
+    expect(check(parsed, "mcp-servers")).toMatchObject({ status: "ok", detail: "none" });
+    expect(check(parsed, "mcp-oauth")).toMatchObject({ status: "ok", detail: "none" });
+  }, 20_000);
+
+  it("parses an explicit --mcp-config document and reports declarations without leaking values", async () => {
+    const env = fixture();
+    const config = path.join(root(), "mcp.json");
+    writeFileSync(config, JSON.stringify({
+      schemaVersion: 1,
+      servers: [
+        { name: "local", command: "nexora-mcp-fixture-does-not-exist", args: ["--secret-arg"], env: { SERVICE_TOKEN: "env-secret-value" }, readOnly: true, tools: ["echo"] },
+        { name: "remote", url: "https://mcp.example.com/mcp?token=query-secret", headers: { authorization: "Bearer header-secret-value" } },
+      ],
+    }));
+
+    const { code, parsed } = await doctor(env, ["--mcp-config", config]);
+
+    expect(code).toBe(0);
+    expect(check(parsed, "mcp")).toMatchObject({ status: "ok", detail: "2 servers (1 stdio, 1 http)" });
+    expect(check(parsed, "mcp-servers")).toMatchObject({
+      status: "ok",
+      detail: "local=stdio/ro/30000ms/tools=1; remote=http/rw/30000ms/tools=all",
+    });
+    expect(check(parsed, "mcp-oauth")).toMatchObject({ status: "ok", detail: "none" });
+
+    const text = env.stdout.lines.join("");
+    for (const secret of ["env-secret-value", "header-secret-value", "query-secret", "--secret-arg", "mcp.example.com", "nexora-mcp-fixture-does-not-exist"]) {
+      expect(text).not.toContain(secret);
+    }
+    expect(env.stderr.lines).toEqual([]);
+  }, 20_000);
+
+  it("fails the mcp check with a fixed code on an unreadable or invalid document", async () => {
+    const unreadable = fixture();
+    const missing = await doctor(unreadable, ["--mcp-config", path.join(root(), "missing.json")]);
+    expect(missing.code).toBe(1);
+    expect(check(missing.parsed, "mcp")).toMatchObject({ status: "fail", detail: "mcp_config_unreadable" });
+    expect(check(missing.parsed, "mcp-servers")).toMatchObject({ detail: "none" });
+
+    const invalidPath = path.join(root(), "bad.json");
+    writeFileSync(invalidPath, JSON.stringify({ schemaVersion: 1, servers: [{ name: "Bad Name", command: "node" }] }));
+    const invalid = fixture();
+    const bad = await doctor(invalid, ["--mcp-config", invalidPath]);
+    expect(bad.code).toBe(1);
+    expect(check(bad.parsed, "mcp")).toMatchObject({ status: "fail", detail: "mcp_config_invalid" });
+  }, 20_000);
+
+  it("reports OAuth credential state via loginState without leaking tokens or paths", async () => {
+    const env = fixture();
+    const config = path.join(root(), "oauth.json");
+    writeFileSync(config, JSON.stringify({
+      schemaVersion: 1,
+      servers: [{ name: "remote", url: "https://mcp.example.com/", auth: { type: "oauth" } }],
+    }));
+
+    const before = await doctor(env, ["--mcp-config", config]);
+    expect(before.code).toBe(0);
+    expect(check(before.parsed, "mcp-oauth")).toMatchObject({ status: "warn", detail: "0 authenticated, 1 needs-login" });
+
+    const key = deriveMcpOAuthKey("remote", "https://mcp.example.com/");
+    const directory = path.join(env.home, ".nexora", "mcp-oauth");
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    writeFileSync(path.join(directory, `${key}.json`), JSON.stringify({
+      version: 1,
+      serverName: "remote",
+      resource: "https://mcp.example.com/",
+      updatedAt: Date.now(),
+      tokens: { accessToken: "dummy-access-token-secret", tokenType: "Bearer" },
+    }), { mode: 0o600 });
+
+    // Fresh sinks: the shared OutputSink would otherwise parse the first run's line.
+    const afterEnv = { ...env, stdout: new OutputSink(), stderr: new OutputSink() };
+    const after = await doctor(afterEnv, ["--mcp-config", config]);
+    expect(after.code).toBe(0);
+    expect(check(after.parsed, "mcp-oauth")).toMatchObject({ status: "ok", detail: "1 authenticated, 0 needs-login" });
+
+    for (const text of [env.stdout.lines.join(""), afterEnv.stdout.lines.join("")]) {
+      expect(text).not.toContain("dummy-access-token-secret");
+      expect(text).not.toContain(directory);
+      expect(text).not.toContain(`${key}.json`);
+    }
+  }, 20_000);
+
+  it("detects MCP servers declared in the user config layer", async () => {
+    const env = fixture();
+    mkdirSync(path.join(env.home, ".nexora"), { mode: 0o700 });
+    writeFileSync(path.join(env.home, ".nexora", "config.jsonc"), JSON.stringify({
+      schemaVersion: 1,
+      mcp: { servers: [{ name: "user-srv", command: "node", args: ["-e", "0"], readOnly: true }] },
+    }), { mode: 0o600 });
+
+    const { code, parsed } = await doctor(env);
+
+    expect(code).toBe(0);
+    expect(check(parsed, "mcp")).toMatchObject({ status: "ok", detail: "1 servers (1 stdio, 0 http)" });
+    expect(check(parsed, "mcp-servers")).toMatchObject({ status: "ok", detail: "user-srv=stdio/ro/30000ms/tools=all" });
   }, 20_000);
 });

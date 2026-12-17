@@ -12,6 +12,7 @@ import type { OpenAiResponsesStreamClient } from "../../src/adapters/model/opena
 import { createDefaultConfig, resolveConfig } from "../../src/application/config/resolver.js";
 import type { ConfigPatch } from "../../src/application/config/schema.js";
 import { createProviderRuntime, type ProviderRuntime } from "../../src/cli/provider-runtime.js";
+import type { ToolDefinition } from "../../src/application/tools/tool-registry.js";
 import { createToolCallIntentV1 } from "../../src/domain/canonical-intent.js";
 import { samplingStepId, threadId, toolCallId, turnId } from "../../src/domain/model.js";
 import { parseStepSnapshot, STORED_STEP_SNAPSHOT_LIMITS } from "../../src/domain/step-snapshot.js";
@@ -370,6 +371,51 @@ describe("createProviderRuntime", () => {
     expect(runtime.contextBudget).toMatchObject(input.config.config.contextBudget);
     expect(runtime.contextBudget.estimator).toBeInstanceOf(HeuristicTokenEstimator);
     expect(input.scriptedProvider).not.toHaveBeenCalled();
+    assertNoState(input);
+  });
+
+  it("routes MCP extra tools through the shared router and policy engine without a bypass", async () => {
+    const input = runtimeInput({ permissionProfile: "workspace-write", approvalMode: "on-risk" });
+    const readMcpTool: ToolDefinition = {
+      name: "mcp__svc__read_tool",
+      description: "MCP read tool",
+      revision: "mcp-svc-read-revision",
+      sideEffect: "read",
+      concurrency: "parallel-safe",
+      backend: { kind: "mcp", revision: "mcp-svc-read-revision" },
+      input: { schema: { type: "object" }, parse: (value) => value },
+      execute: async () => ({ content: "ok" }),
+    };
+    const processMcpTool: ToolDefinition = {
+      name: "mcp__svc__process_tool",
+      description: "MCP process tool",
+      revision: "mcp-svc-process-revision",
+      sideEffect: "process",
+      concurrency: "parallel-safe",
+      backend: { kind: "mcp", revision: "mcp-svc-process-revision" },
+      input: { schema: { type: "object" }, parse: (value) => value },
+      execute: async () => ({ content: "ok" }),
+    };
+    const runtime = await createProviderRuntime({ ...input, extraTools: [readMcpTool, processMcpTool] });
+
+    const router = runtime.tools.snapshot();
+    const readResolved = router.resolve("mcp__svc__read_tool")!;
+    const processResolved = router.resolve("mcp__svc__process_tool")!;
+    expect(readResolved).toMatchObject({ sideEffect: "read", backend: { kind: "mcp", revision: "mcp-svc-read-revision" } });
+    expect(processResolved).toMatchObject({ sideEffect: "process", backend: { kind: "mcp", revision: "mcp-svc-process-revision" } });
+
+    // The same policy engine decides MCP tools: a process-sideEffect MCP tool is
+    // denied under workspace-write (process needs dangerous-host-access), never
+    // silently allowed around the policy layer.
+    const intent = createToolCallIntentV1({
+      call: { threadId: threadId("runtime"), turnId: turnId("runtime"), stepId: samplingStepId("runtime"), callId: toolCallId("runtime"), callIndex: 0 },
+      tool: { name: processResolved.name, revision: processResolved.revision }, arguments: {}, argumentsHash: "sha256:args",
+      snapshot: { toolCatalogRevision: router.catalogRevision, visibleSpecsHash: router.visibleSpecsHash },
+      environment: { cwd: input.workspaceRoot, workspaceRoots: [input.workspaceRoot], platform: process.platform }, policyRevision: runtime.policyRevision,
+    });
+    expect(runtime.toolPolicy.evaluate({ intent, tool: processResolved })).toMatchObject({
+      outcome: "deny", reasonCode: "permission_profile_insufficient", requiredProfile: "dangerous-host-access",
+    });
     assertNoState(input);
   });
 

@@ -332,9 +332,9 @@
 
 > 状态：进行中（2026-11-05）
 >
-> 已完成：Responses 传输迁移到 SDK、配置 v3 + ProviderRegistry、per-Turn 模型解析、openai-chat 与 anthropic-messages 适配器、TUI `/model` 选择器、per-provider 凭据、可组合状态行、DeepSeek thinking 续接（逐批见 [CHANGELOG.md](./CHANGELOG.md)）。
+> 已完成：Responses 传输迁移到 SDK、配置 v3 + ProviderRegistry、per-Turn 模型解析、openai-chat 与 anthropic-messages 适配器、TUI `/model` 选择器、per-provider 凭据、可组合状态行、DeepSeek thinking 续接、MCP doctor（逐批见 [CHANGELOG.md](./CHANGELOG.md)）。
 >
-> 剩余：MCP OAuth 真实环境未验证（ADR-0048 仍 Proposed）；未对接真实第三方 MCP server 与真实厂商 API；MCP doctor 未实现；Beta 退出条件尚未形成正式结论。
+> 剩余：MCP OAuth 真实环境未验证（ADR-0048 仍 Proposed）；未对接真实第三方 MCP server 与真实厂商 API；Beta 退出条件已形成验收证据（见 [STAGE_7_MCP_EXIT_EVIDENCE.md](./STAGE_7_MCP_EXIT_EVIDENCE.md)），journal/redaction 端到端与真实环境项仍为缺口。
 
 ### 目标
 
@@ -360,6 +360,8 @@
 - MCP OAuth（ADR-0048，Proposed）：**已在 loopback 假服务器上实现并通过测试，真实授权服务器与真实浏览器流程未验证**。HTTP 传输的授权码 + PKCE 授权，`nexora mcp login/logout <server>` 与运行时分离（`logout` 仅清除本地凭据，不撤销 token），token 文件 + 跨进程锁，固定码 `mcp_auth_required` / `mcp_scope_insufficient` / `mcp_oauth_failed`；`client_credentials`/`private_key_jwt` 与 Client ID Metadata Document 列为后续阶段。接受（Accepted）前需完成 ADR-0048「真实环境验收清单」并修订 ADR-0017 / TECHNICAL_DESIGN §14.2。
 
 ### 退出条件
+
+> 验收证据与缺口见 [STAGE_7_MCP_EXIT_EVIDENCE.md](./STAGE_7_MCP_EXIT_EVIDENCE.md)。
 
 - MCP 不绕过 ToolRouter、policy、approval、journal 和 redaction。
 - MCP server 故障不破坏 Thread actor。

@@ -143,6 +143,7 @@ export const commands: readonly CliCommand[] = Object.freeze([
     run: ({ args, io, options, version }) => runDoctorCommand(args, io, {
       ...(options.configuration?.homeDirectory ? { homeDirectory: options.configuration.homeDirectory } : {}),
       ...(options.configuration?.environment ? { environment: options.configuration.environment } : {}),
+      ...(options.mcpConfigPath ? { mcpConfigPath: options.mcpConfigPath } : {}),
       version,
     }),
   },

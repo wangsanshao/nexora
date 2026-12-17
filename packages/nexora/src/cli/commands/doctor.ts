@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, statfsSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statfsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -9,6 +9,10 @@ import { assertRegularFileIfExists, assertStateDirectory, projectionDatabasePath
 import { SafeCredentialProvider } from "../../adapters/credentials/safe-credential-provider.js";
 import { KeychainCredentialSource } from "../../adapters/credentials/keychain-credential-source.js";
 import { defaultLogDirectory, parseLogLevel } from "../../adapters/logging/ndjson-file-logger.js";
+import { deriveMcpOAuthKey, McpOAuthStore } from "../../adapters/mcp/oauth/oauth-store.js";
+import {
+  McpConfigError, readMcpConfigFile, type McpConfig, type McpHttpServerConfig,
+} from "../../application/tools/mcp-config.js";
 
 export type DoctorStatus = "ok" | "warn" | "fail";
 
@@ -22,6 +26,8 @@ export interface DoctorOptions {
   readonly homeDirectory?: string;
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly version?: string;
+  /** Explicit MCP document (`--mcp-config`); a caller may supply it directly. */
+  readonly mcpConfigPath?: string;
 }
 
 interface DoctorArgs {
@@ -31,6 +37,7 @@ interface DoctorArgs {
   readonly workspaceRoot: string;
   readonly human: boolean;
   readonly bundlePath: string | null;
+  readonly mcpConfigPath: string | null;
 }
 
 const maxThreadsInspected = 50;
@@ -81,6 +88,14 @@ export async function runDoctorCommand(args: readonly string[], io: CommandIo, o
   checks.push({ id: "credential-source", status: "ok", detail: credential.source });
   checks.push({ id: "keychain", status: "warn", detail: credential.keychain });
 
+  // MCP is read-only here: parse the explicit document or the resolved user
+  // layer, never spawn a server, make a request or resolve remote credentials.
+  const mcpConfigPath = parsed.mcpConfigPath ?? options.mcpConfigPath ?? null;
+  const mcp = resolveMcpConfig(mcpConfigPath, configuration.mcp);
+  checks.push(checkMcp(mcp));
+  checks.push(checkMcpServers(mcp.config));
+  checks.push(checkMcpOAuth(mcp.config, home));
+
   checks.push(checkLogs(home, environment));
   checks.push(checkExecutable("search", "rg"));
   checks.push(checkExecutable("git", "git"));
@@ -115,13 +130,15 @@ function parseDoctorArgs(args: readonly string[]): DoctorArgs | { readonly ok: f
   let workspaceRoot = process.cwd();
   let human = false;
   let bundlePath: string | null = null;
+  let mcpConfigPath: string | null = null;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
-    if (arg === "--state-dir" || arg === "--workspace" || arg === "--bundle") {
+    if (arg === "--state-dir" || arg === "--workspace" || arg === "--bundle" || arg === "--mcp-config") {
       const value = args[++index];
       if (!value || value.includes("\0")) return { ok: false, error: `${arg} requires a valid value` };
       if (arg === "--state-dir") stateRoot = value;
       else if (arg === "--workspace") workspaceRoot = value;
+      else if (arg === "--mcp-config") mcpConfigPath = value;
       else bundlePath = value;
     } else if (arg === "--human") {
       human = true;
@@ -137,6 +154,7 @@ function parseDoctorArgs(args: readonly string[]): DoctorArgs | { readonly ok: f
     workspaceRoot: path.resolve(workspaceRoot),
     human,
     bundlePath: bundlePath === null ? null : path.resolve(bundlePath),
+    mcpConfigPath: mcpConfigPath === null ? null : path.resolve(mcpConfigPath),
   };
 }
 
@@ -287,6 +305,8 @@ interface ConfigurationCheck {
   readonly check: DoctorCheck;
   readonly summary: Readonly<Record<string, unknown>> | null;
   readonly stateDir: string | null;
+  /** User-layer MCP servers resolved from configuration; project layers cannot declare `mcp`. */
+  readonly mcp: McpConfig | undefined;
 }
 
 /** Reports layering and trust without echoing file contents or paths. */
@@ -310,14 +330,85 @@ function checkConfiguration(args: DoctorArgs, home: string, environment: Readonl
         layers,
       },
       stateDir: resolved.config.stateDir,
+      mcp: resolved.config.mcp,
     };
   } catch (error) {
     return {
       check: { id: "config", status: "fail", detail: configFailureMessage(error) },
       summary: { error: configFailureMessage(error) },
       stateDir: null,
+      mcp: undefined,
     };
   }
+}
+
+interface McpDoctorState {
+  readonly config: McpConfig | null;
+  /** Fixed failure code when the explicit document cannot be read or parsed. */
+  readonly error: string | null;
+}
+
+/** Reads the explicit document with a byte cap; mirrors `readMcpConfigDocument` without importing the SDK-backed invocation module. */
+function readMcpConfigFileAt(filePath: string): McpConfig {
+  return readMcpConfigFile(filePath, (file) => {
+    const stat = statSync(file);
+    if (!stat.isFile()) throw new Error("not a regular file");
+    return { size: stat.size, text: readFileSync(file, "utf8") };
+  });
+}
+
+/**
+ * The one MCP source the doctor inspects: the explicit `--mcp-config` document
+ * wins and replaces the user layer (matching runtime semantics); otherwise the
+ * resolved user-layer `mcp` block is used. A project config can never declare
+ * `mcp`, so it never participates.
+ */
+function resolveMcpConfig(explicitPath: string | null, layered: McpConfig | undefined): McpDoctorState {
+  if (explicitPath !== null) {
+    try {
+      return { config: readMcpConfigFileAt(explicitPath), error: null };
+    } catch (error) {
+      return { config: null, error: error instanceof McpConfigError ? error.code : "mcp_config_unreadable" };
+    }
+  }
+  return { config: layered ?? null, error: null };
+}
+
+function checkMcp(state: McpDoctorState): DoctorCheck {
+  if (state.error !== null) return { id: "mcp", status: "fail", detail: state.error };
+  if (state.config === null) return { id: "mcp", status: "ok", detail: "none" };
+  const http = state.config.servers.filter((server) => server.kind === "http").length;
+  const stdio = state.config.servers.length - http;
+  return { id: "mcp", status: "ok", detail: `${state.config.servers.length} servers (${stdio} stdio, ${http} http)` };
+}
+
+/** Server declarations: name, kind, the operator's read-only assertion, timeout and the allowlist shape. Never a command line, URL, env/header value or path. */
+function checkMcpServers(config: McpConfig | null): DoctorCheck {
+  if (config === null) return { id: "mcp-servers", status: "ok", detail: "none" };
+  const detail = config.servers.map((server) => {
+    const tools = server.tools === undefined ? "all" : `${server.tools.length}`;
+    return `${server.name}=${server.kind}/${server.readOnly ? "ro" : "rw"}/${server.timeoutMs}ms/tools=${tools}`;
+  }).join("; ");
+  return { id: "mcp-servers", status: "ok", detail };
+}
+
+/** OAuth credential-file state via `loginState` only: counts, never names, tokens or paths. */
+function checkMcpOAuth(config: McpConfig | null, home: string): DoctorCheck {
+  if (config === null) return { id: "mcp-oauth", status: "ok", detail: "none" };
+  const store = new McpOAuthStore({ homeDirectory: home });
+  const oauthServers = config.servers.filter((server): server is McpHttpServerConfig => server.kind === "http" && server.auth !== undefined);
+  if (oauthServers.length === 0) return { id: "mcp-oauth", status: "ok", detail: "none" };
+  let authenticated = 0;
+  let needsLogin = 0;
+  for (const server of oauthServers) {
+    if (store.loginState(deriveMcpOAuthKey(server.name, server.url)) === "authenticated") authenticated += 1;
+    else needsLogin += 1;
+  }
+  return {
+    id: "mcp-oauth",
+    status: needsLogin === 0 ? "ok" : "warn",
+    detail: `${authenticated} authenticated, ${needsLogin} needs-login`,
+  };
 }
 
 function checkLogs(home: string, environment: Readonly<Record<string, string | undefined>>): DoctorCheck {

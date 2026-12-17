@@ -338,7 +338,7 @@ README 的原则是不把凭据写进配置文件或命令参数。本方案如�
 - Windows：不校验权限位、不设置 ACL，无实测，与 ADR-0032 对 Windows ACL 的要求有差距。
 - 凭据文件名含 server 名：改 server 名等于未登录，需要重新 login。
 - `login` 默认不开浏览器，首次使用多一步操作；`--open` 在 Windows 上经 `rundll32` 启动（不经 shell），Windows 实机未验证。
-- 新增面：`nexora mcp login/logout`、三个运行时固定码与 login/logout 的固定码、`auth` 配置字段与 token 文件格式，`help`、`mcp status`（`authStatus`，已做）已同步；doctor 对 OAuth 凭据的专门检查**没有做**（doctor bundle 只验证了不泄露 token）。
+- 新增面：`nexora mcp login/logout`、三个运行时固定码与 login/logout 的固定码、`auth` 配置字段与 token 文件格式，`help`、`mcp status`（`authStatus`，已做）已同步；doctor 对 OAuth 凭据的专门检查已在阶段 7 补齐（`doctor` 新增 `mcp-oauth` 检查，复用 `oauth-store.loginState` 只输出 `authenticated`/`needs-login` 计数，不泄露 token/路径；见 ADR-0042 与 `test/cli/doctor.test.ts`）。
 - 无新增运行时依赖；`pnpm verify:pack` 通过，依赖 allowlist 不变。
 
 ## 已修复的加固项
