@@ -1,5 +1,7 @@
 # Nexora 阶段 0 状态矩阵
 
+> 归档：历史快照（截至 2026-08-28），当前状态见 [STATUS.md](./STATUS.md)。
+
 > 更新日期：2026-08-28
 >
 > 阶段 0 于 2026-08-28 按保守 fail-closed 范围完成。本文件记录决策与证据，不代表产品功能已实现。`packages/nexora` 当前仍只有 help/version CLI；`spikes/*` 均为可丢弃实验代码。

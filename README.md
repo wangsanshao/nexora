@@ -217,12 +217,14 @@ nexora config schema            # 配置文档 schema
 
 ## 文档
 
-- [完整技术方案](./docs/TECHNICAL_DESIGN.md)
+- [项目状态快照](./docs/STATUS.md)
+- [变更历史](./docs/CHANGELOG.md)
 - [分阶段实施路线图](./docs/ROADMAP.md)
 - [架构决策索引](./docs/ADR_INDEX.md)
-- [阶段 0 状态矩阵](./docs/STAGE_0_STATUS.md)
-- [阶段 1 实现说明](./docs/STAGE_1_IMPLEMENTATION.md)
+- [完整技术方案](./docs/TECHNICAL_DESIGN.md)
 - [发布与 provenance 门槛](./docs/RELEASE.md)
+- [阶段 0 状态矩阵](./docs/STAGE_0_STATUS.md)（已归档）
+- [阶段 1 实现说明](./docs/STAGE_1_IMPLEMENTATION.md)（已归档）
 
 ## 退出码（候选，1.0 前可能调整）
 

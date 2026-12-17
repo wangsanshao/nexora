@@ -1,5 +1,7 @@
 # Nexora 阶段 1：从一次真实任务理解 Agent 内核
 
+> 归档：历史快照（截至 2026-09-01），当前状态见 [STATUS.md](./STATUS.md)。
+
 > 这不是一份 API 清单。
 >
 > 本文会一直使用同一个故事：**用户让 Nexora 修复一个登录 Bug**。我们沿着任务实际发生的时间线，解释阶段 1 为什么需要 Thread、Turn、Record、Reducer、Actor、Mailbox、Steer、Interrupt 和 Recovery。

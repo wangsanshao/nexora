@@ -1,0 +1,52 @@
+# Nexora 项目状态
+
+> 维护：每次合入后刷新。本文件是"当前在哪"的一页纸快照；路线图见 [ROADMAP.md](./ROADMAP.md)，变更历史见 [CHANGELOG.md](./CHANGELOG.md)，架构决策见 [ADR_INDEX.md](./ADR_INDEX.md)。
+
+> 更新时间：2026-12-17
+
+## 阶段矩阵
+
+| 阶段 | 状态 | 剩余 |
+| --- | --- | --- |
+| 0 技术风险关闭与 ADR 基线 | 完成 | 无 |
+| 1 领域内核与 Thread Actor | 完成 | 无 |
+| 2 最小端到端闭环验证 | 完成 | 无 |
+| 3 生产工具、安全与取消 | 完成 | 无 |
+| 4 持久化、恢复与 Context 治理 | 完成 | 无 |
+| 5 产品 Surface | 完成 | 无 |
+| 6 OpenAI 完整化与运维 | 进行中 | Alpha 验收未开展；OS-crash/断电级 durability 证据缺失 |
+| 7 MCP 扩展 | 进行中 | MCP OAuth 真实环境未验收；未对接真实第三方 MCP server/真实厂商 API；MCP doctor 未实现 |
+| 8 稳定化与正式发布 | 未启动 | 全部交付与退出条件 |
+| 9 后续增强 | 部分提前 | Skills、Plugins、native sandbox、PTY、app-server daemon、多 Agent、远程执行 |
+
+## 近期工作
+
+最近 10 条提交主题（`main`，非 merge）：
+
+1. fix(tui): keep reply tail on truncation and smooth line scroll
+2. fix(tui): stop frame overflow residual by tightening line-height estimate
+3. feat(tui): line-granular scroll aligned with Claude Code
+4. feat(tui): fork Ink render backend for cell-level diff
+5. docs(adr): add ADR-0055 TUI architecture positioning and cell-diff gap
+6. feat(tui): mouse/trackpad scroll and scrollbar indicator
+7. fix(tui): truncate oversized single entries to fit the viewport
+8. feat(tui): opt-in render diagnostics to locate scrollbar-jump root cause
+9. fix(tui): virtual scroll transcript history + keep entry on non-positive budget
+10. docs(adr): add ADR-0054 TUI anti-flicker rendering
+
+## 硬缺口（1.0 前必须）
+
+- **OS-crash/断电级 durability 证据**：当前只有 process-crash 档（Tier P），`apply_patch` 之外的真实写副作用仍被拒绝。
+- **发布门槛**：license 决定、真实版本号、CHANGELOG、npm OIDC trusted publisher 绑定、SBOM 归档、npm 真实发布。
+- **migration/rollback 演练**（阶段 8）：storage/config 升级与回滚流程未演练。
+- **package provenance 可验证**：`publishConfig.provenance` 已设置，但真实发布未执行。
+- **支持矩阵完整验证**：macOS/Linux/Windows 的 Node 22.13.1 最低版本 + 当前 LTS 完整矩阵未跑。
+- **MCP OAuth 真实环境验收**：ADR-0048 仍为 Proposed，真实授权服务器与真实浏览器流程未验证。
+- **真实厂商 live smoke**：OpenAI/Anthropic/DeepSeek 真实 API 验证未完成。
+
+## 已知漂移（文档待同步项）
+
+- README 仍写"多 Provider 配置与 TUI 模型选择……尚未实现"、"openai-chat/anthropic-messages 适配器尚未实现"，实际已在阶段 7（CHANGELOG 批次 28-32）落地，需回填。
+- 阶段 7 标题为「MCP 扩展」，但其批次 27-35 多为多 Provider/config 工作；MCP OAuth 仍在阶段 7 交付列表标注 Proposed（ADR-0048）。
+- 原 ROADMAP 把"OS-crash 证据与发布门槛"记在阶段 6 剩余中，实际发布门槛属阶段 8 范畴，已在本次重构中归位。
+- 阶段 6/7 的"第 N 批"流水账与"本批本地验收"数字已迁出 ROADMAP，改由 CHANGELOG.md 维护，验收数字不再随 ROADMAP 更新。
