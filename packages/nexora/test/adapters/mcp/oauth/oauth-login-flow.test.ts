@@ -117,6 +117,23 @@ describe("MCP OAuth login flow (SDK-driven)", () => {
     expect(configured.authorizationUrl).toBeDefined();
   });
 
+  it("picks the authorization scope in order: challenge, PRM scopes_supported, then configured auth.scope", async () => {
+    // 1. The 401 challenge's scope wins over everything else.
+    const challenge = await setup({ challengeScope: "challenge-read", prmScopesSupported: ["prm-read"], grantedScope: "ignored" });
+    const fromChallenge = await beginLogin(challenge.world, challenge.store, { scope: "configured" });
+    expect(fromChallenge.authorizationUrl?.searchParams.get("scope")).toBe("challenge-read");
+
+    // 2. Without a challenge scope, the PRM's scopes_supported wins over auth.scope.
+    const prm = await setup({ prmScopesSupported: ["prm-read", "prm-write"] });
+    const fromPrm = await beginLogin(prm.world, prm.store, { scope: "configured" });
+    expect(fromPrm.authorizationUrl?.searchParams.get("scope")).toBe("prm-read prm-write");
+
+    // 3. Without either, the configured auth.scope is the fallback.
+    const configured = await setup();
+    const fromConfig = await beginLogin(configured.world, configured.store, { scope: "configured" });
+    expect(fromConfig.authorizationUrl?.searchParams.get("scope")).toBe("configured");
+  });
+
   it("refuses an authorization server that does not advertise code_challenge_methods_supported, before registering or authorizing", async () => {
     const { world, store } = await setup({ codeChallengeMethods: null });
     const begun = await beginLogin(world, store);
@@ -140,6 +157,33 @@ describe("MCP OAuth login flow (SDK-driven)", () => {
     expect(code(begun.error)).toBe("mcp_oauth_failed");
     expect(world.registrations).toBe(0);
     expect(world.as.some((entry) => entry.path === "/authorize")).toBe(false);
+  });
+
+  it("refuses a PRM resource that does not match the configured server URL", async () => {
+    // A different origin (and a subpath the configured URL does not cover) both
+    // fail the resource-indicator check before anything is registered or authorized.
+    for (const prmResource of ["https://other.example.com/mcp", `${"http://127.0.0.1:1"}/elsewhere`]) {
+      const { world, store } = await setup({ prmResource });
+      const begun = await beginLogin(world, store);
+      expect(code(begun.error), prmResource).toBe("mcp_oauth_failed");
+      expect(begun.authorizationUrl, prmResource).toBeUndefined();
+      expect(world.registrations, prmResource).toBe(0);
+      expect(world.as.some((entry) => entry.path === "/authorize"), prmResource).toBe(false);
+    }
+  });
+
+  it("refuses a token or registration endpoint that carries a fragment or is not https/loopback http", async () => {
+    const badToken = await setup({ tokenEndpoint: `${"http://127.0.0.1:1"}/token#frag` });
+    const tokenBegun = await beginLogin(badToken.world, badToken.store);
+    expect(code(tokenBegun.error)).toBe("mcp_oauth_failed");
+    expect(tokenBegun.authorizationUrl).toBeUndefined();
+    expect(badToken.world.registrations).toBe(0);
+
+    const badRegistration = await setup({ registrationEndpoint: "http://auth.example.test/register" });
+    const registrationBegun = await beginLogin(badRegistration.world, badRegistration.store);
+    expect(code(registrationBegun.error)).toBe("mcp_oauth_failed");
+    expect(registrationBegun.authorizationUrl).toBeUndefined();
+    expect(badRegistration.world.registrations).toBe(0);
   });
 
   it("refuses an authorization endpoint that carries a fragment", async () => {

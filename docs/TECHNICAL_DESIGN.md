@@ -1152,7 +1152,7 @@ built-in defaults
 - HTTP 的 legacy apiKey 与 CredentialProvider 输入互斥，凭据失败使用非重试 `credential_*` 分类（不是可重试模型 timeout），失败/取消不会产生新 HTTP 请求。auth 与只读 doctor 共用元数据状态；doctor 不打开、迁移或重建 SQLite。
 
 
-若未来提供不安全文件存储，必须显式启用、二次确认、设置严格文件权限，并确保配置、journal、日志和 doctor bundle 不包含 secret。
+明文文件存储的唯一例外是 MCP OAuth token 文件（ADR-0048）：`nexora mcp login` 把 access/refresh token 与 DCR `client_secret` 显式写入 `~/.nexora/mcp-oauth/` 下独立的 `0600` 文件（目录 `0700`），与 `config.jsonc` 分离，仅 `login` 显式创建、`logout` 可删除，不进配置、journal、日志或 doctor bundle；这是对 OpenAI API key 凭据优先级的例外，不是凭据解析失败时的静默回退。若未来再提供其它不安全文件存储，必须显式启用、二次确认、设置严格文件权限，并确保配置、journal、日志和 doctor bundle 不包含 secret。
 
 ## 15. MCP、Skills 和 Plugins
 

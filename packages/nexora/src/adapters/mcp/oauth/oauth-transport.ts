@@ -12,7 +12,7 @@ import type { McpHttpServerConfig, McpOAuthConfig } from "../../../application/t
 import { McpOAuthError, McpOAuthStoreError } from "./oauth-errors.js";
 import { createMcpOAuthFetch } from "./oauth-fetch.js";
 import { NexoraOAuthProvider, mcpOAuthPlaceholderRedirectUrl } from "./nexora-oauth-provider.js";
-import { deriveMcpOAuthKey, isMcpOAuthTokenExpired, type McpOAuthStore } from "./oauth-store.js";
+import { deriveMcpOAuthKey, isMcpOAuthTokenExpired, normalizeMcpServerUrl, type McpOAuthStore } from "./oauth-store.js";
 
 export type McpOAuthHttpServerConfig = McpHttpServerConfig & { readonly auth: McpOAuthConfig };
 
@@ -50,12 +50,19 @@ export interface OAuthHttpTransport {
 export function assertOAuthReady(server: McpOAuthHttpServerConfig, store: McpOAuthStore, allowNetwork: boolean): void {
   if (!allowNetwork) throw new McpOAuthError("mcp_oauth_failed", server.name);
   const key = deriveMcpOAuthKey(server.name, server.url);
-  let tokens;
+  let record;
   try {
-    tokens = store.read(key)?.tokens;
+    record = store.read(key);
   } catch (error) {
     throw new McpOAuthError("mcp_oauth_failed", server.name, error instanceof McpOAuthStoreError ? error : undefined);
   }
+  // The key already pins (server name, URL), so a record whose resource
+  // indicator disagrees cannot be a legitimate re-login — the file was
+  // tampered with. Treat its tokens as unusable rather than trusting them.
+  if (record !== undefined && record.resource !== normalizeMcpServerUrl(server.url)) {
+    throw new McpOAuthError("mcp_auth_required", server.name);
+  }
+  const tokens = record?.tokens;
   if (tokens === undefined || (isMcpOAuthTokenExpired(tokens) && tokens.refreshToken === undefined)) {
     throw new McpOAuthError("mcp_auth_required", server.name);
   }

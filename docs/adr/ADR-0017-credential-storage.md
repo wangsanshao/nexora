@@ -21,7 +21,7 @@ OpenAI API key 不能进入 session journal、SQLite、artifact、日志或普�
 3. 显式 opt-in 的 OS keychain（当前仅 macOS）；
 4. 都不可用时要求注入或报错。
 
-明文文件存储不提供。显式配置失败不会静默回退到下一个来源——包括环境变量为空或格式非法时不会转而读取 keychain。
+明文文件存储不提供；唯一例外是 MCP OAuth token 文件（见 ADR-0048）：`nexora mcp login` 把 access/refresh token 与 DCR `client_secret` 显式写入 `~/.nexora/mcp-oauth/` 下独立的 `0600` 文件（目录 `0700`），仅 `login` 显式创建、`logout` 可删除，不是 OpenAI API key 的存储来源，也不是凭据解析的静默回退。显式配置失败不会静默回退到下一个来源——包括环境变量为空或格式非法时不会转而读取 keychain。
 
 ### 正式 adapter 使用系统 helper，不引入 native 依赖
 
@@ -59,7 +59,7 @@ OpenAI API key 不能进入 session journal、SQLite、artifact、日志或普�
 
 ### 默认明文 credential 文件
 
-未采用。严格权限不能消除备份、日志、误提交和同用户进程读取风险。
+未采用（作为 OpenAI API key 的存储来源）。严格权限不能消除备份、日志、误提交和同用户进程读取风险。MCP OAuth token 文件（ADR-0048）是对"明文文件存储不提供"的明确例外，但范围严格限定在 OAuth 授权码流程：`login` 显式创建、独立目录 `0700`/文件 `0600`、不进日志/journal/doctor bundle，且不是凭据解析失败时的静默回退。
 
 ### 在 `status()` 里探测 keychain 条目
 

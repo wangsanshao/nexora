@@ -9,10 +9,10 @@ Proposed
 保持 Proposed 而不是 Accepted，原因按本 ADR 自己写的接受条件逐条核对（见「验证」一节的对照表）：
 
 - 门槛 13「至少一次对真实远程 OAuth MCP server 的手工联调记录」**未满足**：没有对任何真实授权服务器、真实浏览器、真实 `open` / `xdg-open` / Windows `rundll32` 做过联调。
-- 接受时必须同步修订 ADR-0017 与 TECHNICAL_DESIGN §14.2 关于“不提供明文文件存储”的表述（见「决策 · 取舍 a」）——**尚未做**。
-- 门槛 5、7、9 只是部分满足（具体缺口见对照表与「未验证清单」）。
+- 接受时必须同步修订 ADR-0017 与 TECHNICAL_DESIGN §14.2 关于“不提供明文文件存储”的表述（见「决策 · 取舍 a」）——**已修订**（本任务把 OAuth token 文件写成两处文档的明确例外，见「未验证清单」的覆盖标注）。
+- 门槛 7、9 只是部分满足（具体缺口见对照表与「未验证清单」）；其中可自动化补的缺口已补测试并标注覆盖，仍需真实环境验证的缺口保留。
 
-可以改为 Accepted 的条件：按「真实环境验收清单」在真实环境走完并留下记录、补齐上述两处文档修订、对照表中标「部分」的缺口被关闭或被明确接受。ADR-0044 在阶段 7 前五批落地时把 OAuth 留作未实现，本文是它的后续。
+可以改为 Accepted 的条件：按「真实环境验收清单」在真实环境走完并留下记录、对照表中标「部分」的缺口被关闭或被明确接受（文档例外修订已完成）。ADR-0044 在阶段 7 前五批落地时把 OAuth 留作未实现，本文是它的后续。
 
 文中约定：
 
@@ -252,7 +252,7 @@ token、授权码、`code_verifier`、`client_secret` 不进入：日志（ADR-0
 选择：文件（`0600`）。
 
 - ADR-0017 的 Keychain adapter 是**只读**设计：用 `/usr/bin/security find-generic-password`，产品不写、不轮换、不删除，原因是向 `security` 传密钥只能走 argv（`ps` 可见），交互式提示又无法从 CLI 驱动（见 ADR-0045 的"未做 auth login/logout"）。OAuth 需要**写入与每次轮换后的写回**，等于要把 Keychain 改成可写——这需要单独的 ADR（含 argv 泄露、Linux/Windows 矩阵）。本 ADR 不承担这件事。
-- 代价是**偏离既有原则**：ADR-0017 写明"明文文件存储不提供"，TECHNICAL_DESIGN §14.2 写"若未来提供不安全文件存储，必须显式启用、二次确认、设置严格文件权限"，ADR-0032 要求"模拟 keychain 不可用时系统不会明文回退"。本方案的 token 文件正是明文持久化。减缓措施：只在用户显式运行 `nexora mcp login` 时创建（不是静默回退）、严格权限、独立目录、不进任何日志与 journal、`logout` 可删除。**这仍然是对上述条款的例外，接受本 ADR 的同时必须修订它们**（**尚未修订**，是接受前的待办），把"OAuth token 文件"写成明确范围内的例外。"二次确认"没有实现：`login` 本身被当作“显式启用”，也**没有**在首次写入前打印存储位置（实现里没有这一步），待核是否需要补。
+- 代价是**偏离既有原则**：ADR-0017 写明"明文文件存储不提供"，TECHNICAL_DESIGN §14.2 写"若未来提供不安全文件存储，必须显式启用、二次确认、设置严格文件权限"，ADR-0032 要求"模拟 keychain 不可用时系统不会明文回退"。本方案的 token 文件正是明文持久化。减缓措施：只在用户显式运行 `nexora mcp login` 时创建（不是静默回退）、严格权限、独立目录、不进任何日志与 journal、`logout` 可删除。**这仍然是对上述条款的例外，接受本 ADR 的同时必须修订它们**（**已修订**：ADR-0017 与 TECHNICAL_DESIGN §14.2 已把"OAuth token 文件"写成明确范围内的例外）。"二次确认"没有实现：`login` 本身被当作“显式启用”，也**没有**在首次写入前打印存储位置（实现里没有这一步），待核是否需要补。
 - 改成 Keychain 的触发点列在复审条件里。
 
 #### b) 登录默认只打印授权链接，`--open` 才自动打开浏览器
@@ -321,7 +321,7 @@ README 的原则是不把凭据写进配置文件或命令参数。本方案如�
 
 以下均已按源码核对；未标明的限制都是实现任务如实汇报、并经核对属实的。
 
-- **明文 token 文件**：本方案在磁盘上持久化可用的 refresh token，是对 ADR-0017"明文文件存储不提供"与 ADR-0032"keychain 不可用不明文回退"的**有意例外**。主要防护是文件权限；同一用户下的其他进程、备份工具、云同步目录（若用户把 `~` 同步）都可能读到它。接受本 ADR 须同时修订这些条款（尚未做）。
+- **明文 token 文件**：本方案在磁盘上持久化可用的 refresh token，是对 ADR-0017"明文文件存储不提供"与 ADR-0032"keychain 不可用不明文回退"的**有意例外**。主要防护是文件权限；同一用户下的其他进程、备份工具、云同步目录（若用户把 `~` 同步）都可能读到它。接受本 ADR 须同时修订这些条款（**已修订**：ADR-0017 与 TECHNICAL_DESIGN §14.2 已写入该例外）。
 - 静态 `headers` 里的明文 token 仍被接受（本 ADR 不改变），文档不得因为有了 OAuth 而暗示配置里不再会有凭据。
 - **授权 URL 打印在 stderr，带本次一次性的 `state`**，因此 stderr 不是完全无秘密（`mcp-login.ts:244`）。被重定向到日志文件或 CI 日志的 stderr 会留下它；它不含 `code_verifier`、token、授权码。
 - **失败/取消时从内存快照恢复旧凭据，存在被覆盖的小窗口**：login 期间另一个进程同时登录或刷新 token，会在 login 失败的 `finally` 里被快照覆盖（`mcp-login.ts:151-158`、`:314`）。快照恢复本身是原子写，但不是对另一个进程的写做合并。
@@ -364,11 +364,11 @@ README 的原则是不把凭据写进配置文件或命令参数。本方案如�
 | 2 | 运行时不交互：无 token 文件 → `mcp_auth_required` 且零出站请求；refresh 被拒 → `mcp_auth_required`；`redirectToAuthorization` 从未被运行时调用、没有监听端口、没有注册请求 | 已验证（假服务器），一处无直接断言 | `oauth-runtime.test.ts:89`、`:167`、`:204`、`oauth-login-flow.test.ts:190`、`mcp-oauth-cli.test.ts:151`、`:162`；“没有监听端口”只靠代码路径 |
 | 3 | 403 `insufficient_scope`：重试恰为 2 次后报 `mcp_scope_insufficient`，challenge 每次不同也不超过 2 次 | 已验证（假服务器） | `oauth-runtime.test.ts:277`（3 次 `tools/call`，`scope="step-N"` 每次不同）、`:289`、`:267` |
 | 4 | 并发刷新：两个进程同时遇到过期 token、授权服务器轮换 refresh token——只发生一次 refresh | 已验证（假服务器），**过期触发与 401 触发两条路径** | `oauth-runtime.test.ts:233`、`:243`；401 路径：“two processes whose token is rejected with 401 …”、“two openings in one process whose token is rejected with 401 …” |
-| 5 | 出站约束：所有 OAuth 请求经 `boundedFetch`：重定向被拒、无 credentials、超时生效；`http:` 非 loopback、带凭据/fragment 的 endpoint 被拒；缺 `--allow-mcp-network` 时 exit 2 且无任何出站请求 | **部分** | 重定向：`oauth-runtime.test.ts:306`、`:316`、`oauth-login-flow.test.ts:152`；非 loopback `http:` 授权端点：`:145`；无同意零请求：`oauth-runtime.test.ts:102`、`mcp-login.test.ts:345`、`mcp-oauth-cli.test.ts:176`。fragment 被拒：`oauth-fetch-url.test.ts`、`oauth-login-flow.test.ts`（“refuses an authorization endpoint that carries a fragment”）。缺口：`credentials: "omit"`/超时无 OAuth 专属断言；token/registration 端点无专属测试 |
+| 5 | 出站约束：所有 OAuth 请求经 `boundedFetch`：重定向被拒、无 credentials、超时生效；`http:` 非 loopback、带凭据/fragment 的 endpoint 被拒；缺 `--allow-mcp-network` 时 exit 2 且无任何出站请求 | 已验证（假服务器） | 重定向：`oauth-runtime.test.ts:306`、`:316`、`oauth-login-flow.test.ts:152`；非 loopback `http:` 授权端点：`:145`；无同意零请求：`oauth-runtime.test.ts:102`、`mcp-login.test.ts:345`、`mcp-oauth-cli.test.ts:176`。fragment 被拒：`oauth-fetch-url.test.ts`、`oauth-login-flow.test.ts`（“refuses an authorization endpoint that carries a fragment”）。`credentials:"omit"`/超时：`bounded-fetch.test.ts`；token/registration 端点：`oauth-login-flow.test.ts`（“refuses a token or registration endpoint…”） |
 | 6 | PKCE：元数据缺 `code_challenge_methods_supported` 或不含 `S256` 都拒绝 | 已验证（假服务器） | `oauth-login-flow.test.ts:120`、`:130` |
-| 7 | 泄露面：sentinel 在日志、journal、遥测、doctor bundle、`config read`、错误消息、`mcp status` 中检索均不得出现 | **部分** | `mcp-oauth-cli.test.ts:197`、`:94`、`mcp-login.test.ts:515`、`oauth-login-flow.test.ts:247`；缺口：遥测导出无专属断言，journal 仅经 state 目录扫描间接覆盖；stderr 上的授权 URL 含一次性 `state`（已知例外） |
+| 7 | 泄露面：sentinel 在日志、journal、遥测、doctor bundle、`config read`、错误消息、`mcp status` 中检索均不得出现 | **部分** | `mcp-oauth-cli.test.ts:197`、`:94`、`mcp-login.test.ts:515`、`oauth-login-flow.test.ts:247`；遥测导出：`otlp-json.test.ts`（token/authorization/secret 键被白名单过滤）。剩余缺口：journal 仅经 state 目录扫描间接覆盖；stderr 上的授权 URL 含一次性 `state`（已知例外） |
 | 8 | 配置：项目层 `auth` → `CONFIG_POLICY_VIOLATION`；`--mcp-config` 与用户层可用；`auth` 与静态 `Authorization` 同时出现被拒 | 已验证 | `resolver.test.ts:169-194`、`configuration.test.ts:403`、`mcp-login.test.ts`（`--config` 路径） |
-| 9 | 文件安全：权限过宽、symlink、半写、损坏都 fail closed；resource 与 issuer 不匹配时 token 视为不可用 | **部分** | 权限/symlink/损坏：`oauth-store.test.ts:107`、`:122`、`oauth-runtime.test.ts:111`、`mcp-oauth-cli.test.ts:185`；改 URL → 未登录：`oauth-store.test.ts:50`。缺口：记录内 `resource` 读取时不比对；issuer 不匹配靠 SDK，无专属测试；“半写文件”由原子写保证，无注入崩溃的测试 |
+| 9 | 文件安全：权限过宽、symlink、半写、损坏都 fail closed；resource 与 issuer 不匹配时 token 视为不可用 | **部分** | 权限/symlink/损坏：`oauth-store.test.ts:107`、`:122`、`oauth-runtime.test.ts:111`、`mcp-oauth-cli.test.ts:185`；改 URL → 未登录：`oauth-store.test.ts:50`；记录内 `resource` 被篡改 → `mcp_auth_required`（`assertOAuthReady` 现比对）：`oauth-runtime.test.ts`；issuer 不匹配不发送 refresh token：`oauth-runtime.test.ts`。剩余缺口：“半写文件”由原子写保证，无注入崩溃的测试 |
 | 10 | `callbackPort`：随机与固定；固定端口被占用失败不回退；`state` 不匹配（不结算、继续等待）、非预期路径、重复回调都被拒；DCR 在 `redirect_uri` 变化时重新注册 | 已验证（假服务器） | `mcp-login.test.ts:305`、`:320`、`:234`、`:248`、`:493`；`login-callback-server.test.ts`（错 `state` 的裸 404/洪泛/超时）；`oauth-login-redirect.test.ts:68` |
 | 11 | `--open`：未提供时绝不启动外部进程；提供时只对通过校验的 URL 调用固定 opener 且不经 shell | 已验证（**mock spawn**），Windows 为 `rundll32` 直启、不经 shell，实机未验证 | `browser-launcher.test.ts`、`mcp-login.test.ts:448`；从未真实拉起浏览器 |
 | 12 | `pnpm verify:pack`：依赖 allowlist 不变 | 已验证 | 本次在构建后运行通过：104 个依赖包均在 allowlist |
@@ -423,7 +423,7 @@ README 的原则是不把凭据写进配置文件或命令参数。本方案如�
 
 ## 未验证清单
 
-以下都是**没有在真实环境、或没有任何测试**验证过的事项，不得对外当作已验证的能力承诺：
+以下都是**没有在真实环境、或（标注前）没有任何测试**验证过的事项，不得对外当作已验证的能力承诺。已补测试的项标注「已覆盖（loopback 假服务器）」，仅指有自动化断言，不代表真实环境验证：
 
 1. **真实授权服务器**：发现、DCR、PKCE、refresh 轮换、scope 响应、token 响应形态、对 loopback 随机端口的接受度——所有测试都跑在 loopback 假服务器上。
 2. **真实浏览器流程**：浏览器对 `http://127.0.0.1:<port>/callback`、`Host` 头校验、额外请求（如 favicon）的实际表现。
@@ -433,11 +433,11 @@ README 的原则是不把凭据写进配置文件或命令参数。本方案如�
 6. **401 触发的 refresh 的多进程并发（真实授权服务器）**：已在假服务器上用两个真实进程验证在锁内只刷新一次；真实授权服务器的轮换/复用检测行为未验证。
 7. **Windows**：权限/ACL、`process.kill(pid, 0)` 作为存活探测、文件锁语义——无任何实测。
 8. **NFS 与网络盘**：`O_EXCL` 锁语义不保证，未验证。
-9. **OAuth 路径上的 `credentials: "omit"` 与请求超时**：无专属断言。
-10. **PRM `resource` 与配置 URL 不一致、记录内 `resource`/issuer 读取时不一致**：无专属测试。
-11. **遥测导出（ADR-0043）不含 token**：无专属断言。
+9. **OAuth 路径上的 `credentials: "omit"` 与请求超时**：**已覆盖（loopback 假服务器）** —— `bounded-fetch.test.ts` 断言不发送 ambient credentials、`redirect:"error"`、超过 `timeoutMs` 的请求被 abort。
+10. **PRM `resource` 与配置 URL 不一致、记录内 `resource`/issuer 读取时不一致**：**已覆盖（loopback 假服务器）** —— `oauth-login-flow.test.ts` 拒绝 PRM `resource` 与配置 URL 不一致；`oauth-runtime.test.ts` 拒绝记录内 `resource` 被篡改（`assertOAuthReady` 现比对 `record.resource`，不一致按 `mcp_auth_required` 视为不可用）、issuer 不匹配时不发送 refresh token。其中“记录内 `resource` 读取时不比对”是实测发现的实现缺口，已修复并留测试。
+11. **遥测导出（ADR-0043）不含 token**：**已覆盖（loopback 假服务器）** —— `otlp-json.test.ts` 断言 token/authorization/secret 键被属性白名单过滤，构建出的 payload 不含 token 值。
 12. **“没有监听端口被打开”（运行时）**：无直接断言。
-13. **scope 选择顺序**（challenge → PRM `scopes_supported` → `auth.scope`）：来自 SDK 源码阅读，无专属测试。
+13. **scope 选择顺序**（challenge → PRM `scopes_supported` → `auth.scope`）：**已覆盖（loopback 假服务器）** —— `oauth-login-flow.test.ts` 依次断言三级优先级。
 14. **其它平台**：本任务只在本地 macOS 上跑过测试与 `verify:pack`；Linux/Windows 的 CI 结果未在本任务内核对。
 
 ## 复审条件

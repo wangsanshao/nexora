@@ -32,6 +32,34 @@ describe("otlp json encoding", () => {
     expect(Object.keys(filterAttributes(attributes))).toHaveLength(16);
   });
 
+  it("never exports credentials: token, authorization and secret keys are dropped even if a caller passes them", () => {
+    const accessToken = "access-secret-abc123";
+    const refreshToken = "refresh-secret-xyz789";
+    const filtered = filterAttributes({
+      provider: "openai",
+      access_token: accessToken,
+      refresh_token: refreshToken,
+      authorization: `Bearer ${accessToken}`,
+      token: accessToken,
+      "x-api-key": "sk-secret",
+    });
+    expect(filtered).toEqual({ provider: "openai" });
+    // A whole payload built from spans carrying credentials does not leak them.
+    const payload = buildTracePayload([{
+      traceId: "a".repeat(32),
+      spanId: "b".repeat(16),
+      parentSpanId: null,
+      name: "nexora.turn",
+      startUnixNano: "1",
+      endUnixNano: "2",
+      status: "ok",
+      attributes: { access_token: accessToken, refresh_token: refreshToken, provider: "openai" },
+    }], identity);
+    const encoded = JSON.stringify(payload);
+    expect(encoded).not.toContain(accessToken);
+    expect(encoded).not.toContain(refreshToken);
+  });
+
   it("encodes attribute values by OTLP type", () => {
     expect(encodeAttributes({ provider: "openai", count: 3, ratio: 0.5, ok: true })).toEqual([
       { key: "provider", value: { stringValue: "openai" } },

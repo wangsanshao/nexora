@@ -119,6 +119,34 @@ describe("saved credentials", () => {
     expect(world.mcp).toHaveLength(before);
   });
 
+  it("refuses to use a saved login whose record names a different resource, before any request", async () => {
+    const { world, store, key } = await setup();
+    // The key already pins (name, URL); a resource that disagrees means the file
+    // was tampered with, so its tokens must be treated as unusable, not trusted.
+    await store.update(key, (record) => ({ ...record!, resource: "https://other.example.com/mcp" }));
+    const before = { mcp: world.mcp.length, as: world.as.length };
+    const error = await failure(open(world, store));
+    expect(error).toBeInstanceOf(McpStartError);
+    expect((error as McpStartError).code).toBe("mcp_auth_required");
+    expect(world.mcp).toHaveLength(before.mcp);
+    expect(world.as).toHaveLength(before.as);
+  });
+
+  it("does not refresh with a token whose issuer does not match the discovery, and does not send it", async () => {
+    const { world, store, key } = await setup();
+    // Force a refresh, then tamper with the issuer the refresh token is bound to.
+    await expireAccessToken(store, key);
+    await store.update(key, (record) => ({
+      ...record!,
+      tokens: { ...record!.tokens!, issuer: "https://evil.example.com" },
+    }));
+    const error = await failure(open(world, store));
+    expect(error).toBeInstanceOf(McpStartError);
+    expect((error as McpStartError).code).toBe("mcp_auth_required");
+    // The SDK discarded the mismatched token before posting it to the token endpoint.
+    expect(world.tokenRequests("refresh_token")).toHaveLength(0);
+  });
+
   it("sends configured static headers to the server's origin only", async () => {
     const { world, store } = await setup();
     const asBefore = world.as.length;

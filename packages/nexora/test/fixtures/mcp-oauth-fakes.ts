@@ -24,8 +24,14 @@ export interface WorldOptions {
   readonly registration?: boolean;
   /** Where Protected Resource Metadata is served. Default `path`. */
   readonly prm?: "path" | "root" | "none";
+  /** Resource indicator the PRM advertises. Defaults to the MCP URL. */
+  readonly prmResource?: string;
+  /** `scopes_supported` the PRM advertises. */
+  readonly prmScopesSupported?: readonly string[];
   /** Whether the 401 challenge names the metadata URL. Default true. */
   readonly challengeNamesMetadata?: boolean;
+  /** Scope the initial 401 challenge advertises. */
+  readonly challengeScope?: string;
   readonly expiresIn?: number;
   /** Delay inside the refresh grant, to make concurrent refreshes overlap. */
   readonly refreshDelayMs?: number;
@@ -33,6 +39,10 @@ export interface WorldOptions {
   readonly grantedScope?: string;
   /** Rewrites the authorization endpoint advertised in metadata. */
   readonly authorizationEndpoint?: string;
+  /** Rewrites the token endpoint advertised in metadata. */
+  readonly tokenEndpoint?: string;
+  /** Rewrites the registration endpoint advertised in metadata. */
+  readonly registrationEndpoint?: string;
   /** Token endpoint answers 307 to the spy origin. */
   readonly tokenEndpointRedirects?: boolean;
   /** PRM well-known answers 307 to the spy origin. */
@@ -196,8 +206,8 @@ export class FakeOAuthWorld {
       json(response, 200, {
         issuer: this.asOrigin,
         authorization_endpoint: options.authorizationEndpoint ?? `${this.asOrigin}/authorize`,
-        token_endpoint: `${this.asOrigin}/token`,
-        ...(options.registration === false ? {} : { registration_endpoint: `${this.asOrigin}/register` }),
+        token_endpoint: options.tokenEndpoint ?? `${this.asOrigin}/token`,
+        ...(options.registration === false ? {} : { registration_endpoint: options.registrationEndpoint ?? `${this.asOrigin}/register` }),
         response_types_supported: ["code"],
         grant_types_supported: ["authorization_code", "refresh_token"],
         token_endpoint_auth_methods_supported: ["none"],
@@ -304,7 +314,11 @@ export class FakeOAuthWorld {
         response.writeHead(404).end();
         return;
       }
-      json(response, 200, { resource: this.mcpUrl, authorization_servers: [this.asOrigin] });
+      json(response, 200, {
+        resource: options.prmResource ?? this.mcpUrl,
+        authorization_servers: [this.asOrigin],
+        ...(options.prmScopesSupported === undefined ? {} : { scopes_supported: options.prmScopesSupported }),
+      });
       return;
     }
     if (entry.path !== "/mcp") {
@@ -314,7 +328,8 @@ export class FakeOAuthWorld {
 
     const grant = this.#accepted(entry.headers);
     if (grant === undefined) {
-      response.writeHead(401, this.#challenge()).end();
+      const scope = this.#options.challengeScope === undefined ? "" : `, scope="${this.#options.challengeScope}"`;
+      response.writeHead(401, this.#challenge(scope)).end();
       return;
     }
     if (entry.method === "GET") {
