@@ -215,6 +215,53 @@ describe("mapOpenAiResponsesEvent", () => {
     ]);
   });
 
+  it("maps a standalone response.usage event with cached and reasoning token details", () => {
+    expect(
+      map({
+        type: "response.usage",
+        service_tier: "flex",
+        input_tokens: 30,
+        output_tokens: 7,
+        total_tokens: 37,
+        input_cached_tokens: 12,
+        reasoning_tokens: 4,
+      }),
+    ).toEqual({
+      type: "usage",
+      serviceTier: "flex",
+      usage: {
+        inputTokens: 30,
+        outputTokens: 7,
+        totalTokens: 37,
+        cachedInputTokens: 12,
+        reasoningOutputTokens: 4,
+      },
+    });
+  });
+
+  it("reads the camelCase aliases of a standalone usage event", () => {
+    expect(
+      map({
+        type: "usage",
+        inputTokens: 3,
+        outputTokens: 2,
+        totalTokens: 5,
+        cachedInputTokens: 1,
+        reasoningOutputTokens: 2,
+      }),
+    ).toEqual({
+      type: "usage",
+      serviceTier: null,
+      usage: {
+        inputTokens: 3,
+        outputTokens: 2,
+        totalTokens: 5,
+        cachedInputTokens: 1,
+        reasoningOutputTokens: 2,
+      },
+    });
+  });
+
   it("completes without usage when the provider omits it", () => {
     expect(map({ type: "response.completed", response: { id: "resp-1" } })).toEqual({
       type: "response.completed",

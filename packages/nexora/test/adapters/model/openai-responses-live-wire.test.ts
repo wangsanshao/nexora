@@ -24,6 +24,12 @@ import { requestFixture } from "../../application/agent/model-response-collector
 import { startFakeSseServer, type FakeSseServer } from "../../fakes/fake-sse-server.js";
 
 const opaqueKey = "openai:gpt-test:responses";
+const outputSchema = {
+  type: "object",
+  properties: { status: { type: "string" } },
+  required: ["status"],
+  additionalProperties: false,
+} as const;
 let server: FakeSseServer | undefined;
 
 afterEach(async () => {
@@ -49,6 +55,34 @@ function openAiRequest(): ModelRequest {
             reasoningSummaries: true,
             providerOpaqueState: true,
             structuredOutput: false,
+          },
+          opaqueStateCompatibilityKey: opaqueKey,
+        },
+      },
+      TEST_STEP_SNAPSHOT_LIMITS,
+    ),
+  });
+}
+
+function structuredOpenAiRequest(): ModelRequest {
+  const base = requestFixture({ capabilities: { providerOpaqueState: true, structuredOutput: true } });
+  const source = createStepSnapshotInput({ itemIds: [modelItemId("user-1")] });
+  return createModelRequest({
+    ...base,
+    snapshot: parseStepSnapshot(
+      {
+        ...source,
+        model: {
+          ...source.model,
+          provider: "openai",
+          model: "gpt-test",
+          outputSchema,
+          capabilities: {
+            toolCalls: true,
+            parallelToolCalls: true,
+            reasoningSummaries: true,
+            providerOpaqueState: true,
+            structuredOutput: true,
           },
           opaqueStateCompatibilityKey: opaqueKey,
         },
@@ -267,5 +301,149 @@ describe("OpenAI wire contract", () => {
     // The fake server would have answered a second request with a 500, so one
     // recorded request is also proof that no retry was issued.
     expect(server.requests).toHaveLength(1);
+  });
+
+  it("enforces a structured output schema over the OpenAI wire", async () => {
+    const text = JSON.stringify({ status: "ok" });
+    server = await startFakeSseServer([
+      {
+        headers: { "x-request-id": "req-so" },
+        chunks: [
+          sse({ type: "response.created", response: { id: "resp-so" } }),
+          sse({ type: "response.output_text.delta", item_id: "msg-1", delta: text.slice(0, 6) }),
+          sse({ type: "response.output_text.delta", item_id: "msg-1", delta: text.slice(6) }),
+          sse({ type: "response.output_text.done", item_id: "msg-1", text }),
+          sse({ type: "response.completed", response: { id: "resp-so", status: "completed" } }),
+        ],
+      },
+    ]);
+    const provider = new OpenAiResponsesModelProvider({
+      model: "gpt-test",
+      client: new OpenAiResponsesSdkClient({ baseUrl: server.baseUrl, apiKey: "sk-wire" }),
+    });
+
+    await expect(
+      collectCompletedModelResponse({
+        provider,
+        request: structuredOpenAiRequest(),
+        signal: new AbortController().signal,
+      }),
+    ).resolves.toMatchObject({ responseId: "resp-so", textItems: [{ text }] });
+
+    const body = JSON.parse(server.requests[0]?.body ?? "{}");
+    expect(body.text.format).toEqual({
+      type: "json_schema",
+      name: "nexora_output",
+      schema: outputSchema,
+      strict: true,
+    });
+  });
+
+  it("rejects non-JSON structured output over the OpenAI wire", async () => {
+    server = await startFakeSseServer([
+      {
+        headers: { "x-request-id": "req-so-bad" },
+        chunks: [
+          sse({ type: "response.created", response: { id: "resp-so-bad" } }),
+          sse({ type: "response.output_text.delta", item_id: "msg-1", delta: "not json" }),
+          sse({ type: "response.output_text.done", item_id: "msg-1", text: "not json" }),
+          sse({ type: "response.completed", response: { id: "resp-so-bad", status: "completed" } }),
+        ],
+      },
+    ]);
+    const provider = new OpenAiResponsesModelProvider({
+      model: "gpt-test",
+      client: new OpenAiResponsesSdkClient({ baseUrl: server.baseUrl, apiKey: "sk-wire" }),
+    });
+
+    const error = (await collectCompletedModelResponse({
+      provider,
+      request: structuredOpenAiRequest(),
+      signal: new AbortController().signal,
+    }).catch((caught: unknown) => caught)) as ModelProviderError;
+
+    expect(error).toBeInstanceOf(ModelProviderError);
+    expect(error.failure).toEqual({
+      kind: "output_validation",
+      code: "structured_output_invalid_json",
+      requestId: "req-so-bad",
+    });
+  });
+
+  it("rejects schema-mismatching structured output over the OpenAI wire", async () => {
+    const text = JSON.stringify({ status: 1 });
+    server = await startFakeSseServer([
+      {
+        headers: { "x-request-id": "req-so-mismatch" },
+        chunks: [
+          sse({ type: "response.created", response: { id: "resp-so-mismatch" } }),
+          sse({ type: "response.output_text.delta", item_id: "msg-1", delta: text }),
+          sse({ type: "response.output_text.done", item_id: "msg-1", text }),
+          sse({ type: "response.completed", response: { id: "resp-so-mismatch", status: "completed" } }),
+        ],
+      },
+    ]);
+    const provider = new OpenAiResponsesModelProvider({
+      model: "gpt-test",
+      client: new OpenAiResponsesSdkClient({ baseUrl: server.baseUrl, apiKey: "sk-wire" }),
+    });
+
+    const error = (await collectCompletedModelResponse({
+      provider,
+      request: structuredOpenAiRequest(),
+      signal: new AbortController().signal,
+    }).catch((caught: unknown) => caught)) as ModelProviderError;
+
+    expect(error).toBeInstanceOf(ModelProviderError);
+    expect(error.failure).toEqual({
+      kind: "output_validation",
+      code: "structured_output_mismatch",
+      requestId: "req-so-mismatch",
+    });
+  });
+
+  it("records a standalone response.usage event before completion", async () => {
+    server = await startFakeSseServer([
+      {
+        headers: { "x-request-id": "req-usage" },
+        chunks: [
+          sse({ type: "response.created", response: { id: "resp-usage" } }),
+          sse({ type: "response.output_text.delta", item_id: "msg-1", delta: "ok" }),
+          sse({ type: "response.output_text.done", item_id: "msg-1", text: "ok" }),
+          sse({
+            type: "response.usage",
+            service_tier: "flex",
+            input_tokens: 9,
+            output_tokens: 3,
+            total_tokens: 12,
+            input_cached_tokens: 4,
+            reasoning_tokens: 2,
+          }),
+          sse({ type: "response.completed", response: { id: "resp-usage", status: "completed" } }),
+        ],
+      },
+    ]);
+    const provider = new OpenAiResponsesModelProvider({
+      model: "gpt-test",
+      client: new OpenAiResponsesSdkClient({ baseUrl: server.baseUrl, apiKey: "sk-wire" }),
+    });
+
+    await expect(
+      collectCompletedModelResponse({
+        provider,
+        request: openAiRequest(),
+        signal: new AbortController().signal,
+      }),
+    ).resolves.toMatchObject({
+      responseId: "resp-usage",
+      usage: {
+        inputTokens: 9,
+        outputTokens: 3,
+        totalTokens: 12,
+        cachedInputTokens: 4,
+        reasoningOutputTokens: 2,
+      },
+      serviceTier: "flex",
+    });
   });
 });
