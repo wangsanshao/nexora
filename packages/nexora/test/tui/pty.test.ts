@@ -18,6 +18,16 @@ const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 const cliPath = path.join(packageRoot, "dist", "bin", "nexora.js");
 const cliBuilt = existsSync(cliPath);
 
+/**
+ * Opt-in readiness marker emitted by the TUI (see `READY_MARKER` in app.tsx)
+ * only when `NEXORA_TUI_READY_MARKER=1`. Ink installs stdin handling from a
+ * passive effect after the first frame is painted, so a test that writes input
+ * the moment it sees the first frame races that setup and its `\r` can be
+ * rewritten to `\n` by the still-cooked terminal, silently dropping the Enter.
+ * Tests wait for this marker before writing, which removes the race.
+ */
+const READY_MARKER = "\u001b[?2099h";
+
 /** Emits one `read_file` call and then a final text, mirroring the scripted exec preview. */
 function focusSeedProvider(): ModelProvider {
   let call = 0;
@@ -61,6 +71,8 @@ interface PtyHarness {
   raw(): string;
   clean(): string;
   waitFor(predicate: (clean: string) => boolean, label: string, timeoutMs?: number): Promise<void>;
+  /** Waits for the opt-in input-readiness marker in the raw byte stream. */
+  waitForReady(timeoutMs?: number): Promise<void>;
   readonly exited: Promise<PtyExit>;
   dispose(): void;
 }
@@ -92,6 +104,7 @@ function spawnTui(columns: number, configured = false, prepare?: (home: string) 
   env["USERPROFILE"] = stateRoot;
   env["FORCE_COLOR"] = "0";
   env["NO_COLOR"] = "1";
+  env["NEXORA_TUI_READY_MARKER"] = "1";
 
   const term = spawnPty(process.execPath, [cliPath, "tui", "--state-dir", stateRoot], {
     name: "xterm-256color",
@@ -129,6 +142,19 @@ function spawnTui(columns: number, configured = false, prepare?: (home: string) 
         }
         if (Date.now() > deadline) {
           throw new Error(`timed out waiting for ${label} after ${Date.now() - startedAt}ms\n--- terminal output ---\n${renderScreen(output)}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    },
+    async waitForReady(timeoutMs = 25_000) {
+      const startedAt = Date.now();
+      const deadline = startedAt + timeoutMs;
+      while (!output.includes(READY_MARKER)) {
+        if (readExit() !== null) {
+          throw new Error(`the CLI exited before the input-ready marker\n--- terminal output ---\n${renderScreen(output)}`);
+        }
+        if (Date.now() > deadline) {
+          throw new Error(`timed out waiting for the input-ready marker after ${Date.now() - startedAt}ms\n--- terminal output ---\n${renderScreen(output)}`);
         }
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
@@ -177,6 +203,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
     try {
       await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
 
+      await harness.waitForReady();
       harness.term.write("hi\r");
       await harness.waitFor((clean) => clean.includes("Echo: hi"), "the agent reply");
       await harness.waitFor((clean) => clean.includes("status: completed"), "the completed status");
@@ -205,6 +232,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
     try {
       await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
 
+      await harness.waitForReady();
       harness.term.write("/opsx-pro");
       await harness.waitFor(
         (clean) => /\/opsx-propose\s+\[codex\]\s+Propose a new change/u.test(clean),
@@ -254,6 +282,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
     try {
       await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
 
+      await harness.waitForReady();
       harness.term.write("/mcp\r");
       await harness.waitFor((clean) => clean.includes("• fake: connected"), "the /mcp panel");
       expect(harness.clean()).toContain("mcp · 1 server(s)");
@@ -280,6 +309,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
     try {
       await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
 
+      await harness.waitForReady();
       harness.term.write("/skill\r");
       await harness.waitFor((clean) => clean.includes("skill · 1 skill(s)"), "the skill picker header");
       await harness.waitFor((clean) => clean.includes("pdf: Read PDF files"), "the skill candidate");
@@ -306,6 +336,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
     try {
       await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
 
+      await harness.waitForReady();
       harness.term.write("/rule\r");
       await harness.waitFor((clean) => clean.includes("rules · 2 file(s)"), "the rule panel header");
       expect(harness.clean()).toContain("• code-style.md");
@@ -506,6 +537,8 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
     const harness = spawnTui(100);
     try {
       await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
+
+      await harness.waitForReady();
       harness.term.write("/nosuchcommand hello\r");
       await harness.waitFor((clean) => clean.includes("! Unknown command /nosuchcommand"), "the unknown-command notice");
       expect(harness.clean()).toContain("> /nosuchcommand hello");

@@ -1517,6 +1517,30 @@ export interface RenderTuiOptions {
 const ALT_SCREEN_ENTER = "\u001b[?1049h";
 const ALT_SCREEN_EXIT = "\u001b[?1049l";
 
+/**
+ * Opt-in input-readiness marker, emitted only when `NEXORA_TUI_READY_MARKER=1`.
+ *
+ * Ink installs stdin handling (raw mode + the readable listener) from a passive
+ * effect that runs after the first frame has already been painted to stdout. A
+ * PTY-driven test that writes input as soon as it sees that first frame can
+ * therefore race that setup: bytes arriving before raw mode is enabled pass
+ * through the cooked terminal, whose ICRNL flag rewrites the terminating `\r`
+ * into `\n`, so an Enter submission is misread as a pasted newline and the
+ * slash command / turn never fires.
+ *
+ * The marker is emitted from `onReady`, which fires from a TuiApp effect that
+ * runs after `useInput`'s own effect has installed raw mode and attached the
+ * readable listener — so waiting for it guarantees stdin is live.
+ *
+ * The sequence is a private DEC mode request (`\x1b[?2099h`) that no real
+ * terminal or Ink output uses (Ink's own synchronized-output toggles are
+ * `?2026h`/`?2026l`, and the mouse/alt-screen/bracketed-paste modes are
+ * `?1000..1006`/`?1049`/`?2004`, so 2099 never collides); `renderScreen` in the
+ * test harness ignores `h` mode sets, so the marker never changes the visible
+ * screen and stays inert unless the environment variable is explicitly set.
+ */
+const READY_MARKER = "\u001b[?2099h";
+
 function resolveColumns(columns: number | undefined): number {
   if (typeof columns === "number" && Number.isFinite(columns) && columns > 0) return Math.floor(columns);
   return 80;
@@ -1552,6 +1576,11 @@ export async function renderTui(options: RenderTuiOptions): Promise<number> {
   const onReady = (): void => {
     if (options.startupSignal?.aborted) { onAbort(); return; }
     options.startupSignal?.removeEventListener("abort", onAbort);
+    // `onReady` fires from TuiApp's effect, which runs after `useInput` has
+    // installed raw mode, so the marker below guarantees stdin handling is live.
+    if (process.env.NEXORA_TUI_READY_MARKER === "1" && stdout.isTTY === true) {
+      stdout.write(READY_MARKER);
+    }
     options.onReady?.();
   };
   options.startupSignal?.addEventListener("abort", onAbort, { once: true });
