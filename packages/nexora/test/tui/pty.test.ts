@@ -120,14 +120,15 @@ function spawnTui(columns: number, configured = false, prepare?: (home: string) 
     exited,
     raw: () => output,
     clean: () => renderScreen(output),
-    async waitFor(predicate, label, timeoutMs = 20_000) {
-      const deadline = Date.now() + timeoutMs;
+    async waitFor(predicate, label, timeoutMs = 25_000) {
+      const startedAt = Date.now();
+      const deadline = startedAt + timeoutMs;
       while (!predicate(renderScreen(output))) {
         if (readExit() !== null) {
           throw new Error(`the CLI exited before ${label}\n--- terminal output ---\n${renderScreen(output)}`);
         }
         if (Date.now() > deadline) {
-          throw new Error(`timed out waiting for ${label}\n--- terminal output ---\n${renderScreen(output)}`);
+          throw new Error(`timed out waiting for ${label} after ${Date.now() - startedAt}ms\n--- terminal output ---\n${renderScreen(output)}`);
         }
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
@@ -142,7 +143,7 @@ function spawnTui(columns: number, configured = false, prepare?: (home: string) 
 // Runs on every platform the built CLI can start on. Windows uses ConPTY through
 // the same node-pty API; the PTY spike already proved resize and Ctrl+C delivery
 // there, and state storage now has ACLs plus file-level durability (ADR-0031/0032).
-describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
+describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
   it("renders at 80 columns, repaints on resize and restores the cursor", async () => {
     const harness = spawnTui(80);
     try {
@@ -169,7 +170,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
     } finally {
       harness.dispose();
     }
-  }, 60_000);
+  });
 
   it("applies user configuration while accepting typed input and rendering the scripted reply", async () => {
     const harness = spawnTui(80, true);
@@ -193,7 +194,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
     } finally {
       harness.dispose();
     }
-  }, 60_000);
+  });
 
   it("lists a Codex prompt as a candidate and sends its expansion, with the arguments appended", async () => {
     const harness = spawnTui(100, false, (home) => {
@@ -239,7 +240,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
     } finally {
       harness.dispose();
     }
-  }, 60_000);
+  });
 
   it("opens the /mcp panel over a configured server", async () => {
     const fixture = path.resolve(packageRoot, "test", "fixtures", "fake-mcp-server.mjs");
@@ -263,7 +264,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
     } finally {
       harness.dispose();
     }
-  }, 60_000);
+  });
 
   it("inserts a $name skill mention from the /skill picker", async () => {
     const harness = spawnTui(100, false, (home) => {
@@ -293,7 +294,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
     } finally {
       harness.dispose();
     }
-  }, 60_000);
+  });
 
   it("lists rule file names from the /rule panel", async () => {
     const harness = spawnTui(100, false, (home) => {
@@ -315,7 +316,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
     } finally {
       harness.dispose();
     }
-  }, 60_000);
+  });
 
   it("focuses, expands and exits a seeded tool entry with Ctrl+G/Enter/Esc", async () => {
     const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-pty-focus-"));
@@ -366,13 +367,14 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
       });
     });
     const waitFor = async (predicate: (clean: string) => boolean, label: string): Promise<void> => {
-      const deadline = Date.now() + 20_000;
+      const startedAt = Date.now();
+      const deadline = startedAt + 25_000;
       while (!predicate(renderScreen(output))) {
         if (exitRecord !== null) {
           throw new Error(`the CLI exited before ${label}\n--- terminal output ---\n${renderScreen(output)}`);
         }
         if (Date.now() > deadline) {
-          throw new Error(`timed out waiting for ${label}\n--- terminal output ---\n${renderScreen(output)}`);
+          throw new Error(`timed out waiting for ${label} after ${Date.now() - startedAt}ms\n--- terminal output ---\n${renderScreen(output)}`);
         }
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
@@ -412,7 +414,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
       if (exitRecord === null) term.kill();
       rmSync(stateRoot, { recursive: true, force: true });
     }
-  }, 60_000);
+  });
 
   it("moves the cursor, edits in place, then focuses a tool with Ctrl+G", async () => {
     const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-pty-composer-"));
@@ -460,13 +462,14 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
       });
     });
     const waitFor = async (predicate: (clean: string) => boolean, label: string): Promise<void> => {
-      const deadline = Date.now() + 20_000;
+      const startedAt = Date.now();
+      const deadline = startedAt + 25_000;
       while (!predicate(renderScreen(output))) {
         if (exitRecord !== null) {
           throw new Error(`the CLI exited before ${label}\n--- terminal output ---\n${renderScreen(output)}`);
         }
         if (Date.now() > deadline) {
-          throw new Error(`timed out waiting for ${label}\n--- terminal output ---\n${renderScreen(output)}`);
+          throw new Error(`timed out waiting for ${label} after ${Date.now() - startedAt}ms\n--- terminal output ---\n${renderScreen(output)}`);
         }
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
@@ -497,7 +500,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
       if (exitRecord === null) term.kill();
       rmSync(stateRoot, { recursive: true, force: true });
     }
-  }, 60_000);
+  });
 
   it("keeps an unknown slash command in the composer and sends nothing", async () => {
     const harness = spawnTui(100);
@@ -519,5 +522,5 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", () => {
     } finally {
       harness.dispose();
     }
-  }, 60_000);
+  });
 });
