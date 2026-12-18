@@ -13,7 +13,7 @@
 | 发布前附加检查 | `pnpm verify:pack -- --release` | 版本不是 `0.0.0`、`license` 是 SPDX 标识符、包内 `README.md` 存在 |
 | 跨平台 | GitHub Actions `check`（3 OS × 2 Node） | `pnpm check` 全绿，`spike:keychain --write-test` |
 | 安装/运行/卸载 smoke | `pnpm smoke:install` | 从本地 tarball 安装、跑 `--version`/`--help`/`config schema`、`npm uninstall` 后 bin 与包目录消失（支持矩阵"可复现"的本地证据） |
-| 发布 workflow 结构 | `pnpm verify:release-workflow`（在 `pnpm check` 内） | 仅 `workflow_dispatch`、顶层 `contents: read`、OIDC 仅限受保护 job、action 固定 SHA、无长期 token、npm ≥ 11.5.1、`--release` 门槛在 publish 之前 |
+| 发布 workflow 结构 | `pnpm verify:release-workflow`（在 `pnpm check` 内） | 仅 `workflow_dispatch`、`dist-tag` 输入（beta/latest）、顶层 `contents: read`、OIDC 仅限受保护 job、action 固定 SHA、无长期 token、npm ≥ 11.5.1、`--release` 门槛在 publish 之前 |
 | 发布请求 | `.github/workflows/release.yml` 内 `scripts/assert-release-request.mjs` | `confirm` 必须是 `publish`、版本与 `package.json` 一致、拒绝 `0.0.0` |
 
 `pnpm benchmark`（`scripts/benchmark.mjs`）不是发布门槛，而是阶段 8 的基线记录工具：它测量 journal append/读取、SQLite 投影与 context 压缩的吞吐，输出可复现的 JSON + 人类可读基线；TUI 渲染帧率因依赖真实终端而跳过。基线用于跨提交对比，不设性能目标。
@@ -33,11 +33,11 @@
 
 1. **npm trusted publisher（OIDC）**：在 npmjs.com 的包设置里绑定 GitHub 仓库、workflow 文件名与 environment。绑定后 CI 可用 `id-token: write` 发布，无需长期 token。
 2. **发布 workflow**：`.github/workflows/release.yml` 已创建，结构由 `pnpm verify:release-workflow` 守护：
-   - 仅 `workflow_dispatch`，要求 `version` 与 `confirm=publish` 两个输入；
+   - 仅 `workflow_dispatch`，要求 `version`、`dist-tag` 与 `confirm=publish` 三个输入；
    - 顶层 `permissions: contents: read`，只有 `publish` job 额外申请 `id-token: write`；
    - 使用 `environment: npm-release`（需要人工批准，且作为 npm trusted publisher 的绑定目标）；
    - action 固定到 commit SHA；发布前先跑 `pnpm check` 与 `pnpm verify:pack -- --release`；
-   - 在 `packages/nexora` 内执行 `npm publish --provenance --access public`，不读取任何长期 token。
+   - 在 `packages/nexora` 内执行 `npm publish --provenance --access public --tag ${{ inputs.dist-tag }}`，不读取任何长期 token。
    仍需在 npmjs.com 完成 trusted publisher 绑定（仓库 + workflow 文件名 + environment），否则 OIDC 交换会被 registry 拒绝。
 3. **SBOM 归档**：workflow 目前只生成并打印 `.cache/release/*.sbom.cdx.json`；上传需要 `actions/upload-artifact` 的固定 SHA，未固定前刻意不启用（`verify:release-workflow` 会拒绝未固定 SHA 的 action）。
 
@@ -60,12 +60,19 @@
 
 ## 发布命令（在 CI 中执行）
 
+发布通过 `.github/workflows/release.yml` 的 `workflow_dispatch` 手动触发，`dist-tag` 输入决定发布到哪个 npm tag：
+
+- 发 beta 版（预发布，version 含 `-` 后缀，如 `0.1.0-beta.0`）：`dist-tag` 选 `beta`
+- 发正式版（如 `0.1.0` / `1.0.0`）：`dist-tag` 选 `latest`
+
+workflow 内最终执行：
+
 ```bash
 pnpm install --frozen-lockfile
 pnpm check
 pnpm verify:pack -- --release
 cd packages/nexora
-npm publish --provenance --access public
+npm publish --provenance --access public --tag ${{ inputs.dist-tag }}
 ```
 
 发布后验证：

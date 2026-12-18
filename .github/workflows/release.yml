@@ -8,6 +8,14 @@ on:
         description: Exact version from packages/nexora/package.json
         required: true
         type: string
+      dist-tag:
+        description: npm dist-tag to publish under (beta for prerelease, latest for stable)
+        required: true
+        type: choice
+        default: beta
+        options:
+          - beta
+          - latest
       confirm:
         description: Type "publish" to confirm this release
         required: true
@@ -60,5 +68,5 @@ jobs:
         run: pnpm verify:pack -- --release
 
       - name: Publish
-        run: npm publish --provenance --access public --tag beta
+        run: npm publish --provenance --access public --tag ${{ inputs.dist-tag }}
         working-directory: packages/nexora

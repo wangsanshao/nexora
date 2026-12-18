@@ -57,6 +57,13 @@ function inputBlock(name) {
 }
 if (!inputBlock("confirm").includes("        required: true")) fail("confirm input must be required");
 if (!inputBlock("version").includes("        required: true")) fail("version input must be required");
+const distTag = inputBlock("dist-tag");
+if (!distTag.includes("        required: true")) fail("dist-tag input must be required");
+if (!distTag.includes("        type: choice")) fail("dist-tag input must be a choice");
+if (!distTag.includes("        default: beta")) fail("dist-tag input must default to beta");
+if (!distTag.includes("          - beta") || !distTag.includes("          - latest")) {
+  fail("dist-tag input must offer beta and latest options");
+}
 
 // Default permissions must be read-only; OIDC belongs to the publish job only.
 const permissionsIndex = lines.indexOf("permissions:");
@@ -87,6 +94,9 @@ for (const forbidden of ["NPM_TOKEN", "NODE_AUTH_TOKEN", "--otp", "npm login"]) 
 const publishCount = (workflow.match(/npm publish/g) ?? []).length;
 if (publishCount !== 1) fail("exactly one npm publish invocation is required");
 requireMatch(/npm publish --provenance --access public/, "publish must request provenance and public access");
+if (!workflow.includes("--tag ${{ inputs.dist-tag }}")) {
+  fail("publish must use the parameterized dist-tag input");
+}
 
 // The local gates must run before the publish step.
 const gateIndex = lines.findIndex((line) => line.includes("pnpm verify:pack -- --release"));
