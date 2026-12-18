@@ -2,7 +2,9 @@
 
 ## 状态
 
-Proposed
+Accepted
+
+已实现：`ProductionSideEffectSafetyGate.decide` 的 `process` 分支已返回 `allow`（`application/tools/side-effect-safety-gate.ts`），交由 policy 层的 `dangerous-host-access` 权限 + on-risk 审批兜底；`network` 仍 `deny`（`production_side_effect_not_allowed`）；`disabledTools` 手动禁用已落地（`application/tools/mcp-config.ts`、`adapters/mcp/stdio-mcp-tool-source.ts`，含 Codex 别名 `disabled_tools` 折叠）。本 ADR 决策与后果均已按此现状写定。
 
 ## 背景
 

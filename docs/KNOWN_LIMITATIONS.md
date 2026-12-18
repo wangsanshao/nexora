@@ -21,9 +21,10 @@
 | Linux os-crash 档待 dm-flakey | ADR-0057 | Linux（ext4/xfs/btrfs）`fsync`/`fdatasync` 语义虽按 man page 断电安全，但缺少 fault-injection 证据；dm-flakey 需 root + 专用块设备，单机 CI 无法自动化。落地前 Linux 保持 `process-crash`。 |
 | macOS os-crash 档仅 APFS | ADR-0057 | 静态矩阵只含 `darwin + APFS(0x1a)` 一项；其他 macOS 文件系统/挂载方式仍按 `process-crash` 或不可验证处理。 |
 | `network` 副作用一律 deny | ADR-0053 | `ProductionSideEffectSafetyGate` 对 `network` 保持 `production_side_effect_not_allowed`；当前无 MCP 工具映射到 network，待真实 network 工具出现后再评估。 |
-| `process` 副作用放弃崩溃恢复幂等 | ADR-0053 | 子进程可能越过父进程存活、无 preimage；取消无法确认时只能记录 `uncertain`。人工审批（`dangerous-host-access` + on-risk）是唯一安全网。ADR-0053 仍为 Proposed。 |
+| `process` 副作用放弃崩溃恢复幂等 | ADR-0053 | 子进程可能越过父进程存活、无 preimage；取消无法确认时只能记录 `uncertain`。人工审批（`dangerous-host-access` + on-risk）是唯一安全网。ADR-0053 已 Accepted。 |
 | 写副作用仅 `apply_patch` | STATUS、ADR-0031 | 仅 Tier P（`apply_patch`，process-crash 级 + preimage 校验）已开放；`--allow-apply-patch` + `--accept-process-crash-durability` 三层显式开关。 |
 | 同用户恶意 TOCTOU 不防御 | THREAT_MODEL §3.3 | 纯 Node 无法消除目录句柄级 TOCTOU；首版不防御同一 OS 用户下其他本地进程的恶意竞态。 |
+| Thread 锁残留无自动打破与 CLI 清理入口 | ADR-0029、`directory-thread-lock.ts` | 进程被 SIGKILL/崩溃后 `.nexora-lock` 目录残留，`acquire` 遇 `EEXIST` 即 `ThreadLockHeldError`；`repairAfterConfirmedStop` 仅程序化接口（需 `recorded-owner-stopped` 证据）且产品代码无调用方；`doctor` 只 warn、`gc` 只跳过 locked thread，均不清理。无超时/死进程自动打破（对比 `oauth-store` 的 `lockStaleMs` + pid 检测）。 |
 
 ## 2. MCP 与 OAuth
 
@@ -38,7 +39,7 @@
 | 授权服务器 host 无 allowlist | ADR-0048 | host 由 PRM 动态发现，`--allow-mcp-network` 仍是布尔同意，无 host 固定/allowlist；恶意 MCP server 可指向自选授权服务器。 |
 | step-up 通常不能真正放大 scope | ADR-0048 | 运行时 step-up 无法开浏览器；多数真实授权服务器不允许 refresh 放大 scope，`mcp_scope_insufficient` 可能常见，需改 `auth.scope` 后重新 login。 |
 | SSE 恢复失败无即时错误信号 | ADR-0044 | SDK 吞掉"重试次数用尽"，调用只能等到 `timeoutMs` 才失败；不支持 `Last-Event-ID` 的服务器断流即失败。 |
-| 非只读 MCP 工具需审批，且无崩溃恢复幂等 | ADR-0044、ADR-0053 | `readOnly` 由操作者断言（不信任 annotation）；非只读工具是 `process` 副作用，需 `dangerous-host-access` 审批；敏感工具名黑名单（token/secret/credential 等）注册期跳过。 |
+| 非只读 MCP 工具需审批，且无崩溃恢复幂等 | ADR-0044、ADR-0053 | `readOnly` 由操作者断言（不信任 annotation）；非只读工具是 `process` 副作用，需 `dangerous-host-access` 审批；敏感工具由操作者通过 `disabledTools`（或 Codex 别名 `disabled_tools`）手动禁用，不再自动跳过。 |
 | MCP 仅 `@modelcontextprotocol/sdk@1.32.2` | ADR-0044 | 依赖显式例外；SDK 升级需单独 review（PKCE 检查、step-up、refresh 分支、issuer 绑定均依赖 SDK 行为）。 |
 
 ## 3. 多 Provider 与凭据
@@ -65,10 +66,7 @@
 
 | 漂移 | 来源 | 说明 |
 | --- | --- | --- |
-| README 多 Provider 描述过时 | STATUS「已知漂移」 | README 仍写"多 Provider 配置与 TUI 模型选择……尚未实现"、"`openai-chat`/`anthropic-messages` 适配器尚未实现"，实际已在阶段 7（CHANGELOG 批次 28-32 / ADR-0045 P5/P6）落地，需回填。 |
-| README "MCP doctor 尚未实现" 过时 | STATUS、ADR-0042 | doctor 已在阶段 7 补齐 `mcp`/`mcp-servers`/`mcp-oauth` 检查项（ADR-0042 扩展为 20 项）。 |
 | 阶段 7 标题与内容错位 | STATUS | 阶段 7 标题为「MCP 扩展」，但批次 27-35 多为多 Provider/config 工作；MCP OAuth 仍标注 Proposed。 |
-| SANDBOX_BOUNDARY §5.2 `node_exec` 描述过时 | THREAT_MODEL §11.2 | 阶段 0 写"CLI `exec` 不注册 `node_exec`"；现 `--allow-node-exec` 可 opt-in 注册（`provider-runtime.ts` 的 `allowNodeExec`），需同步为"opt-in 可注册"。 |
 
 ## 6. 发布与验收
 

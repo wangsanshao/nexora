@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -607,7 +608,7 @@ describe("runCli", () => {
 
     const unknown = createIo();
     expect(await runCli(["thread", "unknown"], unknown.io, "0.0.0")).toBe(2);
-    expect(unknown.stderr()).toContain("thread requires list, show, search, resume, archive, delete or export");
+    expect(unknown.stderr()).toContain("thread requires list, show, search, resume, archive, delete, export or repair");
 
     const resumeWithoutId = createIo();
     expect(await runCli(["thread", "resume"], resumeWithoutId.io, "0.0.0")).toBe(2);
@@ -632,6 +633,93 @@ describe("runCli", () => {
     const exportWithoutOut = createIo();
     expect(await runCli(["thread", "export", "thread-1"], exportWithoutOut.io, "0.0.0")).toBe(2);
     expect(exportWithoutOut.stderr()).toContain("thread export requires --out");
+
+    const repairListWithId = createIo();
+    expect(await runCli(["thread", "repair", "--list", "thread-1"], repairListWithId.io, "0.0.0")).toBe(2);
+    expect(repairListWithId.stderr()).toContain("thread repair --list takes no thread ID");
+  });
+
+  it("lists and repairs residual thread locks", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-thread-repair-"));
+    const dead = spawnSync(process.execPath, ["-e", ""]);
+    expect(dead.pid).toBeTypeOf("number");
+    const threadName = "repair-target";
+    mkdirSync(path.join(stateRoot, "threads"), { mode: 0o700 });
+    const threadDir = path.join(stateRoot, "threads", encodeURIComponent(threadName));
+    mkdirSync(threadDir, { mode: 0o700 });
+    const lockDir = path.join(threadDir, ".nexora-lock");
+    mkdirSync(lockDir, { mode: 0o700 });
+    writeFileSync(path.join(lockDir, "owner.json"), JSON.stringify({
+      schemaVersion: 1,
+      threadId: threadName,
+      ownerToken: "dead-owner-token",
+      ownerLabel: "dead",
+      generation: 1,
+      pid: dead.pid!,
+      acquiredAt: new Date().toISOString(),
+    }), { mode: 0o600 });
+    try {
+      const list = createIo();
+      expect(await runCli(["thread", "repair", "--state-dir", stateRoot], list.io, "0.0.0")).toBe(0);
+      expect(JSON.parse(list.stdout())).toMatchObject({
+        type: "thread.repair.list",
+        candidates: [{ threadId: threadName, pid: dead.pid }],
+      });
+
+      const repair = createIo();
+      expect(await runCli(["thread", "repair", threadName, "--state-dir", stateRoot], repair.io, "0.0.0")).toBe(0);
+      const repaired = JSON.parse(repair.stdout());
+      expect(repaired).toMatchObject({ type: "thread.repair", status: "repaired", threadId: threadName });
+      expect(repaired.archivedLockPath).toContain(".nexora-lock-repair-evidence");
+      expect(existsSync(lockDir)).toBe(false);
+
+      const after = createIo();
+      expect(await runCli(["thread", "repair", "--state-dir", stateRoot], after.io, "0.0.0")).toBe(0);
+      expect(JSON.parse(after.stdout())).toMatchObject({ type: "thread.repair.list", candidates: [] });
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to repair a lock whose recorded owner process is alive", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-thread-repair-live-"));
+    const threadName = "live-target";
+    mkdirSync(path.join(stateRoot, "threads"), { mode: 0o700 });
+    const threadDir = path.join(stateRoot, "threads", encodeURIComponent(threadName));
+    mkdirSync(threadDir, { mode: 0o700 });
+    const lockDir = path.join(threadDir, ".nexora-lock");
+    mkdirSync(lockDir, { mode: 0o700 });
+    writeFileSync(path.join(lockDir, "owner.json"), JSON.stringify({
+      schemaVersion: 1,
+      threadId: threadName,
+      ownerToken: "live-owner-token",
+      ownerLabel: "live",
+      generation: 1,
+      pid: process.pid,
+      acquiredAt: new Date().toISOString(),
+    }), { mode: 0o600 });
+    try {
+      const repair = createIo();
+      expect(await runCli(["thread", "repair", threadName, "--state-dir", stateRoot], repair.io, "0.0.0")).toBe(1);
+      expect(repair.stderr()).toContain("thread_lock_held");
+      expect(existsSync(lockDir)).toBe(true);
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("reports thread_lock_not_held when repairing a thread without a lock", async () => {
+    const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-thread-repair-none-"));
+    const threadName = "no-lock-target";
+    mkdirSync(path.join(stateRoot, "threads"), { mode: 0o700 });
+    mkdirSync(path.join(stateRoot, "threads", encodeURIComponent(threadName)), { mode: 0o700 });
+    try {
+      const repair = createIo();
+      expect(await runCli(["thread", "repair", threadName, "--state-dir", stateRoot], repair.io, "0.0.0")).toBe(1);
+      expect(repair.stderr()).toContain("thread_lock_not_held");
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
   });
 
   it.skipIf(process.platform === "win32" || !projectionWorkerBuilt)("lists and shows a projected Thread", async () => {

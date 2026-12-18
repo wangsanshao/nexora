@@ -1,14 +1,15 @@
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 
 import { deleteThreadStorage } from "../../adapters/persistence/delete-thread-storage.js";
+import { DirectoryThreadLockManager, inspectThreadLockOwner } from "../../adapters/persistence/directory-thread-lock.js";
 import { exportThreadStorage } from "../../adapters/persistence/export-thread-storage.js";
 import { JsonlThreadJournal } from "../../adapters/persistence/jsonl-thread-journal.js";
 import { createProductionThreadStorage } from "../../adapters/persistence/production-thread-storage.js";
 import { SegmentedThreadJournal } from "../../adapters/persistence/segmented-thread-journal.js";
 import type { SqliteProjectionStore } from "../../adapters/persistence/sqlite-projection-store.js";
-import { assertStateDirectory, threadJournalManifestPath, threadJournalPath } from "../../adapters/persistence/state-directory.js";
+import { assertStateDirectory, threadDirectoryPath, threadJournalManifestPath, threadJournalPath, threadLockDirectoryPath, threadsRootPath } from "../../adapters/persistence/state-directory.js";
 import type { StepSnapshotMaterialSource } from "../../application/actor/step-snapshot-capture.js";
 import { ThreadActor } from "../../application/actor/thread-actor.js";
 import { ThreadProjectionSync } from "../../application/projection/thread-projection-sync.js";
@@ -20,7 +21,7 @@ import { openCliProjection } from "../surface.js";
 import type { CliIo, CliRunOptions } from "../types.js";
 
 interface ThreadCommandArgs {
-  readonly command: "list" | "show" | "resume" | "archive" | "delete" | "export" | "search";
+  readonly command: "list" | "show" | "resume" | "archive" | "delete" | "export" | "search" | "repair";
   readonly query: string | null;
   readonly threadId: string | null;
   readonly stateRoot: string;
@@ -28,6 +29,7 @@ interface ThreadCommandArgs {
   readonly confirmed: boolean;
   readonly outPath: string | null;
   readonly includeArtifacts: boolean;
+  readonly listLocks: boolean;
 }
 
 const defaultThreadListLimit = 50;
@@ -36,8 +38,8 @@ const maxShownTurns = 100;
 
 function parseThreadArgs(args: readonly string[]): ThreadCommandArgs | { readonly error: string } {
   const [command, ...rest] = args;
-  if (command !== "list" && command !== "show" && command !== "resume" && command !== "archive" && command !== "delete" && command !== "export" && command !== "search") {
-    return { error: "thread requires list, show, search, resume, archive, delete or export" };
+  if (command !== "list" && command !== "show" && command !== "resume" && command !== "archive" && command !== "delete" && command !== "export" && command !== "search" && command !== "repair") {
+    return { error: "thread requires list, show, search, resume, archive, delete, export or repair" };
   }
   let stateRoot = process.env.NEXORA_STATE_DIR ?? path.join(tmpdir(), "nexora-stage2-state");
   let limit = defaultThreadListLimit;
@@ -46,6 +48,7 @@ function parseThreadArgs(args: readonly string[]): ThreadCommandArgs | { readonl
   let outPath: string | null = null;
   let includeArtifacts = false;
   let query: string | null = null;
+  let listLocks = false;
   for (let index = 0; index < rest.length; index += 1) {
     const arg = rest[index]!;
     if (arg === "--state-dir") {
@@ -67,6 +70,8 @@ function parseThreadArgs(args: readonly string[]): ThreadCommandArgs | { readonl
       outPath = path.resolve(value);
     } else if (arg === "--include-artifacts" && command === "export") {
       includeArtifacts = true;
+    } else if (arg === "--list" && command === "repair") {
+      listLocks = true;
     } else if (!arg.startsWith("--") && command === "search" && query === null) {
       query = arg;
     } else if (!arg.startsWith("--") && command !== "list" && command !== "search" && requestedThreadId === null) {
@@ -75,7 +80,8 @@ function parseThreadArgs(args: readonly string[]): ThreadCommandArgs | { readonl
       return { error: "Unknown thread option" };
     }
   }
-  if (command !== "list" && command !== "search" && requestedThreadId === null) return { error: `thread ${command} requires a thread ID` };
+  if (command !== "list" && command !== "search" && command !== "repair" && requestedThreadId === null) return { error: `thread ${command} requires a thread ID` };
+  if (command === "repair" && listLocks && requestedThreadId !== null) return { error: "thread repair --list takes no thread ID" };
   if (command === "search" && (query === null || query.length > 256 || query.includes("\0"))) {
     return { error: "thread search requires a query of at most 256 characters" };
   }
@@ -84,7 +90,7 @@ function parseThreadArgs(args: readonly string[]): ThreadCommandArgs | { readonl
   if (requestedThreadId !== null && (requestedThreadId.length > 512 || requestedThreadId.includes("\0") || requestedThreadId === "." || requestedThreadId === "..")) {
     return { error: "thread ID is invalid" };
   }
-  return { command, query, threadId: requestedThreadId, stateRoot, limit, confirmed, outPath, includeArtifacts };
+  return { command, query, threadId: requestedThreadId, stateRoot, limit, confirmed, outPath, includeArtifacts, listLocks };
 }
 
 export async function runThreadCommand(args: readonly string[], io: CliIo, options: CliRunOptions): Promise<number> {
@@ -92,6 +98,9 @@ export async function runThreadCommand(args: readonly string[], io: CliIo, optio
   if ("error" in parsed) {
     io.stderr.write(`${parsed.error}\n`);
     return 2;
+  }
+  if (parsed.command === "repair") {
+    return repairThreadCommand(parsed.stateRoot, parsed.threadId, parsed.listLocks, io);
   }
   if (!existsSync(parsed.stateRoot)) {
     if (parsed.command === "list") {
@@ -157,6 +166,110 @@ export async function runThreadCommand(args: readonly string[], io: CliIo, optio
   } finally {
     await projection?.close().catch(() => undefined);
   }
+}
+
+async function repairThreadCommand(
+  stateRoot: string,
+  id: string | null,
+  listLocks: boolean,
+  io: CliIo,
+): Promise<number> {
+  if (id === null || listLocks) {
+    return listThreadLocks(stateRoot, io);
+  }
+  return repairThreadLock(stateRoot, threadId(id), io);
+}
+
+/**
+ * Lists residual lock candidates (a lock whose recorded owner pid is gone),
+ * read-only. Active locks and unreadable lock directories are skipped, never
+ * cleaned: only an explicit `thread repair <threadId>` breaks a lock.
+ */
+function listThreadLocks(stateRoot: string, io: CliIo): number {
+  const candidates: { threadId: string; pid: number; ownerLabel: string; acquiredAt: string }[] = [];
+  if (existsSync(stateRoot) && existsSync(threadsRootPath(stateRoot))) {
+    for (const entry of readdirSync(threadsRootPath(stateRoot), { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      try {
+        const id = decodeURIComponent(entry.name);
+        const inspection = inspectThreadLockOwner(threadDirectoryPath(stateRoot, id));
+        if (inspection === null || isProcessAlive(inspection.pid)) continue;
+        candidates.push({ threadId: id, pid: inspection.pid, ownerLabel: inspection.ownerLabel, acquiredAt: inspection.acquiredAt });
+      } catch {
+        // An unreadable lock or non-canonical directory name cannot be described
+        // safely; skip rather than misreport.
+        continue;
+      }
+    }
+  }
+  writeThreadRepairList(io, candidates);
+  return 0;
+}
+
+async function repairThreadLock(
+  stateRoot: string,
+  id: ReturnType<typeof threadId>,
+  io: CliIo,
+): Promise<number> {
+  try {
+    if (!existsSync(threadLockDirectoryPath(stateRoot, id))) {
+      io.stderr.write("thread_lock_not_held\n");
+      return 1;
+    }
+    const threadDirectory = threadDirectoryPath(stateRoot, id);
+    const inspection = inspectThreadLockOwner(threadDirectory);
+    if (inspection === null) {
+      io.stderr.write("thread_lock_not_held\n");
+      return 1;
+    }
+    // Fail closed while the recorded owner may still be alive; the repair below
+    // re-validates ownership before renaming anything.
+    if (isProcessAlive(inspection.pid)) {
+      io.stderr.write("thread_lock_held\n");
+      return 1;
+    }
+    const result = await new DirectoryThreadLockManager().repairAfterConfirmedStop({
+      threadDirectory,
+      evidence: { kind: "recorded-owner-stopped", confirmedStoppedPid: inspection.pid },
+    });
+    writeThreadRepair(io, id, result.archivedLockPath);
+    return 0;
+  } catch (error) {
+    io.stderr.write(`${formatCliError(error)}\n`);
+    return 1;
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+function writeThreadRepairList(
+  io: CliIo,
+  candidates: readonly { readonly threadId: string; readonly pid: number; readonly ownerLabel: string; readonly acquiredAt: string }[],
+): void {
+  io.stdout.write(`${JSON.stringify({
+    protocol: "nexora.public.draft",
+    version: 0,
+    type: "thread.repair.list",
+    candidates,
+  })}\n`);
+}
+
+function writeThreadRepair(io: CliIo, id: ReturnType<typeof threadId>, archivedLockPath: string): void {
+  io.stdout.write(`${JSON.stringify({
+    protocol: "nexora.public.draft",
+    version: 0,
+    type: "thread.repair",
+    status: "repaired",
+    threadId: id,
+    archivedLockPath,
+  })}\n`);
 }
 
 async function exportThreadCommand(

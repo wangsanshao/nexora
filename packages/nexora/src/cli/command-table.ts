@@ -238,6 +238,7 @@ export const commands: readonly CliCommand[] = Object.freeze([
         { label: "thread archive", text: "Mark a persisted Thread archived so it only accepts reads <threadId> [--state-dir <path>]" },
         { label: "thread delete", text: "Permanently remove a Thread, its artifacts and projection <threadId> [--state-dir <path>] --yes" },
         { label: "thread export", text: "Export one Thread snapshot <threadId> --out <path> [--include-artifacts] [--state-dir <path>]" },
+        { label: "thread repair", text: "List residual lock candidates, or break one dead owner's lock <threadId> [--list] [--state-dir <path>]" },
       ],
     },
     run: ({ args, io, options }) => runThreadCommand(args, io, options),

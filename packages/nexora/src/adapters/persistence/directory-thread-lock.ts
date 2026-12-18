@@ -116,6 +116,33 @@ export class DirectoryThreadLockManager implements ThreadLockManager {
   }
 }
 
+export interface ThreadLockOwnerInspection {
+  readonly pid: number;
+  readonly ownerLabel: string;
+  readonly acquiredAt: string;
+}
+
+/**
+ * Read-only inspection of a thread lock's owner record; returns `null` when no
+ * lock directory exists. The `thread repair` CLI command uses this to prove the
+ * owner process is gone before breaking a residual lock: the caller must still
+ * check liveness and pass the recorded pid to `repairAfterConfirmedStop`, which
+ * re-validates ownership before renaming anything.
+ */
+export function inspectThreadLockOwner(
+  threadDirectory: string,
+  hooks: StateDirectoryPlatformHooks = {},
+): ThreadLockOwnerInspection | null {
+  assertThreadDirectorySafe(threadDirectory, hooks);
+  const lockDirectory = lockDirectoryPath(threadDirectory);
+  if (!existsSync(lockDirectory)) {
+    return null;
+  }
+  assertLockDirectorySafe(lockDirectory, hooks);
+  const owner = readOwner(lockDirectory, hooks);
+  return { pid: owner.pid, ownerLabel: owner.ownerLabel, acquiredAt: owner.acquiredAt };
+}
+
 class DirectoryThreadLockHandle implements ThreadLockHandle {
   constructor(
     readonly threadDirectory: string,

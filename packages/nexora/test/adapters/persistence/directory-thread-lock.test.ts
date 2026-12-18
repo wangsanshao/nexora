@@ -1,10 +1,11 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { DirectoryThreadLockManager } from "../../../src/adapters/persistence/directory-thread-lock.js";
+import { DirectoryThreadLockManager, inspectThreadLockOwner } from "../../../src/adapters/persistence/directory-thread-lock.js";
 import { threadId } from "../../../src/domain/model.js";
 import { ThreadLockHeldError, ThreadOwnershipLostError } from "../../../src/ports/thread-lock.js";
 
@@ -165,5 +166,48 @@ describe("DirectoryThreadLockManager", () => {
         },
       }),
     ).toThrow(ThreadOwnershipLostError);
+  });
+
+  it("inspects the owner record of a held lock without mutating it", () => {
+    const directory = tempThreadDirectory();
+    expect(inspectThreadLockOwner(directory)).toBeNull();
+
+    const handle = new DirectoryThreadLockManager(testStateDirectoryHooks).acquire({
+      threadId: THREAD_ID,
+      threadDirectory: directory,
+      ownerLabel: "inspector",
+    });
+    const inspection = inspectThreadLockOwner(directory);
+    expect(inspection).toMatchObject({ pid: process.pid, ownerLabel: "inspector" });
+    expect(typeof inspection!.acquiredAt).toBe("string");
+    handle.release();
+    expect(inspectThreadLockOwner(directory)).toBeNull();
+  });
+
+  it("repairs a residual lock whose recorded owner process is dead", async () => {
+    const directory = tempThreadDirectory();
+    const dead = spawnSync(process.execPath, ["-e", ""]);
+    expect(dead.pid).toBeTypeOf("number");
+    const deadPid = dead.pid!;
+    const lockDirectory = path.join(directory, ".nexora-lock");
+    mkdirSync(lockDirectory, { mode: 0o700 });
+    writeFileSync(path.join(lockDirectory, "owner.json"), JSON.stringify({
+      schemaVersion: 1,
+      threadId: THREAD_ID,
+      ownerToken: "dead-owner-token",
+      ownerLabel: "dead",
+      generation: 1,
+      pid: deadPid,
+      acquiredAt: new Date().toISOString(),
+    }), { mode: 0o600 });
+
+    const result = await new DirectoryThreadLockManager(testStateDirectoryHooks).repairAfterConfirmedStop({
+      threadDirectory: directory,
+      evidence: { kind: "recorded-owner-stopped", confirmedStoppedPid: deadPid },
+    });
+
+    expect(existsSync(lockDirectory)).toBe(false);
+    expect(result.archivedLockPath).toContain(".nexora-lock-repair-evidence");
+    expect(existsSync(result.archivedLockPath)).toBe(true);
   });
 });

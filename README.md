@@ -8,7 +8,7 @@ Nexora 是一个面向生产级可靠性建设的 Coding Agent CLI，目标是�
 
 阶段 5（产品 Surface）已完成：`nexora exec --jsonl` 输出稳定候选 `jsonl/v1`，`nexora tui` 提供交互界面（含审批、diff/命令卡片、resume picker、usage/context 面板与宽度自适应），`nexora app-server` 提供 experimental JSON-RPC/NDJSON 服务，`doctor`/`config`/`auth status` 提供只读运维入口。阶段 3/4 的持久化、恢复与上下文治理能力已落地，真实副作用仍受 durability、policy 与 approval 门槛约束；目前仍没有可发布版本。
 
-阶段 6（OpenAI 完整化与运维）已完成：OpenAI Responses 接入 CLI/TUI/app-server 的统一装配（usage、重试、structured output、图片输入）；六层 JSONC 配置、内容绑定项目 trust、环境/显式注入 CredentialProvider、OS keychain 与默认关闭的本地结构化日志均已落地。阶段 7（MCP）已完成：stdio 与 Streamable HTTP、Ajv 2020-12 校验、白名单、policy/approval、取消、断流恢复、跨 invocation catalog 刷新，并支持把 MCP server 写进用户配置。运行时依赖改为**受控依赖集**（ADR-0026）：`@modelcontextprotocol/sdk`、`ajv`、`openai`、`@anthropic-ai/sdk` 四项精确版本。默认仍为 scripted/fake；真实模型必须显式选择模型并在本次运行确认数据出站。多 Provider 配置与 TUI 模型选择已在 ADR-0045 定案，尚未实现。发布门槛（license、版本、CHANGELOG、trusted publisher 绑定、SBOM 归档）仍未完成。
+阶段 6（OpenAI 完整化与运维）已完成：OpenAI Responses 接入 CLI/TUI/app-server 的统一装配（usage、重试、structured output、图片输入）；六层 JSONC 配置、内容绑定项目 trust、环境/显式注入 CredentialProvider、OS keychain 与默认关闭的本地结构化日志均已落地。阶段 7（MCP）已完成：stdio 与 Streamable HTTP、Ajv 2020-12 校验、白名单、policy/approval、取消、断流恢复、跨 invocation catalog 刷新，并支持把 MCP server 写进用户配置。运行时依赖改为**受控依赖集**（ADR-0026）：`@modelcontextprotocol/sdk`、`ajv`、`openai`、`@anthropic-ai/sdk` 四项精确版本。默认仍为 scripted/fake；真实模型必须显式选择模型并在本次运行确认数据出站。多 Provider 配置（`openai-responses`/`openai-chat`/`anthropic-messages`）与 TUI `/model` 选择器已在 ADR-0045 落地（CHANGELOG 阶段 7 批次 28-32）。发布门槛（license、版本、CHANGELOG、trusted publisher 绑定、SBOM 归档）仍未完成。
 
 ## OpenAI 入口
 
@@ -89,7 +89,7 @@ nexora exec --provider openai --model <id> --allow-model-network --mcp-config ./
 项目配置不能声明 MCP server（即使项目已被信任）；`--mcp-config` 与用户配置同时存在时，前者完全覆盖后者。`--allow-mcp-network` 仍然只能从命令行给出。
 
 - 工具名带命名空间 `mcp__<server>__<tool>`；每服务器最多 64 个工具，schema/描述/输出都有上限。
-- `readOnly` 是**你的断言**，不是服务器自报的 annotation：不标 `readOnly` 的工具按 `process` 处理，会被 durability 门禁拒绝。
+- `readOnly` 是**你的断言**，不是服务器自报的 annotation：不标 `readOnly` 的工具按 `process` 处理，需要 `dangerous-host-access` 权限并在 on-risk 下逐次审批（详见 ADR-0053）。
 - 也支持 Streamable HTTP：把 `command`/`args`/`env` 换成 `url`（远程必须 `https:`，`http:` 仅限 loopback），并可带 `headers`；含 HTTP 服务器时必须同时给出 `--allow-mcp-network`。
 - 每个 server 可用 `tools` 白名单限制暴露的工具；`nexora mcp status --config <path>` 只读查看配置（不启动服务、不输出 URL/环境值/header 值）。
 - `timeoutMs` 单位是**毫秒**（默认 30000，即 30 秒；范围 1000–120000）。Codex 的 `tool_timeout_sec` 是**秒**，由兼容层按 `round(秒×1000)` 折叠成 `timeoutMs`——Codex 写秒、Nexora 写 ms。
@@ -103,14 +103,14 @@ nexora exec --provider openai --model <id> --allow-model-network --mcp-config ./
   - `nexora mcp status --config <path>` 会显示每个 OAuth server 的 `authStatus`（`needs-login` / `authenticated`），只看本地凭据文件，不发请求。
   - 令牌保存在独立的 `0600` 文件而不是配置里，这是对「不保存明文凭据」的有范围例外，设计与取舍见 [ADR-0048](docs/adr/ADR-0048-mcp-oauth-authorization.md)（Proposed）。`auth` 配置只能来自用户配置或 `--mcp-config`，项目配置不可用。
   - 静态 `headers` 里的明文令牌仍被接受（现状不变），但不推荐用于支持 OAuth 的 server。
-- `exec` 会自动批准 `readOnly` 的 MCP 只读工具；非只读工具需要 `dangerous-host-access`，且在当前 durability 档下会被拒绝（approval 不能覆盖 durability）。
+- `exec` 会自动批准 `readOnly` 的 MCP 只读工具；非只读工具是 `process` 副作用，需要 `dangerous-host-access` 权限并在 on-risk 下逐次审批（审批通过才执行，不通过则不执行）。
 - 参数在客户端按 JSON Schema 2020-12 校验（不做类型强制/默认值/format 检查）；schema 无法编译的工具不会注册。
 - Ctrl-C 取消会转发给服务器（`notifications/cancelled`），会话保持可用；工具调用失败后该 server 本次运行内不再连接（不重试，避免重复副作用），只有启动握手会重试一次。
-- HTTP 流被中断时用 `Last-Event-ID` 续读（最多 2 次、1 s 内），续读只重放已产生的事件，不会重发工具调用；服务器不支持续读时按调用超时失败。MCP doctor 尚未实现。
+- HTTP 流被中断时用 `Last-Event-ID` 续读（最多 2 次、1 s 内），续读只重放已产生的事件，不会重发工具调用；服务器不支持续读时按调用超时失败。`nexora doctor` 已含 `mcp`/`mcp-servers`/`mcp-oauth` 只读检查项（见「诊断」一节）。
 - 每次运行都重新列举 catalog，不缓存；工具身份由工具名 + `inputSchema` 的哈希决定，schema 一变就是新身份，因此旧批准不会套用到新契约。每个 server 的 `catalogRevision` 会写进日志，便于比较两次运行。
 - 子进程只继承 `PATH`/`HOME` 等白名单环境变量，不会拿到 `OPENAI_API_KEY`。
 
-## 多 Provider 配置（进行中）
+## 多 Provider 配置
 
 用 `model` 选择模型，用 `providers` 声明它在哪里：
 
@@ -126,7 +126,7 @@ nexora exec --provider openai --model <id> --allow-model-network --mcp-config ./
 ```
 
 - `providers` 只允许写在用户配置里；项目配置声明它会被拒绝。
-- `kind` 决定传输：`openai-responses` 已可用；`openai-chat`、`anthropic-messages` 已能解析与校验，但适配器尚未实现，运行时会报 `provider_kind_unavailable`。
+- `kind` 决定传输：`openai-responses`、`openai-chat`、`anthropic-messages` 三种适配器均已实现（CHANGELOG 阶段 7 批次 27/30/31）；`provider_kind_unavailable` 只在模型描述符声明了该 transport 不支持的能力时报。
 - `config read` 只显示 provider 名称、kind、模型 id 与凭据引用，不显示 baseUrl。
 - 每个 provider 用自己的密钥：默认读 `<PROVIDER>_API_KEY`（如 `DEEPSEEK_API_KEY`），也可在 `providers.<name>.credential.env` 指定变量名；keychain 条目按 provider 分开（`security find-generic-password -s nexora -a <provider>`，需 `NEXORA_KEYCHAIN=1`）。`nexora auth status` 会逐个列出状态。
 - TUI 底栏可组合：用户配置里用 `tui.statusLine` 指定顺序，可选 `run-state`、`model`、`provider`、`context-used`、`context-window-size`、`used-tokens`、`input-tokens`、`output-tokens`、`status`、`durability`、`projection`、`thread-id`。未配置时保持原来的 `run-state` + `model`；未知或重复的字段名直接报错，不会静默消失。
@@ -176,7 +176,7 @@ nexora exec --provider openai --model <id> --allow-model-network \
 - `--accept-process-crash-durability`：接受只覆盖**进程崩溃**的 durability 档。OS 崩溃或断电时 `executionStarted` 可能丢失，而修改已经落盘，恢复无法区分"没执行"和"执行过但没记录"。
 - `--accept-metadata-loss`：接受 patch 可能改变文件的 ACL/xattr/timestamps。
 
-限制：只有 `apply_patch` 可用（每个 change 带 `expectedSha256`，重复执行会失败而不是二次写入）；`process`/`network` 仍未开放；`stateDir` 必须在白名单本地文件系统上（macOS APFS、Linux ext2/3/4/xfs/btrfs），网络盘/FUSE/同步盘与 Windows 报告 `durability: none` 并拒绝写工具。项目配置与 per-turn 覆写不能开启任何一项。
+限制：写工具只有 `apply_patch` 可用（每个 change 带 `expectedSha256`，重复执行会失败而不是二次写入）；`network` 副作用仍未开放；`process` 副作用由 `--allow-node-exec` opt-in 注册的 `node_exec` 提供（需 `dangerous-host-access` + on-risk 审批，无崩溃恢复幂等保证）；`stateDir` 必须在白名单本地文件系统上（macOS APFS、Linux ext2/3/4/xfs/btrfs），网络盘/FUSE/同步盘与 Windows 报告 `durability: none` 并拒绝写工具。项目配置与 per-turn 覆写不能开启任何一项。
 
 `nexora doctor` 与 TUI 状态行会显示实际 durability 档。
 

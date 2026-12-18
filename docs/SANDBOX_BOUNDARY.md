@@ -67,9 +67,9 @@ Policy 和 approval 决定“是否允许尝试某个 intent”，不决定 OS �
 
 `shell:false` 可以减少一类 shell 字符串注入，但目标程序仍可读取主机文件、访问网络、读取被注入的环境变量并派生进程。`cwd` 只设置起始目录，不限制后续路径访问。
 
-### 5.2 `node_exec` 当前最小闭环
+### 5.2 `node_exec` 结构化 host 执行（opt-in）
 
-当前 Stage 3 工作树中已有 `node_exec` 的最小 backend/tool 闭环，但它**不是 CLI 已开放能力**：
+`node_exec` 是结构化的 host process 工具，仅通过 `--allow-node-exec` 显式注册，默认不暴露：
 
 - 工具名：`node_exec`。
 - 输入形态仅支持结构化 argv：`{ "program": string, "argv"?: string[], "cwd"?: string, "timeoutMs"?: number }`。
@@ -77,10 +77,10 @@ Policy 和 approval 决定“是否允许尝试某个 intent”，不决定 OS �
 - backend 固定为 host process / Execa，`shell:false`、stdin 关闭、环境默认不继承完整 host env。
 - `cwd` 会绑定 workspace 内目录的 realpath 并在执行前 revalidate，但这仍只约束起始工作目录，不限制子进程访问主机其它路径。
 - stdout/stderr 有字节上限并会标记 truncation；超时或取消无法证明整棵进程树已停止时返回 `uncertain`，不得写成 confirmed `cancelled`。
-- 该工具标记为 `sideEffect: "process"`，风险等级必须是 `dangerous-host-access`。
-- 当前 production gate 仍拒绝 process side effect；CLI `exec` 不注册 `node_exec`，`--scripted-tool-call` 也只接受 `apply_patch` 预览。
+- 该工具标记为 `sideEffect: "process"`，风险等级必须是 `dangerous-host-access`；production gate 已放开 `process`（不再 `deny`），执行前仍需 `dangerous-host-access` 权限 + on-risk 审批。
+- `--allow-node-exec` 隐含 `dangerous-host-access` permission profile，与更低 tier 的 `--sandbox` 冲突（`allow_node_exec_sandbox_conflict`）；它只负责注册，执行仍需人工审批。fake/scripted 预览不接受该 flag。
 
-`node_exec` 的存在只表示 backend contract、Execa adapter、tool schema、intent binding 和测试闭环已出现；它不改变 host process 的安全边界，也不允许文档、UI 或用户提示宣称 OS sandbox。
+`node_exec` 的注册只表示 backend contract、Execa adapter、tool schema、intent binding 与审批闭环已就绪；它不改变 host process 的安全边界，也不允许文档、UI 或用户提示宣称 OS sandbox。
 
 ### 5.3 默认允许条件
 
