@@ -1,6 +1,6 @@
 # Nexora 首版威胁模型
 
-> 状态：阶段 0 安全基线
+> 状态：阶段 0 安全基线；1.0 复审记录见 [§11](#11-10-复审记录阶段-67-落地新增面)。
 >
 > 本文约束 Nexora 1.0 的设计与后续实现，不表示当前已经具备真实 file/process 工具或任何 OS 隔离能力。实现阶段与启用顺序以 [ROADMAP.md](./ROADMAP.md) 为准，架构红线以 [TECHNICAL_DESIGN.md](./TECHNICAL_DESIGN.md) 为准。
 
@@ -195,3 +195,55 @@ Nexora 主进程 ──► 模型 Provider（显式网络与数据出站边界�
 - 提升“同一用户下其他进程不会恶意竞态”的信任假设，或已有证据表明该假设不可接受；
 - 支持平台、最低 Node 版本或关键依赖发生影响安全语义的变化；
 - 每个 RC 以及 1.0 发布前。
+
+## 11. 1.0 复审记录（阶段 6/7 落地新增面）
+
+> 复审日期：2026-12-18。范围：核对阶段 0 的威胁边界在阶段 6/7 落地的新增面（MCP stdio/HTTP/OAuth、per-provider 凭据、os-crash 档、node_exec、Skills、custom commands）之后是否仍成立，并记录漂移与新威胁。
+>
+> 结论汇总：阶段 0 的核心边界（模型/仓库不可信、host process 无 OS 隔离、纯 Node 不宣称 sandbox、审批绑定 immutable intent、持久化先于副作用、状态未知不自动重试）**仍然成立**。发生一处实质性语义变化——真实 `process` 副作用从"fail closed"改为"gate 放行、交 policy 的 `dangerous-host-access` 审批"（ADR-0053 已在代码落地），以及 macOS + APFS 取得 `os-crash` durability 档。新增面主要落在 MCP（含 OAuth 凭据文件）与 per-provider 凭据，均已由既有控制或新控制覆盖，但引入新的残余风险，已在本节登记。
+
+### 11.1 逐面核对结论
+
+| 新增面 | 阶段 0 边界是否仍成立 | 漂移 / 新威胁 | 必要控制与证据 |
+| --- | --- | --- | --- |
+| MCP stdio / Streamable HTTP（ADR-0044，Accepted） | 成立，但扩大了"不可信外部输入"面 | MCP server 的工具名、`inputSchema`、输出、错误信息均为不可信输入；`readOnlyHint` 自述不可信，已由操作者配置 `readOnly` 断言取代 | ToolRouter 单入口；Ajv draft 2020-12 客户端校验（不启用类型强制/默认值/删属性/format）；schema 无法编译的工具不注册；白名单 ≤64 工具；`mcp__<server>__<tool>` 命名空间；`revision` 由工具名+schema 哈希派生，schema 变化即换 revision，旧审批失效；HTTP 要求 `--allow-mcp-network`，缺失 exit 2 且零出站 |
+| MCP OAuth（ADR-0048，Proposed） | 成立，新增凭据文件与回调监听两个新面 | ① `~/.nexora/mcp-oauth/<key>.json` 是明文 `0600` token 文件，是对 ADR-0017"明文文件存储不提供"的**有意例外**；② `login` 回调服务器暴露 `127.0.0.1` 端口、授权 URL 打印到 stderr 含一次性 `state`；③ 授权服务器 host 由 PRM 动态发现，恶意 MCP server 可指向自选授权服务器 | token 文件目录 `0700`/文件 `0600`/拒绝 symlink/多链接；guarded fetch（`redirect:"error"`、`credentials:"omit"`、bearer 只发 server 同源）；回调只绑 `127.0.0.1`、`Host` 头校验防 DNS rebinding、`state` 常量时间比较、只处理首个匹配请求；PKCE S256 缺失即拒绝；`resource` 绑定；`logout` 仅清本地凭据不撤销（残余风险） |
+| per-provider 凭据（ADR-0045 P8） | 成立 | 凭据引用从字面量 `"openai"` 扩成 provider 名；`baseUrl` 可含租户标识；跨 provider 凭据串用风险 | `CredentialRef` 按 provider 读取 `<PROVIDER>_API_KEY`；keychain 按 provider 分条目（`-a <provider>`）；`providers` 仅用户层、项目层 `CONFIG_POLICY_VIOLATION`；`config read` 不打印 `baseUrl`；凭据失败零 HTTP 零 retry |
+| os-crash 档（ADR-0057，Accepted） | 成立，更新了 durability 假设 | macOS + APFS 的 `StateDurabilityCapability` 升为 `os-crash`；但 `process`/`network` 不因 os-crash 自动放开；SIGKILL harness 不是 os-crash 证据 | barrier 三要素（file/directory fsync = `F_FULLFSYNC` + 原子 rename）源码级证据；静态矩阵仅 `darwin + APFS(0x1a)`；Linux 待 dm-flakey、Windows 仍 `none` |
+| `node_exec`（阶段 3，结构化 argv host process） | 成立，但**启用语义已漂移** | 阶段 0 记为"CLI 不注册 node_exec"；现在 `--allow-node-exec` 可 opt-in 注册，`sideEffect:"process"`，经 `dangerous-host-access` + on-risk 审批 | 仅结构化 `program + argv[]`、`shell:false`、stdin 关闭、环境不整体继承；`cwd` 绑定 workspace realpath 并在执行前 revalidate；输出字节上限；超时/取消无法确认进程树停止时返回 `uncertain` |
+| Skills（ADR-0052，Proposed） | 成立 | 用户层 `SKILL.md` 目录常驻 + `$name` 显式全文注入，是新的 prompt-injection 面；但仅用户层、项目层未做 | 目录 8000 字符 / 单正文 8000 字节 / 技能数 256 上限；符号链接不跟随；解析失败跳过不 fail Turn；计入 fragment 预算超限 fail closed；不执行代码 |
+| custom commands（ADR-0049） | 成立 | 已被阶段 0 的 TM-17 覆盖 | 见 TM-17 |
+| **side-effect gate 语义变化（ADR-0053 已落地于代码）** | **漂移** | `ProductionSideEffectSafetyGate` 对 `process` 由 deny 改为 `allow`（交 policy 审批），放弃 process 的崩溃恢复幂等保证；`network` 仍 deny；`write`（`apply_patch`）仍要求 process-crash durability + allowlist + preimage | 见 §11.2 漂移记录 |
+
+### 11.2 漂移记录（需要在发布前显式确认）
+
+1. **真实 `process` 副作用已由人工审批路径放开**（`application/tools/side-effect-safety-gate.ts`）：`process` 不再返回 `production_side_effect_not_allowed`，改由 policy 层映射 `dangerous-host-access` + on-risk `needs_approval`。这与本文 §1"真实 file/process 工具必须等待阶段 3 副作用安全基础门槛"及 §9 阶段 3 的原始措辞存在张力：实际交付选择是"process 放弃崩溃恢复幂等、以人工审批兜底"（ADR-0053），`network` 仍未放开。§5 的 TM-04/TM-05/TM-06 控制（持续 degraded、`dangerous-host-access` 审批、结构化 argv、`never` 拒绝）仍然约束该路径，但"审批是唯一安全网"这一事实必须保持在 UI/known limitations 中可见。
+2. **`node_exec` 已可 opt-in 注册**（`--allow-node-exec`，`provider-runtime.ts` 的 `allowNodeExec`）：[SANDBOX_BOUNDARY.md](./SANDBOX_BOUNDARY.md) §5.2 阶段 0 的"CLI `exec` 不注册 `node_exec`"已过时。边界本身不变（host process 无隔离），但文档应同步为"opt-in 可注册"。
+3. **macOS + APFS durability 升为 `os-crash`**：本文 §8 残余风险第 8 条"文件系统、断电和网络文件系统的 durability 仅在经验证矩阵内成立"现已对 macOS + APFS 成立；Linux/Windows 仍按 ADR-0057 保持 `process-crash`/`none`。
+
+### 11.3 新增威胁登记
+
+| ID | 威胁场景 | 必要控制 | 验证证据 |
+| --- | --- | --- | --- |
+| TM-18 | 恶意 MCP server 通过工具 schema、输出或错误信息诱导越权或注入 | 操作者 `readOnly` 断言不信任 annotation；客户端 Ajv 校验；schema 编译失败不注册；输出截断与来源保留；`revision` 由契约内容派生 | `test/adapters/mcp/*`、`test/application/tools/mcp-config.test.ts` |
+| TM-19 | MCP OAuth 凭据文件泄露或被本机同用户进程读取 | 目录 `0700`/文件 `0600`、拒绝 symlink/多链接/非当前用户属主（POSIX）；token 不进日志/journal/遥测/bundle；`mcp status`/doctor 只报计数 | `test/adapters/mcp/oauth/oauth-store.test.ts`、`test/cli/mcp-oauth-cli.test.ts`；Windows 无 ACL 为已知差距 |
+| TM-20 | OAuth 回调劫持 / DNS rebinding / 恶意 MCP server 指向自选授权服务器 | 回调只绑 `127.0.0.1`、`Host` 精确匹配、`state` 常量时间比较、只处理首个匹配请求；授权 URL 打印完整 host 供用户确认；`resource` 绑定 + PRM 一致性；不跟随重定向 | `test/adapters/mcp/oauth/login-callback-server.test.ts`、`oauth-login-flow.test.ts`、`oauth-runtime.test.ts` |
+| TM-21 | per-provider 凭据串用或 `baseUrl` 泄漏租户标识 | `CredentialRef` 按 provider 独立；`providers` 仅用户层；项目层 `CONFIG_POLICY_VIOLATION`；`config read` 不打印 `baseUrl`；凭据失败零 HTTP | `test/application/config/*`、`test/cli/provider-runtime.test.ts` |
+| TM-22 | Skills/命令正文作为 prompt-injection 面 | 仅用户层；有界（8000 字符目录/8000 字节正文/256 技能）；符号链接不跟随；计入 fragment 预算超限 fail closed；不执行代码 | `test/application/context/skill.test.ts`、`test/adapters/context/skill-directory.test.ts` |
+
+### 11.4 复审后仍有效的残余风险（新增/强化）
+
+在本文 §8 之外，阶段 6/7 落地新增以下残余风险，需在 [KNOWN_LIMITATIONS.md](./KNOWN_LIMITATIONS.md) 与发布检查表中保持可见：
+
+1. MCP OAuth token 是磁盘上的明文 refresh token，同一用户下其他进程、备份工具、云同步目录（若 `~` 被同步）都可能读取；Windows 无 ACL 校验。
+2. `logout` 仅清除本地凭据，不撤销 token、不删除 DCR 注册；被复制出去的 token 过期前仍有效。
+3. 运行时无法区分"凭据被撤销"与"授权服务器不可达"，统一报 `mcp_auth_required`，网络故障时提示会误导用户重新 login。
+4. 401/403 后的请求重发是对 ADR-0044"不重发"的有范围收窄，依赖"授权层在执行前拒绝"这一假设，若服务器违背则可能重复副作用。
+5. `process` 副作用经人工审批放开后，放弃了崩溃恢复的幂等保证：子进程可能越过父进程存活，取消无法确认时只能记录 `uncertain`。
+6. 授权服务器 host 由 PRM 动态发现，`--allow-mcp-network` 仍是布尔同意，无 host allowlist/固定。
+
+### 11.5 复审触发后的后续动作
+
+- [SANDBOX_BOUNDARY.md](./SANDBOX_BOUNDARY.md) §5.2 的 `node_exec` 描述需随本文同步为"opt-in 可注册"（另行文档任务）。
+- ADR-0053 仍为 Proposed：其接受（含 process 放开后的验收清单与敏感工具名黑名单）应在 1.0 前完成。
+- 残余风险映射到 known limitations 与发布检查表（见 [KNOWN_LIMITATIONS.md](./KNOWN_LIMITATIONS.md)）。
