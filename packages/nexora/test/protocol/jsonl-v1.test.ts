@@ -45,6 +45,45 @@ describe("jsonl/v1", () => {
     expect(lines.join("\n")).toBe(fixture);
   });
 
+  it("matches the full-surface golden stream fixture byte for byte", () => {
+    // Covers all seven event types plus the non-happy-path surface the minimal
+    // fixture skips: an optional stepId, a non-ok tool_output, a failed turn and
+    // result, and the transport-level fault.
+    const stream: TransportEvent[] = [
+      draft({ protocol: "nexora.public.draft", version: 0, type: "turn", status: "turn.queued", threadId: "thread-full", turnId: "turn-full-1" }, 1),
+      draft({ protocol: "nexora.public.draft", version: 0, type: "model_item", itemType: "user_message", itemId: "model-item-1", turnId: "turn-full-1" }, 2),
+      draft({ protocol: "nexora.public.draft", version: 0, type: "model_item", itemType: "assistant_message", itemId: "model-item-2", turnId: "turn-full-1", stepId: "step-1" }, 3),
+      draft({ protocol: "nexora.public.draft", version: 0, type: "model_item", itemType: "agentMessage", itemId: "agent-item-1", turnId: "turn-full-1", textHash: "sha256:cccc" }, 4),
+      draft({ protocol: "nexora.public.draft", version: 0, type: "tool_call", itemId: "model-item-3", callId: "tool-call-1", callIndex: 0, name: "read_file", argumentsHash: "sha256:aaaa" }, 5),
+      draft({ protocol: "nexora.public.draft", version: 0, type: "tool_output", itemId: "model-item-4", callId: "tool-call-1", callIndex: 0, status: "error", outputHash: "sha256:bbbb" }, 6),
+      draft({ protocol: "nexora.public.draft", version: 0, type: "turn", status: "turn.failed", threadId: "thread-full", turnId: "turn-full-1" }, 7),
+    ];
+
+    const lines = stream.map((item, index) => {
+      const event = projectTransportEventToJsonlV1(item, index + 1);
+      expect(event).not.toBeNull();
+      return encodeJsonlV1Event(event!);
+    });
+    lines.push(
+      encodeJsonlV1Event(
+        projectTransportEventToJsonlV1(
+          { kind: "fault", sequence: 8, code: "backpressure_overflow", resyncRequired: true },
+          8,
+        )!,
+      ),
+    );
+    lines.push(
+      encodeJsonlV1Event(
+        createJsonlV1Result({ seq: 9, status: "failed", threadId: "thread-full", turnId: "turn-full-1" }),
+      ),
+    );
+
+    const fixture = readFileSync(new URL("../fixtures/jsonl-v1-stream-full.jsonl", import.meta.url), "utf8")
+      .replace(/\r\n/g, "\n")
+      .trimEnd();
+    expect(lines.join("\n")).toBe(fixture);
+  });
+
   it("emits only allowlisted fields for every event type", () => {
     const events: PublicDraftEvent[] = [
       { protocol: "nexora.public.draft", version: 0, type: "turn", status: "turn.failed", threadId: "thread-1", turnId: "turn-1" },

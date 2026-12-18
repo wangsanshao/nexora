@@ -1,0 +1,9 @@
+{"protocol":"nexora.jsonl","v":1,"seq":1,"type":"turn","status":"queued","threadId":"thread-full","turnId":"turn-full-1"}
+{"protocol":"nexora.jsonl","v":1,"seq":2,"type":"model_item","itemType":"user_message","itemId":"model-item-1","turnId":"turn-full-1"}
+{"protocol":"nexora.jsonl","v":1,"seq":3,"type":"model_item","itemType":"assistant_message","itemId":"model-item-2","turnId":"turn-full-1","stepId":"step-1"}
+{"protocol":"nexora.jsonl","v":1,"seq":4,"type":"agent_item","itemType":"agent_message","itemId":"agent-item-1","turnId":"turn-full-1","textHash":"sha256:cccc"}
+{"protocol":"nexora.jsonl","v":1,"seq":5,"type":"tool_call","itemId":"model-item-3","callId":"tool-call-1","callIndex":0,"name":"read_file","argumentsHash":"sha256:aaaa"}
+{"protocol":"nexora.jsonl","v":1,"seq":6,"type":"tool_output","itemId":"model-item-4","callId":"tool-call-1","callIndex":0,"status":"error","outputHash":"sha256:bbbb"}
+{"protocol":"nexora.jsonl","v":1,"seq":7,"type":"turn","status":"failed","threadId":"thread-full","turnId":"turn-full-1"}
+{"protocol":"nexora.jsonl","v":1,"seq":8,"type":"fault","code":"backpressure_overflow","resyncRequired":true}
+{"protocol":"nexora.jsonl","v":1,"seq":9,"type":"result","status":"failed","threadId":"thread-full","turnId":"turn-full-1"}
