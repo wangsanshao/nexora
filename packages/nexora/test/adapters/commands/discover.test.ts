@@ -117,13 +117,17 @@ describe("discovery: layers and names", () => {
     put(fixture.user, "Review.md", "x");
     put(fixture.user, "命令.md", "x");
     put(fixture.user, "a b.md", "x");
-    put(fixture.user, "a:b.md", "x");
+    // A literal `:` cannot appear in a Windows file name (it selects an alternate
+    // data stream and breaks the `a/b/c/d.md` setup below), so the namespace
+    // collision spelling is only exercised on POSIX.
+    const colonCollision = process.platform !== "win32";
+    if (colonCollision) put(fixture.user, "a:b.md", "x");
     put(fixture.user, "a/b/c/d.md", "x");
     put(fixture.user, "Bad/ok.md", "x");
     put(fixture.user, "fine.md", "x");
     const runtime = runtimeFor(fixture);
     expect(names(runtime)).toEqual(["user:fine"]);
-    expect(codes(runtime).filter((code) => code === "invalid_name").length).toBeGreaterThanOrEqual(5);
+    expect(codes(runtime).filter((code) => code === "invalid_name").length).toBe(colonCollision ? 5 : 4);
     expect(codes(runtime)).toContain("too_deep");
     expect(JSON.stringify(runtime.catalog().diagnostics)).not.toMatch(/命令|Review|a b|Bad/u);
   });
