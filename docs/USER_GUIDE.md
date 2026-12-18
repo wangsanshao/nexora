@@ -97,6 +97,13 @@ security add-generic-password -U -s nexora -a deepseek -w   # 交互输入，不
 export NEXORA_KEYCHAIN=1
 ```
 
+Keychain 读取规则：
+
+- 仅在未设置 `<PROVIDER>_API_KEY` 且没有显式注入凭据时读取 Keychain；显式来源损坏不会回退到 Keychain。
+- 产品只读：不写入、不轮换、不删除条目；读取有 4 秒超时，可能触发系统授权对话框。
+- Linux/Windows 尚未支持，运行时报告 `unavailable`；`nexora doctor` 的 `keychain` 项会显示实际 backend（只报来源与状态，永不输出值）。
+- Keychain 条目按 provider 分开（`security find-generic-password -s nexora -a <provider>`，需 `NEXORA_KEYCHAIN=1`）；也可用 `providers.<name>.credential.keychain` 指定条目名（默认 `nexora:<name>`）。
+
 ### 2.2 第一条命令（`nexora exec`）
 
 真实模型是 opt-in 的：每次调用都要显式给出 `--allow-model-network`（授权本次数据出站与计费），它**不能**由配置、环境变量或项目 trust 代替。
@@ -348,6 +355,34 @@ nexora app-server --allow-model-network [--workspace <path>] [--state-dir <path>
 通过 **stdio** 提供 JSON-RPC/NDJSON 服务，供宿主程序（如 IDE/编辑器插件）驱动。需要 stdin 连接，否则报 `app_server_requires_stdio`。
 
 > **不纳入 1.0**：app-server 仍是 experimental，不发布稳定 schema，不承诺跨 revision 兼容。协议入口为 `nexora protocol schema`（见 [8.4 协议 schema](#84-协议-schema)）。
+
+### 4.4 图片输入
+
+图片只在一次请求中携带 base64；会话事实源保存 artifact 引用与 metadata，不保存 base64。三个入口（`exec`/`tui`/`app-server`）共用同一套上限与结构校验：每轮最多 4 张、单张 512 KiB、合计 1 MiB，只接受静态 PNG/JPEG/WebP，且要求模型具备图片能力。
+
+```bash
+# 可重复 --image；有图片时可以省略任务文本
+nexora exec --provider openai --model <id> --allow-model-network \
+  --image docs/architecture.png "解释这张图里的模块关系"
+```
+
+TUI 内：`/attach docs/architecture.png` → 回车发送；`/detach` 清空；`/paste-image` 从剪贴板附加。
+
+- `nexora exec --image` 仅适用于 OpenAI 类 provider；文件在创建 storage 与任何出站请求之前完成有界读取与结构校验，失败退出码为 2。
+- app-server 的 `turn/start` 接受 `images: [{ "dataBase64": "..." }]`，要求 canonical base64；非图片字节、超量或模型无图片能力都会在创建 Turn 前拒绝。
+- 图片预算超限会触发既有的 durable compaction，只保留当前 Turn 的图片与工具调用配对；没有 summarizer 时不生成视觉摘要。
+- 结构检查不解码像素，也不构成对恶意图片内容的保证；GC、export、公开 JSONL 与 app-server 快照都不会输出图片 bytes、路径或 hash。
+
+### 4.5 自定义命令（`/commands`）
+
+把 markdown 文件放进 `~/.nexora/commands/`（子目录变成 `:` 命名空间，如 `opsx/propose.md` 即 `/opsx:propose`），或沿用 `~/.codex/prompts/*.md`；在 TUI 输入框键入 `/` 即可在候选里看到（`[user]`/`[codex]` 标注来源）。
+
+- 选中后按参数展开，作为**一条普通用户消息**发给模型；它不改变权限、审批或沙箱，也不支持 `` !`cmd` ``、`@file` 或 `allowed-tools`。
+- 模板可用 `$ARGUMENTS`、`$1`…`$9`；**没有占位符时参数会追加在末尾**（`ARGUMENTS: ...`）。
+- `/help` 列出命令与来源；`nexora commands list` / `nexora commands show <name>` 只读查看。
+- 不想读 Codex 目录：用户配置里设 `"commands": { "codexPrompts": false }`（项目配置不允许）。项目目录里的命令暂不读取。
+
+详见 [ADR-0049](./adr/ADR-0049-custom-commands.md)。
 
 ---
 
@@ -626,7 +661,7 @@ nexora protocol schema jsonl    # 稳定候选 jsonl/v1（别名 jsonl/v1）
 nexora config schema            # 配置文档 schema
 ```
 
-`jsonl/v1` schema 为 JSON Schema 2020-12，`$id` 固定、`additionalProperties: false`，7 种事件类型一一对应；v1 内只增不减。app-server 是 experimental，无稳定 schema。
+`jsonl/v1` schema 为 JSON Schema 2020-12，`$id` 固定、`additionalProperties: false`，7 种事件类型一一对应；v1 内只增不减：新增事件或字段会同步更新 schema，删除、重命名或语义变化进入 v2。app-server 是 experimental，无稳定 schema，不承诺跨 revision 兼容。
 
 ### 8.5 恢复
 

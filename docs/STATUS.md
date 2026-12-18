@@ -46,7 +46,7 @@
 
 ## 已知漂移（文档待同步项）
 
-- README 仍写"多 Provider 配置与 TUI 模型选择……尚未实现"、"openai-chat/anthropic-messages 适配器尚未实现"，实际已在阶段 7（CHANGELOG 批次 28-32）落地，需回填。
+- README 已精简为极简门面（定位 + 特性 + 安装 + 快速开始 + 文档导航），多 Provider 配置等用户使用细节迁移至 [USER_GUIDE.md](./USER_GUIDE.md)（§3.3 providers）。
 - 阶段 7 标题为「MCP 扩展」，但其批次 27-35 多为多 Provider/config 工作；MCP OAuth 仍在阶段 7 交付列表标注 Proposed（ADR-0048）。
 - 原 ROADMAP 把"OS-crash 证据与发布门槛"记在阶段 6 剩余中，实际发布门槛属阶段 8 范畴，已在本次重构中归位。
 - 阶段 6/7 的"第 N 批"流水账与"本批本地验收"数字已迁出 ROADMAP，改由 CHANGELOG.md 维护，验收数字不再随 ROADMAP 更新。
