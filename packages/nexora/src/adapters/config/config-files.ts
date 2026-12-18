@@ -62,6 +62,8 @@ export interface ConfigLayerFile {
  * CONFIG_INVALID" collapse:
  * - CONFIG_SCHEMA_UNSUPPORTED lets an operator tell "upgrade nexora" apart from
  *   "fix the document".
+ * - CONFIG_MIGRATION_MISSING lets an operator tell "this runtime is newer than
+ *   the document and has no migration for it" apart from both.
  * - CONFIG_UNSUPPORTED_KEY (a known Codex key nexora does not implement; the
  *   error carries only the key name) is compared as a literal because the code
  *   is defined by the schema layer, not here.
@@ -69,7 +71,7 @@ export interface ConfigLayerFile {
 function isPassthroughConfigError(error: unknown): error is ConfigError {
   if (!(error instanceof ConfigError)) return false;
   const code: string = error.code;
-  return code === "CONFIG_SCHEMA_UNSUPPORTED" || code === "CONFIG_UNSUPPORTED_KEY";
+  return code === "CONFIG_SCHEMA_UNSUPPORTED" || code === "CONFIG_MIGRATION_MISSING" || code === "CONFIG_UNSUPPORTED_KEY";
 }
 
 export function configFileError(): ConfigError {

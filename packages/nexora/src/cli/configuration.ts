@@ -207,7 +207,7 @@ export function configFailureMessage(error: unknown): string {
       return error.key !== undefined && isReportableUnsupportedKey(error.key)
         ? `CONFIG_UNSUPPORTED_KEY key=${error.key}` : "CONFIG_UNSUPPORTED_KEY";
     }
-    return ["CONFIG_INVALID", "CONFIG_POLICY_VIOLATION", "CONFIG_JSONC_INVALID", "CONFIG_SCHEMA_UNSUPPORTED"].includes(error.code)
+    return ["CONFIG_INVALID", "CONFIG_POLICY_VIOLATION", "CONFIG_JSONC_INVALID", "CONFIG_SCHEMA_UNSUPPORTED", "CONFIG_MIGRATION_MISSING"].includes(error.code)
       ? error.code : "configuration_unavailable";
   }
   if (error instanceof Error && [

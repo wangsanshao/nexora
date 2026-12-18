@@ -19,12 +19,15 @@ import {
   type ProviderModelDescriptor,
   type ProviderRegistry,
 } from "../model/provider-registry.js";
+import { MigrationError } from "../migration/migration-chain.js";
+import { applyConfigMigrations } from "./migrations.js";
 
 export type ConfigErrorCode =
   | "CONFIG_INVALID"
   | "CONFIG_POLICY_VIOLATION"
   | "CONFIG_JSONC_INVALID"
   | "CONFIG_SCHEMA_UNSUPPORTED"
+  | "CONFIG_MIGRATION_MISSING"
   | "CONFIG_UNSUPPORTED_KEY";
 
 const errorMessages: Record<ConfigErrorCode, string> = {
@@ -32,6 +35,7 @@ const errorMessages: Record<ConfigErrorCode, string> = {
   CONFIG_POLICY_VIOLATION: "Configuration violates layer policy.",
   CONFIG_JSONC_INVALID: "Configuration JSONC is invalid.",
   CONFIG_SCHEMA_UNSUPPORTED: "Configuration schemaVersion is not supported.",
+  CONFIG_MIGRATION_MISSING: "Configuration schemaVersion predates this runtime and has no migration path.",
   CONFIG_UNSUPPORTED_KEY: "Configuration uses a Codex key that nexora does not support.",
 };
 
@@ -1125,22 +1129,33 @@ export function stripInvocationConsent(patch: ConfigPatch): ConfigPatch {
 }
 
 export function parseConfigDocument(value: unknown): ConfigPatch {
-  // A missing or non-integer version is a malformed document; a valid but
-  // different version is a version we cannot read, and the two must be
-  // distinguishable in diagnostics.
+  // A missing or non-integer version is a malformed document; a newer version
+  // is "upgrade nexora"; an older version is migrated in memory when a path
+  // exists and fails closed otherwise. Each is a distinct diagnostic.
   const version = typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)["schemaVersion"]
     : undefined;
   if (typeof version !== "number" || !Number.isSafeInteger(version) || version <= 0) throw new ConfigError();
-  if (version !== currentConfigSchemaVersion) throw new ConfigError("CONFIG_SCHEMA_UNSUPPORTED");
-  rejectUnsupportedTopLevelKeys(value);
-  const document = parseValue(value, {
+  let document: unknown = value;
+  if (version !== currentConfigSchemaVersion) {
+    if (version > currentConfigSchemaVersion) throw new ConfigError("CONFIG_SCHEMA_UNSUPPORTED");
+    // Pre-1.0 the chain is empty and this branch is unreachable (there is no
+    // version below 1). After 1.0 it upgrades released documents in memory.
+    try {
+      document = applyConfigMigrations(value as Record<string, unknown>, version, currentConfigSchemaVersion);
+    } catch (error) {
+      if (error instanceof MigrationError) throw new ConfigError("CONFIG_MIGRATION_MISSING");
+      throw error;
+    }
+  }
+  rejectUnsupportedTopLevelKeys(document);
+  const parsed = parseValue(document, {
     type: "object",
     properties: { schemaVersion: { type: "integer", const: currentConfigSchemaVersion }, ...documentFields },
   }) as Record<string, unknown>;
-  if (document.schemaVersion !== currentConfigSchemaVersion) throw new ConfigError();
-  delete document.schemaVersion;
-  return parseConfigPatch(document);
+  if (parsed.schemaVersion !== currentConfigSchemaVersion) throw new ConfigError();
+  delete parsed.schemaVersion;
+  return parseConfigPatch(parsed);
 }
 
 function parseValue(value: unknown, definition: Definition): unknown {
