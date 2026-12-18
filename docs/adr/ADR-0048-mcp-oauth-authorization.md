@@ -4,15 +4,15 @@
 
 Proposed
 
-**已在 loopback 假服务器上实现并通过测试，真实环境未验证。** OAuth 核心（`packages/nexora/src/adapters/mcp/oauth/`）、`nexora mcp login/logout`、`mcp status` 的 `authStatus`、运行时接线都已合入，对应测试在 loopback 假授权服务器 + 假 MCP server 上全部通过（`pnpm vitest run` 165 个文件通过；`pnpm verify:pack` 通过，依赖 allowlist 未变）。
+**已完成基础真实联调（本地 `simple-auth` + 真实远程 ardot），进阶场景待补。** OAuth 核心（`packages/nexora/src/adapters/mcp/oauth/`）、`nexora mcp login/logout`、`mcp status` 的 `authStatus`、运行时接线都已合入，对应测试在 loopback 假授权服务器 + 假 MCP server 上全部通过（`pnpm vitest run` 全绿；`pnpm verify:pack` 通过，依赖 allowlist 未变）。
 
 保持 Proposed 而不是 Accepted，原因按本 ADR 自己写的接受条件逐条核对（见「验证」一节的对照表）：
 
-- 门槛 13「至少一次对真实远程 OAuth MCP server 的手工联调记录」**未满足**：没有对任何真实授权服务器、真实浏览器、真实 `open` / `xdg-open` / Windows `rundll32` 做过联调。
-- 接受时必须同步修订 ADR-0017 与 TECHNICAL_DESIGN §14.2 关于“不提供明文文件存储”的表述（见「决策 · 取舍 a」）——**已修订**（本任务把 OAuth token 文件写成两处文档的明确例外，见「未验证清单」的覆盖标注）。
+- 门槛 13「至少一次对真实远程 OAuth MCP server 的手工联调记录」**已满足**：2026-12-18 用真实远程 ardot（腾讯 SSO，`https://ardot.tencent.com/mcp`）完成 login + 运行时调用，另有本地 `simple-auth` 基础链路全通，记录见「联调记录」。
+- 接受时必须同步修订 ADR-0017 与 TECHNICAL_DESIGN §14.2 关于“不提供明文文件存储”的表述（见「决策 · 取舍 a」）——**已修订**（把 OAuth token 文件写成两处文档的明确例外，见「未验证清单」的覆盖标注）。
 - 门槛 7、9 只是部分满足（具体缺口见对照表与「未验证清单」）；其中可自动化补的缺口已补测试并标注覆盖，仍需真实环境验证的缺口保留。
 
-可以改为 Accepted 的条件：按「真实环境验收清单」在真实环境走完并留下记录、对照表中标「部分」的缺口被关闭或被明确接受（文档例外修订已完成）。ADR-0044 在阶段 7 前五批落地时把 OAuth 留作未实现，本文是它的后续。
+仍保持 Proposed 的原因：真实环境验收清单的**进阶场景**（第 9-12、17-20 步：refresh 轮换、并发刷新、401 触发刷新、step-up、撤销、网络故障）尚未在真实环境实测——ardot 有 refresh token 但未验证轮换与撤销行为。这些场景走完并留下记录后即可改为 Accepted。
 
 文中约定：
 
@@ -372,7 +372,7 @@ README 的原则是不把凭据写进配置文件或命令参数。本方案如�
 | 10 | `callbackPort`：随机与固定；固定端口被占用失败不回退；`state` 不匹配（不结算、继续等待）、非预期路径、重复回调都被拒；DCR 在 `redirect_uri` 变化时重新注册 | 已验证（假服务器） | `mcp-login.test.ts:305`、`:320`、`:234`、`:248`、`:493`；`login-callback-server.test.ts`（错 `state` 的裸 404/洪泛/超时）；`oauth-login-redirect.test.ts:68` |
 | 11 | `--open`：未提供时绝不启动外部进程；提供时只对通过校验的 URL 调用固定 opener 且不经 shell | 已验证（**mock spawn**），Windows 为 `rundll32` 直启、不经 shell，实机未验证 | `browser-launcher.test.ts`、`mcp-login.test.ts:448`；从未真实拉起浏览器 |
 | 12 | `pnpm verify:pack`：依赖 allowlist 不变 | 已验证 | 本次在构建后运行通过：104 个依赖包均在 allowlist |
-| 13 | 至少一次对真实远程 OAuth MCP server 的手工联调记录（本地 macOS），记录授权服务器类型与是否 rotate refresh token | **未满足** | 无记录。按下节清单执行；**在此之前本 ADR 保持 Proposed** |
+| 13 | 至少一次对真实远程 OAuth MCP server 的手工联调记录（本地 macOS），记录授权服务器类型与是否 rotate refresh token | **已满足** | 2026-12-18 ardot（腾讯 SSO，真实远程）login + 运行时调用成功，见「联调记录」；另有本地 `simple-auth` 基础链路全通。refresh 轮换/撤销/并发仍待真实环境补测 |
 
 本次同步时运行的整体验证：`pnpm build` 后 `pnpm vitest run`：165 个测试文件、2367 通过、5 跳过。（注意：新建 worktree 在 `pnpm build` 之前直接运行 `vitest` 会因为缺 `dist/` 而出现大量失败，与本 ADR 无关。）
 
@@ -415,11 +415,12 @@ README 的原则是不把凭据写进配置文件或命令参数。本方案如�
 
 **完成后**：全部步骤符合预期（或差异已回写本 ADR）→ 将状态改为 Accepted，并同步修订 ADR-0017 与 TECHNICAL_DESIGN §14.2；任何一步暴露出 token/授权码泄露，立即按「复审条件」处理。
 
-联调记录（待填）：
+联调记录：
 
 | 日期 | 环境（OS / 授权服务器） | 执行者 | 结果与偏差 |
 | --- | --- | --- | --- |
-| — | — | — | 尚未执行 |
+| 2026-12-18 | macOS 14 / MCP Python SDK `simple-auth`（本地 loopback，FastAPI/Starlette + 内存 provider） | wangningbo | 基础链路全通：发现 → PKCE S256 → DCR → 授权（demo_user/demo_password）→ 换 token → 运行时 `get_time`。授权服务器接受 loopback 随机端口。**不支持 refresh token**：元数据声明 `grant_types_supported` 含 `refresh_token`，但 provider `exchange_refresh_token` 抛 `NotImplementedError`；access token 1 小时后过期即 `needs-login` |
+| 2026-12-18 | macOS 14 / ardot（腾讯 SSO，`https://ardot.tencent.com/mcp`，真实远程） | wangningbo | `login` + 运行时调用成功。issuer `https://ardot.tencent.com`，DCR 注册，**有 refresh token**，access token 有效期约 15 天。授权服务器类型：腾讯 SSO。refresh 是否轮换、撤销/并发/step-up 未实测（待补，见「未验证清单」） |
 
 ## 未验证清单
 

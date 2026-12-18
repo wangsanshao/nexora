@@ -332,9 +332,9 @@
 
 > 状态：进行中（2026-11-05）
 >
-> 已完成：Responses 传输迁移到 SDK、配置 v3 + ProviderRegistry、per-Turn 模型解析、openai-chat 与 anthropic-messages 适配器、TUI `/model` 选择器、per-provider 凭据、可组合状态行、DeepSeek thinking 续接、MCP doctor（逐批见 [CHANGELOG.md](./CHANGELOG.md)）。
+> 已完成：Responses 传输迁移到 SDK、配置 v3 + ProviderRegistry、per-Turn 模型解析、openai-chat 与 anthropic-messages 适配器、TUI `/model` 选择器、per-provider 凭据、可组合状态行、DeepSeek thinking 续接、MCP doctor、MCP OAuth 基础联调（ardot 腾讯 SSO + 本地 simple-auth，见 ADR-0048 联调记录）、DeepSeek live smoke（逐批见 [CHANGELOG.md](./CHANGELOG.md)）。
 >
-> 剩余：MCP OAuth 真实环境未验证（ADR-0048 仍 Proposed）；未对接真实第三方 MCP server 与真实厂商 API；Beta 退出条件已形成验收证据（见 [STAGE_7_MCP_EXIT_EVIDENCE.md](./STAGE_7_MCP_EXIT_EVIDENCE.md)），journal/redaction 端到端与真实环境项仍为缺口。
+> 剩余：MCP OAuth 进阶场景未实测（refresh 轮换/撤销/并发/step-up，ADR-0048 仍 Proposed）；未对接真实第三方 MCP server；Beta 退出条件已形成验收证据（见 [STAGE_7_MCP_EXIT_EVIDENCE.md](./STAGE_7_MCP_EXIT_EVIDENCE.md)），journal/redaction 端到端与真实环境项仍为缺口。
 
 ### 目标
 

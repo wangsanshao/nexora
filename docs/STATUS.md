@@ -2,7 +2,7 @@
 
 > 维护：每次合入后刷新。本文件是"当前在哪"的一页纸快照；路线图见 [ROADMAP.md](./ROADMAP.md)，变更历史见 [CHANGELOG.md](./CHANGELOG.md)，架构决策见 [ADR_INDEX.md](./ADR_INDEX.md)。
 
-> 更新时间：2026-12-17
+> 更新时间：2026-12-18
 
 ## 阶段矩阵
 
@@ -14,8 +14,8 @@
 | 3 生产工具、安全与取消 | 完成 | 无 |
 | 4 持久化、恢复与 Context 治理 | 完成 | 无 |
 | 5 产品 Surface | 完成 | 无 |
-| 6 OpenAI 完整化与运维 | 进行中 | Alpha 验收未开展；OS-crash/断电级 durability 证据部分落地（macOS APFS 已获 os-crash 档，Linux/Windows 待证据） |
-| 7 MCP 扩展 | 进行中 | MCP OAuth 真实环境未验收；未对接真实第三方 MCP server/真实厂商 API |
+| 6 OpenAI 完整化与运维 | 进行中 | Alpha 验收未开展（代码侧已就绪：fixture contract tests、doctor、macOS APFS os-crash 档均已落地） |
+| 7 MCP 扩展 | 进行中 | MCP OAuth 基础联调已完成（ardot 腾讯 SSO + simple-auth），进阶场景（refresh 轮换/撤销/并发）待实测；未对接真实第三方 MCP server |
 | 8 稳定化与正式发布 | 未启动 | 全部交付与退出条件 |
 | 9 后续增强 | 部分提前 | Skills、Plugins、native sandbox、PTY、app-server daemon、多 Agent、远程执行 |
 
@@ -41,8 +41,8 @@
 - **migration/rollback 演练**（阶段 8）：storage/config 升级与回滚流程未演练。
 - **package provenance 可验证**：`publishConfig.provenance` 已设置，但真实发布未执行。
 - **支持矩阵完整验证**：macOS/Linux/Windows 的 Node 22.13.1 最低版本 + 当前 LTS 完整矩阵未跑。
-- **MCP OAuth 真实环境验收**：ADR-0048 仍为 Proposed，真实授权服务器与真实浏览器流程未验证。
-- **真实厂商 live smoke**：OpenAI/Anthropic/DeepSeek 真实 API 验证未完成。
+- **MCP OAuth 真实环境验收**：ADR-0048 基础联调已完成（ardot 腾讯 SSO + 本地 simple-auth），进阶场景（refresh 轮换/撤销/并发/step-up）待实测，ADR 仍为 Proposed。
+- **真实厂商 live smoke**：DeepSeek 已验证通过；OpenAI/Anthropic 真实 API 未验证。
 
 ## 已知漂移（文档待同步项）
 
