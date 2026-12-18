@@ -48,10 +48,10 @@ npm install -g @nexora-codeworks/nexora-code
 
 # 验证
 nexora --version     # 打印版本号（当前 0.0.1-beta.0）
-nexora --help        # 打印命令、选项与退出码总览（等价 nexora -h；无参数运行也打印同一份帮助）
+nexora --help        # 打印命令、选项与退出码总览（等价 nexora -h）
 ```
 
-`nexora` 不带任何参数、`--help`/`-h` 打印帮助并退出码 0；`--version`/`-v` 只打印版本号并退出码 0。
+`nexora` 不带任何参数时直接进入交互式 TUI（等价 `nexora tui`，需 TTY）；`--help`/`-h` 打印帮助并退出码 0；`--version`/`-v` 只打印版本号并退出码 0。
 
 ---
 
@@ -129,9 +129,12 @@ nexora exec --provider openai --model gpt-5.1 --allow-model-network "解释项�
 
 ```bash
 nexora tui --allow-model-network
+
+# 或直接无参数运行，同样进入 TUI
+nexora
 ```
 
-TUI 是交互式界面（需要 TTY），支持斜杠命令与模型切换。详见 [4.2 TUI](#42-tui交互式)。
+TUI 是交互式界面（需要 TTY），支持斜杠命令与模型切换。无参数运行 `nexora` 等价于 `nexora tui`。详见 [4.2 TUI](#42-tui交互式)。
 
 ---
 
@@ -768,7 +771,7 @@ nexora config schema            # 配置文档 schema
 
 ```text
 nexora exec           headless 执行（默认只读脚本预览；--provider openai + --model + --allow-model-network 走真实模型）
-nexora tui            交互式 TUI（需 TTY）
+nexora tui            交互式 TUI（需 TTY；无参数运行 nexora 等价于此）
 nexora app-server     experimental JSON-RPC/NDJSON 服务（stdio）
 nexora doctor         只读诊断（20 项检查）
 nexora config         配置 read/schema/trust/revoke

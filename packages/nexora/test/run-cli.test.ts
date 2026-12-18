@@ -115,18 +115,27 @@ describe("runCli", () => {
     }
   });
 
-  it("shows help when no arguments are provided", async () => {
+  it("enters the TUI when no arguments are provided (degrades to a TTY hint without a TTY)", async () => {
     const output = createIo();
 
-    expect(await runCli([], output.io, "0.0.0")).toBe(0);
-    expect(output.stdout()).toContain("Usage:\n  nexora [options]");
-    expect(output.stderr()).toBe("");
+    // Routing through the command table reuses the TUI's own non-TTY fallback,
+    // so `nexora` and `nexora tui` behave identically in CI/pipes.
+    expect(await runCli([], { ...output.io, stdin: { isTTY: false } as unknown as NodeJS.ReadStream }, "0.0.0")).toBe(2);
+    expect(output.stderr()).toContain("tui_requires_tty");
+    expect(output.stdout()).toBe("");
   });
 
   it("shows help for --help", async () => {
     const output = createIo();
 
     expect(await runCli(["--help"], output.io, "0.0.0")).toBe(0);
+    expect(output.stdout()).toContain("Nexora Code");
+  });
+
+  it("shows help for -h", async () => {
+    const output = createIo();
+
+    expect(await runCli(["-h"], output.io, "0.0.0")).toBe(0);
     expect(output.stdout()).toContain("Nexora Code");
   });
 

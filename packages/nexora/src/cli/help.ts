@@ -71,7 +71,11 @@ export function formatCommandEntry(entry: CommandHelpEntry): string {
  * `commands`; the other sections are not about one command and stay as text.
  */
 export function renderHelp(source: readonly CliCommand[]): string {
-  const usage = ["  nexora [options]", ...source.flatMap((command) => command.help.usage.map((form) => `  nexora ${form}`))];
+  const usage = [
+    "  nexora [options]",
+    "  nexora                Start the interactive TUI (no arguments = 'nexora tui')",
+    ...source.flatMap((command) => command.help.usage.map((form) => `  nexora ${form}`)),
+  ];
   const rows = source.flatMap((command) => command.help.entries.map(formatCommandEntry));
   return [
     "Nexora Code",

@@ -42,12 +42,12 @@ function executeCli(args: readonly string[]) {
 }
 
 describe("nexora executable", () => {
-  it("shows help when started without arguments", () => {
+  it("starts the TUI when started without arguments (degrades to a TTY hint without a TTY)", () => {
     expect(executeCli([])).toEqual({
       signal: null,
-      status: 0,
-      stderr: "",
-      stdout: expect.stringContaining("Usage:\n  nexora [options]"),
+      status: 2,
+      stderr: expect.stringContaining("tui_requires_tty"),
+      stdout: "",
     });
   });
 

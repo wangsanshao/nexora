@@ -23,7 +23,7 @@ export async function runCli(args: readonly string[], io: CliIo, version: string
     level: parseLogLevel(environment.NEXORA_LOG_LEVEL),
   });
   const logger = sink.logger;
-  const mode = args[0] ?? "help";
+  const mode = args[0] ?? "tui";
   logger.debug("invocation.started", { mode });
   const telemetry = createInvocationTelemetry(environment, version);
   try {
@@ -68,7 +68,7 @@ async function runCliInner(args: readonly string[], io: CliIo, version: string, 
     io.stderr.write("CLI arguments exceed the configured limit\n");
     return 2;
   }
-  if (args.length === 0 || args.includes("--help") || args.includes("-h")) {
+  if (args.includes("--help") || args.includes("-h")) {
     io.stdout.write(HELP_TEXT);
     return 0;
   }
@@ -76,7 +76,11 @@ async function runCliInner(args: readonly string[], io: CliIo, version: string, 
     io.stdout.write(`${version}\n`);
     return 0;
   }
-  const command = findCommand(args[0]);
+  // Running `nexora` with no arguments starts the interactive TUI (Codex /
+  // Claude Code convention). Routing through the command table keeps the TUI's
+  // own non-TTY fallback (`tui_requires_tty`) for CI/pipes and reuses config
+  // resolution, so `nexora` and `nexora tui` behave identically.
+  const command = findCommand(args.length === 0 ? "tui" : args[0]);
   if (command === undefined) {
     io.stderr.write("Unknown argument. Run 'nexora --help' for usage.\n");
     return 2;
