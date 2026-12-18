@@ -15,7 +15,7 @@
 | 4 持久化、恢复与 Context 治理 | 完成 | 无 |
 | 5 产品 Surface | 完成 | 无 |
 | 6 OpenAI 完整化与运维 | 进行中 | Alpha 验收未开展（代码侧已就绪：fixture contract tests、doctor、macOS APFS os-crash 档均已落地） |
-| 7 MCP 扩展 | 进行中 | MCP OAuth 基础联调已完成（ardot 腾讯 SSO + simple-auth），进阶场景（refresh 轮换/撤销/并发）待实测；未对接真实第三方 MCP server |
+| 7 MCP 扩展 | 进行中 | 1.0 标 experimental（不纳入 stable 兼容面）；MCP OAuth 基础联调已完成（ardot 腾讯 SSO + simple-auth），进阶场景（refresh 轮换/撤销/并发）待实测；未对接真实第三方 MCP server |
 | 8 稳定化与正式发布 | 未启动 | 全部交付与退出条件 |
 | 9 后续增强 | 部分提前 | Skills、Plugins、native sandbox、PTY、app-server daemon、多 Agent、远程执行 |
 

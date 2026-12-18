@@ -340,6 +340,8 @@
 
 证明统一工具、安全、持久化和 Context 抽象可以承载外部工具生态。
 
+> 1.0 定位：MCP 不纳入 1.0 stable 兼容面，标记为 experimental（与 app-server 一致）；1.0 发布后通过独立 ADR 决定何时提升为 stable。核心 Agent 能力不依赖 MCP。
+
 ### 依赖
 
 阶段 6；ToolRouter、CoreEvent 和 approval API 已冻结候选。

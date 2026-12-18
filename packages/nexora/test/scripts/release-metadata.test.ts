@@ -36,12 +36,11 @@ describe("release metadata gate", () => {
     });
   });
 
-  it("still blocks release mode until a version, license and README are decided", () => {
-    // Deliberate: this package is not published yet. Update this test together
-    // with the first real version and license decision.
-    expect(() => assertPackageMetadata(realPackage, { release: true, readmePresent: true, allowedDependencies })).toThrow(
-      /real version|SPDX license|README/,
-    );
+  it("accepts release mode with the decided version and license, still requiring README", () => {
+    // Version (0.0.1-beta.0) and license (Apache-2.0) are now decided, so the
+    // real package passes release mode; the remaining blocker is a missing README.
+    expect(() => assertPackageMetadata(realPackage, { release: true, readmePresent: true, allowedDependencies })).not.toThrow();
+    expect(() => assertPackageMetadata(realPackage, { release: true, readmePresent: false, allowedDependencies })).toThrow(/README/);
     expect(() => assertPackageMetadata(releaseReady(), { release: true, readmePresent: false, allowedDependencies })).toThrow(/README/);
     expect(() => assertPackageMetadata(releaseReady(), { release: true, readmePresent: true, allowedDependencies })).not.toThrow();
   });
