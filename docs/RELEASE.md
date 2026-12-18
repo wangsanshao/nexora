@@ -12,8 +12,11 @@
 | SBOM | 同上 | 生成 `.cache/release/<name>-<version>.sbom.cdx.json`（CycloneDX 1.5、零运行时组件、tarball SHA-256） |
 | 发布前附加检查 | `pnpm verify:pack -- --release` | 版本不是 `0.0.0`、`license` 是 SPDX 标识符、包内 `README.md` 存在 |
 | 跨平台 | GitHub Actions `check`（3 OS × 2 Node） | `pnpm check` 全绿，`spike:keychain --write-test` |
+| 安装/运行/卸载 smoke | `pnpm smoke:install` | 从本地 tarball 安装、跑 `--version`/`--help`/`config schema`、`npm uninstall` 后 bin 与包目录消失（支持矩阵"可复现"的本地证据） |
 | 发布 workflow 结构 | `pnpm verify:release-workflow`（在 `pnpm check` 内） | 仅 `workflow_dispatch`、顶层 `contents: read`、OIDC 仅限受保护 job、action 固定 SHA、无长期 token、npm ≥ 11.5.1、`--release` 门槛在 publish 之前 |
 | 发布请求 | `.github/workflows/release.yml` 内 `scripts/assert-release-request.mjs` | `confirm` 必须是 `publish`、版本与 `package.json` 一致、拒绝 `0.0.0` |
+
+`pnpm benchmark`（`scripts/benchmark.mjs`）不是发布门槛，而是阶段 8 的基线记录工具：它测量 journal append/读取、SQLite 投影与 context 压缩的吞吐，输出可复现的 JSON + 人类可读基线；TUI 渲染帧率因依赖真实终端而跳过。基线用于跨提交对比，不设性能目标。
 
 `pnpm check` 已包含 `verify:release-workflow` 与 `verify:pack`，所以默认 CI 每次都会跑元数据、打包与发布 workflow 结构门槛；`--release` 是发布前额外的一档，当前**预期失败**，因为版本仍是 `0.0.0` 且尚未选择 license。
 
@@ -45,12 +48,14 @@
 - `pnpm verify:release-workflow`：workflow 的触发方式、权限、action 固定、npm 版本下限、发布门槛顺序。
 - `node scripts/assert-release-request.mjs` 的三条拒绝路径（错误 confirm、占位版本、版本不一致）。
 - `pnpm verify:pack` 与 `pnpm verify:pack -- --release` 的差异。
+- `pnpm benchmark`：本机可复现的基线报告（`--json` 输出结构化数据，`--out` 落盘）。
+- `pnpm smoke:install`：本机从 tarball 安装、运行、卸载的完整流程，记录写到 `.cache/release/install-smoke-result.json`。
 
 不能在本地验证，必须在 CI 与 npm 侧完成：
 
 - OIDC token 交换与 registry 接受 trusted publisher；
 - `npm publish --provenance` 生成的 attestation 是否可被 `npm audit signatures` 校验；
-- 从 registry 重新安装三个平台并运行 `--version`/`--help`；
+- 从 registry 重新安装三个平台并运行 `--version`/`--help`（`pnpm smoke:install` 覆盖本地 tarball 的等价流程，三平台 registry 重装仍留给 CI）；
 - SBOM 归档到 GitHub Release。
 
 ## 发布命令（在 CI 中执行）
@@ -82,5 +87,5 @@ npm view @nexora-codeworks/nexora-code version dist.integrity
 
 - npm OIDC trusted publisher 与发布 workflow 的建立（需要固定 action SHA 与仓库设置权限）。
 - SBOM attestation / 签名（当前只有 SHA-256 与 CycloneDX 文档）。
-- 发布后 smoke：从 registry 安装三个平台并运行 `--version`、`--help`、`config schema`。
+- 发布后 smoke：本地 tarball 的安装/运行/卸载已由 `pnpm smoke:install` 覆盖；从 registry 重新安装三个平台并运行 `--version`、`--help`、`config schema` 仍留给 GitHub Actions 的发布后 job。
 - live OpenAI smoke 与发布矩阵证据。
