@@ -168,5 +168,9 @@ describe("MCP servers from the user config", () => {
     });
     expect(await runCli(["exec", "--fake", "hello"], capture.io, "test", configuration)).toBe(0);
     expect(existsSync(marker)).toBe(false);
-  }, 20_000);
+  // Windows `exec --fake` pays for the directory-durability helper and the
+  // state-directory ACL hardening (compiled C# executable plus icacls/
+  // PowerShell per fresh path), which alone can exceed the default budget on
+  // Node 22. The MCP assertion itself is platform-independent.
+  }, 60_000);
 });

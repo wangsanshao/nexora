@@ -475,7 +475,13 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
     }
   });
 
-  it("moves the cursor, edits in place, then focuses a tool with Ctrl+G", async () => {
+  // ConPTY does not deliver the Ctrl+G byte (U+0007, BEL) as terminal input:
+  // the bell control byte is consumed by the console host instead of reaching
+  // the TUI, so the focus footer never renders and the test times out. The
+  // Ctrl+G focus behaviour itself is covered without a PTY by the TuiSession
+  // unit test (`enters focus with Ctrl+G, moves with j/k and arrows, and exits
+  // with Esc`), so this is a ConPTY environment limit, not a nexora bug.
+  it.skipIf(process.platform === "win32")("moves the cursor, edits in place, then focuses a tool with Ctrl+G", async () => {
     const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-pty-composer-"));
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) {
