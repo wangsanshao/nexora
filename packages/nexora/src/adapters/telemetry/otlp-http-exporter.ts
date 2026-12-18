@@ -78,13 +78,20 @@ export function createOtlpExporter(options: OtlpExporterOptions): TelemetryExpor
     const request = endpoint.secure ? httpsRequest : httpRequest;
     await new Promise<void>((resolve) => {
       let settled = false;
+      let client: ReturnType<typeof request> | null = null;
       const finish = (): void => {
         if (settled) return;
         settled = true;
+        clearTimeout(timer);
         resolve();
       };
+      // The socket `timeout` only fires once a connection is established, so a
+      // stalled connect (e.g. a just-closed port whose SYN is silently dropped
+      // on Windows) would otherwise wait on the OS-level retry. This hard
+      // deadline bounds the whole request, connection included.
+      const timer = setTimeout(() => { failures += 1; client?.destroy(); finish(); }, timeoutMs);
       try {
-        const client = request({
+        const httpClient = request({
           method: "POST",
           hostname: url.hostname,
           port: url.port.length > 0 ? Number(url.port) : url.protocol === "https:" ? 443 : 80,
@@ -100,11 +107,12 @@ export function createOtlpExporter(options: OtlpExporterOptions): TelemetryExpor
           if ((response.statusCode ?? 0) >= 300) failures += 1;
           finish();
         });
+        client = httpClient;
         // Telemetry must never keep the process alive on its own.
-        client.on("socket", (socket) => socket.unref());
-        client.on("timeout", () => { failures += 1; client.destroy(); finish(); });
-        client.on("error", () => { failures += 1; finish(); });
-        client.end(body);
+        httpClient.on("socket", (socket) => socket.unref());
+        httpClient.on("timeout", () => { failures += 1; httpClient.destroy(); finish(); });
+        httpClient.on("error", () => { failures += 1; finish(); });
+        httpClient.end(body);
       } catch {
         failures += 1;
         finish();

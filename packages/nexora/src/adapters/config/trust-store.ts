@@ -28,7 +28,10 @@ export interface TrustProjectConfigOptions extends TrustStoreOptions {
 }
 
 function sameDirectory(left: Stats, right: Stats): boolean {
-  return left.dev === right.dev && left.ino === right.ino;
+  // On Windows `dev` differs between path-based `lstat` (0) and handle-based
+  // `fstat` (real volume serial number); `ino` is the stable identity there.
+  if (process.platform !== "win32" && left.dev !== right.dev) return false;
+  return left.ino === right.ino;
 }
 
 function absent(filePath: string): boolean {

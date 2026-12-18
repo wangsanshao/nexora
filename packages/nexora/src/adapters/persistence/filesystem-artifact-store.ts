@@ -528,7 +528,11 @@ function artifactReadFlags(): number {
 }
 
 function assertSameArtifact(before: Stats, after: Stats): void {
-  if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size ||
+  // `dev` is skipped on Windows: path-based `lstat` reports 0 while handle-based
+  // `fstat` reports the real volume serial number, so it is not a stable
+  // identity signal there. `ino` alone still detects a replaced file.
+  const devMatches = process.platform === "win32" || before.dev === after.dev;
+  if (!devMatches || before.ino !== after.ino || before.size !== after.size ||
       before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs ||
       before.mode !== after.mode || before.uid !== after.uid || before.nlink !== after.nlink) {
     throw new Error("Artifact was changed or replaced during read");

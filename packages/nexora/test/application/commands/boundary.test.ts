@@ -102,7 +102,8 @@ describe("custom command module boundaries", () => {
 
   it("expands commands from the surface through one function that returns text and provenance only", () => {
     const invoke = readFileSync(path.join(pureDirectory, "invoke.ts"), "utf8");
-    const result = /export type InvokeResult =([\s\S]*?)\n\n/u.exec(invoke)?.[1] ?? "";
+    // `\r?\n` so the blank line still matches a Windows CRLF checkout.
+    const result = /export type InvokeResult =([\s\S]*?)\r?\n\r?\n/u.exec(invoke)?.[1] ?? "";
     expect(result).toContain("expanded: ExpandedCommand");
     expect(result).not.toMatch(/config|policy|approval|permission|sandbox|tool|model/iu);
   });

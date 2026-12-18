@@ -136,7 +136,12 @@ describe("production persistence fault injection", () => {
 
     expect(gate.decide({ tool: { name: "apply_patch", sideEffect: "write" } })).toEqual({
       outcome: "deny",
-      reasonCode: "duplicate_guard_missing",
+      // Windows has no statfs-based local-filesystem evidence, so the real
+      // durability probe reports `none` and the gate denies before it ever
+      // reaches the missing-preimage-guard check. The `duplicate_guard_missing`
+      // path itself is covered platform-independently in
+      // side-effect-safety-gate.test.ts.
+      reasonCode: process.platform === "win32" ? "durability_local_filesystem_unverified" : "duplicate_guard_missing",
     });
   });
 });

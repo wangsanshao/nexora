@@ -11,7 +11,13 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, type St
  */
 
 export function sameIdentity(left: Stats, right: Stats): boolean {
-  return left.dev === right.dev && left.ino === right.ino;
+  // On Windows a path-based `lstat` reports `dev: 0` while a handle-based
+  // `fstat` reports the real NTFS volume serial number, so the device number is
+  // not a reliable identity signal there (Node 22 in particular). The 64-bit
+  // file index (`ino`) is consistent across both and still detects a replaced
+  // file, which is the whole point of the comparison.
+  if (process.platform !== "win32" && left.dev !== right.dev) return false;
+  return left.ino === right.ino;
 }
 
 export function sameFile(left: Stats, right: Stats): boolean {

@@ -158,7 +158,10 @@ class UserContentResolver {
     if (stat.isSymbolicLink() || !stat.isDirectory()) {
       throw new UserContentReadError("path_not_allowed", "user content root must be a real directory");
     }
-    return nexora;
+    // Normalise through the same native realpath used for the resolved file,
+    // otherwise `path.relative` sees a differently-cased root on Windows and
+    // returns a `..`-ridden path instead of `skills/...`.
+    return realpathSync.native(nexora);
   }
 
   #isWhitelisted(realPath: string, nexora: string): boolean {
