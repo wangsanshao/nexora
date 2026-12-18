@@ -339,7 +339,8 @@ describe("provider configuration and invocation-only consent", () => {
     const base = ["--provider", "openai", "--model", "fixture-model", "--allow-model-network", "--allow-apply-patch"];
 
     const without = read(options, base);
-    expect(() => requireRunnableConfiguration(without, "exec")).toThrow("openai_write_tools_require_durability_acceptance");
+    expect(() => requireRunnableConfiguration(without, "exec"))
+      .toThrow("openai_write_tools_require_durability_acceptance (write tools require --accept-process-crash-durability)");
     expect(without.durabilityAcceptance).toBe(false);
 
     const accepted = read(options, [...base, "--accept-process-crash-durability"]);
@@ -406,6 +407,11 @@ describe("provider configuration and invocation-only consent", () => {
     expect(configFailureMessage(new Error("openai_model_required secret-fixture"))).toBe("configuration_unavailable");
     expect(configFailureMessage(new Error("secret-fixture", { cause: new Error("model_network_not_allowed") }))).toBe("configuration_unavailable");
     expect(configFailureMessage(Object.assign(new ConfigError(), { code: "secret-fixture" }))).toBe("configuration_unavailable");
+    // The durability-acceptance code ships a hard-coded readable suffix; only that
+    // exact fixed message is echoed, never a user-influenced variant.
+    expect(configFailureMessage(new Error("openai_write_tools_require_durability_acceptance (write tools require --accept-process-crash-durability)")))
+      .toBe("openai_write_tools_require_durability_acceptance (write tools require --accept-process-crash-durability)");
+    expect(configFailureMessage(new Error("openai_write_tools_require_durability_acceptance secret-fixture"))).toBe("configuration_unavailable");
   });
 
   it("config read accepts OpenAI selection without requiring consent and schema exposes the provider enum", async () => {

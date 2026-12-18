@@ -7,6 +7,14 @@ import { isReportableUnsupportedKey } from "../application/config/codex-compat.j
 import { ConfigError, parseConfigPatch, type ConfigProvider } from "../application/config/schema.js";
 import { buildConfigOverridePatch, mergeCliPatches } from "./config-overrides.js";
 
+/**
+ * Write tools need an explicit durability acknowledgement. The message keeps the
+ * fixed error code as a prefix and appends a readable, actionable suffix (the
+ * flag to add). The suffix is hard-coded fixed text: no path or user input,
+ * matching the `model_http` "code + readable suffix" convention.
+ */
+const writeToolsDurabilityAcceptanceMessage = "openai_write_tools_require_durability_acceptance (write tools require --accept-process-crash-durability)";
+
 export interface CliConfigurationOptions {
   readonly homeDirectory?: string;
   readonly environment?: Readonly<Record<string, string | undefined>>;
@@ -93,7 +101,7 @@ export function requireRunnableConfiguration(configuration: ReturnType<typeof re
     // A write tool requires both the permission profile and an explicit
     // per-invocation acknowledgement of what the durability tier does not cover.
     if (configuration.args.includes("--allow-apply-patch") && !configuration.durabilityAcceptance) {
-      throw new Error("openai_write_tools_require_durability_acceptance");
+      throw new Error(writeToolsDurabilityAcceptanceMessage);
     }
     const model = configuration.config.modelName;
     if (configuration.origins.modelName?.layer === "defaults" || model.trim().length === 0
@@ -207,6 +215,9 @@ export function configFailureMessage(error: unknown): string {
     "model_network_not_allowed", "openai_model_required", "fake_provider_conflict",
     "fake_model_conflict", "openai_scripted_options_conflict", "cli_override_conflict", "allow_apply_patch_sandbox_conflict", "allow_node_exec_sandbox_conflict", "openai_write_tools_require_durability_acceptance",
   ].includes(error.message)) return error.message;
+  // The durability-acceptance code also ships with a hard-coded readable suffix;
+  // match the full fixed message so the suffix reaches stderr unchanged.
+  if (error instanceof Error && error.message === writeToolsDurabilityAcceptanceMessage) return error.message;
   return "configuration_unavailable";
 }
 

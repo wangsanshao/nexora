@@ -102,7 +102,7 @@ export async function runDoctorCommand(args: readonly string[], io: CommandIo, o
   checks.push({
     id: "sandbox",
     status: "warn",
-    detail: "unavailable; write tools require --allow-apply-patch and --accept-process-crash-durability",
+    detail: "unavailable; write tools require --allow-apply-patch and --accept-process-crash-durability (acknowledging the durability tier detected for the state directory)",
   });
 
   const tuiRuntime = new URL("../../tui/app.js", import.meta.url);

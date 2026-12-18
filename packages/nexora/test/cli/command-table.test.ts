@@ -153,6 +153,13 @@ describe("generated help", () => {
     expect(HELP_TEXT.indexOf("\nCommands:\n")).toBeLessThan(HELP_TEXT.indexOf("--allow-apply-patch with --scripted-tool-call"));
     expect(HELP_TEXT.endsWith("a second Ctrl+C requests resource shutdown.\n")).toBe(true);
   });
+
+  it("describes the durability acceptance flag by the detected tier, not only process crashes", () => {
+    expect(HELP_TEXT).toContain("--accept-process-crash-durability  Acknowledge the durability tier detected for the state directory");
+    expect(HELP_TEXT).toContain("os-crash covering power loss");
+    expect(HELP_TEXT).not.toContain("only process crashes are covered");
+    expect(HELP_TEXT).not.toContain("not OS crashes or power loss");
+  });
 });
 
 describe("prepareCommand", () => {

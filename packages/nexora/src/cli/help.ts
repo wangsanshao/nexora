@@ -21,7 +21,7 @@ const optionsSection = `Options:
   --allow-apply-patch  Register the apply_patch tool (requires --accept-process-crash-durability)
   --dangerously-bypass-approvals  DANGEROUS: auto-approve every tool call with no confirmation, no sandbox isolation, possibly irreversible side effects. Codex equivalent: --dangerously-bypass-approvals-and-sandbox (also accepted as an alias). Never persisted; does not register apply_patch by itself
   --allow-node-exec  Register the structured node_exec tool (shell:false argv, bounded output/timeout; requires dangerous-host-access and per-call approval)
-  --accept-process-crash-durability  Acknowledge that only process crashes are covered, not OS crashes or power loss
+  --accept-process-crash-durability  Acknowledge the durability tier detected for the state directory (process-crash, or os-crash covering power loss) before write tools run
   --accept-metadata-loss  Acknowledge that file ACL/xattr/timestamps may change when applying a patch
   --allow-mcp-network  Permit MCP servers reached over HTTP(S) (or persist network_access: true in the user config)`;
 

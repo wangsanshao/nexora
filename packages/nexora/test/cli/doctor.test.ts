@@ -107,6 +107,8 @@ describe("doctor diagnostics", () => {
     expect(check(parsed, "config")?.detail).toContain("trust=absent");
     expect(check(parsed, "logs")?.detail).toBe("off");
     expect(check(parsed, "sandbox")?.status).toBe("warn");
+    expect(check(parsed, "sandbox")?.detail).toContain("--accept-process-crash-durability");
+    expect(check(parsed, "sandbox")?.detail).toContain("durability tier detected for the state directory");
     expect(env.stderr.lines).toEqual([]);
   }, 20_000);
 
