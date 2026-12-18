@@ -1,0 +1,748 @@
+# Nexora 用户使用指南（USER_GUIDE）
+
+> 面向最终用户的完整使用文档。本文覆盖安装、配置、三种使用方式、工具与安全、MCP 扩展、线程管理、诊断运维、退出码与故障排查。
+>
+> 本文描述的行为以当前代码为准（`packages/nexora/src`），只写真实存在的命令、flag、配置项与错误码；示例命令在对应配置下可直接运行。术语保留英文原词（如 provider、flag、durability）。
+>
+> 关联内部文档：[RECOVERY_RUNBOOK.md](./RECOVERY_RUNBOOK.md)（本地状态损坏恢复）、[KNOWN_LIMITATIONS.md](./KNOWN_LIMITATIONS.md)（已知限制）、[SANDBOX_BOUNDARY.md](./SANDBOX_BOUNDARY.md)（沙箱边界）、[DURABILITY_CONTRACT.md](./DURABILITY_CONTRACT.md)（durability 契约）。
+
+## 目录
+
+1. [安装](#1-安装)
+2. [快速开始](#2-快速开始)
+3. [配置](#3-配置)
+4. [三种使用方式](#4-三种使用方式)
+5. [工具与安全](#5-工具与安全)
+6. [MCP 扩展](#6-mcp-扩展)
+7. [线程管理](#7-线程管理)
+8. [诊断与运维](#8-诊断与运维)
+9. [退出码](#9-退出码)
+10. [常见问题与故障排查](#10-常见问题与故障排查)
+
+---
+
+## 1. 安装
+
+### 1.1 前置要求
+
+- **Node.js ≥ 22.13.1**（`engines.node` 与 `doctor` 的 `node` 检查项均以此为准）。用 `node --version` 确认；不满足时 `nexora doctor` 会把 `node` 项标记为 `fail`。
+- 包名为 `@nexora-codeworks/nexora-code`，安装后提供全局命令 `nexora`。
+
+### 1.2 三平台说明
+
+Nexora 在 macOS、Linux、Windows 上提供一致的领域语义，但写工具（`apply_patch`）依赖文件系统的 durability 能力，平台差异如下：
+
+| 平台 / 文件系统 | durability 档 | 写工具（`apply_patch`） |
+| --- | --- | --- |
+| macOS（APFS） | `os-crash`（覆盖断电） | 可用（需显式开启） |
+| Linux（ext2/3/4、xfs、btrfs） | `process-crash`（覆盖进程崩溃，不含断电） | 可用（需显式开启） |
+| Windows | `none`（无目录同步原语） | 不可用 |
+
+`nexora doctor` 与 TUI 状态行会显示实际检测到的 durability 档。网络盘、FUSE、同步盘等非白名单文件系统一律按 `durability: none` 处理并拒绝写工具。
+
+### 1.3 安装与验证
+
+```bash
+# 全局安装（当前处于 pre-1.0，尚未在 npm 上正式发布版本，包名与 bin 已就绪）
+npm install -g @nexora-codeworks/nexora-code
+
+# 验证
+nexora --version     # 打印版本号（当前 0.0.1-beta.0）
+nexora --help        # 打印命令、选项与退出码总览（等价 nexora -h；无参数运行也打印同一份帮助）
+```
+
+`nexora` 不带任何参数、`--help`/`-h` 打印帮助并退出码 0；`--version`/`-v` 只打印版本号并退出码 0。
+
+---
+
+## 2. 快速开始
+
+### 2.1 配置 provider 与 API key
+
+Nexora 通过 `~/.nexora/config.jsonc` 配置用哪个 provider、哪个模型、凭据从哪里读。API key **不写进配置文件或命令参数**，默认从环境变量读取（provider 名为 `deepseek` 时读 `DEEPSEEK_API_KEY`，`openai` 时读 `OPENAI_API_KEY`）。
+
+以 DeepSeek 为例，写入 `~/.nexora/config.jsonc`：
+
+```jsonc
+{
+  "schemaVersion": 1,
+  "model": { "provider": "deepseek", "id": "deepseek-chat" },
+  "providers": {
+    "deepseek": {
+      "kind": "openai-chat",
+      "baseUrl": "https://api.deepseek.com/v1",
+      "models": [{ "id": "deepseek-chat", "contextWindowTokens": 65536 }]
+    }
+  }
+}
+```
+
+说明：
+
+- `model` 选择「哪个 provider 的哪个模型」；`providers` 声明「这个 provider 用什么传输、从哪里、用哪个 key」。
+- `providers` 只能写在**用户层**配置里，项目配置声明它会被拒绝（`CONFIG_POLICY_VIOLATION`）。
+- `credential` 可省略，默认读 `<PROVIDER>_API_KEY`（如 `DEEPSEEK_API_KEY`）；也可用 `providers.<name>.credential.env` 指定其它变量名。
+- 更多 provider 配置见 [3.3 providers](#33-providers)。
+
+提供 key：
+
+```bash
+export DEEPSEEK_API_KEY=sk-...
+```
+
+macOS 也可把 key 放进 Keychain（产品只读不写入），需要显式开关：
+
+```bash
+security add-generic-password -U -s nexora -a deepseek -w   # 交互输入，不进 shell 历史
+export NEXORA_KEYCHAIN=1
+```
+
+### 2.2 第一条命令（`nexora exec`）
+
+真实模型是 opt-in 的：每次调用都要显式给出 `--allow-model-network`（授权本次数据出站与计费），它**不能**由配置、环境变量或项目 trust 代替。
+
+```bash
+# 一句话任务（在某个仓库目录下运行）
+nexora exec --allow-model-network "用一句话解释这个仓库的主要模块"
+
+# 指定工作区目录
+nexora exec --allow-model-network --workspace /path/to/repo "查找相关实现"
+```
+
+默认情况下 `exec` 是**只读**的：模型只能使用 `read_file`、`list_files`、`search_text` 等只读工具，不能改文件。写文件需要额外开关，见 [5.2 写工具 apply_patch](#52-写工具-apply_patch)。
+
+用内置 OpenAI provider（无需 `providers` 配置，走官方 Responses 接口）：
+
+```bash
+export OPENAI_API_KEY=sk-...
+nexora exec --provider openai --model gpt-5.1 --allow-model-network "解释项目的主要模块"
+```
+
+### 2.3 进入 TUI
+
+```bash
+nexora tui --allow-model-network
+```
+
+TUI 是交互式界面（需要 TTY），支持斜杠命令与模型切换。详见 [4.2 TUI](#42-tui交互式)。
+
+---
+
+## 3. 配置
+
+### 3.1 配置文件位置与结构
+
+用户配置位于 `~/.nexora/config.jsonc`（JSONC，支持注释）。也可使用 `~/.nexora/config.toml`（TOML 语法，无 `schemaVersion` 时按当前版本处理）；**两种格式同时存在会被拒绝**，而不是静默选一个。
+
+项目（工作区）配置位于 `<workspace>/.nexora/config.jsonc`（或 `config.toml`）。项目配置必须**先被信任**（内容绑定，见 [3.6 trust](#36-trust-项目信任)）才会生效。
+
+配置文档**必须**声明 `schemaVersion`，当前唯一版本是 `1`：
+
+- 缺失或非法：报 `CONFIG_INVALID`；
+- 高于当前支持版本：报 `CONFIG_SCHEMA_UNSUPPORTED`（含义是「升级 nexora」，不是改文件）。
+
+你的文件**不会被自动改写**。
+
+### 3.2 配置分层
+
+配置按「逐叶（leaf）origin 追踪」合并，从低到高优先级：
+
+```
+defaults < user < project < environment < cli < turn
+```
+
+| 层 | 来源 | 说明 |
+| --- | --- | --- |
+| `defaults` | 内置默认值 | `provider=scripted`、`permissionProfile=untrusted`、`approvalMode=on-risk`、上下文预算等 |
+| `user` | `~/.nexora/config.jsonc`/`.toml` | 你的全局配置 |
+| `project` | `<workspace>/.nexora/config.jsonc`/`.toml` | 仅在被信任后生效；禁止声明 `providers`/`mcp`/`model`/`stateDir`/凭据/网络同意等 |
+| `environment` | 环境变量 | `NEXORA_STATE_DIR`、`NEXORA_MODEL`、`NEXORA_PROVIDER` |
+| `cli` | 命令行 flag 与 `-c key=value` | 高于环境变量；两个 CLI 来源对同一设置意见不一致是错误（`cli_override_conflict`） |
+| `turn` | 单轮（per-Turn）覆盖 | 只允许切 `model` 与 `modelParameters`/`retryPolicy` |
+
+关键规则：
+
+- **网络同意不能由项目配置授予**：`allowModelNetwork`、`allowMcpNetwork`、`network_access` 属于「本次 invocation 的同意」，只能由用户层持久化或命令行 flag 给出；项目配置声明即 `CONFIG_POLICY_VIOLATION`。
+- 项目配置**不能提权**：不能把 `permissionProfile` 提到比用户层更高的档，不能重定向 provider/端点/凭据。
+- `-c` 不能用来设置同意（consent），必须用专用 flag。
+
+### 3.3 providers
+
+`providers` 声明模型「在哪里、用什么协议、用哪个 key」。三种传输 `kind`：
+
+| kind | 传输 | 说明 |
+| --- | --- | --- |
+| `openai-responses` | OpenAI Responses API | 能力最全（structured output、reasoning summary、opaque state、图片） |
+| `openai-chat` | Chat Completions（OpenAI 兼容） | DeepSeek、Moonshot、本地 vLLM/Ollama 等多数厂商走这条 |
+| `anthropic-messages` | Anthropic Messages 原生协议 | `baseUrl` 是**站点根**（不带 `/v1`，SDK 自己拼 `/v1/messages`） |
+
+**`openai-chat` 与 `openai-responses` 的区别**（能力矩阵）：
+
+| 能力 | openai-responses | openai-chat | anthropic-messages |
+| --- | --- | --- | --- |
+| 工具调用 / 并行调用 | ✓ | ✓ | ✓ |
+| 图片输入 | ✓ | ✓ | ✓ |
+| 结构化输出 | ✓（`json_schema`） | ✓（`response_format.json_schema`） | 默认 false |
+| reasoning summary | ✓ | 默认 false | 默认 false |
+| opaque state（续接） | ✓ | ✓（DeepSeek thinking 回放） | ✓（thinking blocks） |
+
+provider 配置字段：
+
+```jsonc
+{
+  "schemaVersion": 1,
+  "model": { "provider": "deepseek", "id": "deepseek-chat" },
+  "providers": {
+    "deepseek": {
+      "kind": "openai-chat",
+      "baseUrl": "https://api.deepseek.com/v1",
+      "credential": { "env": "DEEPSEEK_API_KEY" },
+      "models": [{ "id": "deepseek-chat", "contextWindowTokens": 65536 }]
+    },
+    "tokenlink": {
+      "kind": "openai-responses",
+      "baseUrl": "https://api.tokenlink.example/v1",
+      "credential": { "env": "TOKENLINK_API_KEY" },
+      "models": [{ "id": "hy4", "contextWindowTokens": 128000 }]
+    }
+  }
+}
+```
+
+- `baseUrl`：必须 `https:`；`http:` 仅限 loopback（`localhost`/`127.0.0.1`/`::1`）；禁止 query/fragment/内嵌凭据。
+- `credential.env`：读该变量的 key（默认 `<PROVIDER>_API_KEY`，如 `DEEPSEEK_API_KEY`）；`credential.keychain` 指定 Keychain 条目（默认 `nexora:<name>`）。
+- `models[]`：可选清单（每 provider 最多 64 个模型），声明 `contextWindowTokens`、`maxOutputTokens`、`capabilities`（只能**收窄** kind 的能力）。不列出的模型 id 仍按 kind 默认能力解析，拼错模型名会以 provider 自己的错误暴露，而不是被配置校验藏起来。
+- 内置 provider：不写 `providers` 时，`openai` 指向 `https://api.openai.com/v1`（`openai-responses`）。
+- `config read` 打印 provider 时**不打印 baseUrl**（网关路径常含租户标识）。
+
+未知 provider 名报 `provider_unknown`，声明了 kind 不支持的能力报 `provider_kind_unavailable`，未知模型名报 `provider_model_unknown`；都不会静默退回 OpenAI。
+
+### 3.4 模型切换
+
+| 方式 | 用法 |
+| --- | --- |
+| TUI 内 | `/model`（打开选择器）、`/model <id>`（切当前 provider 的模型）、`/model @provider <id>`（跨 provider）、`/provider`（列出已配置 provider） |
+| CLI flag | `--model <id>`（切模型 id，保持 provider） |
+| CLI `-c` | `-c model.provider=deepseek`、`-c model.id=chat`（或裸字符串 `-c model=chat` 等价于切 model id） |
+
+注意区分：
+
+- `--provider <scripted|openai>` 只接受这两个字面量，语义是「怎么到达模型」（scripted 假执行 vs 真实端点），**不是**「选择哪个配置好的 provider」。当 `model` 已经选了 `deepseek` 时，`--provider openai` 不会把它改名成 deepseek。
+- 选配置好的 provider 用 `model.provider`（或 `-c model.provider=...`、Codex 别名 `-c model_provider=...`）。
+- 模型切换从**下一个 Turn** 生效，运行中的 Turn 不受影响。
+
+### 3.5 `config` 子命令
+
+```bash
+nexora config              # 等价 nexora config read
+nexora config read [--workspace <path>] [--state-dir <path>]
+nexora config schema       # 打印严格 JSONC 配置 schema
+nexora config trust  --workspace <path> --hash <sha256>
+nexora config revoke --workspace <path>
+```
+
+- `read`（默认）：打印分层后的有效配置、每个值的 origin（来源层）、项目 trust 状态、`allowModelNetwork`/`allowMcpNetwork` 的有效布尔值、`configRevision`、当前 schema 版本。provider 只显示名称/kind/模型 id/凭据引用，MCP 只显示 server 形状。
+- `schema`：打印完整配置 schema（JSON Schema 2020-12 风格），无参数。
+- `trust`：信任某个项目配置，必须给出 `--hash <sha256>`（64 位十六进制），哈希与当前文件内容不符则拒绝。只读命令不会隐式建立 trust。
+- `revoke`：撤销对某工作区项目配置的信任。
+
+### 3.6 trust（项目信任）
+
+项目配置「checkout 即生效」是危险的（可能启动命令、重定向端点）。因此 Nexora 对项目配置做**内容绑定信任**：
+
+- 项目配置只有在 `~/.nexora/trust.json` 里记录了「workspaceRoot + configPath + 内容 sha256」且三者完全匹配时，才会作为 `project` 层参与合并。
+- 未信任的项目配置：`exec`/`tui`/`app-server` 运行时报 `project_config_untrusted`；`config read` 会显示 `trust: untrusted`。
+- 信任绑定的是**内容**：文件改动后哈希变化，需要重新 `config trust --hash <新哈希>`。
+- 撤销用 `config revoke --workspace <path>`。
+
+> 注意：项目配置即使被信任，也**不能**声明 `providers`/`mcp`/`model`/`stateDir`/凭据/网络同意/commands，也不能提权；这些属于安全边界，不能靠 trust 绕过。
+
+---
+
+## 4. 三种使用方式
+
+### 4.1 `exec`（headless，无界面）
+
+```bash
+# 真实模型（需 --allow-model-network）
+nexora exec --allow-model-network "任务描述"
+
+# 只读脚本预览（默认 provider=scripted，非真实模型）：位置参数是文件路径
+nexora exec <path>
+nexora exec --workspace <path> --cwd <path> --state-dir <path> <path>
+
+# 假执行预览（side-effect-free，离线，不受用户配置的 OpenAI 选择影响）
+nexora exec --fake <prompt>
+
+# 版本化 JSONL 输出（稳定候选 jsonl/v1）
+nexora exec --jsonl --allow-model-network "任务描述"
+
+# 图片输入（仅 OpenAI 类 provider，可重复 --image，最多 4 张）
+nexora exec --provider openai --model <id> --allow-model-network \
+  --image docs/architecture.png "解释这张图里的模块关系"
+
+# scripted 工具调用预览（只支持 apply_patch，需 --allow-apply-patch）
+nexora exec --allow-apply-patch --scripted-tool-call '{"name":"apply_patch","arguments":{...}}'
+```
+
+`exec` 常用 flag：
+
+| flag | 说明 |
+| --- | --- |
+| `--jsonl` | 在最终结果行之前流式输出 jsonl/v1 协议行 |
+| `--fake` | 离线假执行预览，要求 prompt，不接受 MCP/图片/apply_patch/node_exec |
+| `--scripted-tool-call <json>` | 只支持 `apply_patch`，需 `--allow-apply-patch`；未验证 durability 时 fail closed |
+| `--image <path>` | 附带有界图片（PNG/JPEG/WebP，单张 ≤ 512 KiB，合计 ≤ 1 MiB，每轮最多 4 张）；仅 OpenAI 类 provider |
+| `--workspace <path>` | 工作区根 |
+| `--cwd <path>` | 工具相对工作目录 |
+| `--state-dir <path>` | 状态目录 |
+
+`exec` 没有交互式审批：默认**只读**，写/进程工具必须在同一次 invocation 显式开启（见 [5. 工具与安全](#5-工具与安全)）。
+
+### 4.2 TUI（交互式）
+
+```bash
+nexora tui --allow-model-network [--workspace <path>] [--cwd <path>] [--state-dir <path>] [--thread <id>]
+```
+
+需要 TTY；非 TTY 下运行报 `tui_requires_tty`（提示改用 `nexora exec --jsonl`）。
+
+**斜杠命令**（输入框以 `/` 开头）：
+
+| 命令 | 说明 |
+| --- | --- |
+| `/model` | 打开模型选择器（j/k 或方向键移动，Enter 切换，Esc 取消）；`/model <id>`、`/model @provider <id>` |
+| `/provider` | 列出已配置的 provider |
+| `/attach <path>` | 附加图片 |
+| `/detach` | 清空已附加图片 |
+| `/paste-image` | 从剪贴板附加图片 |
+| `/help` | 列出命令及来源 |
+| `/mcp` | 列出 MCP server，或 `/mcp login <name>` 授权 |
+| `/skill` | 按名称插入 skill |
+| `/rule` | 列出 `~/.nexora/rules` 下的规则 |
+| `/scroll-speed <n>` | 设置滚轮每格滚动行数（范围 1–1000，默认 3） |
+
+**快捷键**：
+
+| 按键 | 说明 |
+| --- | --- |
+| `Ctrl+R` | 恢复（resume）一个线程 |
+| `Ctrl+C` | 第一次中断当前 Turn，第二次请求资源关闭/退出 |
+| `Home` / `Ctrl+A` | 光标移到行首 |
+| `End` / `Ctrl+E` | 光标移到行尾 |
+| `Ctrl+W` | 删除到上一个词首 |
+| `Ctrl+K` | 删除到行尾 |
+| `Ctrl+U` | 删除行首到光标 |
+| 鼠标滚轮 | 滚动 transcript（行数受 `/scroll-speed` 控制） |
+
+滚动速度也可用环境变量预设：`NEXORA_SCROLL_SPEED`（优先）或 `CLAUDE_CODE_SCROLL_SPEED`，非法值被忽略、不会导致启动失败。
+
+TUI 还支持：自定义命令（把 markdown 放进 `~/.nexora/commands/`，子目录变成 `:` 命名空间，如 `opsx/propose.md` → `/opsx:propose`；也可沿用 `~/.codex/prompts/*.md`，来源标注 `[user]`/`[codex]`，用 `nexora commands list` / `nexora commands show <name>` 只读查看）、底栏状态行（`tui.statusLine` 可配置字段）、语义化配色（`NO_COLOR`/`TERM=dumb`/非 TTY 自动退化为纯文本）。
+
+### 4.3 `app-server`（experimental）
+
+```bash
+nexora app-server --allow-model-network [--workspace <path>] [--state-dir <path>] [--thread <id>]
+```
+
+通过 **stdio** 提供 JSON-RPC/NDJSON 服务，供宿主程序（如 IDE/编辑器插件）驱动。需要 stdin 连接，否则报 `app_server_requires_stdio`。
+
+> **不纳入 1.0**：app-server 仍是 experimental，不发布稳定 schema，不承诺跨 revision 兼容。协议入口为 `nexora protocol schema`（见 [8.4 协议 schema](#84-协议-schema)）。
+
+---
+
+## 5. 工具与安全
+
+### 5.1 只读工具
+
+默认只读。内建只读工具有：
+
+- `read_file`：读取工作区文件
+- `list_files`：列举目录（条目数超过预算时返回 `truncated: true`，调用方收窄 `path`/`maxDepth`）
+- `search_text`：文本搜索（坚持「覆盖完整或失败」）
+- `read_user_content`：读取用户目录内容（如 `~/.nexora/AGENTS.md` 用户规则）
+
+只读工具的「权限」仍是策略/审批意义上的，**不是 OS 沙箱**（见 [5.5 沙箱边界](#55-沙箱边界)）。
+
+### 5.2 写工具 `apply_patch`
+
+写工具只有 `apply_patch` 一个（每个 change 带 `expectedSha256`，重复执行会失败而不是二次写入）。要在**同一次 invocation** 上同时给出三个开关：
+
+```bash
+nexora exec --allow-model-network \
+  --allow-apply-patch \
+  --accept-process-crash-durability \
+  --accept-metadata-loss \
+  "把 README 的命令示例补全"
+```
+
+| 开关 | 含义 |
+| --- | --- |
+| `--allow-apply-patch` | 注册并允许 `apply_patch`（权限仍是 `workspace-write`，仍需审批） |
+| `--accept-process-crash-durability` | 接受「进程崩溃」档；OS 崩溃/断电时 `executionStarted` 可能丢失而修改已落盘，恢复无法区分「没执行」和「执行过但没记录」 |
+| `--accept-metadata-loss` | 接受 patch 可能改变文件的 ACL/xattr/timestamps |
+
+三者缺一不可：只给 `--allow-apply-patch` 会报 `openai_write_tools_require_durability_acceptance`（提示补 `--accept-process-crash-durability`）；不给 `--accept-metadata-loss` 时审批层会拒绝（`cli_metadata_loss_denied`）。
+
+### 5.3 durability 档概念
+
+`stateDir` 所在文件系统的 durability 能力决定写工具的可用性：
+
+| 档 | 覆盖 | 平台/文件系统 |
+| --- | --- | --- |
+| `os-crash` | 进程崩溃 + OS 崩溃/断电 | macOS APFS |
+| `process-crash` | 进程崩溃 | Linux ext2/3/4/xfs/btrfs |
+| `none` | 无保证 | Windows、网络盘/FUSE/同步盘等 |
+
+`--accept-process-crash-durability` 是对「检测到的档所不覆盖的场景」的风险确认，不改变实际档位。`nexora doctor` 与 TUI 状态行会显示实际档位。
+
+### 5.4 审批策略与免确认
+
+**审批策略**（`approvalMode`，默认 `on-risk`）：
+
+| 值 | 含义 |
+| --- | --- |
+| `always` | 一切副作用都需审批 |
+| `on-risk` | 有风险副作用（write/process/network）需审批，无副作用自动放行 |
+| `never` | 拒绝一切副作用（**不是**「全部自动同意」） |
+
+Codex 兼容别名：`--ask-for-approval <untrusted|on-request|on-failure>` 与配置 `approval_policy` 映射为 `untrusted→always`、`on-request→always`、`on-failure→on-risk`；Codex 的 `never` 与 `granular` 无忠实对应，报 `CONFIG_UNSUPPORTED_KEY`。
+
+**权限档**（`permissionProfile`）：
+
+| 值 | 允许的副作用 |
+| --- | --- |
+| `untrusted` | 只读（`none`/`read`） |
+| `workspace-write` | 只读 + 写文件 |
+| `dangerous-host-access` | 全部（含 process/network） |
+
+Codex 兼容别名：`--sandbox <read-only|workspace-write|danger-full-access>` 与配置 `sandbox_mode` 映射到上述三档。
+
+**免确认**（危险）：
+
+```bash
+nexora exec --allow-model-network --dangerously-bypass-approvals "任务"
+```
+
+- `--dangerously-bypass-approvals`（也接受 Codex 全名别名 `--dangerously-bypass-approvals-and-sandbox`）：自动批准**每一次**工具调用，无确认、无沙箱隔离，可能产生不可逆副作用。
+- 它**只存在于本次 invocation**，从不持久化、项目配置无法设置；它把策略强设为 `dangerous-host-access` + `on-risk` 并自动批准所有调用。
+- 它**不会**注册 `apply_patch`：写文件仍需 `--allow-apply-patch` + `--accept-process-crash-durability`。
+- **它不是 OS 沙箱**。
+
+### 5.5 受控 shell（`--allow-node-exec`）
+
+```bash
+nexora exec --allow-model-network --allow-node-exec "任务"
+```
+
+- 注册结构化 `node_exec` 工具：`shell: false` 的 argv 执行、有界输出与超时、进程树清理。
+- 无崩溃恢复幂等保证；`process` 副作用需要 `dangerous-host-access` 权限并在 `on-risk` 下**逐次人工审批**。
+- 子进程只继承白名单环境变量，不会拿到 `OPENAI_API_KEY` 等凭据。
+
+### 5.6 沙箱边界（重要）
+
+Nexora 是纯 Node 实现，**没有 OS 沙箱**：
+
+- 文件权限约束是「逻辑路径检查 + 策略/审批」，不是 OS 隔离。
+- 同用户下的恶意本地进程竞态（TOCTOU）首版不防御（见 `THREAT_MODEL.md` §3.3）。
+- 所有风险副作用（写文件、进程、网络）最终都经过策略 + 审批，这是唯一安全网。
+
+---
+
+## 6. MCP 扩展
+
+### 6.1 配置 MCP server
+
+MCP server 通过用户配置 `~/.nexora/config.jsonc` 的 `mcp.servers` 字段，或显式 `--mcp-config <path>` 文件接入。**项目配置不能声明 MCP**（避免 checkout 即执行命令）。
+
+stdio（本地进程）：
+
+```jsonc
+{
+  "schemaVersion": 1,
+  "mcp": {
+    "servers": [
+      { "name": "fs", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path"], "readOnly": true }
+    ]
+  }
+}
+```
+
+Streamable HTTP（远程，需 `--allow-mcp-network`）：
+
+```jsonc
+{
+  "schemaVersion": 1,
+  "mcp": {
+    "servers": [
+      { "name": "api", "url": "https://mcp.example.com/mcp", "readOnly": true, "auth": { "type": "oauth" } }
+    ]
+  }
+}
+```
+
+或独立的 MCP 文档文件（严格 JSON，schemaVersion 1），通过 `--mcp-config` 传入：
+
+```bash
+nexora exec --allow-model-network --mcp-config ./mcp.json "用 MCP 工具查找文件"
+```
+
+字段说明：
+
+| 字段 | 说明 |
+| --- | --- |
+| `name` | 唯一名称，`^[a-z][a-z0-9_-]{0,31}$` |
+| `command` / `args` / `env` | stdio 进程启动（`env` 只继承白名单变量） |
+| `url` / `headers` | HTTP 端点（远程必须 `https:`，`http:` 仅 loopback） |
+| `readOnly` | **你的断言**，不是服务器自报 annotation；不标 `readOnly` 的工具按 `process` 处理，需要 `dangerous-host-access` + 逐次审批 |
+| `timeoutMs` | 每工具超时，**毫秒**（默认 30000，范围 1000–120000）。Codex 的 `tool_timeout_sec` 是**秒**，由兼容层 `round(秒×1000)` 折叠 |
+| `tools` | 工具名白名单（原始 MCP 工具名，非命名空间名）；缺省暴露全部，每 server 最多 64 个 |
+| `disabledTools` | 禁用名单（Codex 别名 `disabled_tools`） |
+| `auth` | HTTP server 的 OAuth 配置（`type: "oauth"`，可选 `clientId`/`scope`/`callbackPort`） |
+
+限制：每文档最多 8 个 server；工具名带命名空间 `mcp__<server>__<tool>`；参数在客户端按 JSON Schema 2020-12 校验（不做类型强制/默认值/format 检查）；schema 无法编译的工具不注册。`--mcp-config` 与用户配置同时存在时，前者**完全覆盖**后者。
+
+### 6.2 `mcp` 子命令
+
+```bash
+nexora mcp status --config <path>    # 只读查看配置（不启动服务、不输出 URL/环境值/header 值）
+nexora mcp add <name> <url>          # 记录 HTTP server（自动探测 OAuth）
+nexora mcp add <name> --command <cmd> [args...]   # 记录 stdio server
+nexora mcp login  <server> --allow-mcp-network [--config <path>] [--no-open] [--callback-port <n>]
+nexora mcp logout <server> [--config <path>]      # 仅清除本地凭据，不撤销 token
+```
+
+- `mcp add`：把 server 写进 `~/.nexora/config.jsonc`（保留其它字段/注释字节不变；同名覆盖）。对 HTTP server 只做 RFC 9728 well-known 探测以决定是否加 `auth: { type: "oauth" }`；不发起业务请求、不启动进程。**不要求** `--allow-mcp-network`。
+- `mcp status`：只读展示 name/kind/readOnly/timeoutMs/白名单，以及每个 OAuth server 的 `authStatus`（`none`/`needs-login`/`authenticated`）。不发请求、不打印 token。
+
+### 6.3 OAuth 与 `--allow-mcp-network`
+
+含 HTTP server 时，运行时**必须**给出 `--allow-mcp-network`（也可在用户配置里持久化 `allowMcpNetwork` 或 `network_access: true`）。缺失时报 `mcp_network_not_allowed`（退出码 2），不发任何请求。
+
+登录流程（`nexora mcp login <server> --allow-mcp-network`）：
+
+- 授权码 + PKCE（S256）流程；目标必须是带 `auth.type: "oauth"` 的 HTTP server，否则报 `mcp_server_not_found` / `mcp_server_not_http` / `mcp_server_not_oauth`（退出码 2）。
+- 授权 URL 只打印到 **stderr**；默认自动调用系统浏览器（失败不致命），`--no-open` 只打印不开浏览器。
+- 回调只绑定 `127.0.0.1`，端口默认随机；`--callback-port <n>`（1024–65535）或 `auth.callbackPort` 可固定。整次登录 5 分钟超时。
+- 成功时 stdout 只有一行不含秘密的 JSON（`authStatus: "authenticated"`）；失败是 stderr 上的固定码（`mcp_oauth_failed`，可带原因如 `mcp_login_denied`/`mcp_login_timeout`/`mcp_login_port_in_use`）。
+- 令牌保存在 `~/.nexora/mcp-oauth/`（目录 0700、文件 0600），**不写进配置**。登录后 `exec`/`tui`/`app-server` 直接使用已保存令牌，运行时不会打开浏览器或等待输入；未登录时报 `mcp_auth_required: run nexora mcp login <server>`。
+- `mcp logout` 只清本地凭据（`remoteRevocation: false`），**不撤销** token（RFC 7009 撤销未实现）。
+
+---
+
+## 7. 线程管理
+
+`thread` 子命令管理持久化线程（journal + SQLite 投影）。`--state-dir <path>` 可指定状态目录。
+
+```bash
+nexora thread list [--state-dir <path>] [--limit <n>]           # 列出线程（默认 50，上限 500）
+nexora thread show <threadId> [--state-dir <path>]              # 查看单个线程摘要
+nexora thread search <query> [--state-dir <path>] [--limit <n>] # 搜索线程文本与工具名（查询 ≤ 256 字符）
+nexora thread resume <threadId> [--state-dir <path>]            # 重开线程、恢复不确定工作并报告状态
+nexora thread archive <threadId> [--state-dir <path>]           # 归档（只接受读）
+nexora thread delete <threadId> --yes [--state-dir <path>]      # 永久删除（需 --yes）
+nexora thread export <threadId> --out <path> [--include-artifacts] [--state-dir <path>]
+nexora thread repair [--list] [--state-dir <path>]              # 列出残留锁候选
+nexora thread repair <threadId> [--state-dir <path>]            # 打破一个已确认停止属主的锁
+```
+
+子命令说明与示例：
+
+| 子命令 | 用途 | 示例 |
+| --- | --- | --- |
+| `list` | 列出投影线程摘要 | `nexora thread list --limit 20` |
+| `show` | 显示一个线程的摘要（threadId、watermark、lifecycle、activeTurnId、turn 列表） | `nexora thread show <threadId>` |
+| `search` | 按 query 搜索线程文本与工具名 | `nexora thread search "apply_patch"` |
+| `resume` | 重开持久化线程、恢复不确定工作并报告状态 | `nexora thread resume <threadId>` |
+| `archive` | 标记为 archived（之后只接受读） | `nexora thread archive <threadId>` |
+| `delete` | 永久删除线程、artifact 与投影行（marker-first 可重入删除） | `nexora thread delete <threadId> --yes` |
+| `export` | 导出一个线程快照（含记录数与 artifact 数；`--include-artifacts` 带 artifact） | `nexora thread export <threadId> --out ./export` |
+| `repair` | `--list` 列出「记录的 owner pid 已不存在」的残留锁候选；对指定线程打破死属主锁 | `nexora thread repair --list` |
+
+注意事项：
+
+- `delete` 必须 `--yes`，否则退出码 2；`export` 必须 `--out`。
+- 线程不存在时（`thread_not_found`）退出码 1。
+- 线程锁有严格 fencing：进程崩溃后 `.nexora-lock` 残留，所有新 writer fail closed；`repair <threadId>` 会校验属主 pid 确实已停止才打破锁（`thread_lock_held` 表示属主仍存活）。首版无自动 stale takeover，详见 `RECOVERY_RUNBOOK.md` §6。
+- 归档线程不可 resume（`thread_archived`）。
+- `gc` 会跳过持锁线程（`skippedLocked`）。
+
+---
+
+## 8. 诊断与运维
+
+### 8.1 `doctor`
+
+```bash
+nexora doctor                  # 单行机器输出（等价 --json）
+nexora doctor --human          # 人类可读排版
+nexora doctor --json           # 显式机器输出
+nexora doctor --bundle ./diag.json   # 生成 0600 脱敏 bundle（可分享）
+nexora doctor --state-dir <path>     # 显式指定状态目录
+nexora doctor --mcp-config <path>    # 检查显式 MCP 文档
+```
+
+`doctor` 是**只读、无副作用**的诊断：不打开/迁移 SQLite、不解析远端凭据、不取 Thread 锁、不 spawn `rg`/`git`、不写 state 目录。
+
+共 **20 项检查**（17 项核心 + 3 项 MCP），`--bundle` 时额外追加 1 项 `bundle`：
+
+- 安装：`node`（要求 ≥22.13.1）、`platform`、`tui-runtime`
+- 配置：`config`（provider/trust/layers，配置损坏时作为 `fail` 项报告而非提前退出）
+- 凭据：`credential`、`credential-source`、`keychain`（只报来源与状态，永不输出值）
+- 状态：`state-dir`（权限）、`storage`、`journal`（manifest 与末段尾行）、`thread-lock`、`projection`、`disk`（低于 1 GiB 告警）
+- MCP：`mcp`、`mcp-servers`、`mcp-oauth`（只读，不启动 server、不发请求）
+- 环境：`logs`、`search`（rg）、`git`、`sandbox`
+
+退出码：全部 `ok` 为 0，任一 `fail` 为 1；`warn` 不影响退出码。`--bundle` 只保留 invocationId、事件名、级别、白名单字段与固定 errorCode，不含 Thread/Turn 标识、路径或日志正文。
+
+### 8.2 本地日志
+
+日志默认关闭，从不写入 stdout/stderr：
+
+```bash
+export NEXORA_LOG_LEVEL=debug   # off（默认）| debug | info | warn | error
+```
+
+- 每次 invocation 一个文件：`~/.nexora/logs/<时间戳>-<invocationId>.log`；目录 0700、文件 0600，单文件 1 MiB 后停止写入，目录内保留 20 个文件。
+- 不记录 prompt、文件正文、patch、工具参数/输出或图片 bytes；`authorization`、`apiKey`、`token` 等键与 `Bearer …`、`sk-…`、私钥块、base64 data URL 会被擦除。
+- 项目配置不能开启/关闭/重定向日志；日志目录不安全或写入失败只关闭本次日志，不影响 Turn 或退出码。
+
+### 8.3 遥测（opt-in）
+
+默认不导出任何 trace/metric。需要时显式提供 OTLP/HTTP 端点：
+
+```bash
+export NEXORA_OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+export NEXORA_OTEL_SERVICE_NAME=nexora   # 可选
+```
+
+导出 `nexora.turn` → `nexora.model.request` / `nexora.tool.execute` 的 span，以及 turn/model/tool 时长、重试次数与 token 用量指标。属性只允许操作字段，不含 Thread/Turn/Step/Call ID 之外的路径、prompt、工具参数与输出。有界（512 span / 128 series 缓冲），失败只计数、不影响退出码，CLI 退出最多等 1.5 秒。
+
+### 8.4 协议 schema
+
+```bash
+nexora protocol schema          # 全部已冻结的公共协议（等价 schema all）
+nexora protocol schema jsonl    # 稳定候选 jsonl/v1（别名 jsonl/v1）
+nexora config schema            # 配置文档 schema
+```
+
+`jsonl/v1` schema 为 JSON Schema 2020-12，`$id` 固定、`additionalProperties: false`，7 种事件类型一一对应；v1 内只增不减。app-server 是 experimental，无稳定 schema。
+
+### 8.5 恢复
+
+本地状态（journal、SQLite 投影、凭据文件、配置、锁）损坏时的定位与恢复步骤见 [RECOVERY_RUNBOOK.md](./RECOVERY_RUNBOOK.md)。要点：
+
+- journal 尾部半行会由恢复路径自动截断；中间损坏必须 fail closed，**没有** CLI 修复命令。
+- `projection.sqlite` 只是投影，可安全删除重建（journal 是唯一事实源）；`nexora thread list` 会触发按需重建。
+- 收集诊断用 `nexora doctor --bundle <path>`，不要直接打包原始 `~/.nexora` 目录。
+
+---
+
+## 9. 退出码
+
+`nexora --help` 与 README 输出同一张表（1.0 前为候选，可能调整）：
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 成功 |
+| `1` | 运行时失败：工具、projection 或存储错误 |
+| `2` | 用法或参数/配置校验失败 |
+| `130` | 被 Ctrl+C 中断 |
+
+典型场景：
+
+- `0`：`--help`/`--version`、`exec` 完成、`config read`、`doctor` 全 ok 等。
+- `1`：模型请求失败（`model_turn_failed`）、`thread_not_found`、投影不可用、写工具被拒等运行时错误。
+- `2`：未知命令、未知 flag、`--provider` 给非法值、`openai_model_required`、`model_network_not_allowed`、`project_config_untrusted`、`mcp_*` 用法错误、`CONFIG_*` 配置错误等。
+- `130`：由 interrupt coordinator 统一映射的 Ctrl+C 中断（TUI 中第一次 Ctrl+C 中断当前 Turn；第二次请求资源关闭）。`nexora mcp login` 被 Ctrl+C 中断也返回 130，且不留半写凭据。
+
+---
+
+## 10. 常见问题与故障排查
+
+### 10.1 凭据未配置
+
+| 症状（stderr） | 原因 | 解决 |
+| --- | --- | --- |
+| `credential_missing` | 环境变量 `<PROVIDER>_API_KEY` 未设置（且无 Keychain 条目/显式注入） | `export DEEPSEEK_API_KEY=sk-...`（或对应 provider 变量），或 `NEXORA_KEYCHAIN=1` 下写入 Keychain |
+| `credential_invalid` | 凭据存在但格式非法（Authorization 头校验失败） | 检查 key 是否被污染/截断 |
+| `nexora auth status` 显示 `status: missing` | 本地凭据未就绪 | 先配置环境变量，再用 `nexora auth status` 复核（只报来源与状态，不验远端、不输出值） |
+
+`nexora auth status [--json]` 按配置列出每个 provider 的 `status` 与 `envName`。
+
+### 10.2 模型不可用
+
+| 症状 | 原因 | 解决 |
+| --- | --- | --- |
+| `openai_model_required` | 选了真实 provider 但没显式指定模型（模型 id 来自 defaults 或为空） | 用 `--model <id>` 或配置 `model.id` |
+| `model_network_not_allowed` | 真实模型需每次显式 `--allow-model-network` | 加 `--allow-model-network` |
+| `provider_unknown` | `model.provider` 指向未在 `providers` 里声明的名称 | 检查 `providers` 配置或拼写 |
+| `provider_kind_unavailable` | 模型描述符声明了该 `kind` 不支持的能力 | 去掉冲突的 `capabilities`，或换 kind |
+| `provider_model_unknown` | provider 未列出该模型（且能力/预算需显式声明时） | 在 `providers.<name>.models[]` 补声明 |
+| `model_request_failed` / `model_turn_failed` | 请求失败（http/transport/超时/重试用尽） | 检查网络、endpoint、`baseUrl`；`NEXORA_LOG_LEVEL=debug` 看日志 |
+
+### 10.3 写工具被拒
+
+| 症状 | 原因 | 解决 |
+| --- | --- | --- |
+| `openai_write_tools_require_durability_acceptance` | 给了 `--allow-apply-patch` 但缺 durability 确认 | 加 `--accept-process-crash-durability` |
+| `cli_metadata_loss_denied` | 缺 `--accept-metadata-loss` | 加 `--accept-metadata-loss` |
+| `cli_exec_denied` | 非只读工具未显式启用/审批未通过 | 写文件加 `--allow-apply-patch`；进程加 `--allow-node-exec` |
+| `allow_apply_patch_sandbox_conflict` | `--allow-apply-patch` 隐含 `workspace-write`，与显式 `--sandbox`/`-c` 不同档冲突 | 去掉冲突的 `--sandbox` 或 `-c permissionProfile=...` |
+| `allow_node_exec_sandbox_conflict` | `--allow-node-exec` 隐含 `dangerous-host-access`，与更低的显式档冲突 | 同上 |
+| Windows / 非白名单文件系统写失败 | `durability: none`，拒绝写工具 | 换到 APFS/ext4 等白名单本地文件系统 |
+
+### 10.4 MCP 未登录 / 网络
+
+| 症状 | 原因 | 解决 |
+| --- | --- | --- |
+| `mcp_auth_required: run nexora mcp login <server>` | OAuth server 未登录/令牌过期 | `nexora mcp login <server> --allow-mcp-network` |
+| `mcp_network_not_allowed` | 含 HTTP server 但缺 `--allow-mcp-network` | 加 `--allow-mcp-network`（或在用户配置持久化 `allowMcpNetwork: true`） |
+| `mcp_server_not_found` / `mcp_server_not_http` / `mcp_server_not_oauth` | login 目标不符 | 确认 server 名与 `--config` 文档，且是带 `auth.type: "oauth"` 的 HTTP server |
+| `mcp_oauth_failed (mcp_oauth_store_insecure)` | 凭据文件/目录权限过宽 | 修复 `~/.nexora/mcp-oauth/` 权限（目录 0700、文件 0600）后重新 login |
+| `mcp_oauth_failed (mcp_oauth_store_corrupt)` | 凭据文件内容损坏 | `nexora mcp logout <server>` 后重新 `login` |
+| `mcp_config_unreadable` / `mcp_config_invalid` / `mcp_config_limit_exceeded` | MCP 文档读取/解析/超限失败 | 检查 `--mcp-config` 文件或用户配置 `mcp.servers` |
+
+### 10.5 配置错误
+
+| 症状 | 含义 | 解决 |
+| --- | --- | --- |
+| `CONFIG_INVALID` | 文档格式/结构/权限/大小非法，或两种格式并存 | 修正或删除对应层配置文件，`nexora doctor --human` 复核 |
+| `CONFIG_SCHEMA_UNSUPPORTED` | `schemaVersion` 高于当前支持版本 | 升级 nexora |
+| `CONFIG_UNSUPPORTED_KEY` | 认得但不支持的 Codex 键（仅报键名） | 从配置移除该键 |
+| `CONFIG_POLICY_VIOLATION` | 项目层写入禁止字段，或试图提权 | 移除项目层违规字段（这是安全边界，不要靠 trust 绕过） |
+| `project_config_untrusted` | 项目配置存在但未被信任 | 检查后用 `nexora config trust --workspace <path> --hash <sha256>`，或 `config revoke` |
+| `configured_model_not_supported_by_scripted_surface` | scripted 预览下配置了真实模型名 | 用 `--provider openai` 或 `--fake` 的默认模型 |
+| `cli_override_conflict` | 两个 CLI 来源（flag 与 `-c`）对同一设置意见不一致 | 统一到一种写法 |
+
+### 10.6 其它高频
+
+| 症状 | 说明 |
+| --- | --- |
+| `tui_requires_tty` | TUI 需要 TTY，非交互环境改用 `nexora exec --jsonl` |
+| `app_server_requires_stdio` | app-server 需要 stdin 连接 |
+| `sqlite_projection_unavailable` | 投影不可用（只影响索引，journal 不受影响）；见 `RECOVERY_RUNBOOK.md` §3 |
+| `thread_lock_held` | 目标线程锁的属主进程仍存活，不能 repair；确认进程已停止后再 `thread repair` |
+| `thread_not_found` | 线程不存在或状态目录为空 |
+| `CLI arguments exceed the configured limit` | 参数超过 256 个或合计 64 KiB |
+| `JSONL stream faulted (backpressure_overflow)` | JSONL 背压溢出，从存储重新同步后继续 |
+
+---
+
+## 附：命令全集速查
+
+```text
+nexora exec           headless 执行（默认只读脚本预览；--provider openai + --model + --allow-model-network 走真实模型）
+nexora tui            交互式 TUI（需 TTY）
+nexora app-server     experimental JSON-RPC/NDJSON 服务（stdio）
+nexora doctor         只读诊断（20 项检查）
+nexora config         配置 read/schema/trust/revoke
+nexora protocol       协议 schema（schema [jsonl|all]）
+nexora mcp            MCP status/add/login/logout
+nexora auth           凭据状态（status）
+nexora thread         线程 list/show/search/resume/archive/delete/export/repair
+nexora gc             有界保留清理（--dry-run / --state-dir）
+nexora commands       自定义命令 list/show
+```
+
+`nexora --help` 打印同一份命令表与全部选项说明。

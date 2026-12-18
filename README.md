@@ -217,6 +217,7 @@ nexora config schema            # 配置文档 schema
 
 ## 文档
 
+- [用户使用指南](./docs/USER_GUIDE.md)
 - [项目状态快照](./docs/STATUS.md)
 - [变更历史](./docs/CHANGELOG.md)
 - [分阶段实施路线图](./docs/ROADMAP.md)
