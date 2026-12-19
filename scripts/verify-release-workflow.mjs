@@ -10,7 +10,11 @@
 import { readFileSync } from "node:fs";
 
 const workflowPath = new URL("../.github/workflows/release.yml", import.meta.url);
-const workflow = readFileSync(workflowPath, "utf8");
+// A Windows checkout with core.autocrlf=true translates the workflow's `\n`
+// into `\r\n`, which would defeat every `\n`-based assertion below (the `on:\n`
+// trigger match, the trailing-newline check, the per-line splits and `join("\n")`).
+// Normalize once here so the guard is line-ending agnostic on every platform.
+const workflow = readFileSync(workflowPath, "utf8").replace(/\r\n/g, "\n");
 const lines = workflow.split("\n");
 
 function fail(message) {
