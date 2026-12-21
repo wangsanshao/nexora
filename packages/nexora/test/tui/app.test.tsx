@@ -102,6 +102,7 @@ class FakeSession implements TuiSessionPort {
   interrupts = 0;
   closed = false;
   bypassToggles = 0;
+  updateRuns = 0;
   readonly attached: string[] = [];
   readonly pastedImages: string[] = [];
   readonly modelCommands: string[] = [];
@@ -306,6 +307,21 @@ class FakeSession implements TuiSessionPort {
 
   notify(message: string): void {
     this.#view = { ...this.#view, notice: { text: message, tone: "warning" } };
+    this.#notify();
+  }
+
+  runUpdate(): void {
+    this.updateRuns += 1;
+    this.#view = {
+      ...this.#view,
+      notice: { text: "Updated to 9.9.9 — restart nexora to use it", tone: "success" },
+      updateAvailable: null,
+    };
+    this.#notify();
+  }
+
+  setUpdateAvailable(update: NonNullable<TuiSessionView["updateAvailable"]> | null): void {
+    this.#view = { ...this.#view, updateAvailable: update };
     this.#notify();
   }
 
@@ -2384,6 +2400,98 @@ describe("TuiApp", () => {
       await flush();
       expect(app.lastFrame()).toContain("! Usage: /permissions");
       expect(app.lastFrame()).not.toContain("permissions · 2 tier(s)");
+      app.unmount();
+    });
+  });
+
+  describe("update hint and /update", () => {
+    const update = {
+      currentVersion: "1.0.0",
+      latestVersion: "1.4.0",
+      tag: "latest" as const,
+      installCommand: "npm install -g @nexora-codeworks/nexora-code@latest",
+    };
+
+    it("dispatches /update and reports the result notice", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+      app.stdin.write("/update\r");
+      await flush();
+      expect(session.updateRuns).toBe(1);
+      expect(session.submissions).toEqual([]);
+      expect(app.lastFrame()).toContain("Ask nexora to do anything");
+      expect(app.lastFrame()).toContain("! Updated to 9.9.9 — restart nexora to use it");
+      app.unmount();
+    });
+
+    it("rejects /update with arguments and keeps the input", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+      app.stdin.write("/update now\r");
+      await flush();
+      expect(session.updateRuns).toBe(0);
+      expect(app.lastFrame()).toContain("! Usage: /update");
+      expect(app.lastFrame()).toContain("> /update now▌");
+      app.unmount();
+    });
+
+    it("ignores /update while a modal owns the keyboard", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+      app.stdin.write("/permissions\r");
+      await flush();
+      expect(app.lastFrame()).toContain("permissions · 2 tier(s)");
+      app.stdin.write("/update\r");
+      await flush();
+      expect(session.updateRuns).toBe(0);
+      expect(app.lastFrame()).not.toContain("Updated to 9.9.9");
+      app.unmount();
+    });
+
+    it("shows the bottom update hint with the version and update commands", async () => {
+      const { instance, stdout } = renderTerminal(baseView({ updateAvailable: update }), 160);
+      await flush();
+      const frame = stripAnsi(stdout.frames.at(-1) ?? "");
+      expect(frame).toContain("New version 1.4.0 available");
+      expect(frame).toContain("/update");
+      expect(frame).toContain("nexora update");
+      expect(frame).toContain("npm install -g @nexora-codeworks/nexora-code@latest");
+      expect(frame).not.toContain("! New version");
+      for (const line of frame.split("\n")) expect(displayWidth(line)).toBeLessThanOrEqual(160);
+      instance.unmount();
+    });
+
+    it("appears when the background check result arrives and repaints", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} columns={160} />);
+      expect(app.lastFrame()).not.toContain("New version");
+      session.setUpdateAvailable(update);
+      await flush();
+      const frame = app.lastFrame() ?? "";
+      expect(frame).toContain("New version 1.4.0 available");
+      expect(frame).toContain("/update");
+      app.unmount();
+    });
+
+    it("truncates the update hint on a narrow terminal", async () => {
+      const { instance, stdout } = renderTerminal(baseView({ updateAvailable: update }), 40);
+      await flush();
+      const frame = stripAnsi(stdout.frames.at(-1) ?? "");
+      const updateLine = frame.split("\n").find((line) => line.includes("New version"));
+      expect(updateLine).toBeDefined();
+      expect(displayWidth(updateLine!)).toBeLessThanOrEqual(40);
+      expect(updateLine!.endsWith("…")).toBe(true);
+      instance.unmount();
+    });
+
+    it("keeps Ctrl+C interrupts visible and working while running with an update available", async () => {
+      const session = new FakeSession(baseView({ running: true, status: "sampling", updateAvailable: update }));
+      const app = render(<TuiApp session={session} onExit={() => undefined} columns={100} />);
+      const frame = app.lastFrame() ?? "";
+      expect(frame).toContain("Ctrl+C interrupts");
+      app.stdin.write("\u0003");
+      await flush();
+      expect(session.interrupts).toBe(1);
       app.unmount();
     });
   });

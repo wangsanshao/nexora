@@ -134,6 +134,8 @@ function spawnTui(columns: number, configured = false, prepare?: (home: string) 
   env["FORCE_COLOR"] = "0";
   env["NO_COLOR"] = "1";
   env["NEXORA_TUI_READY_MARKER"] = "1";
+  // Keep the real CLI from touching the npm registry during PTY tests.
+  env["NEXORA_DISABLE_UPDATE_CHECK"] = "1";
 
   const term = spawnPty(process.execPath, [cliPath, "tui", "--state-dir", stateRoot], {
     name: "xterm-256color",

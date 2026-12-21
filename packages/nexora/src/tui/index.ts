@@ -54,6 +54,18 @@ export interface RunTuiOptions {
   readonly bypass?: BypassApprovalSwitch;
   /** JSON file backing input history; absent keeps history in memory only. */
   readonly inputHistoryPath?: string;
+  /** Running CLI version used by the startup update check and `/update`. */
+  readonly currentVersion?: string;
+  /** State directory for the update check cache; absent skips caching. */
+  readonly stateDir?: string;
+  /** Whether startup checks for a newer version; defaults to true. */
+  readonly updateCheck?: boolean;
+  /** Environment checked for update-disable flags; defaults to process.env. */
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  /** Test seam: replaces the npm registry update check. */
+  readonly updateChecker?: (options: import("../application/update/update-service.js").UpdateCheckOptions) => Promise<import("../application/update/update-service.js").UpdateCheckResult>;
+  /** Test seam: replaces the update install run. */
+  readonly updateRunner?: (options: import("../application/update/update-service.js").RunUpdateOptions) => Promise<import("../application/update/update-service.js").RunUpdateResult>;
 }
 
 /**
@@ -99,7 +111,16 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     ...(options.logger ? { logger: options.logger } : {}),
     ...(options.bypass ? { bypass: options.bypass } : {}),
     ...(options.inputHistoryPath === undefined ? {} : { inputHistoryPath: options.inputHistoryPath }),
+    ...(options.currentVersion === undefined ? {} : { currentVersion: options.currentVersion }),
+    ...(options.stateDir === undefined ? {} : { stateDir: options.stateDir }),
+    ...(options.updateCheck === undefined ? {} : { updateCheck: options.updateCheck }),
+    ...(options.env === undefined ? {} : { env: options.env }),
+    ...(options.updateChecker ? { updateChecker: options.updateChecker } : {}),
+    ...(options.updateRunner ? { updateRunner: options.updateRunner } : {}),
   });
+  // Start the version check without awaiting it: the first frame renders now
+  // and the notice appears when the background result arrives.
+  void session.checkForUpdate();
   try {
     return await app.renderTui({ session, stdin, stdout, stderr,
       ...(options.startupSignal ? { startupSignal: options.startupSignal } : {}),

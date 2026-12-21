@@ -1,5 +1,14 @@
 import type { AgentClient } from "../application/client/agent-client.js";
 import type { AgentStreamDelta } from "../application/agent/stream-delta.js";
+import {
+  checkForUpdate as checkForUpdateService,
+  runUpdate as runUpdateService,
+  type RunUpdateOptions,
+  type RunUpdateResult,
+  type UpdateCheckOptions,
+  type UpdateCheckResult,
+  type UpdateTag,
+} from "../application/update/update-service.js";
 import { copyImageInputs } from "../application/agent/image-input.js";
 import { createClipboardImageReader, type ClipboardImageOutcome } from "../adapters/images/clipboard-image-reader.js";
 import { createClipboardWriter, type ClipboardWriteOutcome } from "../adapters/terminal/clipboard-writer.js";
@@ -33,6 +42,14 @@ export type TuiNoticeTone = "success" | "warning" | "danger" | "muted";
 export interface TuiNotice {
   readonly text: string;
   readonly tone: TuiNoticeTone;
+}
+
+/** A newer release advertised by the startup update check. */
+export interface TuiUpdateInfo {
+  readonly currentVersion: string;
+  readonly latestVersion: string;
+  readonly tag: UpdateTag;
+  readonly installCommand: string;
 }
 
 /** Focus mode over the tool entries: active plus the focused tool entry id. */
@@ -88,6 +105,8 @@ export interface TuiSessionView {
    * auto-approve instead of queuing a confirmation card.
    */
   readonly bypass: boolean;
+  /** Newer release found by the startup check; null when none or unavailable. */
+  readonly updateAvailable?: TuiUpdateInfo | null;
 }
 
 export interface TuiPickerState {
@@ -233,6 +252,18 @@ export interface TuiSessionOptions {
   readonly inputHistory?: InputHistoryStore;
   /** JSON file backing input history; absent keeps history in memory only. */
   readonly inputHistoryPath?: string;
+  /** Running CLI version used by the update check and `/update`. */
+  readonly currentVersion?: string;
+  /** State directory for the update check cache; absent skips caching. */
+  readonly stateDir?: string;
+  /** Whether startup checks for a newer version; defaults to true. */
+  readonly updateCheck?: boolean;
+  /** Environment checked for update-disable flags; defaults to process.env. */
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  /** Test seam: replaces the npm registry update check. */
+  readonly updateChecker?: (options: UpdateCheckOptions) => Promise<UpdateCheckResult>;
+  /** Test seam: replaces the update install run. */
+  readonly updateRunner?: (options: RunUpdateOptions) => Promise<RunUpdateResult>;
 }
 
 const maxAttachmentNameChars = 64;
@@ -362,6 +393,32 @@ export function parseScrollSpeed(value: string): number | null {
   return parsed;
 }
 
+/** Human-readable reason for a failed `/update` run. */
+function updateFailureText(result: Extract<RunUpdateResult, { readonly status: "error" }>): string {
+  switch (result.reason) {
+    case "disabled":
+      return "Update checks are disabled";
+    case "timeout":
+      return "Update failed: npm install timed out";
+    case "spawn_error":
+      return "Update failed: could not start npm";
+    case "install_failed":
+      return "Update failed: npm install failed";
+    case "invalid_current_version":
+      return "Update failed: current version is invalid";
+    case "missing_dist_tags":
+      return "Update failed: no release found on npm";
+    case "invalid_response":
+      return "Update failed: invalid npm registry response";
+    case "network_error":
+      return "Update failed: cannot reach npm registry";
+    default:
+      return result.reason.startsWith("http_")
+        ? `Update failed: npm registry returned ${result.reason.slice("http_".length)}`
+        : `Update failed: ${result.reason}`;
+  }
+}
+
 function createTimerScheduler(intervalMs: number): TuiDeltaScheduler {
   let timer: ReturnType<typeof setTimeout> | null = null;
   return {
@@ -446,6 +503,11 @@ export class TuiSession {
   #attachments: readonly { readonly name: string; readonly content: Uint8Array }[] = [];
   /** Clipboard images, kept apart from paths so a later `/attach` re-read never loses them. */
   #clipboardImages: readonly { readonly name: string; readonly content: Uint8Array }[] = [];
+  #updateAvailable: TuiUpdateInfo | null = null;
+  #updateCheckStarted = false;
+  #updating = false;
+  readonly #updateChecker: (options: UpdateCheckOptions) => Promise<UpdateCheckResult>;
+  readonly #updateRunner: (options: RunUpdateOptions) => Promise<RunUpdateResult>;
 
   constructor(client: AgentClient, options: TuiSessionOptions) {
     this.#client = client;
@@ -463,6 +525,8 @@ export class TuiSession {
     );
     this.#deltaScheduler = options.deltaScheduler ?? createTimerScheduler(options.notifyIntervalMs ?? defaultNotifyIntervalMs);
     this.#scrollSpeed = options.scrollSpeed ?? defaultScrollSpeed;
+    this.#updateChecker = options.updateChecker ?? checkForUpdateService;
+    this.#updateRunner = options.updateRunner ?? runUpdateService;
     this.#approvalUnsubscribe = this.#options.approval?.onChange(() => this.#notify()) ?? null;
     this.#bindTransport();
   }
@@ -520,6 +584,7 @@ export class TuiSession {
       scrollOffset: this.#scrollOffset,
       scrollSpeed: this.#scrollSpeed,
       bypass: this.#options.bypass?.bypass ?? false,
+      updateAvailable: this.#updateAvailable,
     };
   }
 
@@ -1050,6 +1115,93 @@ export class TuiSession {
     this.#notice = { text: `Scroll speed: ${parsed} line${parsed === 1 ? "" : "s"} per notch`, tone: "muted" };
     this.#notify();
     return true;
+  }
+
+  /**
+   * Startup version check. Runs asynchronously without blocking the first
+   * frame; only an available update is surfaced (through `view().updateAvailable`),
+   * everything else stays silent. Skipped when disabled or when no version was
+   * supplied; without `stateDir` the check simply does not cache.
+   */
+  async checkForUpdate(): Promise<void> {
+    if (this.#closed) return;
+    const currentVersion = this.#options.currentVersion;
+    if (currentVersion === undefined) return;
+    if (this.#options.updateCheck === false) return;
+    if (this.#updateCheckStarted) return;
+    this.#updateCheckStarted = true;
+    let result: UpdateCheckResult;
+    try {
+      result = await this.#updateChecker({
+        currentVersion,
+        ...(this.#options.stateDir === undefined ? {} : { stateDir: this.#options.stateDir }),
+        ...(this.#options.env === undefined ? {} : { env: this.#options.env }),
+      });
+    } catch {
+      return;
+    }
+    if (this.#closed || result.status !== "available") return;
+    this.#updateAvailable = {
+      currentVersion: result.currentVersion,
+      latestVersion: result.latestVersion,
+      tag: result.tag,
+      installCommand: result.installCommand,
+    };
+    this.#notify();
+  }
+
+  /**
+   * `/update`: checks for and installs the applicable release, reporting the
+   * outcome through the existing notice line. Refused while a Turn is running
+   * or another update is in progress.
+   */
+  async runUpdate(): Promise<void> {
+    if (this.#closed) return;
+    if (this.#busy()) {
+      this.#notice = { text: "A Turn is already running", tone: "warning" };
+      this.#notify();
+      return;
+    }
+    if (this.#updating) {
+      this.#notice = { text: "An update is already in progress", tone: "warning" };
+      this.#notify();
+      return;
+    }
+    const currentVersion = this.#options.currentVersion;
+    if (currentVersion === undefined) {
+      this.#notice = { text: "Updating is unavailable", tone: "warning" };
+      this.#notify();
+      return;
+    }
+    this.#updating = true;
+    this.#notice = { text: "Checking for updates…", tone: "muted" };
+    this.#notify();
+    let result: RunUpdateResult;
+    try {
+      result = await this.#updateRunner({
+        currentVersion,
+        ...(this.#options.stateDir === undefined ? {} : { stateDir: this.#options.stateDir }),
+        ...(this.#options.env === undefined ? {} : { env: this.#options.env }),
+      });
+    } catch {
+      result = { status: "error", currentVersion, reason: "install_failed" };
+    }
+    this.#updating = false;
+    if (this.#closed) return;
+    switch (result.status) {
+      case "updated":
+        this.#updateAvailable = null;
+        this.#notice = { text: `Updated to ${result.latestVersion} — restart nexora to use it`, tone: "success" };
+        break;
+      case "up-to-date":
+        this.#updateAvailable = null;
+        this.#notice = { text: `Nexora ${result.currentVersion} is already up to date`, tone: "muted" };
+        break;
+      case "error":
+        this.#notice = { text: updateFailureText(result), tone: "danger" };
+        break;
+    }
+    this.#notify();
   }
 
   /** True when a modal owns the keyboard, so focus mode must not start. */

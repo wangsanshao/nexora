@@ -110,9 +110,9 @@ describe("custom commands in the composer", () => {
     expect(frame).not.toContain("command arguments");
     expect(frame).not.toContain("\u001b[");
 
-    // Custom commands sit past the first window now that /paste-image and
-    // /scroll-speed joined the built-ins; scroll down to them.
-    for (let index = 0; index < 8; index += 1) {
+    // Custom commands sit past the first window now that /paste-image,
+    // /scroll-speed and /update joined the built-ins; scroll down to them.
+    for (let index = 0; index < 9; index += 1) {
       app.stdin.write(down);
       await flush();
     }
@@ -141,7 +141,7 @@ describe("custom commands in the composer", () => {
     app.stdin.write("/");
     await flush();
     let frame = app.lastFrame() ?? "";
-    expect(frame).toContain("1-8 of 30");
+    expect(frame).toContain("1-8 of 31");
     expect(frame).toContain("> /model");
     expect(frame).not.toContain("/c19");
     const rowCount = (text: string): number => text.split("\n").filter((line) => /^[> ] \/\S/u.test(line)).length;
@@ -154,9 +154,9 @@ describe("custom commands in the composer", () => {
     }
     frame = app.lastFrame() ?? "";
     expect(rowCount(frame)).toBe(8);
-    expect(frame).toMatch(/\d+-\d+ of 30/u);
-    expect(frame).not.toContain("1-8 of 30");
-    expect(frame).toContain("> /c05");
+    expect(frame).toMatch(/\d+-\d+ of 31/u);
+    expect(frame).not.toContain("1-8 of 31");
+    expect(frame).toContain("> /c04");
     expect(frame).not.toContain("> /model");
     app.unmount();
   });

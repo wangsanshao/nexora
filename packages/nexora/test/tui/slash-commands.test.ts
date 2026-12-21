@@ -17,7 +17,7 @@ const names = (list: readonly SlashCommand[]): string[] => list.map((command) =>
 
 describe("slashSuggestions", () => {
   it("lists every command for a bare slash", () => {
-    expect(names(slashSuggestions("/"))).toEqual(["/model", "/attach", "/detach", "/paste-image", "/help", "/mcp", "/skill", "/rule", "/scroll-speed", "/permissions"]);
+    expect(names(slashSuggestions("/"))).toEqual(["/model", "/attach", "/detach", "/paste-image", "/help", "/mcp", "/skill", "/rule", "/scroll-speed", "/permissions", "/update"]);
   });
 
   it("filters by prefix, ignoring case", () => {
@@ -111,5 +111,15 @@ describe("builtinSlashNames", () => {
   it("names every command the surface dispatches itself", () => {
     for (const command of slashCommands) expect(builtinSlashNames).toContain(command.name);
     expect(builtinSlashNames).toContain("/provider");
+  });
+
+  it("registers /update as a no-argument built-in with a description", () => {
+    const update = slashCommands.find((command) => command.name === "/update");
+    expect(update).toMatchObject({
+      name: "/update",
+      description: "check for and install the latest version",
+      takesArgument: false,
+    });
+    expect(names(slashSuggestions("/up"))).toEqual(["/update"]);
   });
 });
