@@ -4,10 +4,22 @@ import { entryLineCount, windowTranscriptByLines } from "../../src/tui/app.js";
 import { parseMouseSequence } from "../../src/tui/mouse.js";
 import {
   buildTranscriptLayout,
+  compareSelectionAnchors,
+  entryAnchorBounds,
+  entryEndAnchor,
+  entryStartAnchor,
   IDLE_DRAG_SELECTION,
+  IDLE_KEYBOARD_SELECTION,
+  moveLeft,
+  moveRight,
+  normalizeSelectionAnchors,
   reduceDragSelection,
+  reduceKeyboardSelection,
   screenToAnchor,
+  selectionHighlightRows,
   selectionText,
+  selectionTextFromAnchors,
+  type SelectionAnchor,
   type TranscriptLayout,
 } from "../../src/tui/selection.js";
 import type { TuiEntry } from "../../src/tui/transcript.js";
@@ -477,5 +489,366 @@ describe("mouse drag selection state machine", () => {
     expect(state.anchor).toEqual({ row: 1, col: 3 });
     expect(state.current).toEqual({ row: 2, col: 5 });
     expect(selectionText(layout, state.anchor!, state.current!)).toBe("hello world");
+  });
+});
+
+function anchor(
+  entryIndex: number,
+  offset: number,
+  part: SelectionAnchor["part"] = "text",
+  partIndex = 0,
+): SelectionAnchor {
+  return { entryIndex, part, partIndex, offset };
+}
+
+describe("keyboard caret movement", () => {
+  it("moves one character at a time and clamps at both ends", () => {
+    const layout = buildTranscriptLayout([agent("a", "hello")], { columns: 20 });
+    const start = anchor(0, 0);
+    expect(moveRight(layout, start)).toEqual(anchor(0, 1));
+    const twice = moveRight(layout, moveRight(layout, start)!)!;
+    expect(twice).toEqual(anchor(0, 2));
+    expect(moveLeft(layout, twice)).toEqual(anchor(0, 1));
+    expect(moveLeft(layout, anchor(0, 0))).toEqual(anchor(0, 0));
+    const end = moveRight(layout, anchor(0, 5))!;
+    expect(end).toEqual(anchor(0, 5));
+    expect(moveLeft(layout, end)).toEqual(anchor(0, 4));
+    expect(entryStartAnchor(layout, 0)).toEqual(anchor(0, 0));
+    expect(entryEndAnchor(layout, 0)).toEqual(anchor(0, 5));
+    expect(entryAnchorBounds(layout, 0)).toEqual({ start: anchor(0, 0), end: anchor(0, 5) });
+    expect(entryAnchorBounds(layout, 1)).toBeNull();
+    expect(entryStartAnchor(layout, 1)).toBeNull();
+    expect(entryEndAnchor(layout, 1)).toBeNull();
+  });
+
+  it("moves by grapheme over CJK, emoji, and combining marks", () => {
+    const cjk = buildTranscriptLayout([agent("a", "你好世界")], { columns: 6 });
+    expect(moveRight(cjk, anchor(0, 0))).toEqual(anchor(0, 1));
+    expect(moveRight(cjk, anchor(0, 1))).toEqual(anchor(0, 2));
+    expect(moveLeft(cjk, anchor(0, 1))).toEqual(anchor(0, 0));
+    expect(selectionTextFromAnchors(cjk, anchor(0, 0), anchor(0, 1))).toBe("你");
+    expect(selectionTextFromAnchors(cjk, anchor(0, 0), anchor(0, 2))).toBe("你好");
+
+    const emoji = buildTranscriptLayout([agent("a", "a😀e\u0301b")], { columns: 40 });
+    // UTF-16 offsets: a=0, 😀=1 (len 2), e+combining=3 (len 2), b=5.
+    expect(moveRight(emoji, anchor(0, 0))).toEqual(anchor(0, 1));
+    expect(moveRight(emoji, anchor(0, 1))).toEqual(anchor(0, 3));
+    expect(moveRight(emoji, anchor(0, 3))).toEqual(anchor(0, 5));
+    expect(moveRight(emoji, anchor(0, 5))).toEqual(anchor(0, 6));
+    expect(moveLeft(emoji, anchor(0, 6))).toEqual(anchor(0, 5));
+    expect(moveLeft(emoji, anchor(0, 5))).toEqual(anchor(0, 3));
+    expect(moveLeft(emoji, anchor(0, 3))).toEqual(anchor(0, 1));
+    expect(moveLeft(emoji, anchor(0, 1))).toEqual(anchor(0, 0));
+    expect(selectionTextFromAnchors(emoji, anchor(0, 1), anchor(0, 3))).toBe("😀");
+    expect(selectionTextFromAnchors(emoji, anchor(0, 3), anchor(0, 5))).toBe("e\u0301");
+  });
+
+  it("moves across entry, part, empty-line, and truncated-region boundaries", () => {
+    const entries = buildTranscriptLayout([agent("a", "ab"), user("u", "cd")], { columns: 20 });
+    expect(moveRight(entries, anchor(0, 2))).toEqual(anchor(1, 0));
+    expect(moveLeft(entries, anchor(1, 0))).toEqual(anchor(0, 2));
+    expect(selectionTextFromAnchors(entries, anchor(0, 1), anchor(1, 1))).toBe("b\nc");
+
+    const detailed = buildTranscriptLayout(
+      [user("u", "hi", { details: ["detail"] })],
+      { columns: 40 },
+    );
+    expect(moveRight(detailed, anchor(0, 2))).toEqual(anchor(0, 0, "details", 0));
+    expect(moveRight(detailed, anchor(0, 0, "details", 0))).toEqual(anchor(0, 1, "details", 0));
+    expect(moveLeft(detailed, anchor(0, 0, "details", 0))).toEqual(anchor(0, 2));
+    expect(selectionTextFromAnchors(detailed, anchor(0, 1), anchor(0, 1, "details", 0))).toBe("i\nd");
+
+    const multiline = buildTranscriptLayout([agent("a", "a\n\nb")], { columns: 20 });
+    expect(moveRight(multiline, anchor(0, 0))).toEqual(anchor(0, 1));
+    expect(moveRight(multiline, anchor(0, 1))).toEqual(anchor(0, 2));
+    expect(moveRight(multiline, anchor(0, 2))).toEqual(anchor(0, 3));
+    expect(moveRight(multiline, anchor(0, 3))).toEqual(anchor(0, 4));
+    expect(moveLeft(multiline, anchor(0, 3))).toEqual(anchor(0, 2));
+    expect(selectionTextFromAnchors(multiline, anchor(0, 0), anchor(0, 4))).toBe("a\n\nb");
+    expect(selectionTextFromAnchors(multiline, anchor(0, 0), anchor(0, 3))).toBe("a\n");
+
+    const clipped = buildTranscriptLayout(
+      [agent("a", "0123456789abcdefghij")],
+      { columns: 10, maxRows: 2, offsetLines: 0 },
+    );
+    expect(rowText(clipped, 1)).toBe("  0123456…");
+    expect(moveRight(clipped, anchor(0, 6))).toEqual(anchor(0, 7));
+    expect(moveRight(clipped, anchor(0, 7))).toEqual(anchor(0, 7));
+    expect(moveLeft(clipped, anchor(0, 0))).toEqual(anchor(0, 0));
+    expect(entryStartAnchor(clipped, 0)).toEqual(anchor(0, 0));
+    expect(entryEndAnchor(clipped, 0)).toEqual(anchor(0, 7));
+
+    const headTruncated = buildTranscriptLayout(
+      [agent("a", "line1\nline2\nline3\nline4")],
+      { columns: 20, maxRows: 2, offsetLines: 0 },
+    );
+    expect(entryStartAnchor(headTruncated, 0)).toEqual(anchor(0, 18));
+    expect(entryEndAnchor(headTruncated, 0)).toEqual(anchor(0, 23));
+    expect(moveLeft(headTruncated, anchor(0, 18))).toEqual(anchor(0, 18));
+    expect(selectionTextFromAnchors(headTruncated, anchor(0, 18), anchor(0, 23))).toBe("line4");
+
+    const sliced = buildTranscriptLayout(
+      [agent("a", "l0\nl1\nl2\nl3\nl4")],
+      { columns: 20, maxRows: 3, offsetLines: 1 },
+    );
+    expect(moveRight(sliced, anchor(0, 8))).toEqual(anchor(0, 9));
+    expect(selectionTextFromAnchors(sliced, anchor(0, 6), anchor(0, 11))).toBe("l2\nl3");
+  });
+
+  it("handles empty entries and empty layouts", () => {
+    const layout = buildTranscriptLayout(
+      [agent("a", "a"), user("u", ""), agent("b", "b")],
+      { columns: 20 },
+    );
+    expect(layout.rows).toHaveLength(3);
+    expect(moveRight(layout, anchor(0, 1))).toEqual(anchor(1, 0));
+    expect(moveRight(layout, anchor(1, 0))).toEqual(anchor(2, 0));
+    expect(entryAnchorBounds(layout, 1)).toEqual({ start: anchor(1, 0), end: anchor(1, 0) });
+    expect(selectionTextFromAnchors(layout, anchor(0, 0), anchor(2, 1))).toBe("a\n\nb");
+
+    const empty = buildTranscriptLayout([], { columns: 20 });
+    expect(moveLeft(empty, anchor(0, 0))).toBeNull();
+    expect(moveRight(empty, anchor(0, 0))).toBeNull();
+    expect(entryAnchorBounds(empty, 0)).toBeNull();
+    expect(selectionTextFromAnchors(empty, anchor(0, 0), anchor(0, 1))).toBe("");
+    expect(selectionHighlightRows(empty, anchor(0, 0), anchor(0, 1))).toEqual([]);
+    expect(reduceKeyboardSelection(IDLE_KEYBOARD_SELECTION, { direction: "right", extend: true }, empty))
+      .toBe(IDLE_KEYBOARD_SELECTION);
+  });
+});
+
+describe("anchor range normalization and text", () => {
+  it("compares anchors in reading order across entries and parts", () => {
+    expect(compareSelectionAnchors(anchor(0, 2), anchor(1, 0))).toBeLessThan(0);
+    expect(compareSelectionAnchors(anchor(0, 0, "text"), anchor(0, 0, "details"))).toBeLessThan(0);
+    expect(compareSelectionAnchors(anchor(0, 0, "details", 0), anchor(0, 0, "details", 1))).toBeLessThan(0);
+    expect(compareSelectionAnchors(anchor(0, 0, "details"), anchor(0, 0, "output"))).toBeLessThan(0);
+    expect(compareSelectionAnchors(anchor(0, 1), anchor(0, 1))).toBe(0);
+    expect(normalizeSelectionAnchors(anchor(1, 2), anchor(0, 1))).toEqual({
+      start: anchor(0, 1),
+      end: anchor(1, 2),
+    });
+  });
+
+  it("returns reading-order text for forward and reverse anchor ranges", () => {
+    const layout = buildTranscriptLayout([agent("a", "alpha"), user("u", "beta")], { columns: 20 });
+    const forward = selectionTextFromAnchors(layout, anchor(0, 1), anchor(1, 2));
+    const reverse = selectionTextFromAnchors(layout, anchor(1, 2), anchor(0, 1));
+    expect(forward).toBe("lpha\nbe");
+    expect(reverse).toBe(forward);
+
+    const empty = selectionTextFromAnchors(layout, anchor(0, 1), anchor(0, 1));
+    expect(empty).toBe("");
+
+    const tool: TuiEntry = {
+      id: "t",
+      kind: "tool_call",
+      title: "read_file",
+      text: "",
+      status: "ok",
+      summary: "prompt.txt",
+      details: ["+line"],
+      outputLines: ["out"],
+      expanded: true,
+    };
+    const toolLayout = buildTranscriptLayout([tool], { columns: 40 });
+    expect(selectionTextFromAnchors(toolLayout, entryStartAnchor(toolLayout, 0)!, entryEndAnchor(toolLayout, 0)!))
+      .toBe("✓ Called read_file prompt.txt ▾\n+line\nout");
+  });
+});
+
+describe("keyboard selection highlight", () => {
+  it("marks source cells selected and chrome cells unselected", () => {
+    const layout = buildTranscriptLayout([agent("a", "hello")], { columns: 20 });
+    const rows = selectionHighlightRows(layout, anchor(0, 1), anchor(0, 3));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.cells.map((item) => [item.cell.char, item.selected])).toEqual([
+      [" ", false],
+      [" ", false],
+      ["h", false],
+      ["e", true],
+      ["l", true],
+      ["l", false],
+      ["o", false],
+    ]);
+    expect(selectionHighlightRows(layout, anchor(0, 3), anchor(0, 1))[0]!.cells.map((item) => item.selected))
+      .toEqual(rows[0]!.cells.map((item) => item.selected));
+    expect(selectionHighlightRows(layout, null, null).flatMap((row) => row.cells).every((item) => !item.selected))
+      .toBe(true);
+    expect(selectionHighlightRows(layout, anchor(0, 0), anchor(0, 0)).flatMap((row) => row.cells).every((item) => !item.selected))
+      .toBe(true);
+  });
+
+  it("marks double-width glyphs once and leaves other rows unselected", () => {
+    const layout = buildTranscriptLayout([agent("a", "你好世界")], { columns: 6 });
+    const rows = selectionHighlightRows(layout, anchor(0, 0), anchor(0, 1));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.cells.map((item) => [item.cell.char, item.cell.width, item.selected])).toEqual([
+      [" ", 1, false],
+      [" ", 1, false],
+      ["你", 2, true],
+      ["好", 2, false],
+    ]);
+    expect(rows[1]!.cells.map((item) => item.selected)).toEqual([false, false]);
+
+    const emoji = buildTranscriptLayout([agent("a", "a😀b")], { columns: 20 });
+    const emojiRows = selectionHighlightRows(emoji, anchor(0, 1), anchor(0, 3));
+    expect(emojiRows[0]!.cells.map((item) => [item.cell.char, item.cell.width, item.selected])).toEqual([
+      [" ", 1, false],
+      [" ", 1, false],
+      ["a", 1, false],
+      ["😀", 2, true],
+      ["b", 1, false],
+    ]);
+  });
+
+  it("never highlights ellipsis, hint, or chrome cells", () => {
+    const clipped = buildTranscriptLayout(
+      [agent("a", "0123456789abcdefghij")],
+      { columns: 10, maxRows: 2, offsetLines: 0 },
+    );
+    const rows = selectionHighlightRows(clipped, anchor(0, 0), anchor(0, 7));
+    const cells = rows[0]!.cells;
+    expect(cells.at(-1)!.cell.anchor).toBeNull();
+    expect(cells.at(-1)!.selected).toBe(false);
+    expect(cells.filter((item) => item.selected).map((item) => item.cell.char).join("")).toBe("0123456");
+
+    const headTruncated = buildTranscriptLayout(
+      [agent("a", "line1\nline2\nline3\nline4")],
+      { columns: 20, maxRows: 2, offsetLines: 0 },
+    );
+    const truncatedRows = selectionHighlightRows(headTruncated, anchor(0, 18), anchor(0, 23));
+    expect(truncatedRows[0]!.cells.every((item) => !item.selected)).toBe(true);
+    expect(truncatedRows[1]!.cells.filter((item) => item.selected).map((item) => item.cell.char).join(""))
+      .toBe("line4");
+
+    const emptyLayout = buildTranscriptLayout(
+      [agent("a", "a"), user("u", ""), agent("b", "b")],
+      { columns: 20 },
+    );
+    const spanned = selectionHighlightRows(emptyLayout, anchor(0, 0), anchor(2, 1));
+    expect(spanned[1]!.cells.every((item) => !item.selected)).toBe(true);
+  });
+});
+
+describe("keyboard selection reducer", () => {
+  it("anchors on first Shift+arrow and keeps anchor fixed while moving focus", () => {
+    const layout = buildTranscriptLayout([agent("a", "hello")], { columns: 20 });
+    const start = anchor(0, 0);
+
+    const first = reduceKeyboardSelection(
+      IDLE_KEYBOARD_SELECTION,
+      { direction: "right", extend: true, cursor: start },
+      layout,
+    );
+    expect(first).toEqual({ anchor: anchor(0, 0), focus: anchor(0, 1) });
+    expect(selectionTextFromAnchors(layout, first.anchor!, first.focus!)).toBe("h");
+
+    const second = reduceKeyboardSelection(first, { direction: "right", extend: true }, layout);
+    expect(second).toEqual({ anchor: anchor(0, 0), focus: anchor(0, 2) });
+    expect(selectionTextFromAnchors(layout, second.anchor!, second.focus!)).toBe("he");
+
+    const back = reduceKeyboardSelection(second, { direction: "left", extend: true }, layout);
+    expect(back).toEqual({ anchor: anchor(0, 0), focus: anchor(0, 1) });
+    expect(selectionTextFromAnchors(layout, back.anchor!, back.focus!)).toBe("h");
+
+    const collapsed = reduceKeyboardSelection(back, { direction: "left", extend: true }, layout);
+    expect(collapsed).toEqual({ anchor: anchor(0, 0), focus: anchor(0, 0) });
+    expect(selectionTextFromAnchors(layout, collapsed.anchor!, collapsed.focus!)).toBe("");
+  });
+
+  it("starts from the focused entry start or current cursor when no selection exists", () => {
+    const layout = buildTranscriptLayout([agent("a", "hello"), user("u", "world")], { columns: 20 });
+
+    const fromEntry = reduceKeyboardSelection(
+      IDLE_KEYBOARD_SELECTION,
+      { direction: "right", extend: true, entryIndex: 1 },
+      layout,
+    );
+    expect(fromEntry).toEqual({ anchor: anchor(1, 0), focus: anchor(1, 1) });
+    expect(selectionTextFromAnchors(layout, fromEntry.anchor!, fromEntry.focus!)).toBe("w");
+
+    const fromCursorLeft = reduceKeyboardSelection(
+      IDLE_KEYBOARD_SELECTION,
+      { direction: "left", extend: true, cursor: anchor(0, 3) },
+      layout,
+    );
+    expect(fromCursorLeft).toEqual({ anchor: anchor(0, 3), focus: anchor(0, 2) });
+    expect(selectionTextFromAnchors(layout, fromCursorLeft.anchor!, fromCursorLeft.focus!)).toBe("l");
+
+    const clamped = reduceKeyboardSelection(
+      IDLE_KEYBOARD_SELECTION,
+      { direction: "left", extend: true, entryIndex: 0 },
+      layout,
+    );
+    expect(clamped).toEqual({ anchor: anchor(0, 0), focus: anchor(0, 0) });
+    expect(selectionTextFromAnchors(layout, clamped.anchor!, clamped.focus!)).toBe("");
+  });
+
+  it("moves a caret without extending and crosses entry boundaries", () => {
+    const layout = buildTranscriptLayout([agent("a", "ab"), user("u", "cd")], { columns: 20 });
+    const selected = { anchor: anchor(0, 0), focus: anchor(0, 2) };
+    const collapsed = reduceKeyboardSelection(selected, { direction: "right", extend: false }, layout);
+    expect(collapsed).toEqual({ anchor: null, focus: anchor(1, 0) });
+
+    const sameCaret = { anchor: null, focus: anchor(0, 2) };
+    expect(reduceKeyboardSelection(sameCaret, { direction: "right", extend: false }, layout))
+      .toEqual({ anchor: null, focus: anchor(1, 0) });
+
+    const crossEntry = reduceKeyboardSelection(
+      { anchor: null, focus: anchor(0, 2) },
+      { direction: "right", extend: true },
+      layout,
+    );
+    expect(crossEntry).toEqual({ anchor: anchor(0, 2), focus: anchor(1, 0) });
+    expect(selectionTextFromAnchors(layout, crossEntry.anchor!, crossEntry.focus!)).toBe("");
+
+    const extendedAgain = reduceKeyboardSelection(crossEntry, { direction: "right", extend: true }, layout);
+    expect(extendedAgain).toEqual({ anchor: anchor(0, 2), focus: anchor(1, 1) });
+    expect(selectionTextFromAnchors(layout, extendedAgain.anchor!, extendedAgain.focus!)).toBe("c");
+  });
+});
+
+describe("keyboard anchor selection parity with existing mouse selection", () => {
+  it("matches selectionText for single-line, multi-entry, wrapped, CJK, and detail layouts", () => {
+    const single = buildTranscriptLayout([agent("a", "hello")], { columns: 20 });
+    const singleStart = screenToAnchor(single, { row: 1, col: 3 })!;
+    const singleEnd = screenToAnchor(single, { row: 1, col: 5 })!;
+    expect(selectionTextFromAnchors(single, singleStart, moveRight(single, singleEnd)!))
+      .toBe(selectionText(single, { row: 1, col: 3 }, { row: 1, col: 5 }));
+    expect(selectionTextFromAnchors(single, singleStart, moveRight(single, singleEnd)!)).toBe("hel");
+
+    const multi = buildTranscriptLayout([agent("a", "alpha"), user("u", "beta")], { columns: 20 });
+    const multiStart = screenToAnchor(multi, { row: 1, col: 3 })!;
+    const multiEnd = screenToAnchor(multi, { row: 2, col: 5 })!;
+    expect(selectionTextFromAnchors(multi, multiStart, moveRight(multi, multiEnd)!))
+      .toBe(selectionText(multi, { row: 1, col: 3 }, { row: 2, col: 5 }));
+    expect(selectionTextFromAnchors(multi, multiStart, moveRight(multi, multiEnd)!)).toBe("alpha\nbet");
+
+    const wrapped = buildTranscriptLayout([agent("a", "hello world")], { columns: 9 });
+    const wrappedStart = screenToAnchor(wrapped, { row: 1, col: 3 })!;
+    const wrappedEnd = screenToAnchor(wrapped, { row: 2, col: 5 })!;
+    expect(selectionTextFromAnchors(wrapped, wrappedStart, moveRight(wrapped, wrappedEnd)!))
+      .toBe(selectionText(wrapped, { row: 1, col: 3 }, { row: 2, col: 5 }));
+    expect(selectionTextFromAnchors(wrapped, wrappedStart, moveRight(wrapped, wrappedEnd)!)).toBe("hello world");
+
+    const cjk = buildTranscriptLayout([agent("a", "你好世界")], { columns: 6 });
+    const cjkStart = screenToAnchor(cjk, { row: 1, col: 3 })!;
+    const cjkEnd = screenToAnchor(cjk, { row: 2, col: 2 })!;
+    expect(selectionTextFromAnchors(cjk, cjkStart, moveRight(cjk, cjkEnd)!))
+      .toBe(selectionText(cjk, { row: 1, col: 3 }, { row: 2, col: 2 }));
+    expect(selectionTextFromAnchors(cjk, cjkStart, moveRight(cjk, cjkEnd)!)).toBe("你好世");
+
+    const detailText = "[1 image attached]";
+    const detailed = buildTranscriptLayout(
+      [user("u", "hi", { details: [detailText] })],
+      { columns: 40 },
+    );
+    const detailStart = screenToAnchor(detailed, { row: 1, col: 3 })!;
+    const detailEnd = screenToAnchor(detailed, { row: 2, col: 4 + detailText.length })!;
+    expect(selectionTextFromAnchors(detailed, detailStart, moveRight(detailed, detailEnd)!))
+      .toBe(selectionText(detailed, { row: 1, col: 3 }, { row: 2, col: 4 + detailText.length }));
+    expect(selectionTextFromAnchors(detailed, detailStart, moveRight(detailed, detailEnd)!))
+      .toBe(`hi\n${detailText}`);
   });
 });

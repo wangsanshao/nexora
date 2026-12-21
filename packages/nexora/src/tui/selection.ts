@@ -1276,6 +1276,370 @@ export function selectionText(
 }
 
 // ---------------------------------------------------------------------------
+// Keyboard text selection: grapheme movement, normalization, highlight
+// ---------------------------------------------------------------------------
+
+export interface SelectionAnchorRange {
+  readonly start: SelectionAnchor;
+  readonly end: SelectionAnchor;
+}
+
+export interface EntryAnchorBounds {
+  readonly start: SelectionAnchor;
+  readonly end: SelectionAnchor;
+}
+
+export type KeyboardSelectionDirection = "left" | "right";
+
+/**
+ * Keyboard selection state. `focus` is the moving caret (and the remembered
+ * cursor when no selection is active); `anchor` is the fixed end of an active
+ * selection (null when nothing is selected).
+ */
+export interface KeyboardSelectionState {
+  readonly anchor: SelectionAnchor | null;
+  readonly focus: SelectionAnchor | null;
+}
+
+export const IDLE_KEYBOARD_SELECTION: KeyboardSelectionState = Object.freeze({
+  anchor: null,
+  focus: null,
+});
+
+export interface KeyboardSelectionEvent {
+  readonly direction: KeyboardSelectionDirection;
+  /** True when Shift is held (extend/start a selection); false moves the caret. */
+  readonly extend: boolean;
+  /** Current caret used when `state.focus` is null and no selection exists. */
+  readonly cursor?: SelectionAnchor | null;
+  /** Focused entry whose start anchor is the fallback caret ("起点"). */
+  readonly entryIndex?: number | null;
+}
+
+export interface SelectionHighlightCell {
+  readonly cell: SelectionCell;
+  readonly selected: boolean;
+}
+
+export interface SelectionHighlightRow {
+  readonly row: number;
+  readonly cells: readonly SelectionHighlightCell[];
+}
+
+/** Reading order of parts within one entry (tool: summary → details → output). */
+const selectionPartOrder: Readonly<Record<SelectionPart, number>> = Object.freeze({
+  text: 0,
+  summary: 0,
+  details: 1,
+  output: 2,
+});
+
+function isValidAnchor(anchor: SelectionAnchor): boolean {
+  return (
+    Number.isFinite(anchor.entryIndex) &&
+    Number.isFinite(anchor.partIndex) &&
+    Number.isFinite(anchor.offset)
+  );
+}
+
+/**
+ * Total reading-order comparison of two source anchors: entry index, part
+ * order (text/summary, details, output), part index, then UTF-16 offset.
+ */
+export function compareSelectionAnchors(left: SelectionAnchor, right: SelectionAnchor): number {
+  if (left.entryIndex !== right.entryIndex) return left.entryIndex < right.entryIndex ? -1 : 1;
+  const leftOrder = selectionPartOrder[left.part];
+  const rightOrder = selectionPartOrder[right.part];
+  if (leftOrder !== rightOrder) return leftOrder < rightOrder ? -1 : 1;
+  if (left.part !== right.part) return left.part < right.part ? -1 : 1;
+  if (left.partIndex !== right.partIndex) return left.partIndex < right.partIndex ? -1 : 1;
+  if (left.offset !== right.offset) return left.offset < right.offset ? -1 : 1;
+  return 0;
+}
+
+/** Orders an anchor/focus pair into a forward reading-order range. */
+export function normalizeSelectionAnchors(
+  anchor: SelectionAnchor,
+  focus: SelectionAnchor,
+): SelectionAnchorRange {
+  return compareSelectionAnchors(anchor, focus) <= 0
+    ? { start: anchor, end: focus }
+    : { start: focus, end: anchor };
+}
+
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/** UTF-16 end offsets of each grapheme cluster in `text` (relative to 0). */
+function graphemeEndOffsets(text: string): number[] {
+  const offsets: number[] = [];
+  let offset = 0;
+  for (const segment of graphemeSegmenter.segment(text)) {
+    offset += segment.segment.length;
+    offsets.push(offset);
+  }
+  return offsets;
+}
+
+/**
+ * Caret stops in reading order: grapheme boundaries of every visible source
+ * range in the layout. Chrome (prefix/indent/ellipsis/hints) never produces a
+ * stop, and text hidden by truncation is skipped. Empty source lines yield a
+ * single stop at their line start so movement can cross them.
+ */
+function layoutCursorStops(layout: TranscriptLayout): readonly SelectionAnchor[] | null {
+  const internal = internalLayouts.get(layout);
+  if (internal === undefined) return null;
+  const stops: SelectionAnchor[] = [];
+  const push = (anchor: SelectionAnchor): void => {
+    const last = stops[stops.length - 1];
+    if (last !== undefined && compareSelectionAnchors(last, anchor) === 0) return;
+    stops.push(anchor);
+  };
+
+  for (const chunk of internal.chunks) {
+    const location: AnchorLocation = {
+      entryIndex: chunk.entryIndex,
+      part: chunk.part,
+      partIndex: chunk.partIndex,
+    };
+    if (chunk.visibleStart === chunk.visibleEnd) {
+      push({ ...location, offset: chunk.visibleStart });
+      continue;
+    }
+    push({ ...location, offset: chunk.visibleStart });
+    const visible = chunk.partText.slice(chunk.visibleStart, chunk.visibleEnd);
+    for (const endOffset of graphemeEndOffsets(visible)) {
+      push({ ...location, offset: chunk.visibleStart + endOffset });
+    }
+  }
+  return stops;
+}
+
+/**
+ * Moves a caret one grapheme to the left in reading order. Returns null when
+ * the layout has no navigable source text; at the first stop it returns that
+ * stop (clamped). Chrome and truncated regions are skipped.
+ */
+export function moveLeft(layout: TranscriptLayout, anchor: SelectionAnchor): SelectionAnchor | null {
+  const stops = layoutCursorStops(layout);
+  if (stops === null || stops.length === 0) return null;
+  for (let index = stops.length - 1; index >= 0; index -= 1) {
+    const stop = stops[index]!;
+    if (compareSelectionAnchors(stop, anchor) < 0) return stop;
+  }
+  return stops[0]!;
+}
+
+/**
+ * Moves a caret one grapheme to the right in reading order. Returns null when
+ * the layout has no navigable source text; at the last stop it returns that
+ * stop (clamped). Chrome and truncated regions are skipped.
+ */
+export function moveRight(layout: TranscriptLayout, anchor: SelectionAnchor): SelectionAnchor | null {
+  const stops = layoutCursorStops(layout);
+  if (stops === null || stops.length === 0) return null;
+  for (const stop of stops) {
+    if (compareSelectionAnchors(stop, anchor) > 0) return stop;
+  }
+  return stops[stops.length - 1]!;
+}
+
+/**
+ * First and last caret stops belonging to `entryIndex` in the visible layout
+ * (null when the entry has no visible source text). For a focused entry,
+ * `start` is its selection start and `end` is the boundary after its last
+ * visible grapheme, so selecting `[start, end)` copies the entry's visible text.
+ */
+export function entryAnchorBounds(
+  layout: TranscriptLayout,
+  entryIndex: number,
+): EntryAnchorBounds | null {
+  const stops = layoutCursorStops(layout);
+  if (stops === null) return null;
+  let start: SelectionAnchor | null = null;
+  let end: SelectionAnchor | null = null;
+  for (const stop of stops) {
+    if (stop.entryIndex !== entryIndex) continue;
+    if (start === null) start = stop;
+    end = stop;
+  }
+  return start !== null && end !== null ? { start, end } : null;
+}
+
+/** Start caret stop of a focused entry (the "起点" for keyboard selection). */
+export function entryStartAnchor(layout: TranscriptLayout, entryIndex: number): SelectionAnchor | null {
+  return entryAnchorBounds(layout, entryIndex)?.start ?? null;
+}
+
+/** End caret stop of a focused entry (boundary after its last visible grapheme). */
+export function entryEndAnchor(layout: TranscriptLayout, entryIndex: number): SelectionAnchor | null {
+  return entryAnchorBounds(layout, entryIndex)?.end ?? null;
+}
+
+/**
+ * Plain text covered by the half-open anchor range from `anchor` to `focus` in
+ * reading order. Reverse ranges return the same text. Anchors are source
+ * boundaries (as produced by screenToAnchor / moveLeft / moveRight); chunks
+ * and unselected chrome/truncated text follow the same rules as selectionText:
+ * hard line breaks and entry/part boundaries become newlines, soft wraps do
+ * not, and blank source lines spanned by the range contribute blank lines.
+ */
+export function selectionTextFromAnchors(
+  layout: TranscriptLayout,
+  anchor: SelectionAnchor,
+  focus: SelectionAnchor,
+): string {
+  const internal = internalLayouts.get(layout);
+  if (internal === undefined || internal.rows.length === 0) return "";
+  if (!isValidAnchor(anchor) || !isValidAnchor(focus)) return "";
+  const { start, end } = normalizeSelectionAnchors(anchor, focus);
+  if (compareSelectionAnchors(start, end) === 0) return "";
+
+  const pieces: string[] = [];
+  for (const chunk of internal.chunks) {
+    const location: AnchorLocation = {
+      entryIndex: chunk.entryIndex,
+      part: chunk.part,
+      partIndex: chunk.partIndex,
+    };
+    const chunkStart: SelectionAnchor = { ...location, offset: chunk.visibleStart };
+    const chunkEnd: SelectionAnchor = { ...location, offset: chunk.visibleEnd };
+
+    if (chunk.visibleStart === chunk.visibleEnd) {
+      // Empty source line contributes a blank line when spanned by the range.
+      if (
+        compareSelectionAnchors(start, chunkStart) < 0 &&
+        compareSelectionAnchors(chunkStart, end) < 0
+      ) {
+        pieces.push("");
+      }
+      continue;
+    }
+
+    const overlaps =
+      compareSelectionAnchors(start, chunkEnd) < 0 &&
+      compareSelectionAnchors(end, chunkStart) > 0;
+    if (!overlaps) continue;
+
+    const from = compareSelectionAnchors(start, chunkStart) <= 0 ? chunk.visibleStart : start.offset;
+    const to = compareSelectionAnchors(end, chunkEnd) >= 0 ? chunk.visibleEnd : end.offset;
+    if (from < to) pieces.push(chunk.partText.slice(from, to));
+  }
+  return pieces.join("\n");
+}
+
+function sourceIsSelected(
+  start: SelectionAnchor,
+  end: SelectionAnchor,
+  source: SourceSpan,
+): boolean {
+  const glyphStart: SelectionAnchor = {
+    entryIndex: source.entryIndex,
+    part: source.part,
+    partIndex: source.partIndex,
+    offset: source.offsetStart,
+  };
+  const glyphEnd: SelectionAnchor = { ...glyphStart, offset: source.offsetEnd };
+  return (
+    compareSelectionAnchors(start, glyphEnd) < 0 &&
+    compareSelectionAnchors(end, glyphStart) > 0
+  );
+}
+
+/**
+ * Per-row, per-cell selection flags for inverse rendering. Every layout cell
+ * (including chrome cells and double-width glyphs, which occupy a single cell
+ * with width > 1) is returned in layout order. Chrome cells are never marked
+ * selected; source glyphs whose span intersects the normalized anchor→focus
+ * range are marked selected. Pass null anchors to get an all-false highlight.
+ */
+export function selectionHighlightRows(
+  layout: TranscriptLayout,
+  anchor: SelectionAnchor | null,
+  focus: SelectionAnchor | null,
+): readonly SelectionHighlightRow[] {
+  const internal = internalLayouts.get(layout);
+  let start: SelectionAnchor | null = null;
+  let end: SelectionAnchor | null = null;
+  if (internal !== undefined && anchor !== null && focus !== null && isValidAnchor(anchor) && isValidAnchor(focus)) {
+    const range = normalizeSelectionAnchors(anchor, focus);
+    if (compareSelectionAnchors(range.start, range.end) < 0) {
+      start = range.start;
+      end = range.end;
+    }
+  }
+
+  return layout.rows.map((row, rowIndex) => {
+    const internalRow = internal?.rows[rowIndex];
+    return {
+      row: row.row,
+      cells: row.cells.map((cell, cellIndex) => {
+        const glyph = internalRow?.glyphs[cellIndex];
+        const selected =
+          start !== null &&
+          end !== null &&
+          glyph !== undefined &&
+          glyph.chunkId !== null &&
+          glyph.source !== null &&
+          sourceIsSelected(start, end, glyph.source);
+        return { cell, selected };
+      }),
+    };
+  });
+}
+
+function moveAnchor(
+  layout: TranscriptLayout,
+  anchor: SelectionAnchor,
+  direction: KeyboardSelectionDirection,
+): SelectionAnchor | null {
+  return direction === "left" ? moveLeft(layout, anchor) : moveRight(layout, anchor);
+}
+
+/**
+ * Pure keyboard-selection reducer for Shift+Left/Shift+Right:
+ * `extend` keeps the anchor fixed and moves focus one grapheme; without an
+ * active selection it starts from `state.focus`, else `event.cursor`, else
+ * the focused entry's start anchor (`event.entryIndex`), else the layout's
+ * first stop. Without `extend`, the selection collapses to a moving caret.
+ * Boundary movement is clamped, so repeated keys never escape the layout.
+ */
+export function reduceKeyboardSelection(
+  state: KeyboardSelectionState,
+  event: KeyboardSelectionEvent,
+  layout: TranscriptLayout,
+): KeyboardSelectionState {
+  let cursor = state.focus;
+  if (cursor === null) {
+    if (event.cursor !== undefined && event.cursor !== null) {
+      cursor = event.cursor;
+    } else if (event.entryIndex !== undefined && event.entryIndex !== null) {
+      cursor = entryStartAnchor(layout, event.entryIndex);
+    }
+    if (cursor === null) {
+      const stops = layoutCursorStops(layout);
+      cursor = stops !== null && stops.length > 0 ? stops[0]! : null;
+    }
+  }
+  if (cursor === null) return state;
+
+  const moved = moveAnchor(layout, cursor, event.direction);
+  if (moved === null) return state;
+
+  if (!event.extend) {
+    if (state.anchor === null && state.focus !== null && compareSelectionAnchors(moved, state.focus) === 0) {
+      return state;
+    }
+    return { anchor: null, focus: moved };
+  }
+
+  // Keep an existing anchor fixed; when starting a selection, anchor at the
+  // caret we moved away from.
+  const anchor = state.anchor ?? cursor;
+  return { anchor, focus: moved };
+}
+
+// ---------------------------------------------------------------------------
 // Mouse drag selection state machine
 // ---------------------------------------------------------------------------
 
