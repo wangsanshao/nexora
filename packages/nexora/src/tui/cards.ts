@@ -27,9 +27,11 @@ const emptySummary: ToolArgumentSummary = Object.freeze({ summary: "", command: 
  * Cards are local-surface only: they are derived from `ThreadState`, never
  * from protocol payloads, and never enter `jsonl/v1`. Output is bounded in
  * files, lines and characters so a large patch cannot grow a frame without
- * limit. Only `apply_patch` produces a body: it is a unified-style diff
- * preview, while command text and other arguments surface as the one-line
- * summary built by `summarizeToolArguments`.
+ * limit. Only `apply_patch` produces a body: `update` changes render as a
+ * unified-style diff preview, `create`/`delete` changes render as added or
+ * removed previews, and `move` changes render as a path transition, while
+ * command text and other arguments surface as the one-line summary built by
+ * `summarizeToolArguments`.
  */
 export function buildToolCard(toolName: string, argumentsJson: string, limits: ToolCardLimits = {}): readonly string[] {
   const resolved = { ...defaultLimits, ...withoutUndefined(limits) };
@@ -76,14 +78,29 @@ export function summarizeToolArguments(toolName: string, argumentsJson: string):
     const changes = Array.isArray(args["changes"]) ? args["changes"] : [];
     let added = 0;
     let removed = 0;
+    let moved = 0;
     for (const change of changes) {
       if (typeof change !== "object" || change === null || Array.isArray(change)) continue;
       const record = change as Record<string, unknown>;
-      added += countLines(record["replace"]);
-      removed += countLines(record["find"]);
+      switch (patchOperation(record)) {
+        case "create":
+          added += countLines(record["content"]);
+          break;
+        case "delete":
+          removed += 1;
+          break;
+        case "move":
+          moved += 1;
+          break;
+        default:
+          added += countLines(record["replace"]);
+          removed += countLines(record["find"]);
+          break;
+      }
     }
     const fileLabel = changes.length === 1 ? "1 file" : `${changes.length} files`;
-    return { summary: `${fileLabel} (+${added} -${removed})`, command: false };
+    const movedSuffix = moved > 0 ? `, ${moved} moved` : "";
+    return { summary: `${fileLabel} (+${added} -${removed}${movedSuffix})`, command: false };
   }
   if (toolName.startsWith("mcp__")) {
     return { summary: mcpSummary(args), command: false };
@@ -107,6 +124,9 @@ function parseArguments(argumentsJson: string, maxChars: number): Record<string,
  * Unified-style diff preview: a file header (`path (+N -M)`) followed by `-`/
  * `+` lines, with a `⋮` separator between files. The header carries its own
  * insertion/deletion counts so the line is self-describing even without colour.
+ * `create` renders `+` content lines, `delete` renders a removal summary, and
+ * `move` renders a `from → to` path transition. Unknown or malformed changes
+ * degrade to a bounded generic entry rather than throwing.
  */
 function patchCard(changes: readonly unknown[], limits: Required<ToolCardLimits>): readonly string[] {
   const lines: string[] = [];
@@ -115,20 +135,68 @@ function patchCard(changes: readonly unknown[], limits: Required<ToolCardLimits>
     if (typeof change !== "object" || change === null || Array.isArray(change)) continue;
     const record = change as Record<string, unknown>;
     const relativePath = record["relativePath"] ?? record["path"];
-    const removed = countLines(record["find"]);
-    const added = countLines(record["replace"]);
+    const block: string[] = [];
+    switch (patchOperation(record)) {
+      case "create": {
+        const content = record["content"];
+        if (typeof relativePath === "string") {
+          block.push(`${clip(sanitize(relativePath), limits.maxLineChars)} (+${countLines(content)} -0)`);
+        }
+        appendDiffSide(block, content, "+", limits);
+        break;
+      }
+      case "delete": {
+        if (typeof relativePath === "string") {
+          block.push(`${clip(sanitize(relativePath), limits.maxLineChars)} (deleted)`);
+        }
+        break;
+      }
+      case "move": {
+        const destinationPath = record["destinationPath"];
+        const from = typeof relativePath === "string" ? clip(sanitize(relativePath), limits.maxLineChars) : null;
+        const to = typeof destinationPath === "string" ? clip(sanitize(destinationPath), limits.maxLineChars) : null;
+        if (from !== null && to !== null) {
+          block.push(clip(`${from} → ${to} (moved)`, limits.maxLineChars));
+        } else if (from !== null) {
+          block.push(clip(`${from} (moved)`, limits.maxLineChars));
+        } else if (to !== null) {
+          block.push(clip(`${to} (moved)`, limits.maxLineChars));
+        }
+        break;
+      }
+      default: {
+        const removed = countLines(record["find"]);
+        const added = countLines(record["replace"]);
+        if (typeof relativePath === "string") {
+          block.push(`${clip(sanitize(relativePath), limits.maxLineChars)} (+${added} -${removed})`);
+        }
+        appendDiffSide(block, record["find"], "-", limits);
+        appendDiffSide(block, record["replace"], "+", limits);
+        break;
+      }
+    }
+    if (block.length === 0) continue;
     if (fileIndex > 0) lines.push("⋮");
     fileIndex += 1;
-    if (typeof relativePath === "string") {
-      lines.push(`${clip(sanitize(relativePath), limits.maxLineChars)} (+${added} -${removed})`);
-    }
-    appendDiffSide(lines, record["find"], "-", limits);
-    appendDiffSide(lines, record["replace"], "+", limits);
+    lines.push(...block);
   }
   if (changes.length > limits.maxChanges) {
     lines.push(`… ${changes.length - limits.maxChanges} more file(s)`);
   }
   return lines;
+}
+
+type PatchOperation = "update" | "create" | "delete" | "move";
+
+/**
+ * Resolves the change operation. A missing `op` is the legacy find/replace
+ * shape; unrecognised values also degrade to that safe default.
+ */
+function patchOperation(record: Record<string, unknown>): PatchOperation {
+  const op = record["op"];
+  if (op === undefined || op === null) return "update";
+  if (op === "update" || op === "create" || op === "delete" || op === "move") return op;
+  return "update";
 }
 
 function appendDiffSide(

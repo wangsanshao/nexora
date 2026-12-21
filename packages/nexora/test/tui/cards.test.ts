@@ -72,6 +72,108 @@ describe("buildToolCard", () => {
       "b.ts (+0 -0)",
     ]);
   });
+
+  it("renders explicit update ops like legacy find/replace changes", () => {
+    const lines = buildToolCard(
+      "apply_patch",
+      patchArguments([
+        { op: "update", relativePath: "src/a.ts", expectedSha256: "sha256:one", find: "hello", replace: "hi" },
+      ]),
+    );
+
+    expect(lines).toEqual(["src/a.ts (+1 -1)", "- hello", "+ hi"]);
+  });
+
+  it("renders create ops as added-line previews", () => {
+    const lines = buildToolCard(
+      "apply_patch",
+      patchArguments([{ op: "create", relativePath: "src/new.ts", content: "first\nsecond\nthird" }]),
+    );
+
+    expect(lines).toEqual(["src/new.ts (+3 -0)", "+ first", "+ second", "+ third"]);
+  });
+
+  it("renders delete ops as removal summaries", () => {
+    const lines = buildToolCard(
+      "apply_patch",
+      patchArguments([{ op: "delete", relativePath: "src/old.ts", expectedSha256: "sha256:one" }]),
+    );
+
+    expect(lines).toEqual(["src/old.ts (deleted)"]);
+  });
+
+  it("renders move ops as path transitions", () => {
+    const lines = buildToolCard(
+      "apply_patch",
+      patchArguments([
+        { op: "move", relativePath: "src/a.ts", expectedSha256: "sha256:one", destinationPath: "src/b.ts" },
+      ]),
+    );
+
+    expect(lines).toEqual(["src/a.ts → src/b.ts (moved)"]);
+  });
+
+  it("renders mixed operations in order with dividers", () => {
+    const lines = buildToolCard(
+      "apply_patch",
+      patchArguments([
+        { op: "update", relativePath: "a.ts", find: "old", replace: "new" },
+        { op: "create", relativePath: "b.ts", content: "one\ntwo" },
+        { op: "delete", relativePath: "c.ts", expectedSha256: "sha256:one" },
+        { op: "move", relativePath: "d.ts", expectedSha256: "sha256:one", destinationPath: "e.ts" },
+      ]),
+      { maxChanges: 10 },
+    );
+
+    expect(lines).toEqual([
+      "a.ts (+1 -1)",
+      "- old",
+      "+ new",
+      "⋮",
+      "b.ts (+2 -0)",
+      "+ one",
+      "+ two",
+      "⋮",
+      "c.ts (deleted)",
+      "⋮",
+      "d.ts → e.ts (moved)",
+    ]);
+  });
+
+  it("bounds create previews and move paths", () => {
+    const created = buildToolCard(
+      "apply_patch",
+      patchArguments([{ op: "create", relativePath: "src/new.ts", content: "1\n2\n3\n4" }]),
+      { maxDiffLinesPerSide: 2, maxLineChars: 40 },
+    );
+    expect(created).toEqual(["src/new.ts (+4 -0)", "+ 1", "+ 2", "+ … 2 more line(s)"]);
+
+    const moved = buildToolCard(
+      "apply_patch",
+      patchArguments([
+        { op: "move", relativePath: "x".repeat(40), destinationPath: "y".repeat(40) },
+      ]),
+      { maxLineChars: 20 },
+    );
+    expect(moved).toHaveLength(1);
+    expect(moved[0]).toBe(`${"x".repeat(20)}…`);
+  });
+
+  it("degrades safely for unknown ops and missing fields", () => {
+    expect(buildToolCard("apply_patch", patchArguments([{ op: "bogus", relativePath: "x.ts" }]))).toEqual([
+      "x.ts (+0 -0)",
+    ]);
+    expect(buildToolCard("apply_patch", patchArguments([{ op: "create", relativePath: "empty.ts" }]))).toEqual([
+      "empty.ts (+0 -0)",
+    ]);
+    expect(buildToolCard("apply_patch", patchArguments([{ op: "delete" }, { op: "move" }]))).toEqual([]);
+    expect(buildToolCard("apply_patch", patchArguments([{ op: "move", relativePath: "a.ts" }]))).toEqual([
+      "a.ts (moved)",
+    ]);
+    expect(buildToolCard("apply_patch", patchArguments([{ op: "move", destinationPath: "b.ts" }]))).toEqual([
+      "b.ts (moved)",
+    ]);
+  });
 });
 
 describe("summarizeToolArguments", () => {
@@ -100,6 +202,43 @@ describe("summarizeToolArguments", () => {
       ],
     }));
     expect(summary).toEqual({ summary: "2 files (+3 -3)", command: false });
+  });
+
+  it("keeps the single update summary format for legacy and explicit update ops", () => {
+    expect(summarizeToolArguments("apply_patch", JSON.stringify({
+      changes: [{ relativePath: "a.ts", expectedSha256: "sha256:one", find: "one\ntwo", replace: "uno" }],
+    }))).toEqual({ summary: "1 file (+1 -2)", command: false });
+    expect(summarizeToolArguments("apply_patch", JSON.stringify({
+      changes: [{ op: "update", relativePath: "a.ts", expectedSha256: "sha256:one", find: "one\ntwo", replace: "uno" }],
+    }))).toEqual({ summary: "1 file (+1 -2)", command: false });
+  });
+
+  it("counts create, delete and move ops for apply_patch", () => {
+    expect(summarizeToolArguments("apply_patch", JSON.stringify({
+      changes: [{ op: "create", relativePath: "new.ts", content: "a\nb\nc" }],
+    }))).toEqual({ summary: "1 file (+3 -0)", command: false });
+    expect(summarizeToolArguments("apply_patch", JSON.stringify({
+      changes: [{ op: "delete", relativePath: "old.ts", expectedSha256: "sha256:one" }],
+    }))).toEqual({ summary: "1 file (+0 -1)", command: false });
+    expect(summarizeToolArguments("apply_patch", JSON.stringify({
+      changes: [{ op: "move", relativePath: "a.ts", expectedSha256: "sha256:one", destinationPath: "b.ts" }],
+    }))).toEqual({ summary: "1 file (+0 -0, 1 moved)", command: false });
+  });
+
+  it("counts mixed apply_patch ops and degrades safely on malformed entries", () => {
+    const mixed = summarizeToolArguments("apply_patch", JSON.stringify({
+      changes: [
+        { op: "update", relativePath: "a.ts", find: "one\ntwo", replace: "uno" },
+        { op: "create", relativePath: "b.ts", content: "x\ny" },
+        { op: "delete", relativePath: "c.ts", expectedSha256: "sha256:one" },
+        { op: "move", relativePath: "d.ts", expectedSha256: "sha256:one", destinationPath: "e.ts" },
+      ],
+    }));
+    expect(mixed).toEqual({ summary: "4 files (+3 -3, 1 moved)", command: false });
+
+    expect(summarizeToolArguments("apply_patch", JSON.stringify({
+      changes: [{ op: "bogus", relativePath: "a.ts" }, { op: "create" }, null],
+    }))).toEqual({ summary: "3 files (+0 -0)", command: false });
   });
 
   it("uses the command text and marks it as a command", () => {
