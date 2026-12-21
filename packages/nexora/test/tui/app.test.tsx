@@ -104,6 +104,7 @@ class FakeSession implements TuiSessionPort {
   bypassToggles = 0;
   updateRuns = 0;
   readonly attached: string[] = [];
+  attachFailure: string | null = null;
   readonly pastedImages: string[] = [];
   readonly modelCommands: string[] = [];
   readonly logins: string[] = [];
@@ -416,6 +417,11 @@ class FakeSession implements TuiSessionPort {
   }
 
   attachImages(paths: readonly string[]): void {
+    if (this.attachFailure !== null) {
+      this.#view = { ...this.#view, notice: { text: this.attachFailure, tone: "danger" } };
+      this.#notify();
+      return;
+    }
     this.attached.push(...paths);
     this.#view = {
       ...this.#view,
@@ -660,6 +666,55 @@ describe("TuiApp", () => {
     await flush();
     expect(app.lastFrame()).not.toContain("attachments:");
     app.unmount();
+  });
+
+  it("attaches images via /image and /mention exactly like /attach", async () => {
+    const session = new FakeSession(baseView());
+    const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+    app.stdin.write("/image images/one.png\r");
+    await flush();
+    expect(session.attached).toEqual(["images/one.png"]);
+    expect(session.submissions).toEqual([]);
+    expect(app.lastFrame()).toContain("attachments: 1 image(s) · one.png");
+
+    app.stdin.write("/mention images/two.png\r");
+    await flush();
+    expect(session.attached).toEqual(["images/one.png", "images/two.png"]);
+    expect(session.submissions).toEqual([]);
+    expect(app.lastFrame()).toContain("attachments: 2 image(s) · one.png, two.png");
+    app.unmount();
+  });
+
+  it("explains /image and /mention without a path, keeping the input", async () => {
+    for (const command of ["/image", "/mention"]) {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+      app.stdin.write(`${command}\u001b`);
+      await flush();
+      app.stdin.write("\r");
+      await flush();
+      expect(app.lastFrame()).toContain(`! Usage: ${command} <path>`);
+      expect(app.lastFrame()).toContain(`> ${command}▌`);
+      expect(session.attached).toEqual([]);
+      expect(session.submissions).toEqual([]);
+      app.unmount();
+    }
+  });
+
+  it("shows the attach error notice for /image and /mention, like /attach", async () => {
+    for (const command of ["/image", "/mention"]) {
+      const session = new FakeSession(baseView());
+      session.attachFailure = "Image could not be read";
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+      app.stdin.write(`${command} missing.png\r`);
+      await flush();
+      expect(app.lastFrame()).toContain("! Image could not be read");
+      expect(app.lastFrame()).not.toContain("attachments:");
+      expect(session.attached).toEqual([]);
+      expect(session.submissions).toEqual([]);
+      app.unmount();
+    }
   });
 
   it("pastes a clipboard image via /paste-image without sending prompt text", async () => {
