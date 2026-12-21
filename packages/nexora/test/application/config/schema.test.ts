@@ -209,4 +209,18 @@ describe("configuration schema", () => {
       expect(() => parseConfigPatch({ tui })).toThrow(ConfigError);
     }
   });
+
+  it("accepts tui.updateCheck as an optional boolean and keeps it absent by default", () => {
+    expect(parseConfigPatch({ tui: {} }).tui).toEqual({});
+    expect(parseConfigPatch({ tui: { updateCheck: true } }).tui).toEqual({ updateCheck: true });
+    const parsed = parseConfigPatch({ tui: { updateCheck: false, alternateScreen: false } });
+    expect(parsed.tui).toEqual({ updateCheck: false, alternateScreen: false });
+    expect(parseConfigPatch(parsed)).toEqual(parsed);
+    expect(configSchema).toMatchObject({
+      properties: { tui: { properties: { updateCheck: { type: "boolean" } } } },
+    });
+    for (const updateCheck of ["false", 0, null, {}, []]) {
+      expect(() => parseConfigPatch({ tui: { updateCheck } })).toThrow(ConfigError);
+    }
+  });
 });

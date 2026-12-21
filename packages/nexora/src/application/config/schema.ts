@@ -152,6 +152,12 @@ export interface ConfigTui {
    * operator scrolls.
    */
   readonly alternateScreen?: boolean;
+  /**
+   * Check the npm registry for a newer release on startup. Absent means on;
+   * set `false` to disable the check (same effect as
+   * `NEXORA_DISABLE_UPDATE_CHECK=1`).
+   */
+  readonly updateCheck?: boolean;
 }
 
 export interface ConfigPatch {
@@ -536,6 +542,7 @@ const tuiJsonSchema: JsonValue = {
     alternateScreen: { type: "boolean" },
     // Codex spelling of `alternateScreen`.
     alternate_screen: { type: "boolean" },
+    updateCheck: { type: "boolean" },
   },
 };
 
@@ -555,7 +562,7 @@ function parseStatusLine(raw: unknown): TuiStatusItem[] {
 function parseTuiField(value: unknown): ConfigTui {
   const record = requireRecord(value);
   for (const key of Object.keys(record)) {
-    if (key === "statusLine" || key === "status_line" || key === "alternateScreen" || key === "alternate_screen") continue;
+    if (key === "statusLine" || key === "status_line" || key === "alternateScreen" || key === "alternate_screen" || key === "updateCheck") continue;
     // Recognised Codex keys get their own code; anything else is a typo.
     if (codexUnsupportedTuiKeys.has(key)) throw unsupportedKey(`tui.${key}`);
     throw new ConfigError();
@@ -570,9 +577,12 @@ function parseTuiField(value: unknown): ConfigTui {
   if (alternateSnake !== undefined && typeof alternateSnake !== "boolean") throw new ConfigError();
   if (alternateCamel !== undefined && alternateSnake !== undefined && alternateCamel !== alternateSnake) throw new ConfigError();
   const alternate = alternateCamel ?? alternateSnake;
+  const updateCheck = record["updateCheck"];
+  if (updateCheck !== undefined && typeof updateCheck !== "boolean") throw new ConfigError();
   return freeze({
     ...(items === undefined ? {} : { statusLine: items }),
     ...(alternate === undefined ? {} : { alternateScreen: alternate }),
+    ...(updateCheck === undefined ? {} : { updateCheck }),
   });
 }
 
