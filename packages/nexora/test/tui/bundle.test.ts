@@ -30,6 +30,7 @@ function view(): TuiSessionView {
     mcpLogin: null,
     skillPicker: null,
     rulePanel: null,
+    permissionsPicker: null,
     toolFocus: { active: false, id: null },
     skippedTools: [],
     scrollOffset: 0,

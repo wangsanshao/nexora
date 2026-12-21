@@ -5,7 +5,7 @@ import { render as renderInk } from "ink";
 
 import { renderTui, TuiApp, type TuiSessionPort } from "../../src/tui/app.js";
 import { CURSOR_BLINK_HALF_PERIOD_MS } from "../../src/tui/composer.js";
-import type { TuiSessionView, TuiRuleSummary, TuiSkillSummary } from "../../src/tui/session.js";
+import type { TuiSessionView, TuiPermissionTier, TuiRuleSummary, TuiSkillSummary } from "../../src/tui/session.js";
 import type { TuiMcpServerSummary } from "../../src/tui/mcp-panel.js";
 import type { TuiApprovalRequest } from "../../src/tui/approval-controller.js";
 import type { TuiThreadSummary } from "../../src/tui/catalog.js";
@@ -19,6 +19,11 @@ import { FakeStdin, FakeStdout, stripAnsi, waitForFrame } from "./render-harness
 function flush(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 60));
 }
+
+const permissionTiers: readonly TuiPermissionTier[] = [
+  { id: "interactive", label: "Ask for approval", description: "risky tools queue for confirmation", bypass: false },
+  { id: "bypass", label: "Bypass approvals", description: "auto-approve every approval request", bypass: true },
+];
 
 function baseUsage(overrides: Partial<TuiSessionView["usage"]> = {}): TuiSessionView["usage"] {
   return {
@@ -53,6 +58,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     mcpLogin: null,
     skillPicker: null,
     rulePanel: null,
+    permissionsPicker: null,
     toolFocus: { active: false, id: null },
     skippedTools: [],
     scrollOffset: 0,
@@ -150,6 +156,44 @@ class FakeSession implements TuiSessionPort {
   closeRulePanel(): void {
     this.#view = { ...this.#view, rulePanel: null };
     this.#notify();
+  }
+
+  openPermissionsPicker(): boolean {
+    const index = this.#view.bypass ? 1 : 0;
+    this.#view = { ...this.#view, permissionsPicker: { items: permissionTiers, index } };
+    this.#notify();
+    return true;
+  }
+
+  movePermissionsPicker(delta: number): boolean {
+    const picker = this.#view.permissionsPicker;
+    if (!picker || picker.items.length === 0) return false;
+    const index = Math.min(Math.max(picker.index + delta, 0), picker.items.length - 1);
+    this.#view = { ...this.#view, permissionsPicker: { items: picker.items, index } };
+    this.#notify();
+    return true;
+  }
+
+  closePermissionsPicker(): void {
+    this.#view = { ...this.#view, permissionsPicker: null };
+    this.#notify();
+  }
+
+  confirmPermissionsPicker(): boolean {
+    const picker = this.#view.permissionsPicker;
+    const item = picker?.items[picker.index];
+    if (!item) return false;
+    const bypass = item.bypass;
+    this.#view = {
+      ...this.#view,
+      permissionsPicker: null,
+      bypass,
+      notice: bypass
+        ? { text: "bypass ON — approvals auto-approved", tone: "danger" }
+        : { text: "bypass OFF — approvals require confirmation", tone: "muted" },
+    };
+    this.#notify();
+    return true;
   }
 
   toggleToolFocus(): boolean {
@@ -1874,6 +1918,83 @@ describe("TuiApp", () => {
       await flush();
       expect(app.lastFrame()).toContain("> /model ▌");
       expect(session.submissions).toEqual([]);
+      app.unmount();
+    });
+  });
+
+  describe("permissions picker", () => {
+    it("opens with /permissions, highlights the current tier and closes with Esc", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/permissions\r");
+      await flush();
+      let frame = app.lastFrame() ?? "";
+      expect(frame).toContain("permissions · 2 tier(s)");
+      expect(frame).toContain("> Ask for approval — risky tools queue for confirmation");
+      expect(frame).toContain("  Bypass approvals — auto-approve every approval request");
+      expect(frame).toContain("permissions · Enter selects");
+      expect(session.submissions).toEqual([]);
+
+      app.stdin.write("\u001b");
+      await flush();
+      frame = app.lastFrame() ?? "";
+      expect(frame).not.toContain("permissions · 2 tier(s)");
+      expect(frame).toContain("Enter sends");
+      app.unmount();
+    });
+
+    it("moves with j/k and selects Bypass approvals with Enter, sharing the bypass state", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/permissions\r");
+      await flush();
+      expect(app.lastFrame()).toContain("> Ask for approval");
+
+      app.stdin.write("j");
+      await flush();
+      expect(app.lastFrame()).toContain("> Bypass approvals");
+
+      app.stdin.write("\r");
+      await flush();
+      expect(session.view().bypass).toBe(true);
+      expect(app.lastFrame()).toContain("bypass — approvals auto-approved");
+      expect(app.lastFrame()).toContain("! bypass ON — approvals auto-approved");
+      expect(app.lastFrame()).not.toContain("permissions · 2 tier(s)");
+
+      // Reopening highlights the now-active bypass tier.
+      app.stdin.write("/permissions\r");
+      await flush();
+      expect(app.lastFrame()).toContain("> Bypass approvals");
+      app.unmount();
+    });
+
+    it("selects Ask for approval to switch bypass back off", async () => {
+      const session = new FakeSession(baseView({ bypass: true }));
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/permissions\r");
+      await flush();
+      expect(app.lastFrame()).toContain("> Bypass approvals");
+
+      app.stdin.write("k");
+      await flush();
+      app.stdin.write("\r");
+      await flush();
+      expect(session.view().bypass).toBe(false);
+      expect(app.lastFrame()).toContain("! bypass OFF — approvals require confirmation");
+      expect(app.lastFrame()).not.toContain("bypass — approvals auto-approved");
+      app.unmount();
+    });
+
+    it("explains /permissions with arguments instead of opening it", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+      app.stdin.write("/permissions now\r");
+      await flush();
+      expect(app.lastFrame()).toContain("! Usage: /permissions");
+      expect(app.lastFrame()).not.toContain("permissions · 2 tier(s)");
       app.unmount();
     });
   });

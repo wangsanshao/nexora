@@ -65,6 +65,8 @@ export interface TuiSessionView {
   readonly skillPicker: TuiSkillPickerState | null;
   /** `/rule` panel snapshot; null when closed, an empty array is "no rules". */
   readonly rulePanel: readonly TuiRuleSummary[] | null;
+  /** `/permissions` picker over the approval layer tiers; null when closed. */
+  readonly permissionsPicker: TuiPermissionsPickerState | null;
   /** Tool focus mode over the transcript's tool entries (display-only). */
   readonly toolFocus: TuiToolFocusState;
   /** Tool names dropped by the snapshot cap; empty means every tool is available. */
@@ -118,6 +120,22 @@ export interface TuiRuleSummary {
 
 export interface TuiSkillPickerState {
   readonly items: readonly TuiSkillSummary[];
+  readonly index: number;
+}
+
+/** One approval-layer tier the `/permissions` picker can select. */
+export interface TuiPermissionTier {
+  /** Stable tier id, used to distinguish the rows in tests and rendering. */
+  readonly id: "interactive" | "bypass";
+  readonly label: string;
+  readonly description: string;
+  /** The bypass state selecting this tier sets on the switch. */
+  readonly bypass: boolean;
+}
+
+/** The two approval-layer tiers; profile selection is fixed at startup (ADR-0049/PolicyEngine). */
+export interface TuiPermissionsPickerState {
+  readonly items: readonly TuiPermissionTier[];
   readonly index: number;
 }
 
@@ -279,6 +297,16 @@ export function capPartialText(text: string, maxChars: number): string {
 
 const defaultNotifyIntervalMs = 16;
 
+/**
+ * The two approval-layer tiers the `/permissions` picker exposes. The
+ * permission profile (PolicyEngine) is fixed at startup; these rows only flip
+ * the runtime approval layer between interactive confirmation and auto-approve.
+ */
+const permissionTiers: readonly TuiPermissionTier[] = Object.freeze([
+  { id: "interactive", label: "Ask for approval", description: "risky tools queue for confirmation", bypass: false },
+  { id: "bypass", label: "Bypass approvals", description: "auto-approve every approval request", bypass: true },
+]);
+
 /** Default wheel scroll speed in rows, aligned with Claude Code's `scroll-speed=3`. */
 export const defaultScrollSpeed = 3;
 /** Inclusive bounds for `/scroll-speed`; out-of-range or non-numeric values are refused. */
@@ -350,6 +378,7 @@ export class TuiSession {
   readonly #rules: readonly TuiRuleSummary[];
   #skillPicker: TuiSkillPickerState | null = null;
   #rulePanel: readonly TuiRuleSummary[] | null = null;
+  #permissionsPicker: TuiPermissionsPickerState | null = null;
   /** Tool entries the operator expanded this session, keyed by entry id. Never persisted. */
   readonly #expandedTools = new Set<string>();
   /** Whether tool focus mode is active; entered only while the surface is idle. */
@@ -437,6 +466,7 @@ export class TuiSession {
       mcpLogin: this.#mcpLogin,
       skillPicker: this.#skillPicker,
       rulePanel: this.#rulePanel,
+      permissionsPicker: this.#permissionsPicker,
       toolFocus: { active: this.#toolFocusActive, id: this.#focusedToolId },
       skippedTools: this.#client.skippedTools(),
       scrollOffset: this.#scrollOffset,
@@ -648,6 +678,61 @@ export class TuiSession {
   }
 
   /**
+   * Opens the `/permissions` picker over the two approval-layer tiers. The
+   * highlight starts on the currently active tier so the picker reflects the
+   * live state; the permission profile itself is fixed at startup and is never
+   * changed here, only the approval layer.
+   */
+  openPermissionsPicker(): boolean {
+    if (this.#closed) return false;
+    const bypass = this.#options.bypass?.bypass ?? false;
+    const index = Math.max(0, permissionTiers.findIndex((tier) => tier.bypass === bypass));
+    this.#permissionsPicker = { items: permissionTiers, index };
+    this.#notice = null;
+    this.#notify();
+    return true;
+  }
+
+  movePermissionsPicker(delta: number): boolean {
+    const picker = this.#permissionsPicker;
+    if (!picker || picker.items.length === 0) return false;
+    const index = Math.min(Math.max(picker.index + delta, 0), picker.items.length - 1);
+    this.#permissionsPicker = { items: picker.items, index };
+    this.#notify();
+    return true;
+  }
+
+  closePermissionsPicker(): void {
+    if (!this.#permissionsPicker) return;
+    this.#permissionsPicker = null;
+    this.#notify();
+  }
+
+  /**
+   * Confirms the highlighted tier and sets the bypass switch to its state. The
+   * notice mirrors `toggleBypass`, so `/permissions` and Shift+Tab stay one
+   * consistent surface. Without a wired switch the tiers are still shown but
+   * nothing changes.
+   */
+  confirmPermissionsPicker(): boolean {
+    const picker = this.#permissionsPicker;
+    const item = picker?.items[picker.index];
+    if (!item) return false;
+    this.#permissionsPicker = null;
+    const bypass = this.#options.bypass;
+    if (bypass) {
+      const enabled = bypass.set(item.bypass);
+      this.#notice = enabled
+        ? { text: "bypass ON — approvals auto-approved", tone: "danger" }
+        : { text: "bypass OFF — approvals require confirmation", tone: "muted" };
+    } else {
+      this.#notice = { text: "Permissions are fixed for this session", tone: "muted" };
+    }
+    this.#notify();
+    return true;
+  }
+
+  /**
    * Enters or exits tool focus mode. Entering requires an idle surface (no
    * modal open and no Turn running) and at least one tool entry to focus.
    * Returns true only when it entered focus mode; exiting always returns false.
@@ -754,7 +839,8 @@ export class TuiSession {
   /** True when a modal owns the keyboard, so focus mode must not start. */
   #modalOpen(view: TuiSessionView): boolean {
     return view.modelPicker !== null || view.picker !== null || view.approval !== null
-      || view.help !== null || view.mcpPanel !== null || view.skillPicker !== null || view.rulePanel !== null;
+      || view.help !== null || view.mcpPanel !== null || view.skillPicker !== null || view.rulePanel !== null
+      || view.permissionsPicker !== null;
   }
 
   /**

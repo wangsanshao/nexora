@@ -335,6 +335,77 @@ describe("TuiSession", () => {
     }
   }, 30_000);
 
+  it("opens the /permissions picker on the current tier, moves and confirms a tier", async () => {
+    const controller = new InProcessApprovalController();
+    const bypass = new BypassApprovalSwitch(controller.resolver);
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false, approval: controller, bypass });
+    try {
+      expect(session.openPermissionsPicker()).toBe(true);
+      expect(session.view().permissionsPicker).toMatchObject({ index: 0 });
+      expect(session.view().permissionsPicker?.items.map((tier) => tier.id)).toEqual(["interactive", "bypass"]);
+
+      expect(session.movePermissionsPicker(1)).toBe(true);
+      expect(session.view().permissionsPicker?.index).toBe(1);
+
+      expect(session.confirmPermissionsPicker()).toBe(true);
+      expect(session.view().permissionsPicker).toBeNull();
+      expect(session.view().bypass).toBe(true);
+      expect(session.view().notice).toMatchObject({ text: "bypass ON — approvals auto-approved", tone: "danger" });
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("highlights the bypass tier when reopened and switches back to interactive", async () => {
+    const controller = new InProcessApprovalController();
+    const bypass = new BypassApprovalSwitch(controller.resolver, { initial: true });
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false, approval: controller, bypass });
+    try {
+      expect(session.openPermissionsPicker()).toBe(true);
+      expect(session.view().permissionsPicker?.index).toBe(1);
+
+      expect(session.movePermissionsPicker(-1)).toBe(true);
+      expect(session.confirmPermissionsPicker()).toBe(true);
+      expect(session.view().bypass).toBe(false);
+      expect(session.view().notice).toMatchObject({ text: "bypass OFF — approvals require confirmation", tone: "muted" });
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("closes the /permissions picker without changing state", async () => {
+    const controller = new InProcessApprovalController();
+    const bypass = new BypassApprovalSwitch(controller.resolver);
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false, approval: controller, bypass });
+    try {
+      expect(session.openPermissionsPicker()).toBe(true);
+      session.movePermissionsPicker(1);
+      session.closePermissionsPicker();
+      expect(session.view().permissionsPicker).toBeNull();
+      expect(session.view().bypass).toBe(false);
+      expect(session.confirmPermissionsPicker()).toBe(false);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("reports a fixed session when /permissions confirms without a wired switch", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false });
+    try {
+      expect(session.openPermissionsPicker()).toBe(true);
+      expect(session.view().permissionsPicker?.index).toBe(0);
+      expect(session.confirmPermissionsPicker()).toBe(true);
+      expect(session.view().bypass).toBe(false);
+      expect(session.view().notice).toMatchObject({ text: "Permissions are fixed for this session", tone: "muted" });
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
   it("auto-approves tool calls while bypass is on", async () => {
     const workspace = tempRoot();
     const target = path.join(workspace, "a.txt");

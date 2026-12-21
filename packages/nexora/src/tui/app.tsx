@@ -158,6 +158,11 @@ export interface TuiSessionPort {
   /** Read-only `/rule` panel; optional so read-only render fakes stay small. */
   openRulePanel?(): void;
   closeRulePanel?(): void;
+  /** `/permissions` picker over the approval layer; optional so read-only render fakes stay small. */
+  openPermissionsPicker?(): boolean | void;
+  movePermissionsPicker?(delta: number): boolean | void;
+  closePermissionsPicker?(): void;
+  confirmPermissionsPicker?(): boolean | void;
   /** Tool focus mode; optional so read-only render fakes stay small. */
   toggleToolFocus?(): boolean | void;
   moveToolFocus?(delta: number): boolean | void;
@@ -694,6 +699,7 @@ function chromeRowCount(
   else if (view.help !== null) chromeRows += view.help.length + 1;
   else if (view.mcpPanel !== null) chromeRows += 2 + Math.max(1, view.mcpPanel.length);
   else if (view.rulePanel !== null) chromeRows += 2 + Math.max(1, view.rulePanel.length);
+  else if (view.permissionsPicker !== null) chromeRows += 2 + Math.max(1, view.permissionsPicker.items.length);
   else if (view.picker !== null) chromeRows += view.picker.items.length + 2;
   // Composer: a bordered box (2 rows) plus its wrapped content.
   chromeRows += 2 + composerContentRows(composer, composerCursorGlyph, columns, modalOpen, view.running);
@@ -740,7 +746,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const [slashState, setSlashState] = useState<{ readonly text: string; readonly index: number; readonly dismissed: boolean }>(
     { text: "", index: 0, dismissed: false },
   );
-  const modalOpen = view.modelPicker !== null || picker !== null || view.approval !== null || view.help !== null || view.mcpPanel !== null || view.skillPicker !== null || view.rulePanel !== null || view.toolFocus.active;
+  const modalOpen = view.modelPicker !== null || picker !== null || view.approval !== null || view.help !== null || view.mcpPanel !== null || view.skillPicker !== null || view.rulePanel !== null || view.permissionsPicker !== null || view.toolFocus.active;
 
   // Keep the blink alive while the composer owns the keyboard: a modal hides the
   // glyph, and colour off means a steady block, so only repaint for a coloured
@@ -887,6 +893,13 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
         if (name) setComposer(fromText(`$${name} `));
       }
       else if (key.escape) session.closeSkillPicker?.();
+      return;
+    }
+    if (view.permissionsPicker) {
+      if (input === "j" || key.downArrow) session.movePermissionsPicker?.(1);
+      else if (input === "k" || key.upArrow) session.movePermissionsPicker?.(-1);
+      else if (key.return || input.includes("\r")) session.confirmPermissionsPicker?.();
+      else if (key.escape) session.closePermissionsPicker?.();
       return;
     }
     if (picker) {
@@ -1049,6 +1062,15 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           session.openRulePanel?.();
           return;
         }
+        if (slash.name === "/permissions") {
+          if (slash.rest.length > 0) {
+            keepInput("Usage: /permissions");
+            return;
+          }
+          setComposer(EMPTY_COMPOSER);
+          session.openPermissionsPicker?.();
+          return;
+        }
         // A custom command expands into an ordinary user message. When it can
         // not run the input stays so it can be corrected; nothing is sent.
         const outcome = session.runCommand?.(text) ?? "unknown";
@@ -1150,6 +1172,8 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     ? "mcp · Esc closes"
     : view.rulePanel !== null
     ? "rules · Esc closes"
+    : view.permissionsPicker !== null
+    ? "permissions · Enter selects"
     : view.skillPicker !== null
     ? "skill · Enter inserts"
     : view.modelPicker !== null
@@ -1424,6 +1448,20 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
             ))
           )}
           <Text {...paint(theme, theme.tone.chrome)}>{"Esc closes"}</Text>
+        </Box>
+      )}
+      {view.permissionsPicker === null ? null : (
+        <Box flexDirection="column">
+          <Text bold {...paint(theme, theme.tone.header)}>{`permissions · ${view.permissionsPicker.items.length} tier(s)`}</Text>
+          {view.permissionsPicker.items.map((item, index) => (
+            <Text key={item.id}>
+              {truncateToColumns(
+                `${index === view.permissionsPicker!.index ? ">" : " "} ${item.label} — ${item.description}`,
+                columns,
+              )}
+            </Text>
+          ))}
+          <Text {...paint(theme, theme.tone.chrome)}>{"Enter select · Esc cancel · j/k move"}</Text>
         </Box>
       )}
       {picker === null ? null : (

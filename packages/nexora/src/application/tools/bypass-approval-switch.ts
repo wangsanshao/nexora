@@ -37,7 +37,12 @@ export class BypassApprovalSwitch {
 
   /** Flips the switch; returns the new state (true = auto-approve). */
   toggle(): boolean {
-    this.#bypass = !this.#bypass;
+    return this.set(!this.#bypass);
+  }
+
+  /** Sets the switch to `enabled`; returns the new state (true = auto-approve). */
+  set(enabled: boolean): boolean {
+    this.#bypass = enabled;
     return this.#bypass;
   }
 }
