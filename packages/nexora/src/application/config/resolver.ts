@@ -80,6 +80,7 @@ export function resolveConfig(options: ResolveConfigOptions): ResolvedConfig {
       && (raw.stateDir !== undefined || raw.provider !== undefined || raw.mcp !== undefined
         || raw.model !== undefined || raw.providers !== undefined || raw.model_provider !== undefined
         || raw.allowModelNetwork !== undefined || raw.allowMcpNetwork !== undefined
+        || raw.allowWebSearch !== undefined
         || raw.network_access !== undefined
         // Which directories nexora reads for custom commands is the user's choice (ADR-0049).
         || raw.commands !== undefined

@@ -24,13 +24,13 @@ const optionsSection = `Options:
   --accept-process-crash-durability  Acknowledge the durability tier detected for the state directory (process-crash, or os-crash covering power loss) before write tools run
   --accept-metadata-loss  Acknowledge that file ACL/xattr/timestamps may change when applying a patch
   --allow-mcp-network  Permit MCP servers reached over HTTP(S) (or persist network_access: true in the user config)
-  --allow-web-search  Permit outbound web search/fetch (web_search/web_fetch tools; uses DEEPSEEK_API_KEY; never persisted)`;
+  --allow-web-search  Permit outbound web search/fetch (web_search/web_fetch tools; uses DEEPSEEK_API_KEY; or persist allowWebSearch: true in the user config)`;
 
 const configSection = `Config:
   The user config (~/.nexora/config.jsonc or config.toml) may persist invocation consent
-  (allowModelNetwork, allowMcpNetwork / network_access) and the Codex-named
+  (allowModelNetwork, allowMcpNetwork / network_access, allowWebSearch) and the Codex-named
   policy aliases (sandbox_mode for permissionProfile, approval_policy for
-  approvalMode). A project config never grants network consent.
+  approvalMode). A project config never grants network or web search consent.
   Command line overrides (-c key=value with the config.toml keys and value
   syntax, and flags such as --model or --sandbox) rank above the environment.
   Two of them that disagree about one setting are an error. -c cannot set consent (use the dedicated

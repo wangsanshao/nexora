@@ -53,7 +53,7 @@ user 基础值 → user 的 profiles.<选中> → project 基础值 → project 
 ### 安全不变量
 
 - **profile 不是基础设施的定义处**。profile body 里出现 `stateDir`、`providers`、`mcp`、`mcp_servers` 是 `CONFIG_POLICY_VIOLATION`（任何层）：存储位置、可联网的端点与会启动进程的 server 不应因为“选了一个名字”而改变，Codex 的 `ConfigProfile` 同样没有这些键。profile 仍可以选择 user 层已定义的 provider（`model`、`model_provider`、`provider`）。
-- **consent 不进 profile**：`allowModelNetwork`、`allowMcpNetwork`、`network_access` 出现在 profile body 里是 `CONFIG_POLICY_VIOLATION`（任何层）。同意是一次调用的显式确认，不能藏在一个名字后面；顶层 consent 的行为（剥离、仅 user 层）不变。
+- **consent 不进 profile**：`allowModelNetwork`、`allowMcpNetwork`、`allowWebSearch`、`network_access` 出现在 profile body 里是 `CONFIG_POLICY_VIOLATION`（任何层）。同意是一次调用的显式确认，不能藏在一个名字后面；顶层 consent 的行为（剥离、仅 user 层）不变。
 - **项目层 profile 与顶层同规则**：项目层 profile body 里的 `provider`、`model`（对象）、`model_provider` 等项目层禁止字段是 `CONFIG_POLICY_VIOLATION`；**所有**项目 profile 都做这次检查，不论是否被选中，避免“先不报错，选中时才暴露”。
 - **权限只能收紧**：选中的项目 profile 与项目基础值各自作为一个 step，分别对项目层之前的有效配置做 `assertProjectPolicy`；profile 不能把权限放宽到项目层之前的基线之上。
 - 错误信息不含值、路径、profile 名；origins 与 `nexora config` 展示的 profile 名来自已通过 `^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$` 校验的字符串。

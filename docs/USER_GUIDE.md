@@ -516,13 +516,13 @@ Nexora 是纯 Node 实现，**没有 OS 沙箱**：
 ```bash
 export DEEPSEEK_API_KEY=sk-...
 
-# 每次 invocation 都要显式 --allow-web-search（不能由配置或项目持久化）
+# 每次 invocation 显式 --allow-web-search（或在用户配置持久化 allowWebSearch: true）
 nexora exec --allow-model-network --allow-web-search "查一下最新的 React 19 有哪些破坏性变更"
 ```
 
 开关与路由：
 
-- `--allow-web-search` 是**本次 invocation 的同意**，只能由命令行 flag 给出，**不能**由配置、环境变量或项目 trust 代替；项目配置写它会被拒绝（`CONFIG_POLICY_VIOLATION`）。
+- `--allow-web-search` 是出站确认：可由命令行 flag 给出，也可在用户配置 `~/.nexora/config.jsonc` 持久化 `allowWebSearch: true`（类比 `allowMcpNetwork`）；项目配置写它会被拒绝（`CONFIG_POLICY_VIOLATION`）。环境变量和项目 trust 不能代替。
 - 只对 `model.provider = "deepseek"` 生效。选了其它 provider 且给了 `--allow-web-search` 时，报 `web_search_unavailable_for_provider`（退出码 1），不会静默回退到 DeepSeek。
 - 一期无需额外的 `webSearch` 配置块，deepseek 自动路由；通用兜底（Tavily / Brave / SearXNG）留待后续实现（见 [ADR-0058](./adr/ADR-0058-web-search.md) 决策 5）。
 

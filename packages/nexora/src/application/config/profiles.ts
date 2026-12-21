@@ -59,7 +59,7 @@ const layerOrder = ["user", "project", "environment", "cli", "turn"] as const;
  * still *select* a provider the user layer defined.
  */
 const profileForbiddenKeys: readonly string[] = [
-  "stateDir", "providers", "mcp", "mcp_servers", "allowModelNetwork", "allowMcpNetwork", "network_access",
+  "stateDir", "providers", "mcp", "mcp_servers", "allowModelNetwork", "allowMcpNetwork", "allowWebSearch", "network_access",
   // Which directories are read as commands belongs to the installation, like stateDir.
   "commands",
 ];

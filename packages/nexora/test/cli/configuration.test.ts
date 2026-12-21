@@ -260,17 +260,28 @@ describe("provider configuration and invocation-only consent", () => {
     expect(() => read(options)).toThrow(ConfigError);
   });
 
-  it("treats --allow-web-search as an invocation-only consent, never persisted or config-settable", () => {
+  it("persists web search consent in the user layer only, and a project config cannot grant it", () => {
     const options = fixture();
     expect(read(options).allowWebSearch).toBe(false);
-    const allowed = read(options, ["--allow-web-search"]);
+    // The user layer may persist consent (like allowMcpNetwork); it never
+    // enters the effective config, its origins, or the revision hash.
+    writeConfig(options.homeDirectory, { allowWebSearch: true }, true);
+    const persisted = read(options);
+    expect(persisted.allowWebSearch).toBe(true);
+    expect(persisted.config).not.toHaveProperty("allowWebSearch");
+    expect(persisted.origins).not.toHaveProperty("allowWebSearch");
+    expect(persisted.revision).toBe(read(fixture()).revision);
+
+    const flag = fixture();
+    const allowed = read(flag, ["--allow-web-search"]);
     expect(allowed.allowWebSearch).toBe(true);
     expect(allowed.config).not.toHaveProperty("allowWebSearch");
     expect(allowed.origins).not.toHaveProperty("allowWebSearch");
-    // A project config cannot grant it: the key is rejected by the schema, and
-    // the flag never survives into `configuration.args`.
-    writeConfig(options.workspaceRoot, { allowWebSearch: true });
-    expect(() => read(options)).toThrow(ConfigError);
+
+    // A project config can never grant it.
+    const project = fixture();
+    writeConfig(project.workspaceRoot, { allowWebSearch: true });
+    expect(() => read(project)).toThrow(expect.objectContaining({ code: "CONFIG_POLICY_VIOLATION" }));
   });
 
   it.each(["", "OPENAI", " openai", "openai\n", "unsupported-secret-fixture"])("rejects invalid env provider even under a valid CLI override (%j)", (provider) => {

@@ -95,13 +95,13 @@ resolveWebSearch(当前 provider, 配置):
 1. **Prompt injection**：搜索结果/正文是 untrusted，以「带来源引用」（`[source: url]`）形式进入 context，不混入系统提示。
 2. **URL 约束**：fetch 只接受 http/https、无用户名/密码；复用 `bounded-fetch`（redirect error、credentials omit、超时）。
 3. **成本控制**：per-turn 搜索/抓取次数上限（Anthropic 有 `max_uses`，其余后端自己加 count + 次数上限），防 agent 循环搜索刷账单。
-4. **出站确认**：新增 `--allow-web-search` 开关（类比 `--allow-mcp-network`），每次 invocation 显式确认，项目配置不能开启。
+4. **出站确认**：新增 `--allow-web-search` 开关（类比 `--allow-mcp-network`），可由命令行 flag 给出，也可在用户配置持久化 `allowWebSearch: true`；项目配置不能开启。
 5. **内容上限**：搜索结果/正文大小上限，超限截断，防 context 爆炸。
 6. **redaction**：网页内容不进日志/遥测/公开 JSONL。
 
 ### 7. sideEffect 归类
 
-`web_search`/`web_fetch` 归为 `"read"`（只读网页，不产生副作用），**不是** `"network"`（network 目前是 deny，保留给真正的网络副作用）。出站由独立 `--allow-web-search` 开关控制。
+`web_search`/`web_fetch` 归为 `"read"`（只读网页，不产生副作用），**不是** `"network"`（network 目前是 deny，保留给真正的网络副作用）。出站由独立 `--allow-web-search` 开关（或用户配置 `allowWebSearch: true`）控制。
 
 ## 替代方案
 
@@ -130,8 +130,8 @@ resolveWebSearch(当前 provider, 配置):
 
 - **抽象**：`WebSearchBackend` 端口（`packages/nexora/src/ports/web-search.ts`）落地，`search()`/`fetch()` + 能力声明，同时容纳「主动 API」与「server-side tool」两种形态。
 - **DeepSeek 后端**：`DeepSeekWebSearchBackend`（`packages/nexora/src/adapters/web/deepseek-web-search.ts`）实现「主动 API」形态，调 `POST /v1/tools/search` 与 `POST /v1/tools/fetch`，复用 `DEEPSEEK_API_KEY`，走内置 `fetch`（`bounded-fetch`），无新增运行时依赖。
-- **工具**：`web_search` / `web_fetch`（`sideEffect: "read"`）已注册进 tool registry，仅在 `--allow-web-search` 开启时暴露。
-- **开关**：`--allow-web-search` 为 invocation-only consent，从不持久化、项目配置不能授予（`CONFIG_POLICY_VIOLATION`）。
+- **工具**：`web_search` / `web_fetch`（`sideEffect: "read"`）已注册进 tool registry，仅在 `--allow-web-search`（或用户配置 `allowWebSearch: true`）开启时暴露。
+- **开关**：`--allow-web-search` 为出站确认，可由 CLI flag 给出或由用户配置持久化（`allowWebSearch: true`，类比 `allowMcpNetwork`）；项目配置不能授予（`CONFIG_POLICY_VIOLATION`）。
 - **安全**：URL 约束（http/https、无内嵌凭据）、内容上限（正文/摘要截断）、来源标注（`[source: url]` / URL 回显）、成本上限（每轮 search≤5 / fetch≤10）、redaction（网页内容不进日志/遥测/公开 JSONL）。
 - **路由**：`resolveWebSearch` 一期简化为「deepseek provider → DeepSeek 后端」，其余 provider 报可读错误 `web_search_unavailable_for_provider`。
 - **contract tests**：`web-search-tool.test.ts` / `web-fetch-tool.test.ts` / `provider-runtime.test.ts` 覆盖路由选择、URL 约束、次数上限、来源标注与错误码映射，全部不真联网。

@@ -208,6 +208,8 @@ export interface ConfigPatch {
   readonly allowModelNetwork?: boolean;
   /** Invocation consent for MCP servers reached over HTTP(S). User layer only. */
   readonly allowMcpNetwork?: boolean;
+  /** Invocation consent for outbound web search/fetch (ADR-0058). User layer only. */
+  readonly allowWebSearch?: boolean;
   /** MCP servers from the user layer; validated by the MCP document parser. */
   readonly mcp?: McpConfig;
   /** Provider/model selection; supersedes `provider` + `modelName` (ADR-0045). */
@@ -850,6 +852,7 @@ const fields: Readonly<Record<string, Definition>> = {
   network_access: { type: "boolean" },
   allowModelNetwork: { type: "boolean" },
   allowMcpNetwork: { type: "boolean" },
+  allowWebSearch: { type: "boolean" },
   mcp: { type: "custom", jsonSchema: mcpJsonSchema, parse: parseMcpField },
   mcp_servers: { type: "custom", jsonSchema: mcpServersJsonSchema, parse: parseMcpServersField },
   model: {
@@ -1118,7 +1121,7 @@ export function mapPolicyAliases(patch: ConfigPatch): ConfigPatch {
 }
 
 /** Consent is not configuration: it must not enter the effective config or revision. */
-const invocationConsentKeys = new Set(["allowModelNetwork", "allowMcpNetwork", "network_access"]);
+const invocationConsentKeys = new Set(["allowModelNetwork", "allowMcpNetwork", "allowWebSearch", "network_access"]);
 
 export function stripInvocationConsent(patch: ConfigPatch): ConfigPatch {
   const output: Record<string, unknown> = {};

@@ -99,7 +99,7 @@ export async function createProviderRuntime(input: {
   readonly forceDangerousPolicy?: boolean;
   /** Registers the structured `node_exec` process tool (opt-in; requires dangerous-host-access + on-risk approval). */
   readonly allowNodeExec?: boolean;
-  /** Registers the web_search/web_fetch tools (opt-in; requires --allow-web-search). */
+  /** Registers the web_search/web_fetch tools (opt-in; requires --allow-web-search or user config allowWebSearch). */
   readonly allowWebSearch?: boolean;
   /** Tools assembled outside the built-ins, such as MCP servers. */
   readonly extraTools?: readonly ToolDefinition[];

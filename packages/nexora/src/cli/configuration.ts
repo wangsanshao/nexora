@@ -89,9 +89,10 @@ export function readCliConfiguration(
     dangerouslyBypassApprovals: parsed.dangerouslyBypassApprovals,
     ...(parsed.mcpConfigPath === undefined ? {} : { mcpConfigPath: parsed.mcpConfigPath }),
     allowMcpNetwork: parsed.allowMcpNetwork || user?.allowMcpNetwork === true || user?.network_access === true,
-    // Web search is a stricter, invocation-only consent: never inheritable from
-    // user or project configuration and never persisted (ADR-0058).
-    allowWebSearch: parsed.allowWebSearch,
+    // Web search consent follows the MCP network rule: only the user layer may
+    // persist it; a project config cannot grant it (the resolver rejects it)
+    // and the CLI flag is never persisted on its own (ADR-0058).
+    allowWebSearch: parsed.allowWebSearch || user?.allowWebSearch === true,
   };
 }
 

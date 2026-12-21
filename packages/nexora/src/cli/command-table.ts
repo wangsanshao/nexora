@@ -310,8 +310,8 @@ export function prepareCommand(
           dangerouslyBypassApprovals: configuration.dangerouslyBypassApprovals,
           ...(configuration.mcpConfigPath ? { mcpConfigPath: configuration.mcpConfigPath } : {}),
           allowMcpNetwork: options.allowMcpNetwork === true || configuration.allowMcpNetwork,
-          // Invocation-only: strictly CLI-flag driven, never persisted and never
-          // inheritable from a caller or configuration.
+          // Layered consent: CLI flag or user config (allowWebSearch), never
+          // inherited from a caller override; a project config cannot grant it.
           allowWebSearch: configuration.allowWebSearch,
         },
       };

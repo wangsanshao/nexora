@@ -68,7 +68,7 @@ nexora 更严，且**不静默剔除**（见 ADR-0016）：项目层禁止 `prov
 | `mcp_servers` | `map<id, McpServerConfig>` | ✓ | 别名映射（子集） | → `mcp.servers`，见 §4；仅用户层 |
 | `tui` | `Tui` | ✓ | 别名映射（子集） | 仅 `status_line` ↔ `statusLine`；其余子键 `需新增能力`，见 §5 |
 | `approvals_reviewer` | `user`(默认)/`auto_review` | ✓ | 已支持（仅 `user`） | `user` 即 nexora 唯一行为，接受且不产生状态；`auto_review` 报 `CONFIG_UNSUPPORTED_KEY` |
-| `web_search` | `disabled`/`cached`(默认)/`indexed`/`live` | ✓ | 已支持（仅 `disabled`） | nexora 无 web search，等价 `disabled`；其余值报 `CONFIG_UNSUPPORTED_KEY` |
+| `web_search` | `disabled`/`cached`(默认)/`indexed`/`live` | ✓ | 已支持（仅 `disabled`） | nexora 的联网搜索由 `--allow-web-search` 或用户配置 `allowWebSearch: true` 控制；Codex 该键只接受 `disabled`，其余值报 `CONFIG_UNSUPPORTED_KEY` |
 | `profile` | string | ✗ | 已支持（ADR-0046） | 选择 `profiles` 里的一项；user/environment/cli 可选，**项目层写入报 `CONFIG_POLICY_VIOLATION`**；不进有效配置。见 §3.5 |
 | `profiles` | `map<name, ConfigProfile>` | ✗ | 已支持（ADR-0046） | 仅 user 与项目层可定义；每项是“部分配置”，在定义它的层内作为一次预合并。见 §3.5 |
 | `model_reasoning_effort` | `none/minimal/low/medium(默认)/high/xhigh/max/ultra/persistent` + 自定义字符串（`openai_models.rs:74`） | ✓ | 别名映射（封闭枚举） | → `modelParameters.reasoning.effort`，Responses 请求体 `reasoning.effort`。自定义字符串（Codex `Custom`）**待核/不接受**（`CONFIG_INVALID`）。仅 Responses 传输，见 §7 |
@@ -136,7 +136,7 @@ Codex 依据：`config/src/profile_toml.rs`（`ConfigProfile`，`deny_unknown_fi
 | 位置 | 层内预合并，不是新层：user 基础 → user profile → project 基础 → project profile → environment → cli → turn |
 | 选择 | `resolveConfig({ profileOverride })`（CLI `--profile` / `-c profile=`，由 cli-align 接入）＞ cli/environment patch 的 `profile` ＞ user 层 `profile`；名字在 user/project 的 `profiles` 里各自查找，都没有 → `CONFIG_INVALID` |
 | 项目层 | 可定义 `profiles`，**不可选择**（`profile` → `CONFIG_POLICY_VIOLATION`）；profile 内的项目层禁止字段（`provider`、对象 `model`、`model_provider` 等）无论是否选中都 `CONFIG_POLICY_VIOLATION`；选中的项目 profile 与项目基础值各自受“权限只能收紧”约束。比 Codex 的静默剔除更严 |
-| 可用键 | 当前顶层字段表（含 Codex 别名，`profile`/`profiles` 除外）；`stateDir`、`providers`、`mcp`、`mcp_servers`、`allowModelNetwork`、`allowMcpNetwork`、`network_access` 在 profile 内一律 `CONFIG_POLICY_VIOLATION`；Codex 的其余不支持键 → `CONFIG_UNSUPPORTED_KEY`；嵌套 `profile(s)`、未知键 → `CONFIG_INVALID` |
+| 可用键 | 当前顶层字段表（含 Codex 别名，`profile`/`profiles` 除外）；`stateDir`、`providers`、`mcp`、`mcp_servers`、`allowModelNetwork`、`allowMcpNetwork`、`allowWebSearch`、`network_access` 在 profile 内一律 `CONFIG_POLICY_VIOLATION`；Codex 的其余不支持键 → `CONFIG_UNSUPPORTED_KEY`；嵌套 `profile(s)`、未知键 → `CONFIG_INVALID` |
 | 上限 | 名字 `^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`；至多 16 个 profile；其余沿用 128 KiB / 32 层 / 4096 节点 |
 | 有效配置 | `profile`/`profiles` 不进 `EffectiveConfig`；revision 是展开后有效值的 hash；`origins[key]` 为 `{layer, profile?}`；`ResolvedConfig.profile = {name, source, layers}`，`nexora config` 输出 `profile` |
 | 与 `projects` | 无交互：profile 不参与信任，信任仍绑定内容 hash（ADR-0016） |
@@ -207,7 +207,7 @@ nexora 原生仅有 `tui.statusLine`（底栏条目，封闭枚举）。
 ## 8. 命令行覆盖（`-c`、`--sandbox`、`--ask-for-approval`）
 
 - `-c key=value` / `--config key=value`（可重复，仅 `exec`/`tui`/`app-server`）与 Codex 一致：按第一个 `=` 分割，key 为点路径，value 先按 TOML 值解析（`parseTomlValue`），失败则取去掉首尾引号的字符串。同键后者覆盖。结果是 CLI 层补丁，经 `parseConfigPatch`（与文件同一套 schema、别名折叠与 `CONFIG_UNSUPPORTED_KEY` 词表），逐叶 origin 为 `cli`，优先级高于环境变量。
-- `-c` 视为用户显式调用，可设置 `provider`、`model`、`mcp_servers` 等用户层字段；不能设置 consent（`allowModelNetwork`/`allowMcpNetwork`/`network_access` → `CONFIG_POLICY_VIOLATION`，仍只走 `--allow-model-network`/`--allow-mcp-network`/用户配置）。项目层文件的禁止字段与“权限只能收紧”检查先于 CLI 层执行，不会被 `-c` 掩盖。
+- `-c` 视为用户显式调用，可设置 `provider`、`model`、`mcp_servers` 等用户层字段；不能设置 consent（`allowModelNetwork`/`allowMcpNetwork`/`allowWebSearch`/`network_access` → `CONFIG_POLICY_VIOLATION`，仍只走 `--allow-model-network`/`--allow-mcp-network`/`--allow-web-search`/用户配置）。项目层文件的禁止字段与“权限只能收紧”检查先于 CLI 层执行，不会被 `-c` 掩盖。
 - `--sandbox <read-only|workspace-write|danger-full-access>`、`--ask-for-approval <untrusted|on-request|on-failure>` 等价于 `sandbox_mode`/`approval_policy`；`never` 与 `granular` 报 `CONFIG_UNSUPPORTED_KEY key=approval_policy`，其它取值 `CONFIG_INVALID`。重复 flag、缺值、含 `\0` 报 `CONFIG_INVALID`；`-c` 可重复。
 - 同一设置同时由 `-c` 与专用 flag（含 alias/canonical 互换，如 `--sandbox` 与 `-c permissionProfile=`）给出且取值不同 → `cli_override_conflict`，不静默择一。`--allow-apply-patch` 隐含 workspace-write；与显式的非 workspace-write 的 CLI 层沙箱（`--sandbox`、`-c sandbox_mode/permissionProfile`）冲突 → `allow_apply_patch_sandbox_conflict`。用户/项目层配置里的沙箱不算“显式 CLI 选择”（保持原有行为）。
 - `--profile <name>` 与 `-c profile=<name>` 等价，选择 `profiles.<name>`（ADR-0046）；两者取值不同 → `cli_override_conflict`。`profiles.*` 在命令行层不能定义（resolve 阶段报 `CONFIG_POLICY_VIOLATION`）：profile 表只能写在 user / project 配置文件里。

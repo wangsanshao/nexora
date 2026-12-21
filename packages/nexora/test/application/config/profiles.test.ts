@@ -217,6 +217,7 @@ describe("what a profile can not carry", () => {
     ["a fully disabled mcp_servers", { mcp_servers: { alpha: { command: "node", enabled: false } } }],
     ["allowModelNetwork", { allowModelNetwork: true }],
     ["allowMcpNetwork", { allowMcpNetwork: true }],
+    ["allowWebSearch", { allowWebSearch: true }],
     ["network_access", { network_access: true }],
   ])("rejects %s in a user profile, selected or not", (_name, body) => {
     const user = parseConfigPatch({ profiles: { p: body } });
