@@ -485,6 +485,72 @@ Nexora 是纯 Node 实现，**没有 OS 沙箱**：
 - 同用户下的恶意本地进程竞态（TOCTOU）首版不防御（见 `THREAT_MODEL.md` §3.3）。
 - 所有风险副作用（写文件、进程、网络）最终都经过策略 + 审批，这是唯一安全网。
 
+### 5.7 联网搜索（`web_search` / `web_fetch`）
+
+联网搜索让模型获取实时信息（最新文档、依赖变更、错误排查、时效性事实），通过两个只读工具暴露给模型：
+
+| 工具 | 作用 | 结果 |
+| --- | --- | --- |
+| `web_search` | 在网页索引中发现候选 URL，返回候选 + 标题 + 摘要 | 带来源标注（`[source: url]`）的结果列表 |
+| `web_fetch` | 抓取选中的具体页面（http/https），剥离样式转 Markdown | 带来源标注（URL 回显）的正文 |
+
+一期只有 **DeepSeek 后端**：`web_search`/`web_fetch` 复用模型已有的 `DEEPSEEK_API_KEY` 调 DeepSeek 官方 Search/Fetch API，**无需额外注册或额外 key**。其它 provider 一期报错（见下方错误码）。
+
+**用法**（deepseek 场景）：
+
+```jsonc
+// ~/.nexora/config.jsonc
+{
+  "schemaVersion": 1,
+  "model": { "provider": "deepseek", "id": "deepseek-chat" },
+  "providers": {
+    "deepseek": {
+      "kind": "openai-chat",
+      "baseUrl": "https://api.deepseek.com/v1",
+      "models": [{ "id": "deepseek-chat", "contextWindowTokens": 65536 }]
+    }
+  }
+}
+```
+
+```bash
+export DEEPSEEK_API_KEY=sk-...
+
+# 每次 invocation 都要显式 --allow-web-search（不能由配置或项目持久化）
+nexora exec --allow-model-network --allow-web-search "查一下最新的 React 19 有哪些破坏性变更"
+```
+
+开关与路由：
+
+- `--allow-web-search` 是**本次 invocation 的同意**，只能由命令行 flag 给出，**不能**由配置、环境变量或项目 trust 代替；项目配置写它会被拒绝（`CONFIG_POLICY_VIOLATION`）。
+- 只对 `model.provider = "deepseek"` 生效。选了其它 provider 且给了 `--allow-web-search` 时，报 `web_search_unavailable_for_provider`（退出码 1），不会静默回退到 DeepSeek。
+- 一期无需额外的 `webSearch` 配置块，deepseek 自动路由；通用兜底（Tavily / Brave / SearXNG）留待后续实现（见 [ADR-0058](./adr/ADR-0058-web-search.md) 决策 5）。
+
+成本与次数上限：
+
+- DeepSeek Search/Fetch 按 **$0.75/1000 成功请求**计费（复用模型 key，无额外订阅）。
+- 每次 Turn 有次数上限：`web_search` 最多 **5** 次、`web_fetch` 最多 **10** 次（两个工具共享同一份预算，按 invocation 计数）。超限时工具返回错误码，不会继续外呼刷账单。
+
+安全（ADR-0058 决策 6）：
+
+- `sideEffect` 归为 `read`（只读网页，不产生副作用），**不是** `network`；出站由独立 `--allow-web-search` 开关控制。
+- `web_fetch` 只接受 http/https 且无内嵌用户名/密码的 URL，复用 `bounded-fetch`（redirect error、credentials omit、超时）。
+- 搜索结果/正文有大小上限，超限截断；内容以「带来源引用」形式进入 context，不混入系统提示。
+- 网页内容**不进**本地日志、遥测或公开 JSONL（redaction）。
+
+错误码：
+
+| 错误码 | 含义 |
+| --- | --- |
+| `web_search_unavailable_for_provider` | 选了非 deepseek provider，一期无对应搜索后端 |
+| `web_search_credential_missing` | `DEEPSEEK_API_KEY` 缺失或不可用 |
+| `web_search_http_error` | DeepSeek API 返回非 2xx |
+| `web_search_invalid_response` | API 响应格式非法 |
+| `web_search_aborted` | 请求被取消或超时 |
+| `web_search_limit_exceeded` | 本轮 `web_search` 次数超上限（5 次） |
+| `web_fetch_limit_exceeded` | 本轮 `web_fetch` 次数超上限（10 次） |
+| `web_search_failed` / `web_fetch_failed` | 后端调用失败 |
+
 ---
 
 ## 6. MCP 扩展

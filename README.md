@@ -7,6 +7,7 @@
 - 三种使用方式：交互式 TUI、headless `exec`、版本化 JSONL 输出（`jsonl/v1`）
 - 多 Provider：OpenAI Responses、Chat Completions（OpenAI 兼容）、Anthropic Messages
 - MCP 工具生态：stdio 与 Streamable HTTP（含 OAuth 授权）
+- 联网搜索（DeepSeek 后端）：`web_search`/`web_fetch` 工具，`--allow-web-search` 开关
 - 默认只读；写文件、进程、网络等副作用需显式开关，统一经过权限、审批与取消
 - JSONL 会话事实源 + SQLite 可重建索引，支持崩溃恢复
 - 本地结构化日志（默认关闭）、opt-in 遥测、只读诊断 `doctor`

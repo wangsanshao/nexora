@@ -29,7 +29,7 @@ export function formatCliError(error: unknown): string {
   if (oauthFailure !== undefined) return oauthFailure;
   if (error instanceof ModelProviderError) {
     const code = "code" in error.failure ? error.failure.code : error.failure.kind;
-    return typeof code === "string" && /^(?:credential_(?:missing|unavailable|interaction_required|denied|timeout|invalid|candidate_failure)|model_network_not_allowed|openai_model_required|provider_runtime_unavailable|aborted)$/.test(code)
+    return typeof code === "string" && /^(?:credential_(?:missing|unavailable|interaction_required|denied|timeout|invalid|candidate_failure)|model_network_not_allowed|openai_model_required|provider_runtime_unavailable|web_search_unavailable_for_provider|aborted)$/.test(code)
       ? code : "model_request_failed";
   }
   const messages: string[] = [];

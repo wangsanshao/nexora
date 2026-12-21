@@ -51,6 +51,21 @@ function liveInput(modelName = "gpt-runtime-test") {
   return runtimeInput({ provider: "openai", modelName });
 }
 
+function deepseekWebSearchInput() {
+  const base = runtimeInput({
+    model: { provider: "deepseek", id: "deepseek-chat" },
+    providers: {
+      deepseek: {
+        kind: "openai-chat",
+        baseUrl: "https://api.deepseek.example/v1",
+        credential: { env: "DEEPSEEK_API_KEY" },
+        models: [{ id: "deepseek-chat" }],
+      },
+    },
+  });
+  return { ...base, environment: { DEEPSEEK_API_KEY: secret } };
+}
+
 function credentialSource(): CredentialProvider {
   return {
     status: vi.fn(() => ({ source: "injected", status: "available", keychain: "unavailable" }) as const),
@@ -161,26 +176,28 @@ describe("createProviderRuntime", () => {
       .toEqual({ outcome: "deny", reasonCode: "write_tool_not_allowed" });
   });
 
-  it("registers web_search/web_fetch only when --allow-web-search is granted", async () => {
-    const input = liveInput();
-    const readOnly = await createProviderRuntime({
-      ...input,
-      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
-    });
+  it("registers web_search/web_fetch only when --allow-web-search is granted for a deepseek model", async () => {
+    const input = deepseekWebSearchInput();
+    const readOnly = await createProviderRuntime(input);
     const readOnlyNames = readOnly.tools.snapshot().entries.map((entry) => entry.name);
     expect(readOnlyNames).not.toContain("web_search");
     expect(readOnlyNames).not.toContain("web_fetch");
 
-    const enabled = await createProviderRuntime({
-      ...input,
-      allowWebSearch: true,
-      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
-    });
+    const enabled = await createProviderRuntime({ ...input, allowWebSearch: true });
     const names = enabled.tools.snapshot().entries.map((entry) => entry.name);
     expect(names).toContain("web_search");
     expect(names).toContain("web_fetch");
     expect(enabled.tools.snapshot().resolve("web_search")).toMatchObject({ sideEffect: "read", backend: { kind: "web-search" } });
     expect(enabled.tools.snapshot().resolve("web_fetch")).toMatchObject({ sideEffect: "read", backend: { kind: "web-search" } });
+  });
+
+  it("rejects --allow-web-search for a non-deepseek provider with a readable error", async () => {
+    const input = liveInput();
+    await expectFailure(createProviderRuntime({
+      ...input,
+      allowWebSearch: true,
+      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
+    }), { kind: "protocol", code: "web_search_unavailable_for_provider", requestId: null });
   });
 
   it("rejects missing network consent before touching credential or stream seams", async () => {

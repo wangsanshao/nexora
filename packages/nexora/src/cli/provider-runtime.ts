@@ -245,6 +245,11 @@ export async function createProviderRuntime(input: {
     }));
   }
   if (input.allowWebSearch === true) {
+    // ADR-0058 决策 3：一期只有 DeepSeek 后端，路由简化为「deepseek provider
+    // → DeepSeek 后端」，其余 provider 报可读错误，而不是静默回退到 DeepSeek。
+    if (effective.model?.provider !== "deepseek") {
+      throw protocolFailure("web_search_unavailable_for_provider");
+    }
     // Web search reuses the DeepSeek key (or `providers.deepseek.credential.env`)
     // independently of the model provider: zero extra registration (ADR-0058).
     const environment = input.environment ?? process.env;

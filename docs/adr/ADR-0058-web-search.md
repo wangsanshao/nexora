@@ -126,7 +126,17 @@ resolveWebSearch(当前 provider, 配置):
 
 ## 验证
 
-（实现后补充）用 fixture 驱动 contract tests（不真联网）验证：路由选择正确、URL 约束、内容上限、来源标注、成本上限；`pnpm verify:pack` 依赖 allowlist 不变（不新增运行时依赖，用内置 fetch）。
+一期已完成（2026-12），contract tests 不真联网通过：
+
+- **抽象**：`WebSearchBackend` 端口（`packages/nexora/src/ports/web-search.ts`）落地，`search()`/`fetch()` + 能力声明，同时容纳「主动 API」与「server-side tool」两种形态。
+- **DeepSeek 后端**：`DeepSeekWebSearchBackend`（`packages/nexora/src/adapters/web/deepseek-web-search.ts`）实现「主动 API」形态，调 `POST /v1/tools/search` 与 `POST /v1/tools/fetch`，复用 `DEEPSEEK_API_KEY`，走内置 `fetch`（`bounded-fetch`），无新增运行时依赖。
+- **工具**：`web_search` / `web_fetch`（`sideEffect: "read"`）已注册进 tool registry，仅在 `--allow-web-search` 开启时暴露。
+- **开关**：`--allow-web-search` 为 invocation-only consent，从不持久化、项目配置不能授予（`CONFIG_POLICY_VIOLATION`）。
+- **安全**：URL 约束（http/https、无内嵌凭据）、内容上限（正文/摘要截断）、来源标注（`[source: url]` / URL 回显）、成本上限（每轮 search≤5 / fetch≤10）、redaction（网页内容不进日志/遥测/公开 JSONL）。
+- **路由**：`resolveWebSearch` 一期简化为「deepseek provider → DeepSeek 后端」，其余 provider 报可读错误 `web_search_unavailable_for_provider`。
+- **contract tests**：`web-search-tool.test.ts` / `web-fetch-tool.test.ts` / `provider-runtime.test.ts` 覆盖路由选择、URL 约束、次数上限、来源标注与错误码映射，全部不真联网。
+
+尚未完成（因此维持 Proposed，未升 Accepted）：通用兜底（Tavily / Brave / SearXNG）、server-side tool 形态（OpenAI / Anthropic）与多 provider 路由。
 
 ## 复审条件
 
