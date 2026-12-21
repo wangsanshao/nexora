@@ -46,6 +46,13 @@ export interface ResolvedWorkspacePath extends ResolvedWorkspaceDirectory {
   readonly nlink: number;
 }
 
+export interface ResolvedAbsentWorkspacePath {
+  readonly inputPath: string;
+  readonly absolutePath: string;
+  readonly realPath: string;
+  readonly relativePath: string;
+}
+
 export interface WorkspaceDirectoryEntry {
   readonly path: string;
   readonly type: "directory" | "file";
@@ -133,6 +140,59 @@ export class WorkspacePathResolver {
 
   snapshotResolvedDirectory(inputPath: string, signal?: AbortSignal): ResolvedWorkspaceDirectory {
     return this.resolveDirectory(inputPath, signal);
+  }
+
+  /**
+   * Resolve a path that must not exist yet (create targets and move
+   * destinations), while still rejecting absolute paths, symlink components
+   * and paths that escape the workspace. Missing parent directories report
+   * `not_found`; an existing target reports `target_exists`.
+   */
+  resolveAbsent(inputPath: string, signal?: AbortSignal): ResolvedAbsentWorkspacePath {
+    signal?.throwIfAborted();
+    assertSameIdentity(identity(assertDirectoryNoSymlink(this.#workspaceRoot, "workspace_root_invalid")), this.#rootIdentity);
+    assertSameIdentity(identity(assertDirectoryNoSymlink(this.#cwd, "cwd_invalid")), this.#cwdIdentity);
+    if (inputPath.length === 0 || inputPath.includes("\0")) {
+      throw new WorkspacePathResolutionError("path_empty", "path must be non-empty and contain no NUL");
+    }
+    if (path.isAbsolute(inputPath)) throw new WorkspacePathResolutionError("absolute_path_not_allowed", "absolute paths are not allowed");
+    const absolutePath = path.resolve(this.#cwd, inputPath);
+    if (!isInsideOrEqual(absolutePath, this.#workspaceRoot)) {
+      throw new WorkspacePathResolutionError("path_outside_workspace", "path escapes the workspace root");
+    }
+    const segments = path.relative(this.#workspaceRoot, absolutePath).split(path.sep).filter((segment) => segment !== "" && segment !== ".");
+    if (segments.length === 0) throw new WorkspacePathResolutionError("target_exists", "target path already exists");
+    let current = this.#workspaceRoot;
+    for (let index = 0; index < segments.length; index++) {
+      signal?.throwIfAborted();
+      current = path.join(current, segments[index]!);
+      let stat;
+      try {
+        stat = lstatSync(current);
+      } catch (error) {
+        if (isNotFound(error)) {
+          if (index !== segments.length - 1) throw new WorkspacePathResolutionError("not_found", "parent directory does not exist", { cause: error });
+          break;
+        }
+        throw error;
+      }
+      if (stat.isSymbolicLink()) throw new WorkspacePathResolutionError("symlink_not_allowed", "symlinks are not allowed in workspace paths");
+      if (index === segments.length - 1) throw new WorkspacePathResolutionError("target_exists", "target path already exists");
+      if (!stat.isDirectory()) throw new WorkspacePathResolutionError("not_directory", "parent path must be a directory");
+    }
+    let parentRealPath: string;
+    try { parentRealPath = realpathSync.native(path.dirname(absolutePath)); } catch (error) {
+      if (isNotFound(error)) throw new WorkspacePathResolutionError("not_found", "parent directory does not exist", { cause: error });
+      throw error;
+    }
+    if (!isInsideOrEqual(parentRealPath, this.#workspaceRootRealPath)) {
+      throw new WorkspacePathResolutionError("path_outside_workspace", "realpath escapes the workspace root");
+    }
+    const realPath = path.join(parentRealPath, path.basename(absolutePath));
+    if (!isInsideOrEqual(realPath, this.#workspaceRootRealPath)) {
+      throw new WorkspacePathResolutionError("path_outside_workspace", "realpath escapes the workspace root");
+    }
+    return { inputPath, absolutePath, realPath, relativePath: this.#relativeFromRealPath(realPath) };
   }
 
   revalidateResolvedDirectory(snapshot: ResolvedWorkspaceDirectory, signal?: AbortSignal): void {

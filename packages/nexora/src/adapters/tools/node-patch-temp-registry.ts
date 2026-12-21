@@ -3,8 +3,12 @@ import { closeSync, constants, fchmodSync, fchownSync, fstatSync, fsyncSync, lst
 import path from "node:path";
 import { readBoundedWorkspaceFile, WorkspacePathResolver, type PatchPreimage, type WorkspaceFileIdentity } from "./workspace-path-resolver.js";
 
+export type PatchRecordOperation = "update" | "create" | "delete" | "move";
+
 export interface PatchTempRecord {
   readonly version: 1;
+  /** Missing on legacy records and therefore interpreted as `"update"`. */
+  readonly operation?: PatchRecordOperation;
   readonly operationId: string;
   readonly phase: "reserved" | "temp_synced";
   readonly targetPath: string;
@@ -14,6 +18,8 @@ export interface PatchTempRecord {
   readonly preimageSha256: string;
   readonly postimageSha256: string;
   readonly temporaryIdentity?: WorkspaceFileIdentity;
+  /** Present only for `"move"`: the workspace path the source is renamed to. */
+  readonly destinationPath?: string;
 }
 
 export interface PatchRegistryHooks {
@@ -28,6 +34,7 @@ const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-
 const digestPattern = /^sha256:[0-9a-f]{64}$/;
 const recordCap = 16 * 1024;
 const maxRegistryEntries = 256;
+const emptyDigest = hash(new Uint8Array(0));
 
 // Recovery is caller-directed by exact operation ID; it never replays a patch.
 export class NodePatchTempRegistry {
@@ -58,6 +65,70 @@ export class NodePatchTempRegistry {
       temporaryPath: path.join(path.dirname(targetPath), `.nexora-patch-${path.basename(targetPath)}.${operationId}.tmp`),
       relativePath: preimage.relativePath, targetIdentity: fileIdentity(preimage),
       preimageSha256: preimage.sha256, postimageSha256,
+    };
+    this.#writeRecord(record);
+    this.#hooks.afterReservation?.(record);
+    return record;
+  }
+
+  reserveCreate(relativePath: string, postimageSha256: string, operationId: string = randomUUID(), templateIdentity?: WorkspaceFileIdentity): PatchTempRecord {
+    assertOperationId(operationId);
+    if (!digestPattern.test(postimageSha256)) throw new Error("Invalid patch postimage hash");
+    const absent = this.#resolver.resolveAbsent(relativePath);
+    this.#ensureDirectory();
+    this.#assertCapacity(1);
+    if (tryLstat(this.#recordPath(operationId))) throw new Error("Patch operation already has a temp record");
+    const targetPath = absent.realPath;
+    const defaultIdentity: WorkspaceFileIdentity = {
+      device: "0", inode: "1", mode: 0o644,
+      uid: String(process.getuid?.() ?? 0), gid: String(process.getgid?.() ?? 0),
+    };
+    const targetIdentity = templateIdentity ? fileIdentity(templateIdentity) : defaultIdentity;
+    validateIdentity(targetIdentity);
+    const record: PatchTempRecord = {
+      version: 1, operation: "create", operationId, phase: "reserved", targetPath,
+      temporaryPath: path.join(path.dirname(targetPath), `.nexora-patch-${path.basename(targetPath)}.${operationId}.tmp`),
+      relativePath: absent.relativePath, targetIdentity,
+      preimageSha256: emptyDigest, postimageSha256,
+    };
+    this.#writeRecord(record);
+    this.#hooks.afterReservation?.(record);
+    return record;
+  }
+
+  reserveDelete(preimage: PatchPreimage, operationId: string = randomUUID()): PatchTempRecord {
+    assertOperationId(operationId);
+    this.#resolver.revalidatePatchPreimage({ ...preimage, inputPath: preimage.relativePath });
+    this.#ensureDirectory();
+    this.#assertCapacity(1);
+    if (tryLstat(this.#recordPath(operationId))) throw new Error("Patch operation already has a temp record");
+    const targetPath = preimage.realPath;
+    const record: PatchTempRecord = {
+      version: 1, operation: "delete", operationId, phase: "reserved", targetPath,
+      temporaryPath: path.join(path.dirname(targetPath), `.nexora-patch-${path.basename(targetPath)}.${operationId}.tmp`),
+      relativePath: preimage.relativePath, targetIdentity: fileIdentity(preimage),
+      preimageSha256: preimage.sha256, postimageSha256: preimage.sha256,
+    };
+    this.#writeRecord(record);
+    this.#hooks.afterReservation?.(record);
+    return record;
+  }
+
+  reserveMove(preimage: PatchPreimage, destinationRelativePath: string, operationId: string = randomUUID()): PatchTempRecord {
+    assertOperationId(operationId);
+    this.#resolver.revalidatePatchPreimage({ ...preimage, inputPath: preimage.relativePath });
+    const destination = this.#resolver.resolveAbsent(destinationRelativePath);
+    if (destination.realPath === preimage.realPath) throw new Error("Patch move destination equals source");
+    this.#ensureDirectory();
+    this.#assertCapacity(1);
+    if (tryLstat(this.#recordPath(operationId))) throw new Error("Patch operation already has a temp record");
+    const targetPath = preimage.realPath;
+    const record: PatchTempRecord = {
+      version: 1, operation: "move", operationId, phase: "reserved", targetPath,
+      temporaryPath: path.join(path.dirname(targetPath), `.nexora-patch-${path.basename(targetPath)}.${operationId}.tmp`),
+      relativePath: preimage.relativePath, targetIdentity: fileIdentity(preimage),
+      preimageSha256: preimage.sha256, postimageSha256: preimage.sha256,
+      destinationPath: destination.realPath,
     };
     this.#writeRecord(record);
     this.#hooks.afterReservation?.(record);
@@ -96,25 +167,79 @@ export class NodePatchTempRegistry {
   assertPublishable(record: PatchTempRecord): WorkspaceFileIdentity {
     this.#validateRecord(record);
     this.#assertRecorded(record);
-    if (record.phase !== "temp_synced" || !record.temporaryIdentity) throw new Error("Patch temp has not been durably recorded");
+    const operation = recordOperation(record);
+    if (operation === "update" || operation === "delete") {
+      if (record.phase !== "temp_synced" || !record.temporaryIdentity) throw new Error("Patch temp has not been durably recorded");
+      this.#assertFile(record.targetPath, record.targetIdentity, record.preimageSha256);
+      this.#assertFile(record.temporaryPath, record.temporaryIdentity, record.postimageSha256);
+      return record.temporaryIdentity;
+    }
+    if (operation === "create") {
+      if (record.phase !== "temp_synced" || !record.temporaryIdentity) throw new Error("Patch temp has not been durably recorded");
+      this.#assertAbsent(record.targetPath);
+      this.#assertFile(record.temporaryPath, record.temporaryIdentity, record.postimageSha256);
+      return record.temporaryIdentity;
+    }
+    if (record.phase !== "reserved") throw new Error("Patch move record is in an invalid phase");
     this.#assertFile(record.targetPath, record.targetIdentity, record.preimageSha256);
-    this.#assertFile(record.temporaryPath, record.temporaryIdentity, record.postimageSha256);
-    return record.temporaryIdentity;
+    this.#assertAbsent(requiredDestination(record));
+    return record.targetIdentity;
   }
 
   afterPublish(record: PatchTempRecord): void { this.#hooks.afterPublish?.(record); }
 
   clear(record: PatchTempRecord): void {
     this.#assertRecorded(record);
-    const expected = record.temporaryIdentity ?? record.targetIdentity;
-    const expectedHash = record.temporaryIdentity ? record.postimageSha256 : record.preimageSha256;
-    this.#assertFile(record.targetPath, expected, expectedHash);
-    unlinkSync(this.#recordPath(record.operationId));
-    syncPatchDirectory(this.#directory);
+    const operation = recordOperation(record);
+    if (operation === "update") {
+      const expected = record.temporaryIdentity ?? record.targetIdentity;
+      const expectedHash = record.temporaryIdentity ? record.postimageSha256 : record.preimageSha256;
+      this.#assertFile(record.targetPath, expected, expectedHash);
+      this.#removeRecord(record);
+      return;
+    }
+    if (operation === "create") {
+      if (!record.temporaryIdentity) throw new Error("Patch create temp has not been durably recorded");
+      this.#assertFile(record.targetPath, record.temporaryIdentity, record.postimageSha256);
+      this.#removeRecord(record);
+      return;
+    }
+    if (operation === "delete") {
+      if (!record.temporaryIdentity) throw new Error("Patch delete backup has not been durably recorded");
+      this.#assertFile(record.temporaryPath, record.temporaryIdentity, record.postimageSha256);
+      this.#assertAbsent(record.targetPath);
+      unlinkSync(record.temporaryPath);
+      syncPatchDirectory(path.dirname(record.temporaryPath));
+      this.#removeRecord(record);
+      return;
+    }
+    this.#assertAbsent(record.targetPath);
+    this.#assertFile(requiredDestination(record), record.targetIdentity, record.postimageSha256);
+    this.#removeRecord(record);
   }
 
-  clearAfterRollback(record: PatchTempRecord, restoredIdentity: WorkspaceFileIdentity): void {
-    this.#assertFile(record.targetPath, restoredIdentity, record.preimageSha256);
+  clearAfterRollback(record: PatchTempRecord, restoredIdentity?: WorkspaceFileIdentity): void {
+    const operation = recordOperation(record);
+    if (operation === "update") {
+      if (!restoredIdentity) throw new Error("Patch rollback identity is required");
+      this.#assertFile(record.targetPath, restoredIdentity, record.preimageSha256);
+    } else if (operation === "delete") {
+      if (!restoredIdentity) throw new Error("Patch rollback identity is required");
+      this.#assertFile(record.targetPath, restoredIdentity, record.preimageSha256);
+      if (tryLstat(record.temporaryPath)) {
+        if (!record.temporaryIdentity) throw new Error("Patch delete backup has not been durably recorded");
+        this.#assertFile(record.temporaryPath, record.temporaryIdentity, record.postimageSha256);
+        unlinkSync(record.temporaryPath);
+        syncPatchDirectory(path.dirname(record.temporaryPath));
+      }
+    } else if (operation === "create") {
+      if (restoredIdentity) this.#assertFile(record.targetPath, restoredIdentity, record.postimageSha256);
+      else this.#assertAbsent(record.targetPath);
+    } else {
+      if (!restoredIdentity) throw new Error("Patch rollback identity is required");
+      this.#assertFile(record.targetPath, restoredIdentity, record.preimageSha256);
+      this.#assertAbsent(requiredDestination(record));
+    }
     if (this.read(record.operationId)) this.#removeRecord(record);
   }
 
@@ -125,6 +250,14 @@ export class NodePatchTempRegistry {
     this.#cleanupRecordWriteTemps(operationId);
     const record = this.read(operationId);
     if (!record) return "already_recovered";
+    const operation = recordOperation(record);
+    if (operation === "update") return this.#recoverUpdate(record);
+    if (operation === "create") return this.#recoverCreate(record);
+    if (operation === "delete") return this.#recoverDelete(record);
+    return this.#recoverMove(record);
+  }
+
+  #recoverUpdate(record: PatchTempRecord): "orphan_removed" | "published_confirmed" | "reservation_removed" | "temp_missing_no_publish" {
     const target = this.#snapshot(record.targetPath);
     assertMetadata(target.identity, record.targetIdentity);
     const temporary = tryLstat(record.temporaryPath);
@@ -153,6 +286,107 @@ export class NodePatchTempRegistry {
     if (target.sha256 !== record.preimageSha256) throw new Error("Patch recovery matches neither recorded preimage nor published identity");
     this.#removeRecord(record);
     return record.phase === "reserved" ? "reservation_removed" : "temp_missing_no_publish";
+  }
+
+  #recoverCreate(record: PatchTempRecord): "orphan_removed" | "published_confirmed" | "reservation_removed" {
+    const targetExists = tryLstat(record.targetPath) !== undefined;
+    const temporary = tryLstat(record.temporaryPath);
+    if (temporary) {
+      assertRegular(temporary);
+      const temp = this.#snapshot(record.temporaryPath);
+      assertMetadata(temp.identity, record.targetIdentity);
+      if (record.temporaryIdentity) assertIdentity(temp.identity, record.temporaryIdentity);
+      if (temp.sha256 !== record.postimageSha256) throw new Error("Recorded patch temp content changed");
+      if (targetExists) throw new Error("Target exists while orphan patch temp remained");
+      this.#assertFile(record.temporaryPath, temp.identity, record.postimageSha256);
+      unlinkSync(record.temporaryPath);
+      syncPatchDirectory(path.dirname(record.temporaryPath));
+      this.#removeRecord(record);
+      return "orphan_removed";
+    }
+    if (targetExists) {
+      if (!record.temporaryIdentity) throw new Error("Patch recovery cannot confirm an unpublished create");
+      const target = this.#snapshot(record.targetPath);
+      assertIdentity(target.identity, record.temporaryIdentity);
+      assertMetadata(target.identity, record.targetIdentity);
+      if (target.sha256 !== record.postimageSha256) throw new Error("Patch recovery matches neither recorded absent target nor published identity");
+      syncPatchDirectory(path.dirname(record.targetPath));
+      this.#removeRecord(record);
+      return "published_confirmed";
+    }
+    if (record.phase === "reserved") {
+      this.#removeRecord(record);
+      return "reservation_removed";
+    }
+    throw new Error("Patch recovery cannot find the created file or its temp");
+  }
+
+  #recoverDelete(record: PatchTempRecord): "orphan_removed" | "published_confirmed" | "reservation_removed" | "temp_missing_no_publish" {
+    const targetExists = tryLstat(record.targetPath) !== undefined;
+    const temporary = tryLstat(record.temporaryPath);
+    if (temporary) {
+      assertRegular(temporary);
+      const temp = this.#snapshot(record.temporaryPath);
+      assertMetadata(temp.identity, record.targetIdentity);
+      if (record.temporaryIdentity) assertIdentity(temp.identity, record.temporaryIdentity);
+      if (temp.sha256 !== record.postimageSha256) throw new Error("Recorded patch temp content changed");
+      if (targetExists) {
+        const target = this.#snapshot(record.targetPath);
+        assertIdentity(target.identity, record.targetIdentity);
+        assertMetadata(target.identity, record.targetIdentity);
+        if (target.sha256 !== record.preimageSha256) throw new Error("Target changed while orphan patch temp remained");
+        this.#assertFile(record.temporaryPath, temp.identity, record.postimageSha256);
+        unlinkSync(record.temporaryPath);
+        syncPatchDirectory(path.dirname(record.temporaryPath));
+        this.#removeRecord(record);
+        return "orphan_removed";
+      }
+      syncPatchDirectory(path.dirname(record.targetPath));
+      unlinkSync(record.temporaryPath);
+      syncPatchDirectory(path.dirname(record.temporaryPath));
+      this.#removeRecord(record);
+      return "published_confirmed";
+    }
+    if (targetExists) {
+      const target = this.#snapshot(record.targetPath);
+      assertIdentity(target.identity, record.targetIdentity);
+      assertMetadata(target.identity, record.targetIdentity);
+      if (target.sha256 !== record.preimageSha256) throw new Error("Patch recovery matches neither recorded preimage nor deleted target");
+      this.#removeRecord(record);
+      return record.phase === "reserved" ? "reservation_removed" : "temp_missing_no_publish";
+    }
+    if (record.phase === "temp_synced") {
+      syncPatchDirectory(path.dirname(record.targetPath));
+      this.#removeRecord(record);
+      return "published_confirmed";
+    }
+    throw new Error("Patch recovery matches neither recorded preimage nor deleted target");
+  }
+
+  #recoverMove(record: PatchTempRecord): "published_confirmed" | "reservation_removed" | "temp_missing_no_publish" {
+    const destinationPath = requiredDestination(record);
+    const sourceExists = tryLstat(record.targetPath) !== undefined;
+    const destinationExists = tryLstat(destinationPath) !== undefined;
+    if (sourceExists && !destinationExists) {
+      const source = this.#snapshot(record.targetPath);
+      assertIdentity(source.identity, record.targetIdentity);
+      assertMetadata(source.identity, record.targetIdentity);
+      if (source.sha256 !== record.preimageSha256) throw new Error("Patch recovery source content changed");
+      this.#removeRecord(record);
+      return record.phase === "reserved" ? "reservation_removed" : "temp_missing_no_publish";
+    }
+    if (!sourceExists && destinationExists) {
+      const destination = this.#snapshot(destinationPath);
+      assertIdentity(destination.identity, record.targetIdentity);
+      assertMetadata(destination.identity, record.targetIdentity);
+      if (destination.sha256 !== record.postimageSha256) throw new Error("Patch recovery destination content changed");
+      syncPatchDirectory(path.dirname(record.targetPath));
+      syncPatchDirectory(path.dirname(destinationPath));
+      this.#removeRecord(record);
+      return "published_confirmed";
+    }
+    if (!sourceExists && !destinationExists) throw new Error("Patch move recovery cannot find source or destination");
+    throw new Error("Patch move recovery found both source and destination");
   }
 
   read(operationId: string): PatchTempRecord | undefined {
@@ -194,6 +428,10 @@ export class NodePatchTempRegistry {
     assertIdentity(current.identity, expected);
     assertMetadata(current.identity, expected);
     if (current.sha256 !== expectedHash) throw new Error("Recorded patch file content changed");
+  }
+
+  #assertAbsent(filePath: string): void {
+    if (tryLstat(filePath)) throw new Error("Patch target already exists");
   }
 
   #writeRecord(record: PatchTempRecord): void {
@@ -240,8 +478,10 @@ export class NodePatchTempRegistry {
 
   #validateRecord(record: PatchTempRecord): void {
     if (typeof record !== "object" || record === null || Array.isArray(record)) throw new Error("Invalid patch temp record");
-    const allowed = new Set(["version", "operationId", "phase", "targetPath", "temporaryPath", "relativePath", "targetIdentity", "preimageSha256", "postimageSha256", "temporaryIdentity"]);
+    const allowed = new Set(["version", "operation", "operationId", "phase", "targetPath", "temporaryPath", "relativePath", "targetIdentity", "preimageSha256", "postimageSha256", "temporaryIdentity", "destinationPath"]);
     if (Object.keys(record).some((key) => !allowed.has(key))) throw new Error("Unknown patch temp record field");
+    const operation = recordOperation(record);
+    if (operation !== "update" && operation !== "create" && operation !== "delete" && operation !== "move") throw new Error("Invalid patch temp record operation");
     assertOperationId(record.operationId);
     if (record.version !== 1 || (record.phase !== "reserved" && record.phase !== "temp_synced")) throw new Error("Invalid patch temp record phase");
     if (typeof record.relativePath !== "string" || !record.relativePath || path.isAbsolute(record.relativePath) || record.relativePath.includes("\0") || typeof record.targetPath !== "string" || typeof record.temporaryPath !== "string") throw new Error("Invalid patch record paths");
@@ -250,6 +490,12 @@ export class NodePatchTempRegistry {
     if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) || target !== record.targetPath) throw new Error("Patch record target escapes workspace");
     const expectedTemp = path.join(path.dirname(target), `.nexora-patch-${path.basename(target)}.${record.operationId}.tmp`);
     if (record.temporaryPath !== expectedTemp || !digestPattern.test(record.preimageSha256) || !digestPattern.test(record.postimageSha256)) throw new Error("Invalid exact patch temp path or hash");
+    if (operation === "move") {
+      if (typeof record.destinationPath !== "string" || !path.isAbsolute(record.destinationPath)) throw new Error("Invalid move destination path");
+      const destinationRelative = path.relative(this.#root, record.destinationPath);
+      if (!destinationRelative || destinationRelative === ".." || destinationRelative.startsWith(`..${path.sep}`) || path.isAbsolute(destinationRelative)) throw new Error("Patch record destination escapes workspace");
+      if (record.destinationPath === record.targetPath) throw new Error("Patch move destination equals source");
+    } else if (record.destinationPath !== undefined) throw new Error("Unexpected patch destination path");
     validateIdentity(record.targetIdentity);
     if (record.temporaryIdentity) validateIdentity(record.temporaryIdentity);
     if ((record.phase === "temp_synced") !== Boolean(record.temporaryIdentity)) throw new Error("Patch temp phase/identity mismatch");
@@ -346,4 +592,13 @@ function tryLstat(filePath: string): BigIntStats | undefined {
     if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return undefined;
     throw error;
   }
+}
+
+function recordOperation(record: PatchTempRecord): PatchRecordOperation {
+  return record.operation ?? "update";
+}
+
+function requiredDestination(record: PatchTempRecord): string {
+  if (typeof record.destinationPath !== "string") throw new Error("Patch move record is missing its destination");
+  return record.destinationPath;
 }
