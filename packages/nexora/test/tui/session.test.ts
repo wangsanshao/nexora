@@ -24,8 +24,8 @@ import { InputHistoryStore } from "../../src/tui/input-history.js";
 import type { TuiMcpServerSummary } from "../../src/tui/mcp-panel.js";
 import type { UrlOpenOutcome } from "../../src/adapters/terminal/url-opener.js";
 import type { TuiEntry } from "../../src/tui/transcript.js";
-import { TuiSession, capPartialText, type TuiDeltaScheduler, type TuiSessionOptions, defaultScrollSpeed, parseScrollSpeed } from "../../src/tui/session.js";
-import type { ModelProvider, ModelRequest, ModelStreamEvent, ResolvedModel } from "../../src/ports/model-provider.js";
+import { TuiSession, capPartialText, parsePastedImagePaths, type TuiDeltaScheduler, type TuiSessionOptions, defaultScrollSpeed, parseScrollSpeed } from "../../src/tui/session.js";
+import { ModelProviderError, type ModelProvider, type ModelRequest, type ModelStreamEvent, type ResolvedModel } from "../../src/ports/model-provider.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "../adapters/persistence/test-state-directory-hooks.js";
 import { approvalResolverInput } from "./approval-fixture.js";
 import { JPEG_IMAGE, PNG_IMAGE } from "../fixtures/image-input-fixture.js";
@@ -1165,6 +1165,146 @@ describe("TuiSession image attachments", () => {
       await env.session.close();
     }
   }, 30_000);
+
+  describe("pasted image file paths", () => {
+    it("parses absolute, relative, quoted, file:// and multi-line image paths", () => {
+      expect(parsePastedImagePaths("/tmp/shot.png")).toEqual(["/tmp/shot.png"]);
+      expect(parsePastedImagePaths("./a.png")).toEqual(["./a.png"]);
+      expect(parsePastedImagePaths("images/a.jpg")).toEqual(["images/a.jpg"]);
+      expect(parsePastedImagePaths("'/tmp/my shot.png'\r\n\"/tmp/b.WEBP\"\n")).toEqual(["/tmp/my shot.png", "/tmp/b.WEBP"]);
+      expect(parsePastedImagePaths("file:///tmp/shot.png")).toEqual(["/tmp/shot.png"]);
+      expect(parsePastedImagePaths("   \n  ")).toBeNull();
+      expect(parsePastedImagePaths("describe /tmp/shot.png")).toBeNull();
+      expect(parsePastedImagePaths("look at this\n/tmp/shot.png")).toBeNull();
+      expect(parsePastedImagePaths("/tmp/notes.txt")).toBeNull();
+      expect(parsePastedImagePaths("plain text")).toBeNull();
+    });
+
+    it("attaches a single pasted absolute path without inserting the path text", async () => {
+      const seen: string[][] = [];
+      const env = await openImageSession(tempRoot(), (paths) => {
+        seen.push([...paths]);
+        return paths.map(() => ({ content: new Uint8Array(PNG_IMAGE) }));
+      });
+      try {
+        expect(env.session.pasteImagePaths("/Users/me/shot.png")).toBe(true);
+        expect(seen).toEqual([["/Users/me/shot.png"]]);
+        expect(env.session.view().attachments).toEqual(["shot.png"]);
+        expect(env.session.view().notice).toEqual({ text: "Attached 1 image", tone: "success" });
+
+        await env.session.submit("What is this?");
+        const user = env.requests[0]!.input.find((item) => item.type === "user_message");
+        if (user?.type !== "user_message") throw new Error("missing user message");
+        expect(user.text).toBe("What is this?");
+        expect(user.images?.map((image) => image.base64)).toEqual([PNG_IMAGE.toString("base64")]);
+      } finally {
+        await env.session.close();
+      }
+    }, 30_000);
+
+    it("attaches relative, quoted and multi-line paths as one set", async () => {
+      const seen: string[][] = [];
+      const env = await openImageSession(tempRoot(), (paths) => {
+        seen.push([...paths]);
+        return paths.map((file) => ({
+          content: new Uint8Array(file.endsWith(".jpg") ? JPEG_IMAGE : PNG_IMAGE),
+        }));
+      });
+      try {
+        expect(env.session.pasteImagePaths("./a.png\n\"/tmp/my shot.jpg\"\n")).toBe(true);
+        expect(seen).toEqual([[
+          "./a.png",
+          "/tmp/my shot.jpg",
+        ]]);
+        expect(env.session.view().attachments).toEqual(["a.png", "my shot.jpg"]);
+        expect(env.session.view().notice).toEqual({ text: "Attached 2 images", tone: "success" });
+      } finally {
+        await env.session.close();
+      }
+    }, 30_000);
+
+    it("never calls the reader or shows a notice for ordinary text pastes", async () => {
+      let calls = 0;
+      const env = await openImageSession(tempRoot(), () => {
+        calls += 1;
+        return [{ content: new Uint8Array(PNG_IMAGE) }];
+      });
+      try {
+        for (const text of ["hello world", "see /tmp/shot.png", "notes\n/tmp/shot.png", "/tmp/notes.txt"]) {
+          expect(env.session.pasteImagePaths(text)).toBe(false);
+        }
+        expect(calls).toBe(0);
+        expect(env.session.view().attachments).toEqual([]);
+        expect(env.session.view().notice).toBeNull();
+      } finally {
+        await env.session.close();
+      }
+    }, 30_000);
+
+    it("reports unreadable, non-image and oversized pasted paths without attaching", async () => {
+      let mode: "missing" | "not-image" | "too-large" = "missing";
+      const env = await openImageSession(tempRoot(), () => {
+        if (mode === "missing") throw new ImageFileError("image_file_unreadable");
+        if (mode === "too-large") throw new ImageFileError("image_file_too_large");
+        throw new ModelProviderError("Image input validation failed", {
+          kind: "output_validation",
+          code: "unsupported_image_format",
+          requestId: null,
+        });
+      });
+      try {
+        expect(env.session.pasteImagePaths("/tmp/missing.png")).toBe(true);
+        expect(env.session.view().attachments).toEqual([]);
+        expect(env.session.view().notice).toEqual({ text: "Image could not be read", tone: "danger" });
+
+        mode = "not-image";
+        expect(env.session.pasteImagePaths("/tmp/fake.png")).toBe(true);
+        expect(env.session.view().notice).toEqual({ text: "Only static PNG, JPEG or WebP images are supported", tone: "danger" });
+
+        mode = "too-large";
+        expect(env.session.pasteImagePaths("/tmp/huge.png")).toBe(true);
+        expect(env.session.view().notice).toEqual({ text: "Images exceed the per-Turn size limit", tone: "danger" });
+      } finally {
+        await env.session.close();
+      }
+    }, 30_000);
+
+    it("enforces the per-Turn image count across existing and pasted attachments", async () => {
+      let calls = 0;
+      const env = await openImageSession(tempRoot(), (paths) => {
+        calls += 1;
+        return paths.map(() => ({ content: new Uint8Array(PNG_IMAGE) }));
+      });
+      try {
+        expect(env.session.attachImages(["a.png", "b.png", "c.png"])).toBe(true);
+        expect(env.session.pasteImagePaths("d.png\ne.png")).toBe(true);
+        expect(calls).toBe(1);
+        expect(env.session.view().attachments).toEqual(["a.png", "b.png", "c.png"]);
+        expect(env.session.view().notice).toEqual({ text: "At most 4 images per Turn", tone: "warning" });
+
+        expect(env.session.pasteImagePaths("d.png")).toBe(true);
+        expect(env.session.view().attachments).toEqual(["a.png", "b.png", "c.png", "d.png"]);
+      } finally {
+        await env.session.close();
+      }
+    }, 30_000);
+
+    it("refuses pasted paths when the selected model cannot accept images", async () => {
+      const stateRoot = tempRoot();
+      const client = await openClient(stateRoot, "thread-tui-paste-path-text-only");
+      const session = new TuiSession(client, {
+        projection: false,
+        readImages: () => [{ content: new Uint8Array(PNG_IMAGE) }],
+      });
+      try {
+        expect(session.pasteImagePaths("/tmp/shot.png")).toBe(true);
+        expect(session.view().attachments).toEqual([]);
+        expect(session.view().notice).toEqual({ text: "The selected model does not accept images", tone: "warning" });
+      } finally {
+        await session.close();
+      }
+    }, 30_000);
+  });
 
 });
 

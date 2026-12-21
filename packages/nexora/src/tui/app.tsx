@@ -352,6 +352,11 @@ export interface TuiSessionPort {
   pasteImage?(): Promise<string | null | void> | string | null | void;
   /** Reconciles clipboard images with live placeholders; optional so read-only fakes stay small. */
   syncImagePlaceholders?(active: readonly number[]): ReadonlyMap<number, number> | void;
+  /**
+   * Attaches pasted text that is only image file paths; returns true when it
+   * consumed the paste (attached or showed a notice) instead of inserting text.
+   */
+  pasteImagePaths?(text: string): boolean | void;
   /** Copies selected transcript text to the clipboard; optional so read-only render fakes stay small. */
   copyText?(text: string): Promise<unknown> | void;
   /** Input history browsing; optional so read-only render fakes stay small. */
@@ -1026,6 +1031,9 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const appendPaste = (raw: string): void => {
     if (view.toolFocus.active) return;
     const text = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    // Pasted image file paths become attachments without inserting the path
+    // text; ordinary prose (and anything with a non-path line) stays text.
+    if (!modalOpen && session.pasteImagePaths?.(text) === true) return;
     if (text.length > LARGE_PASTE_CHAR_THRESHOLD) {
       setPendingPastes((pastes) => [...pastes, text]);
       setComposer((state) => insertText(state, pastedPlaceholder(text.length)));
