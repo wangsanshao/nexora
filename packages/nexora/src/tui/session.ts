@@ -222,6 +222,11 @@ export interface TuiSessionOptions {
     readonly current: { readonly provider: string; readonly id: string };
     readonly options: readonly TuiModelOption[];
   };
+  /**
+   * Startup image paths (`--image`, repeatable). They seed the same pending
+   * attachment set as `/attach` before the first Turn is submitted.
+   */
+  readonly initialImagePaths?: readonly string[];
   /** Custom commands; absent means only the built-in commands exist. */
   readonly commands?: CommandRuntime;
   /** `commands.codexPrompts`, only so `/help` can say whether that directory is read. */
@@ -608,6 +613,9 @@ export class TuiSession {
     this.#updateRunner = options.updateRunner ?? runUpdateService;
     this.#approvalUnsubscribe = this.#options.approval?.onChange(() => this.#notify()) ?? null;
     this.#bindTransport();
+    if (this.#options.initialImagePaths !== undefined && this.#options.initialImagePaths.length > 0) {
+      this.attachImages(this.#options.initialImagePaths);
+    }
   }
 
   /**
@@ -1356,7 +1364,9 @@ export class TuiSession {
     }
     const next = [...this.#attachmentPaths, ...paths];
     try {
-      const images = this.#readImages(next);
+      // The whole set is validated and copied here, so a reader seam cannot
+      // bypass the count, byte or structure limits enforced for attachments.
+      const images = copyImageInputs(this.#readImages(next));
       this.#attachmentPaths = next;
       this.#attachments = images.map((image, index) => ({
         name: attachmentName(next[index] ?? "image"),

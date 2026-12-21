@@ -26,6 +26,8 @@ export interface RunTuiOptions {
     readonly current: { readonly provider: string; readonly id: string };
     readonly options: readonly TuiModelOption[];
   };
+  /** Startup image paths (`--image`, repeatable) attached before the first turn. */
+  readonly initialImagePaths?: readonly string[];
   /** Custom commands (ADR-0049); absent means only the built-in commands. */
   readonly commands?: CommandRuntime;
   /** Whether `~/.codex/prompts` is read, reported by `/help`. */
@@ -101,6 +103,7 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     ...(options.catalog ? { catalog: options.catalog } : {}),
     ...(options.openThread ? { openThread: options.openThread } : {}),
     ...(options.models ? { models: options.models } : {}),
+    ...(options.initialImagePaths ? { initialImagePaths: options.initialImagePaths } : {}),
     ...(options.commands ? { commands: options.commands } : {}),
     ...(options.codexPrompts === undefined ? {} : { codexPrompts: options.codexPrompts }),
     ...(options.mcpServers ? { mcpServers: options.mcpServers } : {}),

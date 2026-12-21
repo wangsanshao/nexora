@@ -28,6 +28,7 @@ async function surface(bypass: boolean) {
     thread: null,
     allowApplyPatch: false,
     allowNodeExec: false,
+    imagePaths: [],
   };
   const options: CliRunOptions = {
     resolvedConfig,

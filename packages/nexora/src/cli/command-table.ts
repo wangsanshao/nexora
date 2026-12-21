@@ -115,9 +115,13 @@ export const commands: readonly CliCommand[] = Object.freeze([
       usage: [
         "tui [-c <key=value>] [--sandbox <mode>] [--ask-for-approval <policy>] [--profile <name>] [--dangerously-bypass-approvals] ...",
         "tui --provider openai --model <id> --allow-model-network [--workspace <path>]",
-        "tui [--workspace <path>] [--cwd <path>] [--state-dir <path>] [--thread <id>]",
+        "tui --provider openai --model <id> --allow-model-network --image <path> [--image <path>] [--workspace <path>]",
+        "tui [--workspace <path>] [--cwd <path>] [--state-dir <path>] [--thread <id>] [--image <path>]",
       ],
-      entries: [{ label: "tui", text: "Start the interactive surface (requires a TTY; scripted echo model)" }],
+      entries: [
+        { label: "tui", text: "Start the interactive surface (requires a TTY; scripted echo model)" },
+        { label: "tui --image <path>", text: "Attach bounded PNG/JPEG/WebP images at startup (repeatable; image-capable model)" },
+      ],
     },
     run: ({ args, io, options }) => runTuiCommand(args, io, options),
   },
