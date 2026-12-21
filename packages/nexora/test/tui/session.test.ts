@@ -9,6 +9,8 @@ import { ImageFileError } from "../../src/adapters/images/node-image-file-reader
 import type { ClipboardImageOutcome } from "../../src/adapters/images/clipboard-image-reader.js";
 import type { ClipboardWriteOutcome } from "../../src/adapters/terminal/clipboard-writer.js";
 import { AgentClient } from "../../src/application/client/agent-client.js";
+import { checkForUpdate as checkForUpdateService } from "../../src/application/update/update-service.js";
+import type { RunUpdateOptions, RunUpdateResult, UpdateCheckOptions, UpdateCheckResult } from "../../src/application/update/update-service.js";
 import { PolicyEngine } from "../../src/application/tools/policy-engine.js";
 import { BypassApprovalSwitch } from "../../src/application/tools/bypass-approval-switch.js";
 import { ToolRegistry } from "../../src/application/tools/tool-registry.js";
@@ -1881,6 +1883,284 @@ describe("TuiSession input history", () => {
       expect(session.inputHistoryEntries()).toEqual([]);
     } finally {
       await session.close();
+    }
+  }, 30_000);
+});
+
+describe("TuiSession update check and /update", () => {
+  it("surfaces only an available update from the async startup check and repaints", async () => {
+    const client = await openClient(tempRoot(), "thread-update-available");
+    let release!: (result: UpdateCheckResult) => void;
+    const seen: UpdateCheckOptions[] = [];
+    const session = new TuiSession(client, {
+      projection: false,
+      currentVersion: "1.0.0",
+      stateDir: "/tmp/nexora-update-state",
+      updateChecker: (options) => {
+        seen.push(options);
+        return new Promise<UpdateCheckResult>((resolve) => { release = resolve; });
+      },
+    });
+    try {
+      const changes: number[] = [];
+      session.onChange(() => changes.push(1));
+      expect(session.view().updateAvailable).toBeNull();
+      const pending = session.checkForUpdate();
+      // The first frame is not blocked: the check is still pending.
+      expect(session.view().updateAvailable).toBeNull();
+      expect(seen).toEqual([{ currentVersion: "1.0.0", stateDir: "/tmp/nexora-update-state" }]);
+      release({
+        status: "available",
+        currentVersion: "1.0.0",
+        latestVersion: "1.2.0",
+        tag: "latest",
+        installCommand: "npm install -g @nexora-codeworks/nexora-code@latest",
+      });
+      await pending;
+      expect(session.view().updateAvailable).toEqual({
+        currentVersion: "1.0.0",
+        latestVersion: "1.2.0",
+        tag: "latest",
+        installCommand: "npm install -g @nexora-codeworks/nexora-code@latest",
+      });
+      expect(changes.length).toBeGreaterThan(0);
+      expect(session.view().notice).toBeNull();
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it.each([
+    { name: "up-to-date", result: { status: "up-to-date", currentVersion: "1.0.0", latestVersion: "1.0.0" } as UpdateCheckResult },
+    { name: "error", result: { status: "error", currentVersion: "1.0.0", reason: "network_error" } as UpdateCheckResult },
+    { name: "disabled", result: { status: "disabled" } as UpdateCheckResult },
+  ])("stays silent for a $name check result", async ({ name, result }) => {
+    const client = await openClient(tempRoot(), `thread-update-${name}`);
+    const session = new TuiSession(client, {
+      projection: false,
+      currentVersion: "1.0.0",
+      updateChecker: async () => result,
+    });
+    try {
+      await session.checkForUpdate();
+      expect(session.view().updateAvailable).toBeNull();
+      expect(session.view().notice).toBeNull();
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("stays silent when the injected checker rejects and does not require stateDir", async () => {
+    const client = await openClient(tempRoot(), "thread-update-reject");
+    const seen: UpdateCheckOptions[] = [];
+    const session = new TuiSession(client, {
+      projection: false,
+      currentVersion: "1.0.0",
+      updateChecker: async (options) => {
+        seen.push(options);
+        throw new Error("boom");
+      },
+    });
+    try {
+      await expect(session.checkForUpdate()).resolves.toBeUndefined();
+      expect(seen).toEqual([{ currentVersion: "1.0.0" }]);
+      expect(session.view().updateAvailable).toBeNull();
+      expect(session.view().notice).toBeNull();
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("skips the startup check when tui.updateCheck is false", async () => {
+    const client = await openClient(tempRoot(), "thread-update-disabled-config");
+    let calls = 0;
+    const session = new TuiSession(client, {
+      projection: false,
+      currentVersion: "1.0.0",
+      updateCheck: false,
+      updateChecker: async () => {
+        calls += 1;
+        return { status: "disabled" };
+      },
+    });
+    try {
+      await session.checkForUpdate();
+      expect(calls).toBe(0);
+      expect(session.view().updateAvailable).toBeNull();
+      expect(session.view().notice).toBeNull();
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("lets the core honor env-based disable flags without touching the network", async () => {
+    const previous = process.env["NEXORA_DISABLE_UPDATE_CHECK"];
+    process.env["NEXORA_DISABLE_UPDATE_CHECK"] = "1";
+    const client = await openClient(tempRoot(), "thread-update-disabled-env");
+    let fetched = false;
+    const session = new TuiSession(client, {
+      projection: false,
+      currentVersion: "1.0.0",
+      updateChecker: (options) => checkForUpdateService({
+        ...options,
+        fetchImpl: async () => {
+          fetched = true;
+          throw new Error("network must not be touched");
+        },
+      }),
+    });
+    try {
+      await session.checkForUpdate();
+      expect(fetched).toBe(false);
+      expect(session.view().updateAvailable).toBeNull();
+      expect(session.view().notice).toBeNull();
+    } finally {
+      await session.close();
+      if (previous === undefined) delete process.env["NEXORA_DISABLE_UPDATE_CHECK"];
+      else process.env["NEXORA_DISABLE_UPDATE_CHECK"] = previous;
+    }
+  }, 30_000);
+
+  it("runs /update through the injected runner, reports success and clears the prompt", async () => {
+    const client = await openClient(tempRoot(), "thread-update-run-success");
+    const runnerOptions: RunUpdateOptions[] = [];
+    const session = new TuiSession(client, {
+      projection: false,
+      currentVersion: "1.0.0",
+      stateDir: "/tmp/nexora-update-state",
+      updateChecker: async () => ({
+        status: "available",
+        currentVersion: "1.0.0",
+        latestVersion: "1.2.0",
+        tag: "latest",
+        installCommand: "npm install -g @nexora-codeworks/nexora-code@latest",
+      }),
+      updateRunner: async (options) => {
+        runnerOptions.push(options);
+        return {
+          status: "updated",
+          currentVersion: "1.0.0",
+          latestVersion: "1.2.0",
+          tag: "latest",
+          installCommand: "npm install -g @nexora-codeworks/nexora-code@latest",
+          exitCode: 0,
+          output: "",
+        };
+      },
+    });
+    try {
+      await session.checkForUpdate();
+      expect(session.view().updateAvailable).not.toBeNull();
+      await session.runUpdate();
+      expect(runnerOptions).toEqual([{ currentVersion: "1.0.0", stateDir: "/tmp/nexora-update-state" }]);
+      expect(session.view().notice).toEqual({
+        text: "Updated to 1.2.0 — restart nexora to use it",
+        tone: "success",
+      });
+      expect(session.view().updateAvailable).toBeNull();
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("reports up-to-date and failed /update outcomes through the notice line", async () => {
+    const cases: Array<{
+      readonly name: string;
+      readonly runner: (options: RunUpdateOptions) => Promise<RunUpdateResult>;
+      readonly expected: string;
+      readonly tone: "success" | "warning" | "danger" | "muted";
+    }> = [
+      {
+        name: "up-to-date",
+        runner: async () => ({ status: "up-to-date", currentVersion: "1.0.0", latestVersion: "1.0.0" }),
+        expected: "Nexora 1.0.0 is already up to date",
+        tone: "muted",
+      },
+      {
+        name: "timeout",
+        runner: async () => ({ status: "error", currentVersion: "1.0.0", reason: "timeout" }),
+        expected: "Update failed: npm install timed out",
+        tone: "danger",
+      },
+      {
+        name: "install failure",
+        runner: async () => ({ status: "error", currentVersion: "1.0.0", reason: "install_failed", exitCode: 1 }),
+        expected: "Update failed: npm install failed",
+        tone: "danger",
+      },
+      {
+        name: "registry failure",
+        runner: async () => ({ status: "error", currentVersion: "1.0.0", reason: "http_503" }),
+        expected: "Update failed: npm registry returned 503",
+        tone: "danger",
+      },
+      {
+        name: "runner rejection",
+        runner: async () => { throw new Error("unexpected"); },
+        expected: "Update failed: npm install failed",
+        tone: "danger",
+      },
+    ];
+    for (const entry of cases) {
+      const client = await openClient(tempRoot(), `thread-update-${entry.name.replace(/\s+/gu, "-")}`);
+      const session = new TuiSession(client, {
+        projection: false,
+        currentVersion: "1.0.0",
+        updateRunner: entry.runner,
+      });
+      try {
+        await session.runUpdate();
+        expect(session.view().notice, entry.name).toEqual({ text: entry.expected, tone: entry.tone });
+      } finally {
+        await session.close();
+      }
+    }
+  }, 30_000);
+
+  it("refuses /update while a Turn is running or when no version is available", async () => {
+    const client = await openClient(tempRoot(), "thread-update-busy");
+    let calls = 0;
+    const session = new TuiSession(client, {
+      projection: false,
+      currentVersion: "1.0.0",
+      updateRunner: async () => {
+        calls += 1;
+        return { status: "error", currentVersion: "1.0.0", reason: "install_failed" };
+      },
+    });
+    try {
+      const running = new Promise<void>((resolve) => {
+        const unsubscribe = session.onChange(() => {
+          if (session.view().running) {
+            unsubscribe();
+            resolve();
+          }
+        });
+      });
+      const first = session.submit("first");
+      await running;
+      await session.runUpdate();
+      expect(calls).toBe(0);
+      expect(session.view().notice).toEqual({ text: "A Turn is already running", tone: "warning" });
+      await first;
+    } finally {
+      await session.close();
+    }
+
+    const noVersionClient = await openClient(tempRoot(), "thread-update-no-version");
+    const noVersion = new TuiSession(noVersionClient, {
+      projection: false,
+      updateRunner: async () => {
+        calls += 1;
+        return { status: "error", currentVersion: "0.0.0", reason: "install_failed" };
+      },
+    });
+    try {
+      await noVersion.runUpdate();
+      expect(calls).toBe(0);
+      expect(noVersion.view().notice).toEqual({ text: "Updating is unavailable", tone: "warning" });
+    } finally {
+      await noVersion.close();
     }
   }, 30_000);
 });

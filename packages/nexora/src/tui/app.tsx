@@ -274,6 +274,8 @@ export interface TuiSessionPort {
   jumpToBottom?(): void;
   /** Handles `/scroll-speed [n]`; optional so read-only render fakes stay small. */
   applyScrollSpeed?(text: string): boolean;
+  /** Handles `/update`; optional so read-only render fakes stay small. */
+  runUpdate?(): void | Promise<void>;
   /** `sent`: expanded and submitted; `rejected`: refused with a notice; `unknown`: not a custom command. */
   runCommand?(text: string): "sent" | "rejected" | "unknown";
   /** Optional so read-only render fakes do not need attachments. */
@@ -1250,6 +1252,15 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           session.openPermissionsPicker?.();
           return;
         }
+        if (slash.name === "/update") {
+          if (slash.rest.length > 0) {
+            keepInput("Usage: /update");
+            return;
+          }
+          setComposer(EMPTY_COMPOSER);
+          void session.runUpdate?.();
+          return;
+        }
         // A custom command expands into an ordinary user message. When it can
         // not run the input stays so it can be corrected; nothing is sent.
         const outcome = session.runCommand?.(text) ?? "unknown";
@@ -1404,7 +1415,16 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     threadId: view.threadId,
     usage: view.usage,
   });
-  const statusHint = view.running ? "Ctrl+C interrupts" : "Enter sends · Shift+Enter newline · Ctrl+V paste image · Ctrl+R resume · /model · /attach <path> · /help · Ctrl+G browse";
+  const updateAvailable = view.updateAvailable ?? null;
+  const updateHint = updateAvailable === null
+    ? null
+    : `New version ${updateAvailable.latestVersion} available · /update · nexora update · ${updateAvailable.installCommand}`;
+  const baseStatusHint = view.running ? "Ctrl+C interrupts" : "Enter sends · Shift+Enter newline · Ctrl+V paste image · Ctrl+R resume · /model · /attach <path> · /help · Ctrl+G browse";
+  const statusHint = updateHint === null
+    ? baseStatusHint
+    : view.running
+      ? `${baseStatusHint} · ${updateHint}`
+      : `${updateHint} · ${baseStatusHint}`;
   const skippedToolsHint = view.skippedTools.length === 0 ? [] : [`${view.skippedTools.length} tools skipped (snapshot limit)`];
   const statusLineText = modalStatus ?? [...skippedToolsHint, ...statusItems, statusHint].join(" · ");
 
