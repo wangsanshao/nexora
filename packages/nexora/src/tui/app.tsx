@@ -17,7 +17,7 @@ import {
 } from "./status.js";
 import type { TuiStatusItem } from "../application/config/schema.js";
 import { toolStatusSymbol, toolVerb, type TuiEntry } from "./transcript.js";
-import type { TuiSessionView } from "./session.js";
+import { stripImagePlaceholders, type TuiSessionView } from "./session.js";
 import {
   completeSlashCommand,
   formatSlashFooter,
@@ -260,6 +260,25 @@ function expandPendingPastes(text: string, pastes: readonly string[]): string {
   return expanded;
 }
 
+/** Distinct 1-based numbers of `[Image #N]` placeholders present in composer text. */
+function imagePlaceholderNumbers(text: string): number[] {
+  const numbers: number[] = [];
+  for (const match of text.matchAll(/\[Image #(\d+)\]/gu)) {
+    const number = Number.parseInt(match[1]!, 10);
+    if (Number.isInteger(number) && number > 0 && !numbers.includes(number)) numbers.push(number);
+  }
+  return numbers;
+}
+
+/** Rewrites placeholder numbers after attachments were removed and renumbered. */
+function renumberImagePlaceholders(text: string, renumber: ReadonlyMap<number, number>): string {
+  if (renumber.size === 0) return text;
+  return text.replace(/\[Image #(\d+)\]/gu, (match, digits: string) => {
+    const next = renumber.get(Number.parseInt(digits, 10));
+    return next === undefined ? match : `[Image #${next}]`;
+  });
+}
+
 /** Structural port so render tests do not need a real AgentClient. */
 export interface TuiSessionPort {
   view(): TuiSessionView;
@@ -329,8 +348,10 @@ export interface TuiSessionPort {
   /** Optional so read-only render fakes do not need attachments. */
   attachImages?(paths: readonly string[]): boolean | void;
   detachImages?(): void;
-  /** Reads an image off the OS clipboard; optional so read-only render fakes stay small. */
-  pasteImage?(): Promise<void> | void;
+  /** Reads an image off the OS clipboard; resolves to the inserted placeholder on success. */
+  pasteImage?(): Promise<string | null | void> | string | null | void;
+  /** Reconciles clipboard images with live placeholders; optional so read-only fakes stay small. */
+  syncImagePlaceholders?(active: readonly number[]): ReadonlyMap<number, number> | void;
   /** Copies selected transcript text to the clipboard; optional so read-only render fakes stay small. */
   copyText?(text: string): Promise<unknown> | void;
   /** Input history browsing; optional so read-only render fakes stay small. */
@@ -953,6 +974,16 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
 
   useEffect(() => session.onChange(() => setView(session.view())), [session]);
 
+  // Keep clipboard attachments in step with the composer's `[Image #N]` text:
+  // deleting a placeholder drops its image, and surviving placeholders are
+  // renumbered to match the renumbered attachments.
+  useEffect(() => {
+    const renumber = session.syncImagePlaceholders?.(imagePlaceholderNumbers(composer.text));
+    if (renumber === undefined || renumber.size === 0) return;
+    const text = renumberImagePlaceholders(composer.text, renumber);
+    if (text !== composer.text) setComposer({ ...composer, text });
+  }, [composer, session]);
+
   // A new `/` is the moment the list is wanted; picking up files added since the
   // last look costs one rate-limited directory scan.
   useEffect(() => {
@@ -1058,6 +1089,22 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     if (dragLayout === null) return;
     const text = selectionText(dragLayout, drag.anchor, drag.current);
     if (text.length > 0) void session.copyText?.(text);
+  };
+
+  // Paste a clipboard image and insert its `[Image #N]` placeholder at the
+  // composer cursor once the clipboard read succeeds. A rejected paste leaves
+  // both the composer text and the attachment set untouched.
+  const pasteImageAtCursor = (): void => {
+    const result = session.pasteImage?.();
+    const insert = (placeholder: string | null | void): void => {
+      if (typeof placeholder !== "string" || placeholder.length === 0) return;
+      setComposer((state) => insertText(state, placeholder));
+    };
+    if (typeof result === "string" || result === null || result === undefined) {
+      insert(result);
+      return;
+    }
+    void Promise.resolve(result).then(insert);
   };
 
   // Wheel / touchpad scroll the transcript history; the release half of a wheel
@@ -1313,7 +1360,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     // overlay (modals/pickers/approval/tool focus return above) or slash
     // candidate list may be open when the chord fires.
     if (key.ctrl && (input === "v" || input === "V" || input === "\u0016")) {
-      if (suggestions.length === 0) void session.pasteImage?.();
+      if (suggestions.length === 0) pasteImageAtCursor();
       return;
     }
     if (key.tab && key.shift) {
@@ -1366,7 +1413,10 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       // `head` is the text of a chunk that ended with a newline; it is inserted
       // at the cursor like any other input before the whole line is submitted.
       const fullComposer = insertText(composer, head);
-      const text = expandPendingPastes(fullComposer.text.trim(), pendingPastes);
+      const expandedText = expandPendingPastes(fullComposer.text.trim(), pendingPastes);
+      // Placeholders are composer-only; the model receives clean text while the
+      // attached images travel alongside the Turn.
+      const text = stripImagePlaceholders(expandedText, view.attachments);
       // A rejected command keeps what was typed, including a pasted chunk that
       // arrived together with its Enter.
       const keepInput = (message: string): void => {
@@ -1388,7 +1438,9 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           return;
         }
         if (slash.name === "/detach") {
-          if (slash.rest.length > 0) {
+          // Live `[Image #N]` placeholders are not arguments, so `/detach
+          // [Image #1]` clears both the composer text and every attachment.
+          if (stripImagePlaceholders(slash.rest, view.attachments).length > 0) {
             keepInput("Usage: /detach");
             return;
           }
@@ -1402,7 +1454,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
             return;
           }
           setComposer(EMPTY_COMPOSER);
-          void session.pasteImage?.();
+          pasteImageAtCursor();
           return;
         }
         if (slash.name === "/attach") {

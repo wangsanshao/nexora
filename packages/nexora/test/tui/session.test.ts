@@ -997,7 +997,8 @@ describe("TuiSession image attachments", () => {
   it("pastes a clipboard image as an [Image #N] attachment and forwards it", async () => {
     const env = await openImageSession(tempRoot(), undefined, async () => ({ status: "ok", content: new Uint8Array(PNG_IMAGE) }));
     try {
-      await env.session.pasteImage();
+      const placeholder = await env.session.pasteImage();
+      expect(placeholder).toBe("[Image #1]");
       expect(env.session.view().attachments).toEqual(["[Image #1]"]);
 
       await env.session.submit("What is this?");
@@ -1011,12 +1012,81 @@ describe("TuiSession image attachments", () => {
     }
   }, 30_000);
 
-  it("numbers pasted images in paste order", async () => {
+  it("numbers pasted images in paste order and leaves the set intact when synced against every placeholder", async () => {
+    const env = await openImageSession(tempRoot(), undefined, async () => ({ status: "ok", content: new Uint8Array(PNG_IMAGE) }));
+    try {
+      expect(await env.session.pasteImage()).toBe("[Image #1]");
+      expect(await env.session.pasteImage()).toBe("[Image #2]");
+      expect(env.session.view().attachments).toEqual(["[Image #1]", "[Image #2]"]);
+      expect(env.session.syncImagePlaceholders([1, 2]).size).toBe(0);
+      expect(env.session.view().attachments).toEqual(["[Image #1]", "[Image #2]"]);
+    } finally {
+      await env.session.close();
+    }
+  }, 30_000);
+
+  it("strips attached placeholders from the submitted prompt while keeping the images", async () => {
+    const env = await openImageSession(tempRoot(), undefined, async () => ({ status: "ok", content: new Uint8Array(PNG_IMAGE) }));
+    try {
+      expect(await env.session.pasteImage()).toBe("[Image #1]");
+      await env.session.submit("describe [Image #1] closely");
+
+      const user = env.requests[0]!.input.find((item) => item.type === "user_message");
+      if (user?.type !== "user_message") throw new Error("missing user message");
+      expect(user.text).toBe("describe closely");
+      expect(user.images?.map((image) => image.base64)).toEqual([PNG_IMAGE.toString("base64")]);
+      expect(env.session.inputHistoryEntries()).toEqual(["describe closely"]);
+      expect(env.session.view().attachments).toEqual([]);
+    } finally {
+      await env.session.close();
+    }
+  }, 30_000);
+
+  it("treats a placeholder-only prompt as an image-only Turn", async () => {
+    const env = await openImageSession(tempRoot(), undefined, async () => ({ status: "ok", content: new Uint8Array(PNG_IMAGE) }));
+    try {
+      const placeholder = await env.session.pasteImage();
+      expect(placeholder).toBe("[Image #1]");
+      await env.session.submit(placeholder!);
+      const user = env.requests[0]!.input.find((item) => item.type === "user_message");
+      if (user?.type !== "user_message") throw new Error("missing user message");
+      expect(user.text).toBe("");
+      expect(user.images?.map((image) => image.base64)).toEqual([PNG_IMAGE.toString("base64")]);
+    } finally {
+      await env.session.close();
+    }
+  }, 30_000);
+
+  it("drops a clipboard image whose placeholder disappeared and renumbers the survivors", async () => {
+    let calls = 0;
+    const env = await openImageSession(tempRoot(), undefined, async () => {
+      calls += 1;
+      return { status: "ok", content: new Uint8Array(calls === 1 ? PNG_IMAGE : JPEG_IMAGE) };
+    });
+    try {
+      expect(await env.session.pasteImage()).toBe("[Image #1]");
+      expect(await env.session.pasteImage()).toBe("[Image #2]");
+
+      const renumber = env.session.syncImagePlaceholders([2]);
+      expect([...renumber.entries()]).toEqual([[2, 1]]);
+      expect(env.session.view().attachments).toEqual(["[Image #1]"]);
+
+      await env.session.submit("second [Image #1]");
+      const user = env.requests[0]!.input.find((item) => item.type === "user_message");
+      if (user?.type !== "user_message") throw new Error("missing user message");
+      expect(user.text).toBe("second");
+      expect(user.images?.map((image) => image.base64)).toEqual([JPEG_IMAGE.toString("base64")]);
+    } finally {
+      await env.session.close();
+    }
+  }, 30_000);
+
+  it("drops every clipboard image once no placeholder remains", async () => {
     const env = await openImageSession(tempRoot(), undefined, async () => ({ status: "ok", content: new Uint8Array(PNG_IMAGE) }));
     try {
       await env.session.pasteImage();
-      await env.session.pasteImage();
-      expect(env.session.view().attachments).toEqual(["[Image #1]", "[Image #2]"]);
+      env.session.syncImagePlaceholders([]);
+      expect(env.session.view().attachments).toEqual([]);
     } finally {
       await env.session.close();
     }
@@ -1061,7 +1131,7 @@ describe("TuiSession image attachments", () => {
       readClipboardImage: async () => ({ status: "ok", content: new Uint8Array(PNG_IMAGE) }),
     });
     try {
-      await session.pasteImage();
+      expect(await session.pasteImage()).toBeNull();
       expect(session.view().attachments).toEqual([]);
       expect(session.view().notice).toEqual({ text: "The selected model does not accept images", tone: "warning" });
     } finally {
@@ -1088,7 +1158,7 @@ describe("TuiSession image attachments", () => {
     );
     try {
       expect(env.session.attachImages(["a.png", "b.png", "c.png", "d.png"])).toBe(true);
-      await env.session.pasteImage();
+      expect(await env.session.pasteImage()).toBeNull();
       expect(env.session.view().attachments).toEqual(["a.png", "b.png", "c.png", "d.png"]);
       expect(env.session.view().notice).toEqual({ text: "At most 4 images per Turn", tone: "warning" });
     } finally {

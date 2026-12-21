@@ -106,6 +106,7 @@ class FakeSession implements TuiSessionPort {
   readonly attached: string[] = [];
   readonly pastedImages: string[] = [];
   readonly copied: string[] = [];
+  #clipboardCount = 0;
   readonly modelCommands: string[] = [];
   readonly logins: string[] = [];
   mcpServers: readonly TuiMcpServerSummary[] = [];
@@ -427,14 +428,46 @@ class FakeSession implements TuiSessionPort {
 
   detachImages(): void {
     this.attached.length = 0;
+    this.#clipboardCount = 0;
     this.#view = { ...this.#view, attachments: [] };
     this.#notify();
   }
 
-  pasteImage(): void {
+  pasteImage(): string | null {
+    if (this.#view.attachments.length >= 4) {
+      this.#view = { ...this.#view, notice: { text: "At most 4 images per Turn", tone: "warning" } };
+      this.#notify();
+      return null;
+    }
     this.pastedImages.push("clipboard");
-    this.#view = { ...this.#view, attachments: [...this.#view.attachments, `[Image #${this.pastedImages.length}]`] };
+    this.#clipboardCount += 1;
+    const placeholder = `[Image #${this.#clipboardCount}]`;
+    this.#view = { ...this.#view, attachments: [...this.#view.attachments, placeholder] };
     this.#notify();
+    return placeholder;
+  }
+
+  syncImagePlaceholders(active: readonly number[]): ReadonlyMap<number, number> {
+    const placeholders = this.#view.attachments.filter((name) => /^\[Image #\d+\]$/u.test(name));
+    if (placeholders.length === 0) return new Map();
+    const keep = new Set(active);
+    const kept: { readonly old: number; readonly name: string }[] = [];
+    placeholders.forEach((name, index) => {
+      const old = index + 1;
+      if (keep.has(old)) kept.push({ old, name });
+    });
+    if (kept.length === placeholders.length) return new Map();
+    const renumber = new Map<number, number>();
+    const renamed = kept.map((item, index) => {
+      const next = index + 1;
+      if (item.old !== next) renumber.set(item.old, next);
+      return `[Image #${next}]`;
+    });
+    this.#clipboardCount = renamed.length;
+    const other = this.#view.attachments.filter((name) => !/^\[Image #\d+\]$/u.test(name));
+    this.#view = { ...this.#view, attachments: [...other, ...renamed] };
+    this.#notify();
+    return renumber;
   }
 
   copyText(text: string): void {
@@ -677,6 +710,7 @@ describe("TuiApp", () => {
     await flush();
     expect(session.pastedImages).toEqual(["clipboard"]);
     expect(session.submissions).toEqual([]);
+    expect(app.lastFrame()).toContain("> [Image #1]▌");
     expect(app.lastFrame()).toContain("attachments: 1 image(s) · [Image #1]");
 
     app.stdin.write("\r");
@@ -698,7 +732,7 @@ describe("TuiApp", () => {
   describe("Ctrl+V clipboard image paste", () => {
     const ctrlV = "\u0016";
 
-    it("attaches a clipboard image once per Ctrl+V without touching composer text", async () => {
+    it("inserts an [Image #N] placeholder at the cursor once per Ctrl+V", async () => {
       const session = new FakeSession(baseView());
       const app = render(<TuiApp session={session} onExit={() => undefined} />);
 
@@ -708,7 +742,7 @@ describe("TuiApp", () => {
       await flush();
       expect(session.pastedImages).toEqual(["clipboard"]);
       expect(session.submissions).toEqual([]);
-      expect(app.lastFrame()).toContain("> hi▌");
+      expect(app.lastFrame()).toContain("> hi[Image #1]▌");
       expect(app.lastFrame()).toContain("attachments: 1 image(s) · [Image #1]");
       app.unmount();
     });
@@ -769,6 +803,136 @@ describe("TuiApp", () => {
       await flush();
       expect(session.submissions).toEqual([]);
       expect(app.lastFrame()).toContain("Enter sends");
+      app.unmount();
+    });
+  });
+
+  describe("inline [Image #N] placeholders", () => {
+    const ctrlV = "\u0016";
+    const left = "\u001b[D";
+    const home = "\u001b[H";
+
+    it("inserts placeholders at the cursor and numbers them in attachment order", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("ac");
+      app.stdin.write(left);
+      await flush();
+      app.stdin.write(ctrlV);
+      await flush();
+      expect(app.lastFrame()).toContain("> a[Image #1]▌c");
+
+      app.stdin.write(ctrlV);
+      await flush();
+      expect(app.lastFrame()).toContain("> a[Image #1][Image #2]▌c");
+      expect(app.lastFrame()).toContain("attachments: 2 image(s) · [Image #1], [Image #2]");
+      expect(session.view().attachments).toEqual(["[Image #1]", "[Image #2]"]);
+      app.unmount();
+    });
+
+    it("removes an attachment when its placeholder is deleted and renumbers the rest", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write(ctrlV);
+      await flush();
+      app.stdin.write(ctrlV);
+      await flush();
+      expect(app.lastFrame()).toContain("> [Image #1][Image #2]▌");
+
+      // Place the cursor between the two tokens, then delete the first one.
+      for (let index = 0; index < 10; index += 1) app.stdin.write(left);
+      await flush();
+      app.stdin.write("\u0015"); // Ctrl+U deletes "[Image #1]" before the cursor
+      await flush();
+
+      const frame = app.lastFrame() ?? "";
+      expect(frame).toContain("> ▌[Image #1]");
+      expect(frame).not.toContain("[Image #2]");
+      expect(frame).toContain("attachments: 1 image(s) · [Image #1]");
+      expect(session.view().attachments).toEqual(["[Image #1]"]);
+      app.unmount();
+    });
+
+    it("keeps the image while editing text around the placeholder and drops it when the token breaks", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write(ctrlV);
+      await flush();
+      app.stdin.write("!");
+      await flush();
+      expect(app.lastFrame()).toContain("> [Image #1]!▌");
+      expect(session.view().attachments).toEqual(["[Image #1]"]);
+
+      app.stdin.write(left);
+      app.stdin.write(left);
+      app.stdin.write("x");
+      await flush();
+      expect(app.lastFrame()).toContain("> [Image #1x▌]!");
+      expect(session.view().attachments).toEqual([]);
+      expect(app.lastFrame()).not.toContain("attachments:");
+      app.unmount();
+    });
+
+    it("clears placeholders and attachments on /detach", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write(ctrlV);
+      await flush();
+      expect(app.lastFrame()).toContain("attachments: 1 image(s) · [Image #1]");
+
+      app.stdin.write(home);
+      app.stdin.write("/detach ");
+      await flush();
+      app.stdin.write("\r");
+      await flush();
+      expect(session.submissions).toEqual([]);
+      expect(session.view().attachments).toEqual([]);
+      const frame = app.lastFrame() ?? "";
+      expect(frame).not.toContain("attachments:");
+      expect(frame).not.toContain("[Image #1]");
+      app.unmount();
+    });
+
+    it("rejects a fifth paste without touching the existing placeholders", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      for (let index = 0; index < 4; index += 1) {
+        app.stdin.write(ctrlV);
+        await flush();
+      }
+      const before = "[Image #1][Image #2][Image #3][Image #4]";
+      expect(app.lastFrame()).toContain(`> ${before}▌`);
+
+      app.stdin.write(ctrlV);
+      await flush();
+      const frame = app.lastFrame() ?? "";
+      expect(frame).toContain("! At most 4 images per Turn");
+      expect(frame).toContain(`> ${before}▌`);
+      expect(frame).toContain("attachments: 4 image(s)");
+      expect(frame).not.toContain("[Image #5]");
+      expect(session.view().attachments).toHaveLength(4);
+      app.unmount();
+    });
+
+    it("submits plain text with placeholders stripped and keeps the attachments", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write(ctrlV);
+      await flush();
+      app.stdin.write(" describe this");
+      await flush();
+      expect(app.lastFrame()).toContain("> [Image #1] describe this▌");
+
+      app.stdin.write("\r");
+      await flush();
+      expect(session.submissions).toEqual(["describe this"]);
+      expect(app.lastFrame()).toContain("> ▌");
       app.unmount();
     });
   });
