@@ -22,6 +22,17 @@ nexora --version   # 打印版本号
 nexora --help      # 打印命令、选项与退出码总览
 ```
 
+升级：
+
+```bash
+nexora update                                        # 检查并全局安装最新/适用版本
+nexora update --check                                # 仅检查是否有新版本
+npm install -g @nexora-codeworks/nexora-code@latest  # 全局重装稳定版
+npm install -g @nexora-codeworks/nexora-code@beta    # 全局重装 beta 版
+```
+
+TUI 内也可使用 `/update`。启动时的新版本提示、缓存位置与禁用方式见 [用户使用指南 · 版本检测与更新](./docs/USER_GUIDE.md#14-版本检测与更新)。
+
 ## 快速开始
 
 以 DeepSeek 为例，写入 `~/.nexora/config.jsonc`：

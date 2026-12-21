@@ -53,6 +53,41 @@ nexora --help        # 打印命令、选项与退出码总览（等价 nexora -
 
 `nexora` 不带任何参数时直接进入交互式 TUI（等价 `nexora tui`，需 TTY）；`--help`/`-h` 打印帮助并退出码 0；`--version`/`-v` 只打印版本号并退出码 0。
 
+### 1.4 版本检测与更新
+
+Nexora 会在启动时异步检查 npm registry 上是否有新版本，**不阻塞启动**；检查失败时静默忽略，不影响正常使用。
+
+检查通道（npm dist-tags）：
+
+- 稳定版：当前版本与 `latest` 对比；
+- 预发布版（版本号含预发布标识，如 `-beta.x`）：当前版本与 `beta` 对比。
+
+检测到新版本时，TUI 会在底部提示有新版本可用。该提示只表示 registry 上的可用版本高于当前版本，不会自动下载或替换正在运行的程序。
+
+三种更新方式：
+
+| 方式 | 命令 | 说明 |
+| --- | --- | --- |
+| 全局重装 | `npm install -g @nexora-codeworks/nexora-code@latest` | 重新安装稳定版；beta 用户把 `@latest` 换成 `@beta` |
+| CLI 更新 | `nexora update` | 检查并全局安装最新/当前通道适用的 tag；`nexora update --check` 仅检查是否有更新，不执行安装 |
+| TUI 斜杠命令 | `/update` | 在 TUI 输入框中执行，检查并更新到适用版本 |
+
+缓存与隐私：
+
+- 检测结果缓存于 `<stateDir>/update-check.json`（默认 `~/.nexora/update-check.json`，可用 `--state-dir` 改变位置），缓存有效期（TTL）为 24 小时。
+- 检查只读取 npm registry 的版本元数据；不发送 API key、凭据、prompt、配置或工作区内容，也不触发模型请求。
+- 检查不会修改工作区、线程或配置。
+
+禁用方式：
+
+- 设置环境变量 `NEXORA_DISABLE_UPDATE_CHECK=1` 或 `NO_UPDATE_NOTIFIER=1`；
+- 在用户配置 `~/.nexora/config.jsonc` 中设置 `"tui": { "updateCheck": false }`。
+
+失败行为：
+
+- 网络不可达、registry 返回错误或响应非法时静默跳过，不阻塞启动，也不影响 Turn；缓存过期后会在后续启动时再次尝试。
+- 手动执行 `nexora update` 或 `/update` 时，结果由对应命令输出报告；`nexora update --check` 不执行安装。
+
 ---
 
 ## 2. 快速开始
@@ -331,6 +366,7 @@ nexora tui --allow-model-network [--workspace <path>] [--cwd <path>] [--state-di
 | `/skill` | 按名称插入 skill |
 | `/rule` | 列出 `~/.nexora/rules` 下的规则 |
 | `/scroll-speed <n>` | 设置滚轮每格滚动行数（范围 1–1000，默认 3） |
+| `/update` | 检查并更新到最新/适用版本（见 [1.4 版本检测与更新](#14-版本检测与更新)） |
 
 **快捷键**：
 
@@ -905,6 +941,7 @@ nexora auth           凭据状态（status）
 nexora thread         线程 list/show/search/resume/archive/delete/export/repair
 nexora gc             有界保留清理（--dry-run / --state-dir）
 nexora commands       自定义命令 list/show
+nexora update         版本检查与全局更新（--check 仅检查）
 ```
 
 `nexora --help` 打印同一份命令表与全部选项说明。
