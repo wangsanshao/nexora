@@ -99,8 +99,14 @@ export async function waitForFrame(gate: () => boolean, timeoutMs = 2_000): Prom
 }
 
 export function stripAnsi(value: string): string {
-  // eslint-disable-next-line no-control-regex
-  return value.replace(/\u001B\[[0-9;?]*[ -/]*[@-~]/g, "");
+  return value
+    // OSC sequences (ESC ] ... BEL / ST), e.g. OSC 8 hyperlinks: the payload
+    // (URL) is not visible text.
+    // eslint-disable-next-line no-control-regex
+    .replace(/(?:\u001B\]|\u009D)(?:[^\u0007\u009C\u001B]|\u001B[^\u005C])*(?:\u0007|\u009C|\u001B\\)/g, "")
+    // CSI sequences.
+    // eslint-disable-next-line no-control-regex
+    .replace(/\u001B\[[0-9;?]*[ -/]*[@-~]/g, "");
 }
 
 /**
@@ -115,6 +121,8 @@ export function stripAnsi(value: string): string {
  *
  * Handles the subset of CSI sequences Ink/nexora emit: cursor up/down/column/
  * next-line, erase line/end-line/display, `\r`/`\n`, and mode/SGR (ignored).
+ * OSC sequences (`ESC ]` … terminated by BEL, C1 ST, or `ESC \`, e.g. OSC 8
+ * hyperlinks) are skipped whole so their payload never becomes visible cells.
  */
 export function renderScreen(bytes: string): string {
   const grid: string[][] = [];
@@ -132,7 +140,30 @@ export function renderScreen(bytes: string): string {
   for (let i = 0; i < bytes.length; i += 1) {
     const ch = bytes[i]!;
     if (ch === "\u001b") {
-      if (bytes[i + 1] === "[") {
+      const next = bytes[i + 1];
+      if (next === "]") {
+        // OSC sequence: skip the payload up to BEL, C1 ST, or ESC backslash.
+        // If unterminated, drop the remainder rather than leaking it as text.
+        let j = i + 2;
+        let terminated = false;
+        while (j < bytes.length) {
+          const c = bytes[j]!;
+          if (c === "\u0007" || c === "\u009C") {
+            i = j;
+            terminated = true;
+            break;
+          }
+          if (c === "\u001b" && bytes[j + 1] === "\\") {
+            i = j + 1;
+            terminated = true;
+            break;
+          }
+          j += 1;
+        }
+        if (!terminated) i = bytes.length - 1;
+        continue;
+      }
+      if (next === "[") {
         let j = i + 2;
         let params = "";
         while (j < bytes.length && /[0-9;?]/.test(bytes[j]!)) {
