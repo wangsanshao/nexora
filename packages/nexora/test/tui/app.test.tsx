@@ -201,7 +201,7 @@ class FakeSession implements TuiSessionPort {
   }
 
   notify(message: string): void {
-    this.#view = { ...this.#view, notice: message };
+    this.#view = { ...this.#view, notice: { text: message, tone: "warning" } };
     this.#notify();
   }
 
@@ -232,7 +232,7 @@ class FakeSession implements TuiSessionPort {
 
   interrupt(): void {
     this.interrupts += 1;
-    this.#view = { ...this.#view, running: false, status: "interrupted", notice: "Interrupt requested" };
+    this.#view = { ...this.#view, running: false, status: "interrupted", notice: { text: "Interrupt requested", tone: "muted" } };
     this.#notify();
   }
 
@@ -840,7 +840,7 @@ describe("TuiApp", () => {
 
   it("keeps single-line chrome inside 80 columns and repaints on resize", async () => {
     const notice = `状态提示${"很长的说明文字".repeat(6)}`;
-    const { instance, stdout } = renderTerminal(baseView({ notice }), 80);
+    const { instance, stdout } = renderTerminal(baseView({ notice: { text: notice, tone: "muted" } }), 80);
     await instance.waitUntilRenderFlush();
     await waitForFrame(() => stdout.frames.length > 0);
 

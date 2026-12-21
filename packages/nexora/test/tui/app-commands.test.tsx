@@ -80,7 +80,7 @@ class CommandFake implements TuiSessionPort {
   }
   notify(message: string): void {
     this.notices.push(message);
-    this.#set({ notice: message });
+    this.#set({ notice: { text: message, tone: "warning" } });
   }
   openHelp(): void { this.#set({ help: this.helpLines }); }
   closeHelp(): void { this.#set({ help: null }); }

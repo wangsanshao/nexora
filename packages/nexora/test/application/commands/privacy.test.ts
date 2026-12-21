@@ -73,7 +73,7 @@ describe("privacy of command use", () => {
       sentText = client.snapshot()?.modelItems.find((item) => item.type === "user_message")?.text ?? "";
       // A refused invocation is logged by its code alone.
       expect(session.runCommand(`/${nameCanary} "${brokenArgumentCanary}`)).toBe("rejected");
-      expect(session.view().notice).toBe("Command not run: command_args_unterminated_quote");
+      expect(session.view().notice?.text).toBe("Command not run: command_args_unterminated_quote");
     } finally {
       await session.close();
       await transport.close();

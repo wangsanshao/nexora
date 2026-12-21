@@ -21,6 +21,15 @@ import { buildTranscript, type TuiEntry } from "./transcript.js";
 
 export type TuiTurnStatus = TurnStatus | "idle";
 
+/** Semantic tone for a one-line notice. Colour is a rendering detail, never the only carrier. */
+export type TuiNoticeTone = "success" | "warning" | "danger" | "muted";
+
+/** A one-line surface notice: the text plus the semantic tone it renders in. */
+export interface TuiNotice {
+  readonly text: string;
+  readonly tone: TuiNoticeTone;
+}
+
 /** Focus mode over the tool entries: active plus the focused tool entry id. */
 export interface TuiToolFocusState {
   readonly active: boolean;
@@ -32,7 +41,7 @@ export interface TuiSessionView {
   readonly status: TuiTurnStatus;
   readonly running: boolean;
   readonly entries: readonly TuiEntry[];
-  readonly notice: string | null;
+  readonly notice: TuiNotice | null;
   readonly approval: TuiApprovalRequest | null;
   readonly picker: TuiPickerState | null;
   /** Model picker rows; null when closed. */
@@ -317,7 +326,7 @@ export class TuiSession {
   readonly #options: TuiSessionOptions;
   readonly #listeners = new Set<() => void>();
   readonly #partials = new Map<string, PartialEntry>();
-  #notice: string | null = null;
+  #notice: TuiNotice | null = null;
   #closed = false;
   #pump: Promise<void> | null = null;
   #deltaUnsubscribe: (() => void) | null = null;
@@ -441,13 +450,13 @@ export class TuiSession {
   async submit(text: string, options: { readonly notice?: string } = {}): Promise<void> {
     if (this.#closed) return;
     if (this.#busy()) {
-      this.#notice = "A Turn is already running";
+      this.#notice = { text: "A Turn is already running", tone: "warning" };
       this.#notify();
       return;
     }
     const images = [...this.#attachments, ...this.#clipboardImages].map((attachment) => ({ content: attachment.content }));
     if (text.length === 0 && images.length === 0) return;
-    this.#notice = options.notice ?? null;
+    this.#notice = options.notice === undefined ? null : { text: options.notice, tone: "muted" };
     // Set before the first await, so a second submit in the same tick is refused.
     this.#submitting = true;
     // A new Turn follows the newest entry even if the operator was reading history.
@@ -464,14 +473,17 @@ export class TuiSession {
       if (result.status === "failed") {
         const code = result.failure?.code ?? "unknown";
         const message = result.failure?.message;
-        this.#notice = message !== undefined && message.length > 0 && message !== code
-          ? `Turn failed: ${code} — ${message}`
-          : `Turn failed: ${code}`;
+        this.#notice = {
+          text: message !== undefined && message.length > 0 && message !== code
+            ? `Turn failed: ${code} — ${message}`
+            : `Turn failed: ${code}`,
+          tone: "danger",
+        };
       } else if (result.status === "recoverable") {
-        this.#notice = "Turn is recoverable; rerun 'nexora thread resume'";
+        this.#notice = { text: "Turn is recoverable; rerun 'nexora thread resume'", tone: "warning" };
       }
     } catch (error) {
-      this.#notice = turnFailureNotice(error);
+      this.#notice = { text: turnFailureNotice(error), tone: "danger" };
     } finally {
       this.#submitting = false;
       this.#attachments = [];
@@ -535,29 +547,29 @@ export class TuiSession {
     if (this.#closed) return;
     const run = this.#options.loginMcp;
     if (run === undefined) {
-      this.#notice = "MCP login is unavailable";
+      this.#notice = { text: "MCP login is unavailable", tone: "warning" };
       this.#notify();
       return;
     }
     if (this.#busy()) {
-      this.#notice = "Interrupt the Turn before logging in";
+      this.#notice = { text: "Interrupt the Turn before logging in", tone: "warning" };
       this.#notify();
       return;
     }
     if (this.#mcpLogin?.phase === "awaiting-browser") {
-      this.#notice = `A login for ${this.#mcpLogin.server} is already in progress`;
+      this.#notice = { text: `A login for ${this.#mcpLogin.server} is already in progress`, tone: "warning" };
       this.#notify();
       return;
     }
     this.#mcpLogin = { server, phase: "awaiting-browser" };
-    this.#notice = `Opening browser to authorize ${server}…`;
+    this.#notice = { text: `Opening browser to authorize ${server}…`, tone: "muted" };
     this.#notify();
     let outcome: TuiMcpLoginOutcome;
     try {
       outcome = await run(server, (url) => {
         if (this.#closed) return;
         this.#mcpLogin = { server, phase: "awaiting-browser" };
-        this.#notice = `Authorize ${server} in your browser: ${url}`;
+        this.#notice = { text: `Authorize ${server} in your browser: ${url}`, tone: "warning" };
         this.#notify();
       });
     } catch {
@@ -566,10 +578,10 @@ export class TuiSession {
     if (this.#closed) return;
     if (outcome.ok) {
       this.#mcpLogin = { server, phase: "done" };
-      this.#notice = `MCP ${server} authenticated`;
+      this.#notice = { text: `MCP ${server} authenticated`, tone: "success" };
     } else {
       this.#mcpLogin = { server, phase: "failed", code: outcome.code };
-      this.#notice = `MCP login failed: ${outcome.code}`;
+      this.#notice = { text: `MCP login failed: ${outcome.code}`, tone: "danger" };
     }
     this.#notify();
   }
@@ -714,18 +726,18 @@ export class TuiSession {
     if (/^\S+/u.exec(trimmed)?.[0] !== "/scroll-speed") return false;
     const rest = trimmed.slice("/scroll-speed".length).trim();
     if (rest.length === 0) {
-      this.#notice = `Scroll speed: ${this.#scrollSpeed} line${this.#scrollSpeed === 1 ? "" : "s"} per notch`;
+      this.#notice = { text: `Scroll speed: ${this.#scrollSpeed} line${this.#scrollSpeed === 1 ? "" : "s"} per notch`, tone: "muted" };
       this.#notify();
       return true;
     }
     const parsed = parseScrollSpeed(rest);
     if (parsed === null) {
-      this.#notice = `Scroll speed must be a whole number between ${scrollSpeedMin} and ${scrollSpeedMax}`;
+      this.#notice = { text: `Scroll speed must be a whole number between ${scrollSpeedMin} and ${scrollSpeedMax}`, tone: "warning" };
       this.#notify();
       return true;
     }
     this.#scrollSpeed = parsed;
-    this.#notice = `Scroll speed: ${parsed} line${parsed === 1 ? "" : "s"} per notch`;
+    this.#notice = { text: `Scroll speed: ${parsed} line${parsed === 1 ? "" : "s"} per notch`, tone: "muted" };
     this.#notify();
     return true;
   }
@@ -755,12 +767,12 @@ export class TuiSession {
     if (!result.ok) {
       if (result.code === "command_not_found") return "unknown";
       this.#options.logger?.warn("command.rejected", { code: result.code });
-      this.#notice = `Command not run: ${result.code}`;
+      this.#notice = { text: `Command not run: ${result.code}`, tone: "warning" };
       this.#notify();
       return "rejected";
     }
     if (this.#busy()) {
-      this.#notice = "A Turn is already running";
+      this.#notice = { text: "A Turn is already running", tone: "warning" };
       this.#notify();
       return "rejected";
     }
@@ -787,12 +799,12 @@ export class TuiSession {
   attachImages(paths: readonly string[]): boolean {
     if (this.#closed) return false;
     if (this.#busy()) {
-      this.#notice = "Interrupt the Turn before attaching images";
+      this.#notice = { text: "Interrupt the Turn before attaching images", tone: "warning" };
       this.#notify();
       return false;
     }
     if (!this.#client.modelCapabilities.imageInput) {
-      this.#notice = "The selected model does not accept images";
+      this.#notice = { text: "The selected model does not accept images", tone: "warning" };
       this.#notify();
       return false;
     }
@@ -808,7 +820,7 @@ export class TuiSession {
       this.#notify();
       return true;
     } catch (error) {
-      this.#notice = attachmentFailureNotice(error);
+      this.#notice = { text: attachmentFailureNotice(error), tone: "danger" };
       this.#notify();
       return false;
     }
@@ -832,17 +844,17 @@ export class TuiSession {
   async pasteImage(): Promise<void> {
     if (this.#closed) return;
     if (this.#busy()) {
-      this.#notice = "Interrupt the Turn before attaching images";
+      this.#notice = { text: "Interrupt the Turn before attaching images", tone: "warning" };
       this.#notify();
       return;
     }
     if (!this.#client.modelCapabilities.imageInput) {
-      this.#notice = "The selected model does not accept images";
+      this.#notice = { text: "The selected model does not accept images", tone: "warning" };
       this.#notify();
       return;
     }
     if (this.#attachments.length + this.#clipboardImages.length >= imageInputLimits.maxImages) {
-      this.#notice = "At most 4 images per Turn";
+      this.#notice = { text: "At most 4 images per Turn", tone: "warning" };
       this.#notify();
       return;
     }
@@ -862,7 +874,7 @@ export class TuiSession {
             { content: outcome.content },
           ]);
         } catch (error) {
-          this.#notice = attachmentFailureNotice(error);
+          this.#notice = { text: attachmentFailureNotice(error), tone: "danger" };
           this.#notify();
           return;
         }
@@ -875,16 +887,16 @@ export class TuiSession {
         return;
       }
       case "no_image":
-        this.#notice = "No image on the clipboard";
+        this.#notice = { text: "No image on the clipboard", tone: "warning" };
         break;
       case "no_command":
-        this.#notice = `Install ${outcome.program} to paste images from the clipboard`;
+        this.#notice = { text: `Install ${outcome.program} to paste images from the clipboard`, tone: "warning" };
         break;
       case "unsupported_platform":
-        this.#notice = "Clipboard image paste is not supported on this platform";
+        this.#notice = { text: "Clipboard image paste is not supported on this platform", tone: "warning" };
         break;
       case "failed":
-        this.#notice = "Clipboard could not be read";
+        this.#notice = { text: "Clipboard could not be read", tone: "danger" };
         break;
     }
     this.#notify();
@@ -910,7 +922,7 @@ export class TuiSession {
   openModelPicker(): boolean {
     const models = this.#options.models;
     if (!models || models.options.length === 0) {
-      this.#notice = "No other models are configured";
+      this.#notice = { text: "No other models are configured", tone: "warning" };
       this.#notify();
       return false;
     }
@@ -948,21 +960,21 @@ export class TuiSession {
     const item = picker?.items[picker.index];
     if (!item) return false;
     if (!item.available) {
-      this.#notice = `${item.provider} has no credential configured`;
+      this.#notice = { text: `${item.provider} has no credential configured`, tone: "danger" };
       this.#notify();
       return false;
     }
     this.#modelSelection = { provider: item.provider, id: item.id };
     this.#modelPicker = null;
-    this.#notice = `Model: ${item.provider} / ${item.id}`;
+    this.#notice = { text: `Success: model ${item.provider} / ${item.id}`, tone: "success" };
     this.#notify();
     return true;
   }
 
   /** Shows a one-line notice in the footer area. */
-  notify(message: string): void {
+  notify(message: string, tone: TuiNoticeTone = "warning"): void {
     if (this.#closed) return;
-    this.#notice = message;
+    this.#notice = { text: message, tone };
     this.#notify();
   }
 
@@ -982,13 +994,16 @@ export class TuiSession {
     }
     if (word === "/provider") {
       if (trimmed !== "/provider") {
-        this.#notice = "Usage: /provider";
+        this.#notice = { text: "Usage: /provider", tone: "warning" };
         this.#notify();
         return true;
       }
-      this.#notice = (this.#options.models?.options ?? [])
-        .map((option) => `${option.provider} (${option.kind})`)
-        .join(", ") || "No providers configured";
+      this.#notice = {
+        text: (this.#options.models?.options ?? [])
+          .map((option) => `${option.provider} (${option.kind})`)
+          .join(", ") || "No providers configured",
+        tone: "muted",
+      };
       this.#notify();
       return true;
     }
@@ -998,24 +1013,24 @@ export class TuiSession {
       ? [argument.slice(1).split(/\s+/u)[0] ?? "", argument.slice(1).split(/\s+/u)[1] ?? ""]
       : [this.model.provider, argument];
     if (providerPart.length === 0 || idPart.length === 0) {
-      this.#notice = "Usage: /model <id> or /model @provider <id>";
+      this.#notice = { text: "Usage: /model <id> or /model @provider <id>", tone: "warning" };
       this.#notify();
       return true;
     }
     const options = this.#options.models?.options ?? [];
     const known = options.find((option) => option.provider === providerPart && option.id === idPart);
     if (options.length > 0 && known === undefined) {
-      this.#notice = `Unknown model: ${providerPart} / ${idPart}`;
+      this.#notice = { text: `Unknown model: ${providerPart} / ${idPart}`, tone: "warning" };
       this.#notify();
       return true;
     }
     if (known !== undefined && !known.available) {
-      this.#notice = `${providerPart} has no credential configured`;
+      this.#notice = { text: `${providerPart} has no credential configured`, tone: "danger" };
       this.#notify();
       return true;
     }
     this.#modelSelection = { provider: providerPart, id: idPart };
-    this.#notice = `Model: ${providerPart} / ${idPart}`;
+    this.#notice = { text: `Success: model ${providerPart} / ${idPart}`, tone: "success" };
     this.#notify();
     return true;
   }
@@ -1024,22 +1039,22 @@ export class TuiSession {
   async openPicker(): Promise<void> {
     if (this.#closed) return;
     if (this.#busy()) {
-      this.#notice = "Interrupt the Turn before resuming another Thread";
+      this.#notice = { text: "Interrupt the Turn before resuming another Thread", tone: "warning" };
       this.#notify();
       return;
     }
     const catalog = this.#options.catalog;
     if (!catalog) {
-      this.#notice = "Thread listing is unavailable";
+      this.#notice = { text: "Thread listing is unavailable", tone: "warning" };
       this.#notify();
       return;
     }
     try {
       const items = await catalog.list();
       this.#picker = { items, index: 0 };
-      this.#notice = items.length === 0 ? "No Threads to resume" : null;
+      this.#notice = items.length === 0 ? { text: "No Threads to resume", tone: "muted" } : null;
     } catch {
-      this.#notice = "Thread listing failed";
+      this.#notice = { text: "Thread listing failed", tone: "danger" };
     }
     this.#notify();
   }
@@ -1071,12 +1086,12 @@ export class TuiSession {
     if (this.#closed) return false;
     const openThread = this.#options.openThread;
     if (!openThread) {
-      this.#notice = "Resuming is unavailable";
+      this.#notice = { text: "Resuming is unavailable", tone: "warning" };
       this.#notify();
       return false;
     }
     if (this.#busy()) {
-      this.#notice = "Interrupt the Turn before resuming another Thread";
+      this.#notice = { text: "Interrupt the Turn before resuming another Thread", tone: "warning" };
       this.#notify();
       return false;
     }
@@ -1090,7 +1105,7 @@ export class TuiSession {
     try {
       next = await openThread(brandedThreadId(threadId));
     } catch {
-      this.#notice = "Could not open that Thread";
+      this.#notice = { text: "Could not open that Thread", tone: "danger" };
       this.#notify();
       return false;
     }
@@ -1115,7 +1130,7 @@ export class TuiSession {
     try {
       await this.#transport.interrupt();
     } catch {
-      this.#notice = "Interrupt could not be delivered";
+      this.#notice = { text: "Interrupt could not be delivered", tone: "danger" };
     } finally {
       this.#notify();
     }
@@ -1152,7 +1167,7 @@ export class TuiSession {
   async #consume(): Promise<void> {
     for await (const item of this.#transport.events()) {
       if (item.kind === "fault") {
-        this.#notice = "Event stream faulted; transcript may be stale until the next Turn";
+        this.#notice = { text: "Event stream faulted; transcript may be stale until the next Turn", tone: "danger" };
       } else {
         this.#prunePartials(item.event);
       }

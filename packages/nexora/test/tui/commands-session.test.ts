@@ -149,7 +149,7 @@ describe("the four ~/.codex/prompts samples", () => {
       expect(sampleBody("opsx-propose")).not.toContain("$");
       const stored = client.snapshot()?.modelItems.find((item) => item.type === "user_message");
       expect(stored?.text).toBe(expected);
-      expect(session.view().notice).toMatch(/^\/opsx-propose expanded \d+\.\d KiB$/u);
+      expect(session.view().notice?.text).toMatch(/^\/opsx-propose expanded \d+\.\d KiB$/u);
       expect(session.view().status).toBe("completed");
     } finally {
       await session.close();
@@ -190,9 +190,9 @@ describe("running a command from the session", () => {
     const { session, client, sent } = await openSession(fixture);
     try {
       expect(session.runCommand("/greet \"unterminated")).toBe("rejected");
-      expect(session.view().notice).toBe("Command not run: command_args_unterminated_quote");
+      expect(session.view().notice?.text).toBe("Command not run: command_args_unterminated_quote");
       expect(session.runCommand(`/greet ${"a".repeat(9_000)}`)).toBe("rejected");
-      expect(session.view().notice).toBe("Command not run: command_args_too_large");
+      expect(session.view().notice?.text).toBe("Command not run: command_args_too_large");
       expect(client.snapshot()?.turns ?? []).toHaveLength(0);
       expect(sent).toEqual([]);
     } finally {
@@ -209,7 +209,7 @@ describe("running a command from the session", () => {
       putCommandFile(fixture.user, "twice.md", `${"y".repeat(31_000)} ${"$ARGUMENTS ".repeat(5)}`);
       session.refreshCommands();
       expect(session.runCommand(`/twice ${"z".repeat(8_000)}`)).toBe("rejected");
-      expect(session.view().notice).toBe("Command not run: command_expansion_too_large");
+      expect(session.view().notice?.text).toBe("Command not run: command_expansion_too_large");
       expect(sent).toEqual([]);
     } finally {
       await session.close();
@@ -236,7 +236,7 @@ describe("running a command from the session", () => {
     try {
       expect(session.runCommand("/one")).toBe("sent");
       expect(session.runCommand("/one")).toBe("rejected");
-      expect(session.view().notice).toBe("A Turn is already running");
+      expect(session.view().notice?.text).toBe("A Turn is already running");
       await idle(session, sent, 1);
       expect(sent).toEqual(["First"]);
     } finally {
@@ -250,10 +250,10 @@ describe("running a command from the session", () => {
     const { session, sent } = await openSession(fixture);
     try {
       expect(session.runCommand("/two only")).toBe("sent");
-      expect(session.view().notice).toBe("/two expanded 9 B · 1 empty placeholder");
+      expect(session.view().notice?.text).toBe("/two expanded 9 B · 1 empty placeholder");
       await idle(session, sent, 1);
       expect(session.runCommand("/two a b c d")).toBe("sent");
-      expect(session.view().notice).toBe("/two expanded 7 B · 2 unused arguments");
+      expect(session.view().notice?.text).toBe("/two expanded 7 B · 2 unused arguments");
       await idle(session, sent, 2);
     } finally {
       await session.close();

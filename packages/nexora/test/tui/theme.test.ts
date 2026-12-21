@@ -43,7 +43,6 @@ describe("TUI theme capabilities", () => {
       agent: "plain",
       reasoning: "muted",
       tool_call: "warning",
-      notice: "danger",
       approval: "warning",
     });
     expect(theme.bold.tool_call).toBe(true);

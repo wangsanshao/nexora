@@ -16,7 +16,6 @@ export interface TuiTheme {
   readonly tone: Readonly<Record<TuiEntryKind, TuiTone>> & {
     readonly header: TuiTone;
     readonly chrome: TuiTone;
-    readonly notice: TuiTone;
     readonly approval: TuiTone;
   };
   readonly bold: Readonly<Record<TuiEntryKind, boolean>>;
@@ -29,7 +28,6 @@ const tones: TuiTheme["tone"] = Object.freeze({
   tool_call: "warning",
   header: "accent",
   chrome: "muted",
-  notice: "danger",
   approval: "warning",
 });
 

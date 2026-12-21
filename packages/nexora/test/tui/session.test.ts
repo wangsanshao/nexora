@@ -444,7 +444,7 @@ describe("TuiSession", () => {
       const submitted = session.submit("go");
       await until(() => session.view().running);
       await expect(session.resume(threadId("thread-picker-other"))).resolves.toBe(false);
-      expect(session.view().notice).toBe("Interrupt the Turn before resuming another Thread");
+      expect(session.view().notice).toEqual({ text: "Interrupt the Turn before resuming another Thread", tone: "warning" });
       await expect(session.openPicker()).resolves.toBeUndefined();
       expect(session.view().picker).toBeNull();
 
@@ -452,7 +452,7 @@ describe("TuiSession", () => {
       await submitted;
 
       await expect(session.resume(threadId("thread-picker-other"))).resolves.toBe(false);
-      expect(session.view().notice).toBe("Could not open that Thread");
+      expect(session.view().notice).toEqual({ text: "Could not open that Thread", tone: "danger" });
       expect(session.threadId).toBe("thread-picker-busy");
     } finally {
       await session.close();
@@ -465,9 +465,9 @@ describe("TuiSession", () => {
     try {
       await session.openPicker();
       expect(session.view().picker).toBeNull();
-      expect(session.view().notice).toBe("Thread listing is unavailable");
+      expect(session.view().notice).toEqual({ text: "Thread listing is unavailable", tone: "warning" });
       await expect(session.resume(threadId("thread-any"))).resolves.toBe(false);
-      expect(session.view().notice).toBe("Resuming is unavailable");
+      expect(session.view().notice).toEqual({ text: "Resuming is unavailable", tone: "warning" });
     } finally {
       await session.close();
     }
@@ -518,11 +518,11 @@ describe("TuiSession", () => {
       const running = session.loginMcp("remote");
       await until(() => session.view().mcpLogin?.phase === "awaiting-browser");
       expect(session.view().mcpLogin).toEqual({ server: "remote", phase: "awaiting-browser" });
-      expect(session.view().notice).toContain("https://auth.example/authorize");
+      expect(session.view().notice?.text).toContain("https://auth.example/authorize");
       gate.release();
       await running;
       expect(session.view().mcpLogin).toEqual({ server: "remote", phase: "done" });
-      expect(session.view().notice).toBe("MCP remote authenticated");
+      expect(session.view().notice).toEqual({ text: "MCP remote authenticated", tone: "success" });
     } finally {
       await session.close();
     }
@@ -537,7 +537,7 @@ describe("TuiSession", () => {
     try {
       await session.loginMcp("remote");
       expect(session.view().mcpLogin).toEqual({ server: "remote", phase: "failed", code: "mcp_oauth_failed (mcp_login_denied)" });
-      expect(session.view().notice).toBe("MCP login failed: mcp_oauth_failed (mcp_login_denied)");
+      expect(session.view().notice).toEqual({ text: "MCP login failed: mcp_oauth_failed (mcp_login_denied)", tone: "danger" });
     } finally {
       await session.close();
     }
@@ -549,7 +549,7 @@ describe("TuiSession", () => {
     try {
       await session.loginMcp("remote");
       expect(session.view().mcpLogin).toBeNull();
-      expect(session.view().notice).toBe("MCP login is unavailable");
+      expect(session.view().notice).toEqual({ text: "MCP login is unavailable", tone: "warning" });
     } finally {
       await session.close();
     }
@@ -633,7 +633,7 @@ describe("TuiSession", () => {
       const first = session.submit("first");
       await running;
       await session.submit("second");
-      expect(session.view().notice).toBe("A Turn is already running");
+      expect(session.view().notice).toEqual({ text: "A Turn is already running", tone: "warning" });
       await first;
       expect(session.view().entries.filter((entry) => entry.kind === "user").map((entry) => entry.text)).toEqual(["first"]);
     } finally {
@@ -820,7 +820,7 @@ describe("TuiSession image attachments", () => {
     try {
       expect(session.attachImages(["one.png"])).toBe(false);
       expect(session.view().attachments).toEqual([]);
-      expect(session.view().notice).toBe("The selected model does not accept images");
+      expect(session.view().notice).toEqual({ text: "The selected model does not accept images", tone: "warning" });
     } finally {
       await session.close();
     }
@@ -837,7 +837,7 @@ describe("TuiSession image attachments", () => {
       fail = true;
       expect(env.session.attachImages(["missing.png"])).toBe(false);
       expect(env.session.view().attachments).toEqual(["one.png"]);
-      expect(env.session.view().notice).toBe("Image could not be read");
+      expect(env.session.view().notice).toEqual({ text: "Image could not be read", tone: "danger" });
     } finally {
       await env.session.close();
     }
@@ -876,7 +876,7 @@ describe("TuiSession image attachments", () => {
     try {
       await env.session.pasteImage();
       expect(env.session.view().attachments).toEqual([]);
-      expect(env.session.view().notice).toBe("No image on the clipboard");
+      expect(env.session.view().notice).toEqual({ text: "No image on the clipboard", tone: "warning" });
     } finally {
       await env.session.close();
     }
@@ -886,7 +886,7 @@ describe("TuiSession image attachments", () => {
     const env = await openImageSession(tempRoot(), undefined, async () => ({ status: "no_command", program: "xclip" }));
     try {
       await env.session.pasteImage();
-      expect(env.session.view().notice).toBe("Install xclip to paste images from the clipboard");
+      expect(env.session.view().notice).toEqual({ text: "Install xclip to paste images from the clipboard", tone: "warning" });
     } finally {
       await env.session.close();
     }
@@ -896,7 +896,7 @@ describe("TuiSession image attachments", () => {
     const env = await openImageSession(tempRoot(), undefined, async () => ({ status: "unsupported_platform", platform: "win32" }));
     try {
       await env.session.pasteImage();
-      expect(env.session.view().notice).toBe("Clipboard image paste is not supported on this platform");
+      expect(env.session.view().notice).toEqual({ text: "Clipboard image paste is not supported on this platform", tone: "warning" });
     } finally {
       await env.session.close();
     }
@@ -912,7 +912,7 @@ describe("TuiSession image attachments", () => {
     try {
       await session.pasteImage();
       expect(session.view().attachments).toEqual([]);
-      expect(session.view().notice).toBe("The selected model does not accept images");
+      expect(session.view().notice).toEqual({ text: "The selected model does not accept images", tone: "warning" });
     } finally {
       await session.close();
     }
@@ -923,7 +923,7 @@ describe("TuiSession image attachments", () => {
     try {
       await env.session.pasteImage();
       expect(env.session.view().attachments).toEqual([]);
-      expect(env.session.view().notice).toBe("Only static PNG, JPEG or WebP images are supported");
+      expect(env.session.view().notice).toEqual({ text: "Only static PNG, JPEG or WebP images are supported", tone: "danger" });
     } finally {
       await env.session.close();
     }
@@ -939,7 +939,7 @@ describe("TuiSession image attachments", () => {
       expect(env.session.attachImages(["a.png", "b.png", "c.png", "d.png"])).toBe(true);
       await env.session.pasteImage();
       expect(env.session.view().attachments).toEqual(["a.png", "b.png", "c.png", "d.png"]);
-      expect(env.session.view().notice).toBe("At most 4 images per Turn");
+      expect(env.session.view().notice).toEqual({ text: "At most 4 images per Turn", tone: "warning" });
     } finally {
       await env.session.close();
     }
@@ -967,7 +967,7 @@ describe("TuiSession model switching", () => {
       expect(session.confirmModelPicker()).toBe(true);
       expect(session.view().model).toEqual({ provider: "gateway", id: "chat-model" });
       expect(session.view().modelPicker).toBeNull();
-      expect(session.view().notice).toContain("Model: gateway / chat-model");
+      expect(session.view().notice).toEqual({ text: "Success: model gateway / chat-model", tone: "success" });
     } finally {
       await session.close();
     }
@@ -997,13 +997,13 @@ describe("TuiSession model switching", () => {
     const session = new TuiSession(client, { projection: false, models });
     try {
       expect(session.applyModelCommand("/model nope")).toBe(true);
-      expect(session.view().notice).toContain("Unknown model");
+      expect(session.view().notice?.text).toContain("Unknown model");
       expect(session.view().model).toEqual(models.current);
 
       session.openModelPicker();
       session.moveModelPicker(2);
       expect(session.confirmModelPicker()).toBe(false);
-      expect(session.view().notice).toContain("no credential");
+      expect(session.view().notice).toEqual({ text: "locked has no credential configured", tone: "danger" });
       expect(session.view().model).toEqual(models.current);
     } finally {
       await session.close();
@@ -1021,9 +1021,9 @@ describe("TuiSession model switching", () => {
       expect(session.view().model).toEqual(models.current);
 
       expect(session.applyModelCommand("/provider")).toBe(true);
-      expect(session.view().notice).toContain("gateway");
+      expect(session.view().notice?.text).toContain("gateway");
       expect(session.applyModelCommand("/provider extra")).toBe(true);
-      expect(session.view().notice).toBe("Usage: /provider");
+      expect(session.view().notice).toEqual({ text: "Usage: /provider", tone: "warning" });
       expect(session.applyModelCommand("  /model  ")).toBe(true);
       expect(session.view().modelPicker).not.toBeNull();
     } finally {
@@ -1036,7 +1036,7 @@ describe("TuiSession model switching", () => {
     const session = new TuiSession(client, { projection: false, models });
     try {
       session.notify("hello there");
-      expect(session.view().notice).toBe("hello there");
+      expect(session.view().notice).toEqual({ text: "hello there", tone: "warning" });
     } finally {
       await session.close();
     }
@@ -1216,15 +1216,15 @@ describe("TuiSession transcript scroll", () => {
     const session = new TuiSession(client, { projection: false });
     try {
       expect(session.applyScrollSpeed("/scroll-speed")).toBe(true);
-      expect(session.view().notice).toContain("3");
+      expect(session.view().notice?.text).toContain("3");
 
       expect(session.applyScrollSpeed("/scroll-speed 12")).toBe(true);
       expect(session.view().scrollSpeed).toBe(12);
-      expect(session.view().notice).toContain("12");
+      expect(session.view().notice?.text).toContain("12");
 
       expect(session.applyScrollSpeed("/scroll-speed nope")).toBe(true);
       expect(session.view().scrollSpeed).toBe(12);
-      expect(session.view().notice).toContain("whole number");
+      expect(session.view().notice?.text).toContain("whole number");
 
       expect(session.applyScrollSpeed("/scroll-speed 0")).toBe(true);
       expect(session.view().scrollSpeed).toBe(12);

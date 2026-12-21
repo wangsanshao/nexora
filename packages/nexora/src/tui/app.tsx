@@ -1325,7 +1325,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
         <Text {...paint(theme, "accent")}>{truncateToColumns("↑ Jump to bottom (Enter)", columns)}</Text>
       )}
       {view.notice === null ? null : (
-        <Text {...paint(theme, theme.tone.notice)}>{truncateToColumns(`! ${view.notice}`, columns)}</Text>
+        <Text {...paint(theme, view.notice.tone)}>{truncateToColumns(`! ${view.notice.text}`, columns)}</Text>
       )}
       {view.entries.length === 0 && view.notice === null ? null : (
         <Text {...paint(theme, theme.tone.chrome)}>{separator}</Text>
