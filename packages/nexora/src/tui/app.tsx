@@ -32,6 +32,17 @@ import {
 } from "./slash-commands.js";
 import { mcpPanelRow, mcpStatusTone } from "./mcp-panel.js";
 import {
+  applyMentionChoice,
+  filterMentionFiles,
+  formatMentionFooter,
+  formatMentionRows,
+  mentionTrigger,
+  mentionViewport,
+  moveMentionIndex,
+  scanMentionFiles,
+  type MentionFile,
+} from "./mention.js";
+import {
   composerBorderState,
   composerLines,
   composerSelectionFromDrag,
@@ -345,6 +356,8 @@ export interface TuiSessionPort {
   runUpdate?(): void | Promise<void>;
   /** `sent`: expanded and submitted; `rejected`: refused with a notice; `unknown`: not a custom command. */
   runCommand?(text: string): "sent" | "rejected" | "unknown";
+  /** Project root scanned by the `@` mention picker; absent falls back to process.cwd(). */
+  mentionRoot?(): string;
   /** Optional so read-only render fakes do not need attachments. */
   attachImages?(paths: readonly string[]): boolean | void;
   detachImages?(): void;
@@ -872,6 +885,7 @@ function chromeRowCount(
   usageBar: string | null,
   usageLine: string | null,
   compactionLine: string | null,
+  mentionChromeRows: number,
 ): number {
   let chromeRows = 2; // header + separator
   if (view.notice !== null) chromeRows += 1;
@@ -890,6 +904,7 @@ function chromeRowCount(
     chromeRows += formatSlashRows(suggestions, slashIndex, columns).length;
     if (formatSlashFooter(suggestions.length, slashIndex, columns) !== null) chromeRows += 1;
   }
+  chromeRows += mentionChromeRows;
   if (view.attachments.length > 0) chromeRows += 1;
   if (view.bypass) chromeRows += 1; // persistent bypass warning line
   chromeRows += 3; // status line, status details, context line
@@ -976,6 +991,32 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     ? []
     : slashSuggestions(composerText, session.slashCommands?.() ?? slashCommands);
   const slashIndex = Math.min(slashCurrent.index, Math.max(0, suggestions.length - 1));
+  // `@` mention picker. It shares the composer with slash candidates (slash
+  // wins when the draft starts with `/`) and is dismissed per composer draft.
+  const [mentionState, setMentionState] = useState<{ readonly key: string; readonly index: number }>(
+    { key: "", index: 0 },
+  );
+  const [mentionDismissedKey, setMentionDismissedKey] = useState("");
+  const mentionKeyBase = `${composer.text}\u0000${composer.cursor}`;
+  const activeTrigger = modalOpen || suggestions.length > 0 ? null : mentionTrigger(composer.text, composer.cursor);
+  const mentionActive = activeTrigger !== null && mentionDismissedKey !== mentionKeyBase;
+  const mentionRoot = session.mentionRoot?.() ?? process.cwd();
+  const mentionFiles = useMemo(
+    () => (mentionActive ? scanMentionFiles(mentionRoot) : []),
+    [mentionActive, mentionRoot],
+  );
+  const mentionItems = useMemo(
+    () => (mentionActive && activeTrigger !== null ? filterMentionFiles(mentionFiles, activeTrigger.query) : []),
+    [mentionActive, mentionFiles, activeTrigger?.query],
+  );
+  const mentionIndex = mentionState.key === mentionKeyBase
+    ? Math.min(mentionState.index, Math.max(0, mentionItems.length - 1))
+    : 0;
+  const selectMentionItem = (item: MentionFile): void => {
+    if (activeTrigger === null) return;
+    setComposer(applyMentionChoice(composer, activeTrigger, item));
+    if (item.isImage) session.attachImages?.([item.absolutePath]);
+  };
 
   useEffect(() => session.onChange(() => setView(session.view())), [session]);
 
@@ -1008,6 +1049,9 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   }, [stdout, fixedColumns, diagnostics]);
 
   const columns = fixedColumns ?? terminalColumns;
+  const mentionChromeRows = mentionActive
+    ? (mentionItems.length === 0 ? 1 : formatMentionRows(mentionItems, mentionIndex, columns).length) + 1
+    : 0;
   const separator = "─".repeat(separatorWidth(columns));
   const showWelcome = welcome !== undefined && view.entries.length === 0 && view.notice === null;
   const welcomeLines = showWelcome
@@ -1368,12 +1412,37 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     // overlay (modals/pickers/approval/tool focus return above) or slash
     // candidate list may be open when the chord fires.
     if (key.ctrl && (input === "v" || input === "V" || input === "\u0016")) {
-      if (suggestions.length === 0) pasteImageAtCursor();
+      if (suggestions.length === 0 && !mentionActive) pasteImageAtCursor();
       return;
     }
     if (key.tab && key.shift) {
       session.toggleBypass?.();
       return;
+    }
+    if (mentionActive) {
+      if (key.downArrow || key.upArrow) {
+        if (mentionItems.length > 0) {
+          setMentionState({
+            key: mentionKeyBase,
+            index: moveMentionIndex(mentionIndex, key.downArrow ? 1 : -1, mentionItems.length),
+          });
+        }
+        return;
+      }
+      if (key.escape) {
+        setMentionDismissedKey(mentionKeyBase);
+        return;
+      }
+      if (key.tab && !key.shift) {
+        const item = mentionItems[mentionIndex];
+        if (item !== undefined) selectMentionItem(item);
+        return;
+      }
+      if (key.return && !key.shift) {
+        const item = mentionItems[mentionIndex];
+        if (item !== undefined) selectMentionItem(item);
+        return;
+      }
     }
     const selectedCommand = suggestions[slashIndex];
     if (selectedCommand !== undefined) {
@@ -1733,7 +1802,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   // indicator; the transcript wraps one column earlier so the two stay aligned.
   const showScrollbar = view.entries.length > 1;
   const transcriptColumns = showScrollbar ? Math.max(1, columns - 1) : columns;
-  const chromeRows = chromeRowCount(view, composer, composerCursorGlyph, modalOpen, suggestions, slashIndex, columns, usageBar, usageLine, compactionLine);
+  const chromeRows = chromeRowCount(view, composer, composerCursorGlyph, modalOpen, suggestions, slashIndex, columns, usageBar, usageLine, compactionLine, mentionChromeRows);
   let visibleEntries = view.entries;
   let maxScrollLines = 0;
   let transcriptBudget: number | undefined;
@@ -2128,6 +2197,28 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           </Box>
         )}
       </Box>
+      {!mentionActive || activeTrigger === null ? null : (
+        <Box flexDirection="column">
+          {mentionItems.length === 0 ? (
+            <Text {...paint(theme, "muted")}>
+              {truncateToColumns(`  no files match @${activeTrigger.query}`, columns)}
+            </Text>
+          ) : (
+            formatMentionRows(mentionItems, mentionIndex, columns).map((row, index) => {
+              const absolute = mentionViewport(mentionItems.length, mentionIndex).start + index;
+              return (
+                <Text key={mentionItems[absolute]!.path} bold={absolute === mentionIndex}
+                  {...paint(theme, absolute === mentionIndex ? theme.tone.header : theme.tone.chrome)}>
+                  {row}
+                </Text>
+              );
+            })
+          )}
+          <Text {...paint(theme, theme.tone.chrome)}>
+            {formatMentionFooter(mentionItems.length, mentionIndex, columns)}
+          </Text>
+        </Box>
+      )}
       {suggestions.length === 0 ? null : (
         <Box flexDirection="column">
           {formatSlashRows(suggestions, slashIndex, columns).map((row, index) => {
