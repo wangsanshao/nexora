@@ -14,7 +14,10 @@ import { InProcessTransport } from "../transports/in-process/in-process-transpor
 import type { TuiApprovalController, TuiApprovalRequest } from "./approval-controller.js";
 import type { BypassApprovalSwitch } from "../application/tools/bypass-approval-switch.js";
 import type { ThreadCatalog, TuiThreadSummary } from "./catalog.js";
+import { createClipboardWriter, type ClipboardWriteOutcome } from "../adapters/terminal/clipboard-writer.js";
+import { createUrlOpener, type UrlOpenOutcome } from "../adapters/terminal/url-opener.js";
 import { buildHelpLines } from "./help.js";
+import { findLinks, isAllowedUrl } from "./linkify.js";
 import type { TuiMcpServerSummary } from "./mcp-panel.js";
 import { buildSlashTable, slashCommands, type SlashCommand } from "./slash-commands.js";
 import { buildUsageView, type TuiUsageView } from "./status.js";
@@ -67,7 +70,7 @@ export interface TuiSessionView {
   readonly rulePanel: readonly TuiRuleSummary[] | null;
   /** `/permissions` picker over the approval layer tiers; null when closed. */
   readonly permissionsPicker: TuiPermissionsPickerState | null;
-  /** Tool focus mode over the transcript's tool entries (display-only). */
+  /** Browse mode over all transcript entries (display/copy/link state). */
   readonly toolFocus: TuiToolFocusState;
   /** Tool names dropped by the snapshot cap; empty means every tool is available. */
   readonly skippedTools: readonly string[];
@@ -221,6 +224,10 @@ export interface TuiSessionOptions {
   readonly readClipboardImage?: () => Promise<ClipboardImageOutcome>;
   /** Runtime approval bypass switch; absent means Shift+Tab is unavailable. */
   readonly bypass?: BypassApprovalSwitch;
+  /** Test seam: writes text to the OS clipboard; defaults to native command + OSC 52 fallback. */
+  readonly writeClipboard?: (text: string) => Promise<ClipboardWriteOutcome>;
+  /** Test seam: opens an http(s) URL in the browser; defaults to open/xdg-open/cmd start. */
+  readonly openUrl?: (url: string) => Promise<UrlOpenOutcome>;
 }
 
 const maxAttachmentNameChars = 64;
@@ -283,6 +290,30 @@ const activeStatuses: ReadonlySet<TurnStatus> = new Set<TurnStatus>([
 
 const maxPartialChars = 8_000;
 const maxPartials = 8;
+
+/** Visible text parts of an entry in reading order, used for copy and link lookup. */
+function entryTextParts(entry: TuiEntry): readonly string[] {
+  if (entry.kind === "tool_call") {
+    const head = [entry.title, entry.summary ?? ""].filter((part) => part.length > 0).join(" ");
+    return [head, ...(entry.details ?? []), ...(entry.outputLines ?? [])].filter((part) => part.length > 0);
+  }
+  return [entry.text, ...(entry.details ?? [])].filter((part) => part.length > 0);
+}
+
+/** Plain-text rendering of one transcript entry (no styling or prefixes). */
+function entryPlainText(entry: TuiEntry): string {
+  return entryTextParts(entry).join("\n");
+}
+
+/** First http(s) link inside an entry, or null when there is none. */
+function entryFirstLink(entry: TuiEntry): string | null {
+  for (const part of entryTextParts(entry)) {
+    for (const match of findLinks(part)) {
+      if (isAllowedUrl(match.url)) return match.url;
+    }
+  }
+  return null;
+}
 
 /**
  * Caps a streaming partial to its newest `maxChars` characters, marking any
@@ -381,9 +412,9 @@ export class TuiSession {
   #permissionsPicker: TuiPermissionsPickerState | null = null;
   /** Tool entries the operator expanded this session, keyed by entry id. Never persisted. */
   readonly #expandedTools = new Set<string>();
-  /** Whether tool focus mode is active; entered only while the surface is idle. */
+  /** Whether browse mode is active; entered only while the surface is idle. */
   #toolFocusActive = false;
-  /** The focused tool entry id while focus mode is active; null when none. */
+  /** The focused entry id while browse mode is active; null when none. */
   #focusedToolId: string | null = null;
   /** How many transcript rows the operator scrolled up from the newest; 0 = follow. */
   #scrollOffset = 0;
@@ -399,6 +430,8 @@ export class TuiSession {
   #flushPending = false;
   readonly #readImages: (paths: readonly string[]) => readonly { readonly content: Uint8Array }[];
   readonly #readClipboardImage: () => Promise<ClipboardImageOutcome>;
+  readonly #writeClipboard: (text: string) => Promise<ClipboardWriteOutcome>;
+  readonly #openUrl: (url: string) => Promise<UrlOpenOutcome>;
   #attachmentPaths: readonly string[] = [];
   #attachments: readonly { readonly name: string; readonly content: Uint8Array }[] = [];
   /** Clipboard images, kept apart from paths so a later `/attach` re-read never loses them. */
@@ -413,6 +446,8 @@ export class TuiSession {
     this.#rules = [...(options.rules ?? [])].sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
     this.#readImages = options.readImages ?? defaultReadImages;
     this.#readClipboardImage = options.readClipboardImage ?? createClipboardImageReader();
+    this.#writeClipboard = options.writeClipboard ?? createClipboardWriter();
+    this.#openUrl = options.openUrl ?? createUrlOpener();
     this.#deltaScheduler = options.deltaScheduler ?? createTimerScheduler(options.notifyIntervalMs ?? defaultNotifyIntervalMs);
     this.#scrollSpeed = options.scrollSpeed ?? defaultScrollSpeed;
     this.#approvalUnsubscribe = this.#options.approval?.onChange(() => this.#notify()) ?? null;
@@ -733,9 +768,10 @@ export class TuiSession {
   }
 
   /**
-   * Enters or exits tool focus mode. Entering requires an idle surface (no
-   * modal open and no Turn running) and at least one tool entry to focus.
-   * Returns true only when it entered focus mode; exiting always returns false.
+   * Enters or exits browse mode (Ctrl+G). Browse mode covers every entry kind
+   * (user / agent / reasoning / tool_call). Entering requires an idle surface
+   * (no modal open and no Turn running) and at least one entry. Returns true
+   * only when it entered browse mode; exiting always returns false.
    */
   toggleToolFocus(): boolean {
     if (this.#closed) return false;
@@ -745,20 +781,18 @@ export class TuiSession {
     }
     const view = this.view();
     if (this.#submitting || view.running || this.#modalOpen(view)) return false;
-    const firstTool = view.entries.find((entry) => entry.kind === "tool_call");
-    if (firstTool === undefined) return false;
+    const first = view.entries[0];
+    if (first === undefined) return false;
     this.#toolFocusActive = true;
-    this.#focusedToolId = firstTool.id;
+    this.#focusedToolId = first.id;
     this.#notify();
     return true;
   }
 
-  /** Moves focus by `delta` among the tool entries, wrapping around. */
+  /** Moves focus by `delta` among all entries, wrapping around. */
   moveToolFocus(delta: number): boolean {
     if (this.#closed || !this.#toolFocusActive) return false;
-    const ids = this.view().entries
-      .filter((entry) => entry.kind === "tool_call")
-      .map((entry) => entry.id);
+    const ids = this.view().entries.map((entry) => entry.id);
     if (ids.length === 0) {
       this.closeToolFocus();
       return false;
@@ -771,23 +805,141 @@ export class TuiSession {
     return true;
   }
 
-  /** Expands or collapses the currently focused tool entry. */
+  /** Expands or collapses the focused entry when it is a tool call. */
   toggleFocusedTool(): boolean {
     if (this.#closed || !this.#toolFocusActive) return false;
     const id = this.#focusedToolId;
     if (id === null) return false;
+    const entry = this.view().entries.find((candidate) => candidate.id === id);
+    if (entry?.kind !== "tool_call") return false;
     if (this.#expandedTools.has(id)) this.#expandedTools.delete(id);
     else this.#expandedTools.add(id);
     this.#notify();
     return true;
   }
 
-  /** Exits tool focus mode (Esc). */
+  /** Exits browse mode (Esc). */
   closeToolFocus(): void {
     if (this.#closed || !this.#toolFocusActive) return;
     this.#toolFocusActive = false;
     this.#focusedToolId = null;
     this.#notify();
+  }
+
+  /** The currently focused entry during browse mode, or undefined. */
+  #focusedEntry(): TuiEntry | undefined {
+    if (!this.#toolFocusActive || this.#focusedToolId === null) return undefined;
+    const id = this.#focusedToolId;
+    return this.view().entries.find((entry) => entry.id === id);
+  }
+
+  async #copyText(text: string, successText: string): Promise<boolean> {
+    if (this.#closed) return false;
+    let outcome: ClipboardWriteOutcome;
+    try {
+      outcome = await this.#writeClipboard(text);
+    } catch {
+      outcome = { status: "failed" };
+    }
+    if (this.#closed) return false;
+    switch (outcome.status) {
+      case "ok":
+        this.#notice = { text: successText, tone: "success" };
+        break;
+      case "no_command":
+        this.#notice = { text: `Install ${outcome.program} to copy to the clipboard`, tone: "warning" };
+        break;
+      case "unsupported_platform":
+        this.#notice = { text: "Clipboard copy is not supported on this platform", tone: "warning" };
+        break;
+      case "failed":
+        this.#notice = { text: "Clipboard could not be written", tone: "danger" };
+        break;
+    }
+    this.#notify();
+    return outcome.status === "ok";
+  }
+
+  /** `y`: copies the focused entry's plain text to the clipboard. */
+  async copyFocusedEntry(): Promise<boolean> {
+    if (this.#closed || !this.#toolFocusActive) return false;
+    const entry = this.#focusedEntry();
+    if (entry === undefined) return false;
+    const text = entryPlainText(entry);
+    if (text.length === 0) {
+      this.#notice = { text: "Nothing to copy", tone: "warning" };
+      this.#notify();
+      return false;
+    }
+    return this.#copyText(text, "Copied entry to clipboard");
+  }
+
+  /** `Shift+Y`: copies the whole conversation's plain text to the clipboard. */
+  async copyConversation(): Promise<boolean> {
+    if (this.#closed || !this.#toolFocusActive) return false;
+    const text = this.view().entries
+      .map(entryPlainText)
+      .filter((part) => part.length > 0)
+      .join("\n\n");
+    if (text.length === 0) {
+      this.#notice = { text: "Nothing to copy", tone: "warning" };
+      this.#notify();
+      return false;
+    }
+    return this.#copyText(text, "Copied conversation to clipboard");
+  }
+
+  /** `c`: copies the first http(s) link inside the focused entry. */
+  async copyFocusedEntryLink(): Promise<boolean> {
+    if (this.#closed || !this.#toolFocusActive) return false;
+    const entry = this.#focusedEntry();
+    if (entry === undefined) return false;
+    const url = entryFirstLink(entry);
+    if (url === null) {
+      this.#notice = { text: "No link in this entry", tone: "warning" };
+      this.#notify();
+      return false;
+    }
+    return this.#copyText(url, "Copied link to clipboard");
+  }
+
+  /** `o`: opens the first http(s) link inside the focused entry. */
+  async openFocusedEntryLink(): Promise<boolean> {
+    if (this.#closed || !this.#toolFocusActive) return false;
+    const entry = this.#focusedEntry();
+    if (entry === undefined) return false;
+    const url = entryFirstLink(entry);
+    if (url === null) {
+      this.#notice = { text: "No link in this entry", tone: "warning" };
+      this.#notify();
+      return false;
+    }
+    let outcome: UrlOpenOutcome;
+    try {
+      outcome = await this.#openUrl(url);
+    } catch {
+      outcome = { status: "failed" };
+    }
+    if (this.#closed) return false;
+    switch (outcome.status) {
+      case "ok":
+        this.#notice = { text: "Opened link in browser", tone: "success" };
+        break;
+      case "invalid_scheme":
+        this.#notice = { text: "Only http and https links can be opened", tone: "danger" };
+        break;
+      case "no_command":
+        this.#notice = { text: `Install ${outcome.program} to open links`, tone: "warning" };
+        break;
+      case "unsupported_platform":
+        this.#notice = { text: "Opening links is not supported on this platform", tone: "warning" };
+        break;
+      case "failed":
+        this.#notice = { text: "Link could not be opened", tone: "danger" };
+        break;
+    }
+    this.#notify();
+    return outcome.status === "ok";
   }
 
   /**
@@ -1228,7 +1380,7 @@ export class TuiSession {
     this.#bindTransport();
     this.#picker = null;
     this.#notice = null;
-    // Tool focus and fold state are per-thread session memory: a switched
+    // Browse mode and fold state are per-thread session memory: a switched
     // Thread starts fresh, exactly as a restart would.
     this.#toolFocusActive = false;
     this.#focusedToolId = null;

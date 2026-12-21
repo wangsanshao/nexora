@@ -18,7 +18,10 @@ import { createScriptedChatProvider } from "../../src/cli/scripted-chat-provider
 import { threadId } from "../../src/domain/model.js";
 import { InProcessApprovalController } from "../../src/tui/approval-controller.js";
 import type { TuiMcpServerSummary } from "../../src/tui/mcp-panel.js";
-import { TuiSession, capPartialText, type TuiDeltaScheduler, defaultScrollSpeed, parseScrollSpeed } from "../../src/tui/session.js";
+import type { ClipboardWriteOutcome } from "../../src/adapters/terminal/clipboard-writer.js";
+import type { UrlOpenOutcome } from "../../src/adapters/terminal/url-opener.js";
+import type { TuiEntry } from "../../src/tui/transcript.js";
+import { TuiSession, capPartialText, type TuiDeltaScheduler, type TuiSessionOptions, defaultScrollSpeed, parseScrollSpeed } from "../../src/tui/session.js";
 import type { ModelProvider, ModelRequest, ModelStreamEvent, ResolvedModel } from "../../src/ports/model-provider.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "../adapters/persistence/test-state-directory-hooks.js";
 import { approvalResolverInput } from "./approval-fixture.js";
@@ -1198,19 +1201,26 @@ describe("TuiSession model switching", () => {
   }, 30_000);
 });
 
-describe("TuiSession tool focus", () => {
+describe("TuiSession browse mode", () => {
   it("defaults tool entries to folded and remembers expansion in session memory", async () => {
     const session = await openToolSession(tempRoot(), ["a.txt"]);
     try {
       await session.submit("read a.txt");
 
-      const call = session.view().entries.find((entry) => entry.kind === "tool_call");
+      const entries = session.view().entries;
+      const call = entries.find((entry) => entry.kind === "tool_call");
+      expect(entries.map((entry) => entry.kind)).toEqual(["user", "tool_call", "agent"]);
       expect(call?.title).toBe("read_file");
       expect(call?.outputLines).toEqual(["content of a.txt"]);
       // Folded by default: the view leaves the entry unexpanded.
       expect(call?.expanded).toBeUndefined();
 
       expect(session.toggleToolFocus()).toBe(true);
+      expect(session.view().toolFocus).toEqual({ active: true, id: entries[0]!.id });
+
+      // Enter only folds tool_call entries; text entries are inert.
+      expect(session.toggleFocusedTool()).toBe(false);
+      expect(session.moveToolFocus(1)).toBe(true);
       expect(session.view().toolFocus).toEqual({ active: true, id: call!.id });
 
       expect(session.toggleFocusedTool()).toBe(true);
@@ -1227,27 +1237,33 @@ describe("TuiSession tool focus", () => {
     }
   }, 30_000);
 
-  it("moves focus cyclically across tool entries", async () => {
+  it("moves focus cyclically across all entry kinds", async () => {
     const session = await openToolSession(tempRoot(), ["a.txt", "b.txt"]);
     try {
       await session.submit("read both");
 
-      const toolIds = session.view().entries.filter((entry) => entry.kind === "tool_call").map((entry) => entry.id);
-      expect(toolIds).toHaveLength(2);
+      const ids = session.view().entries.map((entry) => entry.id);
+      expect(session.view().entries.map((entry) => entry.kind)).toEqual(["user", "tool_call", "tool_call", "agent"]);
 
       expect(session.toggleToolFocus()).toBe(true);
-      expect(session.view().toolFocus.id).toBe(toolIds[0]);
+      expect(session.view().toolFocus.id).toBe(ids[0]);
 
       expect(session.moveToolFocus(1)).toBe(true);
-      expect(session.view().toolFocus.id).toBe(toolIds[1]);
+      expect(session.view().toolFocus.id).toBe(ids[1]);
+
+      expect(session.moveToolFocus(1)).toBe(true);
+      expect(session.view().toolFocus.id).toBe(ids[2]);
+
+      expect(session.moveToolFocus(1)).toBe(true);
+      expect(session.view().toolFocus.id).toBe(ids[3]);
 
       // Wrap forward to the first.
       expect(session.moveToolFocus(1)).toBe(true);
-      expect(session.view().toolFocus.id).toBe(toolIds[0]);
+      expect(session.view().toolFocus.id).toBe(ids[0]);
 
       // Wrap backward to the last.
       expect(session.moveToolFocus(-1)).toBe(true);
-      expect(session.view().toolFocus.id).toBe(toolIds[1]);
+      expect(session.view().toolFocus.id).toBe(ids[3]);
     } finally {
       await session.close();
     }
@@ -1285,14 +1301,261 @@ describe("TuiSession tool focus", () => {
     }
   }, 30_000);
 
-  it("refuses focus when there are no tool entries", async () => {
+  it("enters browse mode for text-only transcripts and refuses an empty one", async () => {
     const client = await openClient(tempRoot());
     const session = new TuiSession(client, { projection: false });
     try {
-      await session.submit("hi");
-      expect(session.view().entries.some((entry) => entry.kind === "tool_call")).toBe(false);
       expect(session.toggleToolFocus()).toBe(false);
       expect(session.view().toolFocus).toEqual({ active: false, id: null });
+      await session.submit("hi");
+      const entries = session.view().entries;
+      expect(entries.some((entry) => entry.kind === "tool_call")).toBe(false);
+      expect(session.toggleToolFocus()).toBe(true);
+      expect(session.view().toolFocus).toEqual({ active: true, id: entries[0]!.id });
+      expect(entries[0]?.kind).toBe("user");
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+});
+
+describe("TuiSession browse copy and link actions", () => {
+  const browseEntries: readonly TuiEntry[] = [
+    { id: "u1", kind: "user", title: "user", text: "hello https://user.example/1" },
+    { id: "r1", kind: "reasoning", title: "reasoning", text: "thinking about https://reason.example/2" },
+    { id: "a1", kind: "agent", title: "agent", text: "see [docs](https://agent.example/first) and https://agent.example/second" },
+    {
+      id: "t1",
+      kind: "tool_call",
+      title: "read_file",
+      text: "",
+      summary: "a.txt",
+      details: ["+ line https://tool.example/detail"],
+      outputLines: ["https://tool.example/output"],
+    },
+  ];
+
+  async function openBrowseSession(
+    entries: readonly TuiEntry[],
+    seams: Pick<TuiSessionOptions, "writeClipboard" | "openUrl"> = {},
+  ): Promise<TuiSession> {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false, ...seams });
+    const originalView = session.view.bind(session);
+    vi.spyOn(session, "view").mockImplementation(() => ({ ...originalView(), entries }));
+    return session;
+  }
+
+  it("enters on the first entry, moves across every kind, and folds only tool calls", async () => {
+    const session = await openBrowseSession(browseEntries);
+    try {
+      expect(session.toggleToolFocus()).toBe(true);
+      expect(session.view().toolFocus).toEqual({ active: true, id: "u1" });
+      expect(session.toggleFocusedTool()).toBe(false);
+
+      expect(session.moveToolFocus(1)).toBe(true);
+      expect(session.view().toolFocus.id).toBe("r1");
+      expect(session.toggleFocusedTool()).toBe(false);
+
+      expect(session.moveToolFocus(1)).toBe(true);
+      expect(session.view().toolFocus.id).toBe("a1");
+      expect(session.toggleFocusedTool()).toBe(false);
+
+      expect(session.moveToolFocus(1)).toBe(true);
+      expect(session.view().toolFocus.id).toBe("t1");
+      expect(session.toggleFocusedTool()).toBe(true);
+      expect(session.toggleFocusedTool()).toBe(true);
+
+      session.closeToolFocus();
+      expect(session.view().toolFocus).toEqual({ active: false, id: null });
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("copies the focused entry plain text through the injected clipboard seam", async () => {
+    const writes: string[] = [];
+    const session = await openBrowseSession(browseEntries, {
+      writeClipboard: async (text) => {
+        writes.push(text);
+        return { status: "ok" };
+      },
+    });
+    try {
+      expect(session.toggleToolFocus()).toBe(true);
+
+      expect(await session.copyFocusedEntry()).toBe(true);
+      expect(writes).toEqual(["hello https://user.example/1"]);
+      expect(session.view().notice).toEqual({ text: "Copied entry to clipboard", tone: "success" });
+
+      expect(session.moveToolFocus(2)).toBe(true); // agent
+      expect(await session.copyFocusedEntry()).toBe(true);
+      expect(writes[1]).toBe("see [docs](https://agent.example/first) and https://agent.example/second");
+
+      expect(session.moveToolFocus(1)).toBe(true); // tool_call
+      expect(await session.copyFocusedEntry()).toBe(true);
+      expect(writes[2]).toBe("read_file a.txt\n+ line https://tool.example/detail\nhttps://tool.example/output");
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("copies the whole conversation plain text with Shift+Y", async () => {
+    const writes: string[] = [];
+    const session = await openBrowseSession(browseEntries, {
+      writeClipboard: async (text) => {
+        writes.push(text);
+        return { status: "ok" };
+      },
+    });
+    try {
+      expect(session.toggleToolFocus()).toBe(true);
+      expect(await session.copyConversation()).toBe(true);
+      expect(writes).toEqual([
+        [
+          "hello https://user.example/1",
+          "thinking about https://reason.example/2",
+          "see [docs](https://agent.example/first) and https://agent.example/second",
+          "read_file a.txt\n+ line https://tool.example/detail\nhttps://tool.example/output",
+        ].join("\n\n"),
+      ]);
+      expect(session.view().notice).toEqual({ text: "Copied conversation to clipboard", tone: "success" });
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("opens the first http(s) link in the focused entry", async () => {
+    const opened: string[] = [];
+    const session = await openBrowseSession(browseEntries, {
+      openUrl: async (url) => {
+        opened.push(url);
+        return { status: "ok" };
+      },
+    });
+    try {
+      expect(session.toggleToolFocus()).toBe(true);
+      expect(await session.openFocusedEntryLink()).toBe(true);
+      expect(opened).toEqual(["https://user.example/1"]);
+      expect(session.view().notice).toEqual({ text: "Opened link in browser", tone: "success" });
+
+      expect(session.moveToolFocus(2)).toBe(true); // agent: markdown link comes before bare URL
+      expect(await session.openFocusedEntryLink()).toBe(true);
+      expect(opened[1]).toBe("https://agent.example/first");
+
+      expect(session.moveToolFocus(1)).toBe(true); // tool_call: detail link comes before output link
+      expect(await session.openFocusedEntryLink()).toBe(true);
+      expect(opened[2]).toBe("https://tool.example/detail");
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("copies the first http(s) link in the focused entry", async () => {
+    const writes: string[] = [];
+    const session = await openBrowseSession(browseEntries, {
+      writeClipboard: async (text) => {
+        writes.push(text);
+        return { status: "ok" };
+      },
+    });
+    try {
+      expect(session.toggleToolFocus()).toBe(true);
+      expect(session.moveToolFocus(2)).toBe(true); // agent
+      expect(await session.copyFocusedEntryLink()).toBe(true);
+      expect(writes).toEqual(["https://agent.example/first"]);
+      expect(session.view().notice).toEqual({ text: "Copied link to clipboard", tone: "success" });
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("reports no link for entries without an http(s) link and ignores non-http schemes", async () => {
+    const write = vi.fn(async (): Promise<ClipboardWriteOutcome> => ({ status: "ok" }));
+    const open = vi.fn(async (): Promise<UrlOpenOutcome> => ({ status: "ok" }));
+    const session = await openBrowseSession([
+      { id: "u1", kind: "user", title: "user", text: "javascript:alert(1) file:///etc/passwd" },
+    ], { writeClipboard: write, openUrl: open });
+    try {
+      expect(session.toggleToolFocus()).toBe(true);
+      expect(await session.openFocusedEntryLink()).toBe(false);
+      expect(session.view().notice).toEqual({ text: "No link in this entry", tone: "warning" });
+      expect(open).not.toHaveBeenCalled();
+
+      expect(await session.copyFocusedEntryLink()).toBe(false);
+      expect(session.view().notice).toEqual({ text: "No link in this entry", tone: "warning" });
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("reports clipboard and opener failure outcomes through notices", async () => {
+    let clipOutcome: ClipboardWriteOutcome | Error = { status: "failed" };
+    let openOutcome: UrlOpenOutcome | Error = { status: "failed" };
+    const session = await openBrowseSession(browseEntries, {
+      writeClipboard: async () => {
+        if (clipOutcome instanceof Error) throw clipOutcome;
+        return clipOutcome;
+      },
+      openUrl: async () => {
+        if (openOutcome instanceof Error) throw openOutcome;
+        return openOutcome;
+      },
+    });
+    try {
+      expect(session.toggleToolFocus()).toBe(true);
+
+      expect(await session.copyFocusedEntry()).toBe(false);
+      expect(session.view().notice).toEqual({ text: "Clipboard could not be written", tone: "danger" });
+
+      clipOutcome = { status: "no_command", program: "pbcopy" };
+      expect(await session.copyFocusedEntry()).toBe(false);
+      expect(session.view().notice).toEqual({ text: "Install pbcopy to copy to the clipboard", tone: "warning" });
+
+      clipOutcome = { status: "unsupported_platform", platform: "aix" };
+      expect(await session.copyFocusedEntry()).toBe(false);
+      expect(session.view().notice).toEqual({ text: "Clipboard copy is not supported on this platform", tone: "warning" });
+
+      clipOutcome = new Error("boom");
+      expect(await session.copyFocusedEntry()).toBe(false);
+      expect(session.view().notice).toEqual({ text: "Clipboard could not be written", tone: "danger" });
+
+      expect(await session.openFocusedEntryLink()).toBe(false);
+      expect(session.view().notice).toEqual({ text: "Link could not be opened", tone: "danger" });
+
+      openOutcome = { status: "no_command", program: "open" };
+      expect(await session.openFocusedEntryLink()).toBe(false);
+      expect(session.view().notice).toEqual({ text: "Install open to open links", tone: "warning" });
+
+      openOutcome = { status: "invalid_scheme" };
+      expect(await session.openFocusedEntryLink()).toBe(false);
+      expect(session.view().notice).toEqual({ text: "Only http and https links can be opened", tone: "danger" });
+
+      openOutcome = { status: "unsupported_platform", platform: "aix" };
+      expect(await session.openFocusedEntryLink()).toBe(false);
+      expect(session.view().notice).toEqual({ text: "Opening links is not supported on this platform", tone: "warning" });
+
+      openOutcome = new Error("boom");
+      expect(await session.openFocusedEntryLink()).toBe(false);
+      expect(session.view().notice).toEqual({ text: "Link could not be opened", tone: "danger" });
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("does nothing outside browse mode", async () => {
+    const write = vi.fn(async (): Promise<ClipboardWriteOutcome> => ({ status: "ok" }));
+    const open = vi.fn(async (): Promise<UrlOpenOutcome> => ({ status: "ok" }));
+    const session = await openBrowseSession(browseEntries, { writeClipboard: write, openUrl: open });
+    try {
+      expect(await session.copyFocusedEntry()).toBe(false);
+      expect(await session.copyConversation()).toBe(false);
+      expect(await session.openFocusedEntryLink()).toBe(false);
+      expect(await session.copyFocusedEntryLink()).toBe(false);
+      expect(write).not.toHaveBeenCalled();
+      expect(open).not.toHaveBeenCalled();
+      expect(session.view().notice).toBeNull();
     } finally {
       await session.close();
     }
