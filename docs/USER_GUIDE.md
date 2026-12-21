@@ -404,7 +404,7 @@ TUI 内：`/attach docs/architecture.png` → 回车发送；`/detach` 清空；
 
 ### 5.2 写工具 `apply_patch`
 
-写工具只有 `apply_patch` 一个（每个 change 带 `expectedSha256`，重复执行会失败而不是二次写入）。要在**同一次 invocation** 上同时给出三个开关：
+写工具只有 `apply_patch` 一个，支持替换/更新、新建、删除和移动（重命名）文件。要在**同一次 invocation** 上同时给出三个开关：
 
 ```bash
 nexora exec --allow-model-network \
@@ -420,7 +420,55 @@ nexora exec --allow-model-network \
 | `--accept-process-crash-durability` | 接受「进程崩溃」档；OS 崩溃/断电时 `executionStarted` 可能丢失而修改已落盘，恢复无法区分「没执行」和「执行过但没记录」 |
 | `--accept-metadata-loss` | 接受 patch 可能改变文件的 ACL/xattr/timestamps |
 
-三者缺一不可：只给 `--allow-apply-patch` 会报 `openai_write_tools_require_durability_acceptance`（提示补 `--accept-process-crash-durability`）；不给 `--accept-metadata-loss` 时审批层会拒绝（`cli_metadata_loss_denied`）。
+三者缺一不可：只给 `--allow-apply-patch` 会报 `openai_write_tools_require_durability_acceptance`（提示补 `--accept-process-crash-durability`）；不给 `--accept-metadata-loss` 时审批层会拒绝（`cli_metadata_loss_denied`）。新增的 create/delete/move 也必须满足同样的三层开关与审批，不能绕过 metadata loss 或 durability 确认。
+
+输入是 `{ "changes": [...] }`，每个 change 支持以下操作（字段名如下）：
+
+| 操作 | 字段 | 说明 |
+| --- | --- | --- |
+| 替换/更新（默认） | `relativePath`、`expectedSha256`、`find`、`replace`（可选 `op: "update"`） | 在既有文件中把唯一的 `find` 替换为 `replace`；`expectedSha256` 必须匹配原文件 preimage |
+| 新建 | `op: "create"`、`relativePath`、`content` | 新建文件；目标路径必须不存在 |
+| 删除 | `op: "delete"`、`relativePath`、`expectedSha256` | 删除既有文件；`expectedSha256` 必须匹配待删除文件的 preimage |
+| 移动/重命名 | `op: "move"`、`relativePath`、`expectedSha256`、`destinationPath` | 把源文件移动到 `destinationPath`；`expectedSha256` 必须匹配源文件 preimage，目标路径必须不存在 |
+
+示例（可直接作为 `apply_patch` 输入示意；`expectedSha256` 格式为 `sha256:<64 位十六进制>`）：
+
+```json
+{
+  "changes": [
+    {
+      "relativePath": "src/config.ts",
+      "expectedSha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "find": "timeout: 30",
+      "replace": "timeout: 60"
+    },
+    {
+      "op": "create",
+      "relativePath": "src/new-file.ts",
+      "content": "export const ready = true;\n"
+    },
+    {
+      "op": "delete",
+      "relativePath": "src/old-file.ts",
+      "expectedSha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    {
+      "op": "move",
+      "relativePath": "src/draft.ts",
+      "expectedSha256": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      "destinationPath": "src/final.ts"
+    }
+  ]
+}
+```
+
+约束：
+
+- `create` 与 `move` 的目标路径必须不存在；`move` 的 `destinationPath` 同样不能已存在。
+- `delete` 与 `move` 必须提供 `expectedSha256`；更新操作同样必须提供。重复执行时 preimage/目标不存在校验会在写入前失败，而不是二次写入。
+- 目标父目录必须已存在；`apply_patch` 不会自动创建缺失的父目录。
+- `relativePath` 与 `destinationPath` 都是相对 workspace root 的路径，禁止绝对路径、`..` 逃逸或经 symlink/junction 逃出 workspace。
+- metadata loss 与 durability 规则不变（见 [ADR-0021](./adr/ADR-0021-structured-patch.md)、[ADR-0031](./adr/ADR-0031-durability-contract.md)、[ADR-0060](./adr/ADR-0060-apply-patch-file-operations.md)）：`--accept-metadata-loss` 与 `--accept-process-crash-durability` 仍需显式确认；多文件 patch 不是事务，部分失败按既有 partial/rollback 语义处理。
 
 ### 5.3 durability 档概念
 
