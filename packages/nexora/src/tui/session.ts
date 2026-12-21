@@ -319,6 +319,27 @@ const pastedImageExtensions = new Set([
   ".heic", ".heif", ".avif", ".ico", ".jp2",
 ]);
 
+/**
+ * Converts a `file:` URL into a local path. `fileURLToPath` rejects POSIX-style
+ * URLs such as `file:///tmp/shot.png` on Windows because they carry no drive
+ * letter, so fall back to decoding the pathname into a path on the current
+ * drive. Remote hosts other than `localhost` are only accepted when
+ * `fileURLToPath` itself understands them (UNC paths on Windows).
+ */
+function fileUrlToLocalPath(url: URL): string | null {
+  try {
+    return fileURLToPath(url);
+  } catch {
+    if (url.hostname.length > 0 && url.hostname !== "localhost") return null;
+    try {
+      const pathname = decodeURIComponent(url.pathname);
+      return path.isAbsolute(pathname) ? path.normalize(pathname) : null;
+    } catch {
+      return null;
+    }
+  }
+}
+
 function parsePastedImageToken(line: string): string | null {
   const trimmed = line.trim();
   if (trimmed.length === 0) return null;
@@ -340,11 +361,7 @@ function parsePastedImageToken(line: string): string | null {
       if (url.protocol !== "file:") return null;
       extension = path.extname(url.pathname).toLowerCase();
       if (!pastedImageExtensions.has(extension)) return null;
-      try {
-        return fileURLToPath(url);
-      } catch {
-        return token;
-      }
+      return fileUrlToLocalPath(url) ?? token;
     } catch {
       return null;
     }

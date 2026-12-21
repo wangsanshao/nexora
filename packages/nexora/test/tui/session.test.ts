@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -1175,7 +1176,14 @@ describe("TuiSession image attachments", () => {
       expect(parsePastedImagePaths("./a.png")).toEqual(["./a.png"]);
       expect(parsePastedImagePaths("images/a.jpg")).toEqual(["images/a.jpg"]);
       expect(parsePastedImagePaths("'/tmp/my shot.png'\r\n\"/tmp/b.WEBP\"\n")).toEqual(["/tmp/my shot.png", "/tmp/b.WEBP"]);
-      expect(parsePastedImagePaths("file:///tmp/shot.png")).toEqual(["/tmp/shot.png"]);
+      const shotPath = path.resolve("shots", "my shot.png");
+      expect(parsePastedImagePaths(pathToFileURL(shotPath).href)).toEqual([shotPath]);
+      // A POSIX-style file URL has no drive letter on Windows; it maps to the
+      // root of the current drive rather than staying an unusable file:// token.
+      const posixFileUrlPath = process.platform === "win32"
+        ? path.win32.normalize("/tmp/shot.png")
+        : "/tmp/shot.png";
+      expect(parsePastedImagePaths("file:///tmp/shot.png")).toEqual([posixFileUrlPath]);
       expect(parsePastedImagePaths("   \n  ")).toBeNull();
       expect(parsePastedImagePaths("describe /tmp/shot.png")).toBeNull();
       expect(parsePastedImagePaths("look at this\n/tmp/shot.png")).toBeNull();

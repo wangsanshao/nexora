@@ -422,12 +422,12 @@ function resolveClipboardFilePath(raw: string): string | null {
     } catch {
       return null;
     }
-  } else if (trimmed.startsWith("/")) {
+  } else if (path.isAbsolute(trimmed)) {
     candidate = trimmed;
   } else {
     return null;
   }
-  if (!candidate.startsWith("/") || candidate.includes("\0")) return null;
+  if (!path.isAbsolute(candidate) || candidate.includes("\0")) return null;
   if (!imageFileExtensions.has(path.extname(candidate).toLowerCase())) return null;
   return candidate;
 }

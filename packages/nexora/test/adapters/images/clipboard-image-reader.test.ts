@@ -204,7 +204,9 @@ describe("clipboard image reader", () => {
 
       expect(inputPathSeen.startsWith(`${baseDir}${path.sep}`)).toBe(true);
       expect(path.extname(inputPathSeen)).toBe(extension);
-      expect(inputMode).toBe(0o600);
+      // Windows synthesizes permission bits (0666) instead of storing POSIX
+      // modes, so the 0600 check only applies where the host supports them.
+      if (process.platform !== "win32") expect(inputMode).toBe(0o600);
       expect(inputBytes).toEqual(raw);
       expect(calls.some((call) => call.program === "sips")).toBe(true);
       expect(await readdir(baseDir)).toEqual([]);
