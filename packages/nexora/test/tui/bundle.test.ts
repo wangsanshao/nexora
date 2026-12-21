@@ -34,6 +34,7 @@ function view(): TuiSessionView {
     skippedTools: [],
     scrollOffset: 0,
     scrollSpeed: 3,
+    bypass: false,
   };
 }
 

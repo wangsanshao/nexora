@@ -12,6 +12,7 @@ import { ModelProviderError } from "../ports/model-provider.js";
 import type { Logger } from "../ports/logger.js";
 import { InProcessTransport } from "../transports/in-process/in-process-transport.js";
 import type { TuiApprovalController, TuiApprovalRequest } from "./approval-controller.js";
+import type { BypassApprovalSwitch } from "../application/tools/bypass-approval-switch.js";
 import type { ThreadCatalog, TuiThreadSummary } from "./catalog.js";
 import { buildHelpLines } from "./help.js";
 import type { TuiMcpServerSummary } from "./mcp-panel.js";
@@ -76,6 +77,11 @@ export interface TuiSessionView {
   readonly scrollOffset: number;
   /** How many rows one wheel notch scrolls; adjustable via `/scroll-speed`. */
   readonly scrollSpeed: number;
+  /**
+   * True while the runtime approval bypass (Shift+Tab) is on: approval requests
+   * auto-approve instead of queuing a confirmation card.
+   */
+  readonly bypass: boolean;
 }
 
 export interface TuiPickerState {
@@ -195,6 +201,8 @@ export interface TuiSessionOptions {
   readonly readImages?: (paths: readonly string[]) => readonly { readonly content: Uint8Array }[];
   /** Test seam: reads an image off the OS clipboard; defaults to osascript/xclip/wl-paste. */
   readonly readClipboardImage?: () => Promise<ClipboardImageOutcome>;
+  /** Runtime approval bypass switch; absent means Shift+Tab is unavailable. */
+  readonly bypass?: BypassApprovalSwitch;
 }
 
 const maxAttachmentNameChars = 64;
@@ -433,6 +441,7 @@ export class TuiSession {
       skippedTools: this.#client.skippedTools(),
       scrollOffset: this.#scrollOffset,
       scrollSpeed: this.#scrollSpeed,
+      bypass: this.#options.bypass?.bypass ?? false,
     };
   }
 
@@ -908,6 +917,24 @@ export class TuiSession {
 
   deny(): boolean {
     return this.#options.approval?.respond("denied") ?? false;
+  }
+
+  /**
+   * Flips the runtime approval bypass (Shift+Tab). When on, approval requests
+   * auto-approve instead of queuing a confirmation card; the permission profile
+   * is fixed at startup and is not changed here. Returns the new state, or
+   * false when the surface has no bypass switch.
+   */
+  toggleBypass(): boolean {
+    if (this.#closed) return false;
+    const bypass = this.#options.bypass;
+    if (!bypass) return false;
+    const enabled = bypass.toggle();
+    this.#notice = enabled
+      ? { text: "bypass ON — approvals auto-approved", tone: "danger" }
+      : { text: "bypass OFF — approvals require confirmation", tone: "muted" };
+    this.#notify();
+    return enabled;
   }
 
   /** The model the next Turn will use; falls back to the opened model. */

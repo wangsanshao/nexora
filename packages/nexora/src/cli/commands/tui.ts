@@ -10,6 +10,7 @@ import { AgentClient } from "../../application/client/agent-client.js";
 import type { ResolvedConfig } from "../../application/config/resolver.js";
 import { builtinProviders, providerKindCapabilities } from "../../application/model/provider-registry.js";
 import { threadId, type ThreadId } from "../../domain/model.js";
+import { BypassApprovalSwitch } from "../../application/tools/bypass-approval-switch.js";
 import { InProcessApprovalController } from "../../tui/approval-controller.js";
 import { shortenHome } from "../../tui/banner.js";
 import { builtinSlashNames } from "../../tui/slash-commands.js";
@@ -134,9 +135,14 @@ export async function runTuiCommand(args: readonly string[], io: CliIo, options:
     const opened = await openInvocationMcp(options, io);
     if ("code" in opened) return opened.exitCode;
     mcp = opened.source;
+    // Shift+Tab toggles the approval layer at runtime; it starts in the state
+    // `--dangerously-bypass-approvals` requested (on) or interactive (off).
+    const bypassSwitch = new BypassApprovalSwitch(approvals.resolver, {
+      initial: options.dangerouslyBypassApprovals === true,
+    });
     const sharedOptions = await surfaceOptions(parsed, approvals, options, "cli-tui", () => {
       projectionAvailable = false;
-    }, startup.signal, mcp?.tools ?? []);
+    }, startup.signal, mcp?.tools ?? [], bypassSwitch);
     startup.throwIfInterrupted();
     const openThread = (threadId: ThreadId): Promise<AgentClient> => AgentClient.open({ ...sharedOptions, threadId });
     client = await AgentClient.open({ ...sharedOptions, threadId: thread, signal: startup.signal });
@@ -212,6 +218,7 @@ export async function runTuiCommand(args: readonly string[], io: CliIo, options:
       client,
       projection: projectionAvailable,
       approval: approvals,
+      bypass: bypassSwitch,
       catalog: createCliThreadCatalog(parsed.stateRoot, io, options),
       openThread,
       ...(models === null ? {} : { models }),

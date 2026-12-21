@@ -9,6 +9,7 @@ import { ImageFileError } from "../../src/adapters/images/node-image-file-reader
 import type { ClipboardImageOutcome } from "../../src/adapters/images/clipboard-image-reader.js";
 import { AgentClient } from "../../src/application/client/agent-client.js";
 import { PolicyEngine } from "../../src/application/tools/policy-engine.js";
+import { BypassApprovalSwitch } from "../../src/application/tools/bypass-approval-switch.js";
 import { ToolRegistry } from "../../src/application/tools/tool-registry.js";
 import { createNodeApplyPatchTool } from "../../src/adapters/tools/node-apply-patch-tool.js";
 import { createFakeReadFileTool } from "../../src/application/tools/fake-tools.js";
@@ -301,6 +302,79 @@ describe("TuiSession", () => {
 
     await session.close();
     await expect(pending).resolves.toEqual({ status: "cancelled", reason: "tui_closed" });
+  }, 30_000);
+
+  it("toggles the approval bypass and surfaces the state with a notice", async () => {
+    const controller = new InProcessApprovalController();
+    const bypass = new BypassApprovalSwitch(controller.resolver);
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false, approval: controller, bypass });
+    try {
+      expect(session.view().bypass).toBe(false);
+
+      expect(session.toggleBypass()).toBe(true);
+      expect(session.view().bypass).toBe(true);
+      expect(session.view().notice).toMatchObject({ text: "bypass ON — approvals auto-approved", tone: "danger" });
+
+      expect(session.toggleBypass()).toBe(false);
+      expect(session.view().bypass).toBe(false);
+      expect(session.view().notice).toMatchObject({ text: "bypass OFF — approvals require confirmation", tone: "muted" });
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("reports bypass unavailable when no switch was wired", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false });
+    try {
+      expect(session.view().bypass).toBe(false);
+      expect(session.toggleBypass()).toBe(false);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("auto-approves tool calls while bypass is on", async () => {
+    const workspace = tempRoot();
+    const target = path.join(workspace, "a.txt");
+    writeFileSync(target, "hello\nworld\n");
+    const expectedSha256 = `sha256:${createHash("sha256").update(readFileSync(target)).digest("hex")}`;
+    const controller = new InProcessApprovalController();
+    const bypass = new BypassApprovalSwitch(controller.resolver, { initial: true });
+    const tools = new ToolRegistry();
+    tools.register(createNodeApplyPatchTool({ workspaceRoot: workspace }));
+    const client = await AgentClient.open({
+      stateRoot: tempRoot(),
+      threadId: threadId("thread-tui-bypass"),
+      workspaceRoot: workspace,
+      provider: patchProvider(JSON.stringify({
+        changes: [{ relativePath: "a.txt", expectedSha256, find: "world", replace: "nexora" }],
+      })),
+      tools,
+      toolPolicy: new PolicyEngine({ policyRevision: "policy-1", permissionProfile: "dangerous-host-access", approvalMode: "on-risk" }),
+      approvalResolver: bypass.resolver,
+      sideEffectSafetyGate: { decide: () => ({ outcome: "allow" }) },
+      stateDirectoryHooks: testStateDirectoryHooks,
+      durabilityHooks: testDurabilityHooks,
+      enableProjection: false,
+      idPrefix: "tui-bypass",
+    });
+    const session = new TuiSession(client, { projection: false, approval: controller, bypass });
+    try {
+      expect(session.view().bypass).toBe(true);
+      await session.submit("patch it");
+      // No manual approval was issued: the switch auto-approved the write tool.
+      expect(controller.current()).toBeNull();
+      const call = session.view().entries.find((entry) => entry.kind === "tool_call");
+      expect(call?.title).toBe("apply_patch");
+      expect(call?.status).toBe("ok");
+      if (process.platform !== "win32") {
+        expect(readFileSync(target, "utf8")).toBe("hello\nnexora\n");
+      }
+    } finally {
+      await session.close();
+    }
   }, 30_000);
 
   it("renders a diff card for an approved apply_patch call", async () => {

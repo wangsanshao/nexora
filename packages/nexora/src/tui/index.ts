@@ -1,5 +1,6 @@
 import type { AgentClient } from "../application/client/agent-client.js";
 import type { CommandRuntime } from "../application/commands/invoke.js";
+import type { BypassApprovalSwitch } from "../application/tools/bypass-approval-switch.js";
 import type { ThreadId } from "../domain/model.js";
 import type { Logger } from "../ports/logger.js";
 import type { TuiApprovalController } from "./approval-controller.js";
@@ -49,6 +50,8 @@ export interface RunTuiOptions {
   /** Startup ownership remains active until Ink has installed input handling. */
   readonly startupSignal?: AbortSignal;
   readonly onReady?: () => void;
+  /** Runtime approval bypass switch; absent means Shift+Tab is unavailable. */
+  readonly bypass?: BypassApprovalSwitch;
 }
 
 /**
@@ -92,6 +95,7 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     ...(options.rules === undefined ? {} : { rules: options.rules }),
     ...(options.scrollSpeed === undefined ? {} : { scrollSpeed: options.scrollSpeed }),
     ...(options.logger ? { logger: options.logger } : {}),
+    ...(options.bypass ? { bypass: options.bypass } : {}),
   });
   try {
     return await app.renderTui({ session, stdin, stdout, stderr,

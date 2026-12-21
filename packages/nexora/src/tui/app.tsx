@@ -136,6 +136,8 @@ export interface TuiSessionPort {
   applyModelCommand?(text: string): boolean;
   /** Shows a one-line notice; optional so read-only render fakes stay small. */
   notify?(message: string): void;
+  /** Toggles the runtime approval bypass (Shift+Tab); optional so read-only render fakes stay small. */
+  toggleBypass?(): boolean | void;
   /** Built-in plus custom commands for completion; absent means the built-ins only. */
   slashCommands?(): readonly SlashCommand[];
   /** Rescans the custom command directories; cheap when nothing changed. */
@@ -700,6 +702,7 @@ function chromeRowCount(
     if (formatSlashFooter(suggestions.length, slashIndex, columns) !== null) chromeRows += 1;
   }
   if (view.attachments.length > 0) chromeRows += 1;
+  if (view.bypass) chromeRows += 1; // persistent bypass warning line
   chromeRows += 3; // status line, status details, context line
   if (usageBar !== null) chromeRows += 1;
   if (usageLine !== null) chromeRows += 1;
@@ -906,6 +909,10 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       void session.openPicker();
       return;
     }
+    if (key.tab && key.shift) {
+      session.toggleBypass?.();
+      return;
+    }
     const selectedCommand = suggestions[slashIndex];
     if (selectedCommand !== undefined) {
       if (key.downArrow || key.upArrow) {
@@ -916,7 +923,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
         setSlashState({ text: composerText, index: slashIndex, dismissed: true });
         return;
       }
-      if (key.tab) {
+      if (key.tab && !key.shift) {
         setComposer(fromText(completeSlashCommand(selectedCommand)));
         return;
       }
@@ -1472,6 +1479,9 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
             columns,
           )}
         </Text>
+      )}
+      {!view.bypass ? null : (
+        <Text bold {...paint(theme, "warning")}>{truncateToColumns("bypass — approvals auto-approved", columns)}</Text>
       )}
       <Text {...paint(theme, view.running ? "accent" : view.approval !== null ? "warning" : theme.tone.chrome)}>
         {truncateToColumns(statusLineText, columns)}

@@ -6,6 +6,7 @@ import type { SqliteProjectionStore } from "../adapters/persistence/sqlite-proje
 import type { AppServerThreadSummary } from "../app-server/server.js";
 import type { ApprovalQueue } from "../application/approval/approval-queue.js";
 import { createAutoApproveResolver } from "../application/tools/auto-approve-resolver.js";
+import type { BypassApprovalSwitch } from "../application/tools/bypass-approval-switch.js";
 import type { ToolDefinition } from "../application/tools/tool-registry.js";
 import { threadId, type ThreadId } from "../domain/model.js";
 import { toThreadSummary, type ThreadCatalog } from "../tui/catalog.js";
@@ -76,6 +77,7 @@ export async function surfaceOptions(
   onProjectionUnavailable: () => void,
   signal: AbortSignal,
   mcpTools: readonly ToolDefinition[] = [],
+  bypassSwitch?: BypassApprovalSwitch,
 ) {
   const effective = options.resolvedConfig!;
   const bypassApprovals = options.dangerouslyBypassApprovals === true;
@@ -86,6 +88,10 @@ export async function surfaceOptions(
     scriptedProvider: createScriptedChatProvider, signal,
     allowWriteTools: parsed.allowApplyPatch && options.durabilityAcceptance === true,
     dangerouslyBypassApprovals: bypassApprovals,
+    // A runtime toggle needs the dangerous profile fixed at startup so risky
+    // tools reach the (switchable) approval resolver; the resolver below still
+    // starts interactive unless `--dangerously-bypass-approvals` was passed.
+    ...(bypassSwitch ? { forceDangerousPolicy: true } : {}),
     allowNodeExec: parsed.allowNodeExec,
     allowWebSearch: options.allowWebSearch === true,
     ...(mcpTools.length === 0 ? {} : { extraTools: mcpTools }),
@@ -102,8 +108,10 @@ export async function surfaceOptions(
     ...(options.telemetry ? { telemetry: options.telemetry } : {}),
     ...runtime,
     // `--dangerously-bypass-approvals` replaces the interactive queue with an
-    // auto-approve resolver so TUI/app-server never queue a request.
-    approvalResolver: bypassApprovals ? createAutoApproveResolver() : approvals.resolver,
+    // auto-approve resolver so TUI/app-server never queue a request. A runtime
+    // `bypassSwitch` (TUI Shift+Tab) exposes the same resolver behind a toggle;
+    // it starts in the state its `initial` option requested.
+    approvalResolver: bypassSwitch ? bypassSwitch.resolver : bypassApprovals ? createAutoApproveResolver() : approvals.resolver,
     configRevision: effective.revision,
     requestLimits,
     maxSamplingSteps: effective.config.maxSamplingSteps,

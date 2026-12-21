@@ -90,6 +90,13 @@ export async function createProviderRuntime(input: {
    * resolver. Set only when `--dangerously-bypass-approvals` was passed.
    */
   readonly dangerouslyBypassApprovals?: boolean;
+  /**
+   * Forces the policy engine to `dangerous-host-access` / `on-risk` WITHOUT
+   * auto-approving, so every risky tool reaches the approval resolver. Used by
+   * surfaces that toggle the approval layer at runtime (TUI Shift+Tab); the
+   * profile itself is fixed at startup and never changes mid-session.
+   */
+  readonly forceDangerousPolicy?: boolean;
   /** Registers the structured `node_exec` process tool (opt-in; requires dangerous-host-access + on-risk approval). */
   readonly allowNodeExec?: boolean;
   /** Registers the web_search/web_fetch tools (opt-in; requires --allow-web-search). */
@@ -263,14 +270,15 @@ export async function createProviderRuntime(input: {
   }
   for (const tool of input.extraTools ?? []) tools.register(tool);
   assertNotAborted(input.signal);
+  const dangerousPolicy = input.dangerouslyBypassApprovals === true || input.forceDangerousPolicy === true;
   return {
     provider,
     modelName: effective.modelName,
     tools,
     toolPolicy: new PolicyEngine({
       policyRevision: input.config.revision,
-      permissionProfile: input.dangerouslyBypassApprovals === true ? "dangerous-host-access" : effective.permissionProfile,
-      approvalMode: input.dangerouslyBypassApprovals === true ? "on-risk" : effective.approvalMode,
+      permissionProfile: dangerousPolicy ? "dangerous-host-access" : effective.permissionProfile,
+      approvalMode: dangerousPolicy ? "on-risk" : effective.approvalMode,
     }),
     policyRevision: input.config.revision,
     modelParameters: { ...effective.modelParameters },

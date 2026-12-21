@@ -41,6 +41,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     skippedTools: [],
     scrollOffset: 0,
     scrollSpeed: 3,
+    bypass: false,
     ...overrides,
   };
 }

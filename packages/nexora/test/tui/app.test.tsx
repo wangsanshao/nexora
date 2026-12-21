@@ -57,6 +57,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     skippedTools: [],
     scrollOffset: 0,
     scrollSpeed: 3,
+    bypass: false,
     ...overrides,
   };
 }
@@ -93,6 +94,7 @@ class FakeSession implements TuiSessionPort {
   ];
   interrupts = 0;
   closed = false;
+  bypassToggles = 0;
   readonly attached: string[] = [];
   readonly pastedImages: string[] = [];
   readonly modelCommands: string[] = [];
@@ -246,6 +248,20 @@ class FakeSession implements TuiSessionPort {
     this.decisions.push("denied");
     this.#view = { ...this.#view, approval: null };
     this.#notify();
+  }
+
+  toggleBypass(): boolean {
+    this.bypassToggles += 1;
+    const next = !this.#view.bypass;
+    this.#view = {
+      ...this.#view,
+      bypass: next,
+      notice: next
+        ? { text: "bypass ON — approvals auto-approved", tone: "danger" }
+        : { text: "bypass OFF — approvals require confirmation", tone: "muted" },
+    };
+    this.#notify();
+    return next;
   }
 
   openPicker(): void {
@@ -1814,6 +1830,51 @@ describe("TuiApp", () => {
         expect([first, second].filter((frame) => frame.includes("▌"))).toHaveLength(1);
         app.unmount();
       });
+    });
+  });
+
+  describe("approval bypass toggle", () => {
+    it("toggles bypass with Shift+Tab and shows the warning indicator", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      expect(app.lastFrame()).not.toContain("bypass — approvals auto-approved");
+
+      app.stdin.write("\u001b[Z"); // Shift+Tab
+      await flush();
+      expect(session.bypassToggles).toBe(1);
+      expect(session.view().bypass).toBe(true);
+      expect(app.lastFrame()).toContain("bypass — approvals auto-approved");
+      expect(app.lastFrame()).toContain("! bypass ON — approvals auto-approved");
+
+      app.stdin.write("\u001b[Z"); // Shift+Tab again
+      await flush();
+      expect(session.bypassToggles).toBe(2);
+      expect(session.view().bypass).toBe(false);
+      expect(app.lastFrame()).not.toContain("bypass — approvals auto-approved");
+      expect(app.lastFrame()).toContain("! bypass OFF — approvals require confirmation");
+      app.unmount();
+    });
+
+    it("Shift+Tab toggles bypass instead of completing a slash command, while plain Tab still completes", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/");
+      await flush();
+      expect(app.lastFrame()).toContain("> /model");
+
+      app.stdin.write("\u001b[Z"); // Shift+Tab must not complete the highlighted command
+      await flush();
+      expect(session.bypassToggles).toBe(1);
+      expect(session.view().bypass).toBe(true);
+      expect(app.lastFrame()).toContain("> /");
+
+      app.stdin.write("\t"); // plain Tab still completes
+      await flush();
+      expect(app.lastFrame()).toContain("> /model ▌");
+      expect(session.submissions).toEqual([]);
+      app.unmount();
     });
   });
 });
