@@ -390,6 +390,56 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
     }
   });
 
+  // Shift+Tab in a real terminal is the CSI sequence ESC[Z (`\x1b[Z`), not the
+  // Tab control byte. The unit test feeds `\x1b[Z` through a simulated stdin,
+  // which does not exercise the pty's byte delivery or Ink's chunked escape
+  // parser; this test writes the real bytes through node-pty and asserts the
+  // bypass warning line appears, so the macOS iTerm/Terminal path is covered.
+  it("toggles the approval bypass with a real Shift+Tab (ESC[Z) sequence", async () => {
+    const harness = spawnTui(100);
+    try {
+      await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
+      expect(harness.clean()).not.toContain("bypass — approvals auto-approved");
+
+      await harness.waitForReady();
+      harness.term.write("\u001b[Z"); // Shift+Tab
+      await harness.waitFor((clean) => clean.includes("bypass — approvals auto-approved"), "the bypass warning line");
+      expect(harness.clean()).toContain("! bypass ON — approvals auto-approved");
+
+      harness.term.write("\u001b[Z"); // Shift+Tab again toggles back off
+      await harness.waitFor((clean) => !clean.includes("bypass — approvals auto-approved"), "the warning line cleared");
+      expect(harness.clean()).toContain("! bypass OFF — approvals require confirmation");
+
+      expectCtrlCExit(await sendCtrlC(harness.term, harness.exited));
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("opens the /permissions picker over a real pty and selects Bypass approvals", async () => {
+    const harness = spawnTui(100);
+    try {
+      await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
+
+      await harness.waitForReady();
+      harness.term.write("/permissions\r");
+      await harness.waitFor((clean) => clean.includes("permissions · 2 tier(s)"), "the permissions picker header");
+      expect(harness.clean()).toContain("> Ask for approval — risky tools queue for confirmation");
+      expect(harness.clean()).toContain("  Bypass approvals — auto-approve every approval request");
+
+      harness.term.write("j");
+      await harness.waitFor((clean) => clean.includes("> Bypass approvals"), "the bypass tier highlighted");
+
+      harness.term.write("\r");
+      await harness.waitFor((clean) => clean.includes("bypass — approvals auto-approved"), "the bypass warning line after selecting");
+      expect(harness.clean()).toContain("! bypass ON — approvals auto-approved");
+
+      expectCtrlCExit(await sendCtrlC(harness.term, harness.exited));
+    } finally {
+      harness.dispose();
+    }
+  });
+
   it("focuses, expands and exits a seeded tool entry with Ctrl+G/Enter/Esc", async () => {
     const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-pty-focus-"));
     const env: Record<string, string> = {};
