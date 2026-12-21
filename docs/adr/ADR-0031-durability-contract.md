@@ -26,7 +26,7 @@ Windows 没有 Node 可用的目录句柄。实现位于 `adapters/persistence/w
 
 ### 为什么只开 `apply_patch`
 
-`apply_patch` 的每个 change 都带 `expectedSha256`。重复执行会在 preimage 校验处失败，因此 at-least-once 退化为**可检测的错误**，而不是静默二次写入。`process`（父进程被杀后子进程可能继续运行）与 `network`（重复请求无法用本地状态判定）没有等价保护，保持关闭，即使未来达到 os-crash 级也需要单独决策。
+`apply_patch` 的更新/删除/移动 change 都带 `expectedSha256`，新建以目标不存在为前置（见 [ADR-0060](./ADR-0060-apply-patch-file-operations.md)）。重复执行会在 preimage 校验或目标存在性检查处失败，因此 at-least-once 退化为**可检测的错误**，而不是静默二次写入。`process`（父进程被杀后子进程可能继续运行）与 `network`（重复请求无法用本地状态判定）没有等价保护，保持关闭，即使未来达到 os-crash 级也需要单独决策。
 
 ### 门禁条件（全部满足才允许）
 

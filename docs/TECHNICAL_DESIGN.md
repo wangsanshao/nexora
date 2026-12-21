@@ -1061,7 +1061,7 @@ Canonical intent 是版本化协议，不使用隐式 `JSON.stringify()`：定�
 
 - 探针在 state 目录完成文件 sync、目录 sync 与原子 rename 后，再要求挂载类型在白名单内（macOS APFS；Linux ext2/3/4、xfs、btrfs）；其余一律 `none` 并给 `durability_local_filesystem_unverified`。Windows 不在白名单内。
 - 写工具门禁要求四个条件同时成立：档位 ≥ `process-crash`、工具在本次 invocation 的白名单、工具声明 `duplicateExecutionGuard: "preimage"`、以及三层显式开关（`--allow-apply-patch`、`--accept-process-crash-durability`、`--accept-metadata-loss`）。缺少任一项返回固定码，不静默降级。
-- 只有 `apply_patch` 满足条件：每个 change 带 `expectedSha256`，重复执行在 preimage 校验处失败，因此 at-least-once 退化为可检测错误。`process`/`network` 保持拒绝，即使未来达到 `os-crash` 也需单独决策。
+- 只有 `apply_patch` 满足条件：更新/删除/移动 change 带 `expectedSha256`，新建以目标不存在为前置（ADR-0060），重复执行在 preimage 校验或目标存在性检查处失败，因此 at-least-once 退化为可检测错误。`process`/`network` 保持拒绝，即使未来达到 `os-crash` 也需单独决策。
 - 三入口共享同一组 per-invocation 开关；项目配置、环境变量与 per-turn 覆写不能开启。
 - 可观测性：日志 `storage.durability`、TUI `durability: <tier>`、doctor 的 sandbox 提示。
 
