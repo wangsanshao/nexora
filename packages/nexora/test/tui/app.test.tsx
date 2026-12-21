@@ -105,6 +105,7 @@ class FakeSession implements TuiSessionPort {
   updateRuns = 0;
   readonly attached: string[] = [];
   readonly pastedImages: string[] = [];
+  readonly copied: string[] = [];
   readonly modelCommands: string[] = [];
   readonly logins: string[] = [];
   mcpServers: readonly TuiMcpServerSummary[] = [];
@@ -433,6 +434,12 @@ class FakeSession implements TuiSessionPort {
   pasteImage(): void {
     this.pastedImages.push("clipboard");
     this.#view = { ...this.#view, attachments: [...this.#view.attachments, `[Image #${this.pastedImages.length}]`] };
+    this.#notify();
+  }
+
+  copyText(text: string): void {
+    this.copied.push(text);
+    this.#view = { ...this.#view, notice: { text: "Copied to clipboard", tone: "success" } };
     this.#notify();
   }
 
@@ -1978,6 +1985,199 @@ describe("TuiApp", () => {
       app.stdin.write("\r");
       await flush();
       expect(session.submissions).toEqual([big, "previous prompt"]);
+      app.unmount();
+    });
+  });
+
+  describe("composer selection and right-click copy", () => {
+    const shiftLeft = "\u001b[1;2D";
+    const shiftRight = "\u001b[1;2C";
+    const left = "\u001b[D";
+    const rightClick = "\u001b[<2;10;10M";
+
+    it("extends and shrinks a composer selection with Shift+Left/Right and copies it on right-click", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("abc");
+      await flush();
+      app.stdin.write(shiftLeft);
+      app.stdin.write(shiftLeft);
+      await flush();
+      app.stdin.write(rightClick);
+      await flush();
+      expect(session.copied).toEqual(["bc"]);
+      expect(app.lastFrame()).toContain("! Copied to clipboard");
+
+      // The selection stays active after copying; Shift+Right shrinks it.
+      app.stdin.write(shiftRight);
+      await flush();
+      app.stdin.write(rightClick);
+      await flush();
+      expect(session.copied).toEqual(["bc", "c"]);
+
+      // A normal arrow movement clears the selection.
+      app.stdin.write(left);
+      await flush();
+      app.stdin.write(rightClick);
+      await flush();
+      expect(session.copied).toEqual(["bc", "c"]);
+      app.unmount();
+    });
+
+    it("replaces and deletes composer selections with typing, Backspace and Delete", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("abcd");
+      await flush();
+      app.stdin.write(shiftLeft);
+      app.stdin.write(shiftLeft);
+      await flush();
+      app.stdin.write("X");
+      await flush();
+      expect(app.lastFrame()).toContain("> abX▌");
+      app.stdin.write(rightClick);
+      await flush();
+      expect(session.copied).toEqual([]);
+
+      app.stdin.write(shiftLeft);
+      await flush();
+      app.stdin.write("\u007f");
+      await flush();
+      expect(app.lastFrame()).toContain("> ab▌");
+      app.stdin.write(rightClick);
+      await flush();
+      expect(session.copied).toEqual([]);
+
+      app.stdin.write(shiftLeft);
+      await flush();
+      app.stdin.write("\u001b[3~");
+      await flush();
+      expect(app.lastFrame()).toContain("> a▌");
+      app.stdin.write(rightClick);
+      await flush();
+      expect(session.copied).toEqual([]);
+      app.unmount();
+    });
+
+    it("keeps only one active selection between the transcript and composer", async () => {
+      const session = new FakeSession(baseView({
+        entries: [{ id: "a", kind: "agent", title: "agent", text: "hello world" }],
+      }));
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("abc");
+      await flush();
+      // Drag-select "hello" in the transcript.
+      app.stdin.write("\u001b[<0;3;3M");
+      app.stdin.write("\u001b[<32;7;3M");
+      app.stdin.write("\u001b[<0;7;3m");
+      await flush();
+
+      // Starting a composer selection clears the transcript selection, so the
+      // right-click copies composer text.
+      app.stdin.write(shiftLeft);
+      await flush();
+      app.stdin.write(rightClick);
+      await flush();
+      expect(session.copied).toEqual(["c"]);
+
+      // Typing clears the composer selection; the old transcript selection was
+      // already cleared, so right-click now copies nothing.
+      app.stdin.write("X");
+      await flush();
+      app.stdin.write(rightClick);
+      await flush();
+      expect(session.copied).toEqual(["c"]);
+
+      // Starting a transcript selection clears the composer selection.
+      app.stdin.write(shiftLeft);
+      await flush();
+      app.stdin.write("\u001b[<0;3;3M");
+      app.stdin.write("\u001b[<32;7;3M");
+      app.stdin.write("\u001b[<0;7;3m");
+      await flush();
+      app.stdin.write(rightClick);
+      await flush();
+      expect(session.copied).toEqual(["c", "hello"]);
+      app.unmount();
+    });
+  });
+
+  describe("browse mode keyboard text selection", () => {
+    const shiftRight = "\u001b[1;2C";
+    const rightClick = "\u001b[<2;10;10M";
+
+    it("moves the caret, extends with Shift+Right, resets on entry switch and clears with Esc", async () => {
+      const session = new FakeSession(baseView({
+        entries: [
+          { id: "u1", kind: "user", title: "user", text: "read it" },
+          { id: "a1", kind: "agent", title: "agent", text: "done" },
+        ],
+      }));
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("\u0007"); // Ctrl+G enters browse mode on the first entry
+      await flush();
+      expect(app.lastFrame()).toContain("› > read it");
+
+      // No selection yet: right-click is a no-op.
+      app.stdin.write(rightClick);
+      await flush();
+      expect(session.copied).toEqual([]);
+
+      // Plain Right moves the caret one grapheme; Shift+Right extends from it.
+      app.stdin.write("\u001b[C");
+      await flush();
+      app.stdin.write(shiftRight);
+      await flush();
+      app.stdin.write(rightClick);
+      await flush();
+      expect(session.copied).toEqual(["e"]);
+
+      // Switching entries resets the caret to the new entry's start.
+      app.stdin.write("j");
+      await flush();
+      expect(app.lastFrame()).toContain("›   done");
+      app.stdin.write(shiftRight);
+      await flush();
+      app.stdin.write(rightClick);
+      await flush();
+      expect(session.copied).toEqual(["e", "d"]);
+
+      // Esc clears the selection and exits browse mode.
+      app.stdin.write("\u001b");
+      await flush();
+      expect(app.lastFrame()).not.toContain("browse ·");
+      app.stdin.write(rightClick);
+      await flush();
+      expect(session.copied).toEqual(["e", "d"]);
+      app.unmount();
+    });
+
+    it("extends a selection left with Shift+Left", async () => {
+      const session = new FakeSession(baseView({
+        entries: [{ id: "a1", kind: "agent", title: "agent", text: "abc" }],
+      }));
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("\u0007");
+      await flush();
+      app.stdin.write("\u001b[C"); // caret moves after "a"
+      await flush();
+      app.stdin.write("\u001b[1;2D"); // Shift+Left selects "a"
+      await flush();
+      app.stdin.write(rightClick);
+      await flush();
+      expect(session.copied).toEqual(["a"]);
+
+      // Shrinking back to zero clears the active selection.
+      app.stdin.write(shiftRight);
+      await flush();
+      app.stdin.write(rightClick);
+      await flush();
+      expect(session.copied).toEqual(["a"]);
       app.unmount();
     });
   });

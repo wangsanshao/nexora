@@ -34,6 +34,8 @@ import { mcpPanelRow, mcpStatusTone } from "./mcp-panel.js";
 import {
   composerBorderState,
   composerLines,
+  composerSelectionFromDrag,
+  composerSelectionLines,
   cursorGlyph,
   cursorLineIndex,
   deleteAfter,
@@ -41,7 +43,10 @@ import {
   deleteToLineEnd,
   deleteToLineStart,
   deleteWordBefore,
+  extendSelectionLeft,
+  extendSelectionRight,
   fromText,
+  IDLE_COMPOSER_DRAG_SELECTION,
   insertText,
   moveLeft,
   moveLineEnd,
@@ -50,6 +55,10 @@ import {
   moveVertical,
   moveWordLeft,
   moveWordRight,
+  reduceComposerDragSelection,
+  selectedComposerText,
+  type ComposerDragSelectionState,
+  type ComposerMouseOptions,
   type ComposerState,
 } from "./composer.js";
 import { createTheme, diffTone, runningFrame, type TuiTheme, type TuiTone } from "./theme.js";
@@ -71,11 +80,19 @@ import {
 } from "./mouse.js";
 import {
   buildTranscriptLayout,
+  compareSelectionAnchors,
   IDLE_DRAG_SELECTION,
+  IDLE_KEYBOARD_SELECTION,
   reduceDragSelection,
+  reduceKeyboardSelection,
   screenToAnchor,
+  selectionHighlightRows,
   selectionText,
+  selectionTextFromAnchors,
   type DragSelectionState,
+  type KeyboardSelectionState,
+  type SelectionAnchor,
+  type SelectionHighlightCell,
   type SelectionPoint,
   type SelectionRow,
   type TranscriptLayout,
@@ -193,6 +210,37 @@ function selectionRowSegments(
     }
   }
   return segments;
+}
+
+/** Splits a highlight-row cell list (keyboard selection) into render segments. */
+function highlightCellSegments(
+  cells: readonly SelectionHighlightCell[],
+): readonly SelectionRowSegment[] {
+  const segments: SelectionRowSegment[] = [];
+  for (const { cell, selected } of cells) {
+    const last = segments[segments.length - 1];
+    if (last !== undefined && last.selected === selected) {
+      segments[segments.length - 1] = { text: last.text + cell.char, selected };
+    } else {
+      segments.push({ text: cell.char, selected });
+    }
+  }
+  return segments;
+}
+
+interface RenderSelectionRow {
+  readonly key: string;
+  readonly entryIndex: number | null;
+  readonly segments: readonly SelectionRowSegment[];
+}
+
+/** Composer terminal geometry captured each frame for mouse coordinate mapping. */
+interface ComposerMouseGeometry {
+  /** 1-based terminal row of the composer box's top border. */
+  readonly boxTopRow: number;
+  readonly contentWidth: number;
+  readonly rowCount: number;
+  readonly options: ComposerMouseOptions;
 }
 
 /** A cleared composer; shared so every reset lands on the same shape. */
@@ -829,7 +877,16 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const { exit } = useApp();
   const { stdout } = useStdout();
   const [view, setView] = useState<TuiSessionView>(() => session.view());
-  const [composer, setComposer] = useState<ComposerState>({ text: "", cursor: 0 });
+  const [composer, setComposerState] = useState<ComposerState>({ text: "", cursor: 0 });
+  // The ref is the synchronous source of truth for rapid SGR mouse events;
+  // React state drives the highlight repaint.
+  const composerRef = useRef<ComposerState>(composer);
+  const setComposer = (next: ComposerState | ((state: ComposerState) => ComposerState)): void => {
+    const updated = typeof next === "function" ? next(composerRef.current) : next;
+    if (updated === composerRef.current) return;
+    composerRef.current = updated;
+    setComposerState(updated);
+  };
   const composerText = composer.text;
   // Full text of pastes collapsed to a placeholder in the composer; expanded
   // back into the message only at submit time.
@@ -851,8 +908,22 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   // state triggers the inverse highlight repaint.
   const dragSelectionRef = useRef<DragSelectionState>(IDLE_DRAG_SELECTION);
   const [dragSelection, setDragSelection] = useState<DragSelectionState>(IDLE_DRAG_SELECTION);
+  // Browse-mode keyboard selection cursor (grapheme movement / Shift extension).
+  const keyboardSelectionRef = useRef<KeyboardSelectionState>(IDLE_KEYBOARD_SELECTION);
+  const [keyboardSelection, setKeyboardSelection] = useState<KeyboardSelectionState>(IDLE_KEYBOARD_SELECTION);
+  // Composer mouse drag gesture and terminal geometry for coordinate mapping.
+  const composerDragRef = useRef<ComposerDragSelectionState>(IDLE_COMPOSER_DRAG_SELECTION);
+  const composerGeometryRef = useRef<ComposerMouseGeometry>({
+    boxTopRow: 1,
+    contentWidth: 1,
+    rowCount: 1,
+    options: { columns: 1, cursorGlyphWidth: 1, prefixWidth: 2 },
+  });
   // Layout for the visible transcript, shared by drag mapping and highlight rendering.
   const transcriptLayoutRef = useRef<TranscriptLayout | null>(null);
+  // Browse mode lays out every entry so keyboard selection can cross entries;
+  // rendering filters its rows to the visible browse window.
+  const browseLayoutRef = useRef<TranscriptLayout | null>(null);
   // The cursor blink is the one thing that is time-driven: a low-frequency clock
   // re-renders an idle composer so the glyph keeps toggling. Colour off needs no
   // clock (steady block), and the spinner above stays frame-driven.
@@ -862,7 +933,8 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const [slashState, setSlashState] = useState<{ readonly text: string; readonly index: number; readonly dismissed: boolean }>(
     { text: "", index: 0, dismissed: false },
   );
-  const modalOpen = view.modelPicker !== null || picker !== null || view.approval !== null || view.help !== null || view.mcpPanel !== null || view.skillPicker !== null || view.rulePanel !== null || view.permissionsPicker !== null || view.toolFocus.active;
+  const overlayOpen = view.modelPicker !== null || picker !== null || view.approval !== null || view.help !== null || view.mcpPanel !== null || view.skillPicker !== null || view.rulePanel !== null || view.permissionsPicker !== null;
+  const modalOpen = overlayOpen || view.toolFocus.active;
 
   // Keep the blink alive while the composer owns the keyboard: a modal hides the
   // glyph, and colour off means a steady block, so only repaint for a coloured
@@ -931,10 +1003,67 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     }
   };
 
+  const resetKeyboardSelection = (): void => {
+    if (keyboardSelectionRef.current === IDLE_KEYBOARD_SELECTION) return;
+    keyboardSelectionRef.current = IDLE_KEYBOARD_SELECTION;
+    setKeyboardSelection(IDLE_KEYBOARD_SELECTION);
+  };
+
+  const clearTranscriptSelection = (): void => {
+    if (dragSelectionRef.current.phase !== "idle") {
+      dragSelectionRef.current = IDLE_DRAG_SELECTION;
+      setDragSelection(IDLE_DRAG_SELECTION);
+    }
+    resetKeyboardSelection();
+  };
+
+  const clearComposerSelection = (): void => {
+    const state = composerRef.current;
+    if (state.selection === undefined) return;
+    setComposer({ text: state.text, cursor: state.cursor });
+  };
+
+  const applyComposerDragSelection = (dragState: ComposerDragSelectionState): void => {
+    const state = composerRef.current;
+    const selection = composerSelectionFromDrag(state, dragState, composerGeometryRef.current.options);
+    if (selection === null) {
+      if (state.selection === undefined) return;
+      setComposer({ text: state.text, cursor: state.cursor });
+      return;
+    }
+    setComposer({ ...state, selection });
+  };
+
+  // Right-click copies whichever selection is active (only one can be active
+  // at a time) and leaves its highlight in place; the session reports the
+  // clipboard outcome through its existing notice line.
+  const copyActiveSelection = (): void => {
+    const composerSelected = selectedComposerText(composerRef.current);
+    if (composerSelected.length > 0) {
+      void session.copyText?.(composerSelected);
+      return;
+    }
+    const keyboard = keyboardSelectionRef.current;
+    const keyboardLayout = view.toolFocus.active ? browseLayoutRef.current : null;
+    if (keyboard.anchor !== null && keyboard.focus !== null && keyboardLayout !== null) {
+      const text = selectionTextFromAnchors(keyboardLayout, keyboard.anchor, keyboard.focus);
+      if (text.length > 0) {
+        void session.copyText?.(text);
+        return;
+      }
+    }
+    const drag = dragSelectionRef.current;
+    if (drag.phase === "idle" || drag.anchor === null || drag.current === null) return;
+    const dragLayout = transcriptLayoutRef.current;
+    if (dragLayout === null) return;
+    const text = selectionText(dragLayout, drag.anchor, drag.current);
+    if (text.length > 0) void session.copyText?.(text);
+  };
+
   // Wheel / touchpad scroll the transcript history; the release half of a wheel
-  // report carries no action. Left-button press/motion/release drives transcript
-  // drag selection (ignored while a modal / keyboard focus / Turn owns the
-  // surface), and any other button is ignored.
+  // report carries no action. Left-button press/motion/release drives drag
+  // selection in the transcript or composer (highlight only — copying happens
+  // on right-click), and a right-button press copies the active selection.
   const handleMouseEvent = (event: TuiMouseEvent): void => {
     const speed = view.scrollSpeed;
     if (event.kind === "press" && event.button === MOUSE_WHEEL_UP) {
@@ -947,21 +1076,74 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       session.scrollTranscript?.(-speed);
       return;
     }
+    // SGR button low bits: 0 left, 1 middle, 2 right. A right press (no motion,
+    // no wheel) copies the active selection; overlays ignore it, while browse
+    // mode still allows copying its keyboard selection.
+    const isRightPress =
+      event.kind === "press"
+      && (event.button & 64) === 0
+      && (event.button & MOUSE_MOTION) === 0
+      && (event.button & 3) === 2;
+    if (isRightPress) {
+      if (overlayOpen) return;
+      copyActiveSelection();
+      return;
+    }
     if (event.button >= 64) return;
-    const layout = transcriptLayoutRef.current;
-    if (layout === null) return;
-    // Modal dialogs and keyboard browsing share the surface; a running Turn
-    // also disables selection so drags cannot race the streaming transcript.
-    if (modalOpen || view.running) return;
+    const motion = (event.button & MOUSE_MOTION) !== 0;
     const isLeft = (event.button & 64) === 0 && (event.button & 3) === MOUSE_BUTTON_LEFT;
     if (!isLeft) return;
 
-    const motion = (event.button & MOUSE_MOTION) !== 0;
+    // An in-progress composer drag owns motion and release even when the
+    // pointer leaves the composer content area (points are clamped by core).
+    const composerDrag = composerDragRef.current;
+    if (composerDrag.phase === "dragging" && (motion || event.kind === "release")) {
+      const geometry = composerGeometryRef.current;
+      const point = { row: event.y - geometry.boxTopRow, col: event.x - 2 };
+      const next = reduceComposerDragSelection(composerDrag, { ...event, x: point.col, y: point.row });
+      if (next === composerDrag) return;
+      composerDragRef.current = next;
+      applyComposerDragSelection(next);
+      return;
+    }
+
+    // Modal dialogs, keyboard browsing, and a running Turn disable new drags so
+    // they cannot race the streaming transcript.
+    if (modalOpen || view.running) return;
+
+    if (event.kind === "press" && !motion) {
+      const geometry = composerGeometryRef.current;
+      const composerPoint = { row: event.y - geometry.boxTopRow, col: event.x - 2 };
+      const inComposerContent =
+        composerPoint.row >= 1
+        && composerPoint.row <= geometry.rowCount
+        && composerPoint.col >= 1
+        && composerPoint.col <= geometry.contentWidth;
+      if (inComposerContent) {
+        // Starting a composer selection clears any transcript selection.
+        clearTranscriptSelection();
+        const next = reduceComposerDragSelection(IDLE_COMPOSER_DRAG_SELECTION, {
+          ...event,
+          x: composerPoint.col,
+          y: composerPoint.row,
+        });
+        composerDragRef.current = next;
+        applyComposerDragSelection(next);
+        return;
+      }
+      // A press outside the composer content area clears a composer selection;
+      // transcript clicks then start/clear the transcript highlight below.
+      clearComposerSelection();
+    }
+
+    const layout = transcriptLayoutRef.current;
+    if (layout === null) return;
     const point: SelectionPoint = {
       row: event.y - TRANSCRIPT_TOP_ROW + 1,
       col: event.x,
     };
     if (event.kind === "press" && !motion) {
+      resetKeyboardSelection();
       // A new press must land inside the transcript viewport (and on a row that
       // maps to source text) to start a selection; clicks on chrome or the
       // scrollbar only clear any previous highlight.
@@ -985,14 +1167,11 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     dragSelectionRef.current = next;
     setDragSelection(next);
     if (next.phase !== "done" || next.anchor === null || next.current === null) return;
-    const text = selectionText(layout, next.anchor, next.current);
-    if (text.length === 0) {
-      // Empty selections do not touch the clipboard and leave no highlight.
+    if (selectionText(layout, next.anchor, next.current).length === 0) {
+      // Empty selections leave no highlight; copying happens on right-click.
       dragSelectionRef.current = IDLE_DRAG_SELECTION;
       setDragSelection(IDLE_DRAG_SELECTION);
-      return;
     }
-    void session.copyText?.(text);
   };
 
   useInput((input, key) => {
@@ -1013,14 +1192,43 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       }
       return;
     }
-    // Browse mode owns the keyboard: movement, disclosure, copy/link actions
-    // and exit keys are handled (Ctrl+C above still interrupts/exits).
+    // Browse mode owns the keyboard: movement, disclosure, copy/link actions,
+    // text selection (Left/Right caret, Shift+Left/Right extend) and exit keys
+    // are handled (Ctrl+C above still interrupts/exits).
     if (view.toolFocus.active) {
       if (key.ctrl && (input === "g" || input === "G" || input === "\u0007")) {
+        resetKeyboardSelection();
         session.toggleToolFocus?.();
+      } else if (key.leftArrow || key.rightArrow) {
+        const layout = browseLayoutRef.current;
+        if (layout !== null) {
+          const focusIndex = view.toolFocus.id === null
+            ? -1
+            : view.entries.findIndex((entry) => entry.id === view.toolFocus.id);
+          const before = keyboardSelectionRef.current;
+          const next = reduceKeyboardSelection(before, {
+            direction: key.leftArrow ? "left" : "right",
+            extend: key.shift,
+            entryIndex: focusIndex === -1 ? null : focusIndex,
+          }, layout);
+          if (next !== before) {
+            keyboardSelectionRef.current = next;
+            setKeyboardSelection(next);
+            if (
+              next.anchor !== null
+              && next.focus !== null
+              && compareSelectionAnchors(next.anchor, next.focus) !== 0
+            ) {
+              // Starting a transcript selection clears any composer selection.
+              clearComposerSelection();
+            }
+          }
+        }
       } else if (input === "j" || key.downArrow) {
+        resetKeyboardSelection();
         session.moveToolFocus?.(1);
       } else if (input === "k" || key.upArrow) {
+        resetKeyboardSelection();
         session.moveToolFocus?.(-1);
       } else if (input === "Y" || (key.shift && input === "y")) {
         void session.copyConversation?.();
@@ -1031,8 +1239,11 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       } else if (input === "c") {
         void session.copyFocusedEntryLink?.();
       } else if (key.return || input.includes("\r")) {
+        resetKeyboardSelection();
         session.toggleFocusedTool?.();
       } else if (key.escape) {
+        // Esc clears any active selection and exits browse mode.
+        clearTranscriptSelection();
         session.closeToolFocus?.();
       }
       return;
@@ -1088,6 +1299,8 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       return;
     }
     if (key.ctrl && (input === "g" || input === "G" || input === "\u0007")) {
+      resetKeyboardSelection();
+      clearComposerSelection();
       session.toggleToolFocus?.();
       return;
     }
@@ -1293,6 +1506,18 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     }
     // Cursor movement and editing. Arrow keys only move the cursor here; while
     // slash candidates are open the up/down branch above owns them instead.
+    // Shift+Left/Right extends the composer selection and clears any transcript
+    // selection (only one selection is active at a time).
+    if (key.shift && key.leftArrow) {
+      clearTranscriptSelection();
+      setComposer((state) => extendSelectionLeft(state));
+      return;
+    }
+    if (key.shift && key.rightArrow) {
+      clearTranscriptSelection();
+      setComposer((state) => extendSelectionRight(state));
+      return;
+    }
     if (key.leftArrow) { setComposer((state) => moveLeft(state)); return; }
     if (key.rightArrow) { setComposer((state) => moveRight(state)); return; }
     if (key.upArrow) {
@@ -1484,6 +1709,13 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     [view.entries, transcriptColumns, transcriptBudget, view.scrollOffset],
   );
   transcriptLayoutRef.current = transcriptLayout;
+  const browseLayout = useMemo(
+    () => view.toolFocus.active
+      ? buildTranscriptLayout(view.entries, { columns: transcriptColumns })
+      : null,
+    [view.entries, transcriptColumns, view.toolFocus.active],
+  );
+  browseLayoutRef.current = browseLayout;
 
   // Rows the visible transcript occupies this frame; also the scrollbar's height.
   const transcriptRows = visibleEntries.reduce((sum, entry) => sum + entryLineCount(entry, transcriptColumns), 0);
@@ -1493,6 +1725,42 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const scrollbarThumbIndex = !showScrollbar || maxScrollLines === 0 || transcriptRows <= 1
     ? 0
     : Math.round((1 - Math.min(view.scrollOffset, maxScrollLines) / maxScrollLines) * (transcriptRows - 1));
+
+  // Composer inner content geometry: mirror the rendered box (top border +
+  // rows above the composer) so terminal mouse coordinates map to the
+  // composer's 1-based content row/col (content starts at terminal col 3 after
+  // the border and one-column paddingX).
+  const composerContentWidth = Math.max(1, columns - 4);
+  const composerRowCount = composerContentRows(composer, composerCursorGlyph, columns, modalOpen, view.running);
+  const composerMouseOptions: ComposerMouseOptions = {
+    columns: composerContentWidth,
+    cursorGlyphWidth: displayWidth(composerCursorGlyph),
+    prefixWidth: 2,
+  };
+  let composerBoxTopRow = 1;
+  if (welcomeLines === null) {
+    composerBoxTopRow += 2;
+  } else {
+    composerBoxTopRow += 2 + welcomeLines.logo.length + 1 + welcomeLines.info.length + 1 + welcomeLines.tips.length;
+  }
+  composerBoxTopRow += transcriptRows;
+  if (view.scrollOffset !== 0) composerBoxTopRow += 1;
+  if (view.notice !== null) composerBoxTopRow += 1;
+  if (!(view.entries.length === 0 && view.notice === null)) composerBoxTopRow += 1;
+  if (view.approval !== null) composerBoxTopRow += view.approval.target === null ? 2 : 3;
+  if (view.modelPicker !== null) composerBoxTopRow += view.modelPicker.items.length + 2;
+  if (view.skillPicker !== null) composerBoxTopRow += 2 + Math.max(1, view.skillPicker.items.length);
+  if (view.help !== null) composerBoxTopRow += view.help.length + 1;
+  if (view.mcpPanel !== null) composerBoxTopRow += 2 + Math.max(1, view.mcpPanel.length);
+  if (view.rulePanel !== null) composerBoxTopRow += 2 + Math.max(1, view.rulePanel.length);
+  if (view.permissionsPicker !== null) composerBoxTopRow += view.permissionsPicker.items.length + 2;
+  if (picker !== null) composerBoxTopRow += picker.items.length + 2;
+  composerGeometryRef.current = {
+    boxTopRow: composerBoxTopRow,
+    contentWidth: composerContentWidth,
+    rowCount: composerRowCount,
+    options: composerMouseOptions,
+  };
 
   // Render diagnostics (opt-in only): report the frame's size estimate so an
   // overflow that would trip Ink's fullscreen clear is visible in the log.
@@ -1508,7 +1776,43 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     });
   }
 
-  const selectionLayout = dragSelection.phase !== "idle" && !modalOpen ? transcriptLayout : null;
+  const keyboardSelectionActive =
+    view.toolFocus.active
+    && keyboardSelection.anchor !== null
+    && keyboardSelection.focus !== null
+    && compareSelectionAnchors(keyboardSelection.anchor, keyboardSelection.focus) !== 0;
+  const dragSelectionActive =
+    dragSelection.phase !== "idle"
+    && dragSelection.anchor !== null
+    && dragSelection.current !== null
+    && !modalOpen;
+  let selectionRows: readonly RenderSelectionRow[] | null = null;
+  if (keyboardSelectionActive && browseLayout !== null) {
+    const visibleIds = new Set(visibleEntries.map((entry) => entry.id));
+    const visibleIndices = new Set<number>();
+    view.entries.forEach((entry, index) => {
+      if (visibleIds.has(entry.id)) visibleIndices.add(index);
+    });
+    const highlight = selectionHighlightRows(browseLayout, keyboardSelection.anchor, keyboardSelection.focus);
+    const rows: RenderSelectionRow[] = [];
+    highlight.forEach((highlightRow, index) => {
+      const layoutRow = browseLayout.rows[index];
+      if (layoutRow === undefined) return;
+      if (layoutRow.entryIndex === null || !visibleIndices.has(layoutRow.entryIndex)) return;
+      rows.push({
+        key: `selection-row-${highlightRow.row}`,
+        entryIndex: layoutRow.entryIndex,
+        segments: highlightCellSegments(highlightRow.cells),
+      });
+    });
+    selectionRows = rows;
+  } else if (dragSelectionActive) {
+    selectionRows = transcriptLayout.rows.map((row) => ({
+      key: `selection-row-${row.row}`,
+      entryIndex: row.entryIndex,
+      segments: selectionRowSegments(row, selectionRangeForRow(dragSelection, row.row, transcriptLayout.columns)),
+    }));
+  }
 
   return (
     <Box flexDirection="column">
@@ -1537,7 +1841,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       )}
       <Box flexDirection="row">
         <Box flexDirection="column" flexGrow={1}>
-          {selectionLayout === null ? visibleEntries.map((entry) => {
+          {selectionRows === null ? visibleEntries.map((entry) => {
             if (entry.kind === "tool_call") {
               const focused = view.toolFocus.active && view.toolFocus.id === entry.id;
               const focusPrefix = view.toolFocus.active ? (focused ? "› " : "  ") : "";
@@ -1589,21 +1893,19 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
                 ))}
               </Box>
             );
-          }) : selectionLayout.rows.map((row) => {
+          }) : selectionRows.map((row) => {
             const entry = row.entryIndex === null ? undefined : view.entries[row.entryIndex];
-            const range = selectionRangeForRow(dragSelection, row.row, selectionLayout.columns);
-            const segments = selectionRowSegments(row, range);
             const rowStyle = entry === undefined
               ? {}
               : entry.kind === "tool_call"
                 ? { ...paint(theme, theme.tone.tool_call), bold: theme.bold.tool_call }
                 : { ...paint(theme, theme.tone[entry.kind]), bold: theme.bold[entry.kind] };
             return (
-              <Text key={`selection-row-${row.row}`} {...rowStyle}>
-                {segments.length === 0
+              <Text key={row.key} {...rowStyle}>
+                {row.segments.length === 0
                   ? " "
-                  : segments.map((segment, index) => (segment.selected
-                    ? <Text key={`selection-seg-${row.row}-${index}`} inverse>{segment.text}</Text>
+                  : row.segments.map((segment, index) => (segment.selected
+                    ? <Text key={`${row.key}-seg-${index}`} inverse>{segment.text}</Text>
                     : segment.text))}
               </Text>
             );
@@ -1755,8 +2057,13 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           </Text>
         ) : (
           <Box flexDirection="column">
-            {composerLines(composer, composerCursorGlyph).map((line, index) => (
-              <Text key={index}>{index === 0 ? `> ${line}` : line}</Text>
+            {composerSelectionLines(composer, composerCursorGlyph).map((line, index) => (
+              <Text key={index}>
+                {index === 0 ? "> " : ""}
+                {line.segments.map((segment, segmentIndex) => (segment.selected
+                  ? <Text key={`composer-seg-${index}-${segmentIndex}`} inverse>{segment.text}</Text>
+                  : segment.text))}
+              </Text>
             ))}
           </Box>
         )}
