@@ -118,6 +118,7 @@ export function buildWelcomeLines(input: WelcomeInput): WelcomeLines {
   const tips = [
     truncateToColumns("/model            switch model", width),
     truncateToColumns("/attach <path>    add an image", width),
+    truncateToColumns("Ctrl+V            paste clipboard image (/paste-image)", width),
     truncateToColumns("Ctrl+R            resume a thread", width),
     truncateToColumns("Ctrl+C            interrupt / quit", width),
   ];
