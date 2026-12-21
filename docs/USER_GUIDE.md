@@ -343,9 +343,19 @@ nexora tui --allow-model-network [--workspace <path>] [--cwd <path>] [--state-di
 | `Ctrl+W` | 删除到上一个词首 |
 | `Ctrl+K` | 删除到行尾 |
 | `Ctrl+U` | 删除行首到光标 |
+| `↑` / `↓` | 召回更旧/更新的已发送文本（多行时先移动光标；modal/picker/slash 候选等场景保持原行为） |
 | 鼠标滚轮 | 滚动 transcript（行数受 `/scroll-speed` 控制） |
 
 滚动速度也可用环境变量预设：`NEXORA_SCROLL_SPEED`（优先）或 `CLAUDE_CODE_SCROLL_SPEED`，非法值被忽略、不会导致启动失败。
+
+**输入历史（`↑` / `↓`）**：
+
+- 已发送的用户文本会记录到 `<stateDir>/tui-input-history.json`（默认 `~/.nexora/tui-input-history.json`，可用 `--state-dir` 改变位置），仅存于本机状态目录、为私有文件（权限 `0600`）。
+- 在输入框按 `↑` 召回更旧的一条、按 `↓` 召回更新的一条，继续按 `↓` 可回到当前草稿。多行输入时，光标不在第一行则 `↑` 先上移光标、不在最后一行则 `↓` 先下移光标，到达首/末行后才切换历史。
+- 记录范围：只保存已发送的文本；**不记录**以 `/` 开头的 slash 命令，也不保存图片 bytes 或附件。历史召回只恢复文本，不恢复附件，图片需重新用 `/attach` 或 `/paste-image` 附加。
+- 上限与去重：最多保留 100 条；单条超过 32K 字符会被截断；连续重复的发送内容只保留一条。
+- 隐私与清理：历史仅写入本地 `<stateDir>/tui-input-history.json`，不写入日志、遥测或协议 JSONL；要清理输入历史，删除该文件即可。
+- 以下场景 `↑` / `↓` 保持原有行为、不触发历史召回：`/model` 选择器等 modal/picker、slash 命令候选列表、工具聚焦/审批等占用方向键的交互态。
 
 TUI 还支持：自定义命令（把 markdown 放进 `~/.nexora/commands/`，子目录变成 `:` 命名空间，如 `opsx/propose.md` → `/opsx:propose`；也可沿用 `~/.codex/prompts/*.md`，来源标注 `[user]`/`[codex]`，用 `nexora commands list` / `nexora commands show <name>` 只读查看）、底栏状态行（`tui.statusLine` 可配置字段）、语义化配色（`NO_COLOR`/`TERM=dumb`/非 TTY 自动退化为纯文本）。
 
