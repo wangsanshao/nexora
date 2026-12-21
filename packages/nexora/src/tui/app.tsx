@@ -163,11 +163,16 @@ export interface TuiSessionPort {
   movePermissionsPicker?(delta: number): boolean | void;
   closePermissionsPicker?(): void;
   confirmPermissionsPicker?(): boolean | void;
-  /** Tool focus mode; optional so read-only render fakes stay small. */
+  /** Browse mode; optional so read-only render fakes stay small. */
   toggleToolFocus?(): boolean | void;
   moveToolFocus?(delta: number): boolean | void;
   toggleFocusedTool?(): boolean | void;
   closeToolFocus?(): void;
+  /** Browse-mode copy/link actions; optional so read-only render fakes stay small. */
+  copyFocusedEntry?(): boolean | Promise<boolean> | void;
+  copyConversation?(): boolean | Promise<boolean> | void;
+  openFocusedEntryLink?(): boolean | Promise<boolean> | void;
+  copyFocusedEntryLink?(): boolean | Promise<boolean> | void;
   /** Scrolls the transcript viewport up (positive) or down (negative) by rows. */
   scrollTranscript?(delta: number): void;
   /** Jumps back to the newest entry; used by Ctrl+End and the jump-to-bottom hint. */
@@ -618,7 +623,7 @@ export function windowTranscriptByLines(
 
 /**
  * The transcript entries from `startIndex` (inclusive) onward that fit within
- * `maxRows` display rows, dropping the tail that does not fit. Tool focus
+ * `maxRows` display rows, dropping the tail that does not fit. Browse mode
  * anchors the focused entry at the top of the viewport, so navigation never
  * points at an off-screen entry while the frame still stays within budget.
  */
@@ -848,8 +853,8 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       }
       return;
     }
-    // Tool focus mode owns the keyboard: only movement, disclosure and exit
-    // keys are handled (Ctrl+C above still interrupts/exits).
+    // Browse mode owns the keyboard: movement, disclosure, copy/link actions
+    // and exit keys are handled (Ctrl+C above still interrupts/exits).
     if (view.toolFocus.active) {
       if (key.ctrl && (input === "g" || input === "G" || input === "\u0007")) {
         session.toggleToolFocus?.();
@@ -857,6 +862,14 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
         session.moveToolFocus?.(1);
       } else if (input === "k" || key.upArrow) {
         session.moveToolFocus?.(-1);
+      } else if (input === "Y" || (key.shift && input === "y")) {
+        void session.copyConversation?.();
+      } else if (input === "y") {
+        void session.copyFocusedEntry?.();
+      } else if (input === "o") {
+        void session.openFocusedEntryLink?.();
+      } else if (input === "c") {
+        void session.copyFocusedEntryLink?.();
       } else if (key.return || input.includes("\r")) {
         session.toggleFocusedTool?.();
       } else if (key.escape) {
@@ -1122,7 +1135,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     if (key.delete) { setComposer((state) => deleteAfter(state)); return; }
     // PgUp/PgDn page the transcript history without touching the composer. Arrow
     // keys already move the composer cursor and slash-candidate list, so page
-    // keys stay clear of those and of tool focus (which owns the keyboard above).
+    // keys stay clear of those and of browse mode (which owns the keyboard above).
     if (key.pageUp) {
       // Half-screen page: scroll up by the visible rows / 2, clamped so the
       // offset stays within [0, maxScrollRef.current].
@@ -1183,7 +1196,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       : view.approval !== null
         ? "! approval pending · y/n"
         : view.toolFocus.active
-          ? "tool focus · j/k move · Enter expand/collapse · Esc exit"
+          ? "browse · j/k · Enter fold · y copy · Y all · o open · c link · Esc"
           : null;
   const statusItems = formatStatusItems(statusLine ?? defaultStatusLine, {
     running: view.running,
@@ -1195,7 +1208,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     threadId: view.threadId,
     usage: view.usage,
   });
-  const statusHint = view.running ? "Ctrl+C interrupts" : "Enter sends · Shift+Enter newline · Ctrl+R resume · /model · /attach <path> · /help · Ctrl+G focus";
+  const statusHint = view.running ? "Ctrl+C interrupts" : "Enter sends · Shift+Enter newline · Ctrl+R resume · /model · /attach <path> · /help · Ctrl+G browse";
   const skippedToolsHint = view.skippedTools.length === 0 ? [] : [`${view.skippedTools.length} tools skipped (snapshot limit)`];
   const statusLineText = modalStatus ?? [...skippedToolsHint, ...statusItems, statusHint].join(" · ");
 
@@ -1227,7 +1240,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     // range stays stable whether or not the hint is currently visible.
     const budget = terminalRows - chromeRows - VIEWPORT_SAFETY_ROWS - 1;
     if (view.toolFocus.active && view.toolFocus.id !== null) {
-      // Tool focus owns the viewport: anchor the focused entry at the top and
+      // Browse mode owns the viewport: anchor the focused entry at the top and
       // show what follows within budget, so navigation never points at an
       // off-screen entry and the frame still fits.
       const focusIndex = view.entries.findIndex((entry) => entry.id === view.toolFocus.id);
@@ -1328,9 +1341,12 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
                 </Box>
               );
             }
+            const focused = view.toolFocus.active && view.toolFocus.id === entry.id;
+            const focusPrefix = view.toolFocus.active ? (focused ? "› " : "  ") : "";
             return (
               <Box key={entry.id} flexDirection="column">
-                <Text {...paint(theme, theme.tone[entry.kind])} bold={theme.bold[entry.kind]}>
+                <Text {...paint(theme, theme.tone[entry.kind])} bold={theme.bold[entry.kind]} inverse={theme.color && focused}>
+                  {focusPrefix.length === 0 ? null : <Text {...paint(theme, focused ? "accent" : "plain")}>{focusPrefix}</Text>}
                   {`${entryPrefixes[entry.kind]}${entry.text}`}
                 </Text>
                 {(entry.details ?? []).map((line, index) => (

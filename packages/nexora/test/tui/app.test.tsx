@@ -93,6 +93,7 @@ class FakeSession implements TuiSessionPort {
   readonly #listeners = new Set<() => void>();
   readonly submissions: string[] = [];
   readonly decisions: string[] = [];
+  readonly browseActions: string[] = [];
   readonly picked: string[] = [];
   readonly threadItems: TuiThreadSummary[] = [
     { threadId: threadId("thread-a"), lifecycle: "active", updatedAtMs: Date.UTC(2026, 9, 30, 10, 15), activeTurnId: null },
@@ -202,9 +203,9 @@ class FakeSession implements TuiSessionPort {
       this.closeToolFocus();
       return false;
     }
-    const firstTool = view.entries.find((entry) => entry.kind === "tool_call");
-    if (firstTool === undefined) return false;
-    this.#view = { ...view, toolFocus: { active: true, id: firstTool.id } };
+    const first = view.entries[0];
+    if (first === undefined) return false;
+    this.#view = { ...view, toolFocus: { active: true, id: first.id } };
     this.#notify();
     return true;
   }
@@ -212,7 +213,7 @@ class FakeSession implements TuiSessionPort {
   moveToolFocus(delta: number): boolean {
     const view = this.#view;
     if (!view.toolFocus.active) return false;
-    const ids = view.entries.filter((entry) => entry.kind === "tool_call").map((entry) => entry.id);
+    const ids = view.entries.map((entry) => entry.id);
     if (ids.length === 0) return false;
     const current = ids.indexOf(view.toolFocus.id ?? "");
     const base = current < 0 ? 0 : current;
@@ -226,6 +227,8 @@ class FakeSession implements TuiSessionPort {
     const view = this.#view;
     if (!view.toolFocus.active || view.toolFocus.id === null) return false;
     const id = view.toolFocus.id;
+    const entry = view.entries.find((candidate) => candidate.id === id);
+    if (entry?.kind !== "tool_call") return false;
     this.#view = {
       ...view,
       entries: view.entries.map((entry) => (entry.id === id ? { ...entry, expanded: entry.expanded !== true } : entry)),
@@ -237,6 +240,26 @@ class FakeSession implements TuiSessionPort {
   closeToolFocus(): void {
     this.#view = { ...this.#view, toolFocus: { active: false, id: null } };
     this.#notify();
+  }
+
+  copyFocusedEntry(): boolean {
+    this.browseActions.push("copy-entry");
+    return true;
+  }
+
+  copyConversation(): boolean {
+    this.browseActions.push("copy-all");
+    return true;
+  }
+
+  openFocusedEntryLink(): boolean {
+    this.browseActions.push("open-link");
+    return true;
+  }
+
+  copyFocusedEntryLink(): boolean {
+    this.browseActions.push("copy-link");
+    return true;
   }
 
   applyModelCommand(text: string): boolean {
@@ -1683,7 +1706,7 @@ describe("TuiApp", () => {
       app.stdin.write("\u0007"); // Ctrl+G
       await flush();
       let frame = app.lastFrame() ?? "";
-      expect(frame).toContain("tool focus · j/k move · Enter expand/collapse · Esc exit");
+      expect(frame).toContain("browse · j/k · Enter fold · y copy · Y all · o open · c link · Esc");
       expect(frame).toContain("› ✓ Called read_file a.txt");
 
       app.stdin.write("j");
@@ -1707,7 +1730,7 @@ describe("TuiApp", () => {
       app.stdin.write("\u001b"); // Esc
       await flush();
       frame = app.lastFrame() ?? "";
-      expect(frame).not.toContain("tool focus ·");
+      expect(frame).not.toContain("browse ·");
       expect(frame).not.toContain("› ");
       expect(frame).toContain("Enter sends");
       app.unmount();
@@ -1755,6 +1778,82 @@ describe("TuiApp", () => {
       expect(frame).toContain("› ✓ Called list_files .");
       expect(frame).toContain("  ✓ Called read_file a.txt");
       expect(frame).not.toContain("\u001b[");
+      app.unmount();
+    });
+
+    it("browses non-tool entries with focus prefix and only folds tool calls", async () => {
+      const session = new FakeSession(baseView({
+        entries: [
+          { id: "u1", kind: "user", title: "user", text: "read it" },
+          { id: "r1", kind: "reasoning", title: "reasoning", text: "thinking…" },
+          { id: "a1", kind: "agent", title: "agent", text: "done" },
+          ...toolEntries(),
+        ],
+      }));
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("\u0007"); // Ctrl+G -> browse first entry (user)
+      await flush();
+      let frame = app.lastFrame() ?? "";
+      expect(frame).toContain("› > read it");
+      expect(frame).toContain("  ~ thinking…");
+      expect(frame).toContain("  done");
+
+      app.stdin.write("j"); // reasoning
+      await flush();
+      frame = app.lastFrame() ?? "";
+      expect(frame).toContain("› ~ thinking…");
+      expect(frame).toContain("  > read it");
+
+      app.stdin.write("\r"); // Enter on a non-tool entry does nothing
+      await flush();
+      expect(app.lastFrame()).toContain("› ~ thinking…");
+
+      app.stdin.write("j"); // agent
+      await flush();
+      expect(app.lastFrame()).toContain("›   done");
+
+      app.stdin.write("j"); // first tool
+      await flush();
+      expect(app.lastFrame()).toContain("› ✓ Called read_file a.txt");
+
+      app.stdin.write("\r"); // Enter expands the tool
+      await flush();
+      frame = app.lastFrame() ?? "";
+      expect(frame).toContain("▾");
+      expect(frame).toContain("    - old");
+
+      app.stdin.write("q"); // unbound key is ignored in browse mode
+      app.stdin.write("\u001b"); // Esc exits
+      await flush();
+      frame = app.lastFrame() ?? "";
+      expect(frame).not.toContain("browse ·");
+      expect(frame).not.toContain("› ");
+      app.unmount();
+    });
+
+    it("dispatches y, Shift+Y, o, and c in browse mode", async () => {
+      const session = new FakeSession(baseView({ entries: toolEntries() }));
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("\u0007"); // Ctrl+G enters browse mode
+      await flush();
+
+      app.stdin.write("y");
+      await flush();
+      expect(session.browseActions).toEqual(["copy-entry"]);
+
+      app.stdin.write("Y"); // Shift+Y
+      await flush();
+      expect(session.browseActions).toEqual(["copy-entry", "copy-all"]);
+
+      app.stdin.write("o");
+      await flush();
+      expect(session.browseActions).toEqual(["copy-entry", "copy-all", "open-link"]);
+
+      app.stdin.write("c");
+      await flush();
+      expect(session.browseActions).toEqual(["copy-entry", "copy-all", "open-link", "copy-link"]);
       app.unmount();
     });
 

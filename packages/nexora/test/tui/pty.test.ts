@@ -508,13 +508,14 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
       expect(renderScreen(output)).toContain("▸ … 1 line");
       expect(renderScreen(output)).not.toContain("    hello world");
 
-      term.write("\u0007"); // Ctrl+G enters focus
-      await waitFor((clean) => clean.includes("tool focus · j/k move"), "the focus footer");
-      expect(renderScreen(output)).toContain("› ✓ Called read_file prompt.txt");
+      term.write("\u0007"); // Ctrl+G enters browse mode on the first entry
+      await waitFor((clean) => clean.includes("browse · j/k"), "the browse footer");
+      expect(renderScreen(output)).toContain("› > hello world");
 
-      // j/k are handled in focus mode (single tool: they wrap in place, so the
-      // focused row and footer are unchanged). Multi-tool cyclic movement is
-      // covered by the TuiSession unit test.
+      // j/k move across all entry kinds; j reaches the tool entry, then j/k
+      // wrap away and back so the tool is focused again.
+      term.write("j");
+      await waitFor((clean) => clean.includes("› ✓ Called read_file prompt.txt"), "the focused tool entry");
       term.write("j");
       term.write("k");
       await new Promise((resolve) => setTimeout(resolve, 60));
@@ -617,9 +618,11 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
       term.write("Y");
       await waitFor((clean) => clean.includes("> abXcY▌"), "the text typed at line end");
 
-      term.write("\u0007"); // Ctrl+G enters tool focus
-      await waitFor((clean) => clean.includes("tool focus · j/k move"), "the focus footer");
-      expect(renderScreen(output)).toContain("› ✓ Called read_file prompt.txt");
+      term.write("\u0007"); // Ctrl+G enters browse mode
+      await waitFor((clean) => clean.includes("browse · j/k"), "the browse footer");
+      expect(renderScreen(output)).toContain("› > hello world");
+      term.write("j");
+      await waitFor((clean) => clean.includes("› ✓ Called read_file prompt.txt"), "the focused tool entry");
 
       expectCtrlCExit(await sendCtrlC(term, exited));
     } finally {
