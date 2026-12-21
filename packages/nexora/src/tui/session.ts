@@ -250,6 +250,8 @@ export interface TuiSessionOptions {
   readonly openUrl?: (url: string) => Promise<UrlOpenOutcome>;
   /** Test seam: replaces the persistent input history store. */
   readonly inputHistory?: InputHistoryStore;
+  /** Root directory scanned by the `@` mention picker; defaults to process.cwd(). */
+  readonly mentionRoot?: string;
   /** JSON file backing input history; absent keeps history in memory only. */
   readonly inputHistoryPath?: string;
   /** Running CLI version used by the update check and `/update`. */
@@ -542,6 +544,11 @@ export class TuiSession {
 
   get threadId(): string {
     return this.#client.threadId;
+  }
+
+  /** Project root the `@` mention picker scans. */
+  mentionRoot(): string {
+    return this.#options.mentionRoot ?? process.cwd();
   }
 
   view(): TuiSessionView {
