@@ -280,6 +280,24 @@ function defaultReadImages(paths: readonly string[]): readonly { readonly conten
   return read.map((file) => ({ content: file.content }));
 }
 
+/**
+ * Removes `[Image #N]` placeholders that correspond to attached clipboard
+ * images from outgoing prompt text, tidying horizontal whitespace left behind.
+ * Text without a matching placeholder is returned unchanged.
+ */
+export function stripImagePlaceholders(text: string, attachments: readonly string[]): string {
+  const attached = new Set(attachments.filter((name) => /^\[Image #\d+\]$/u.test(name)));
+  if (attached.size === 0) return text;
+  let removed = false;
+  const stripped = text.replace(/\[Image #\d+\]/gu, (match) => {
+    if (!attached.has(match)) return match;
+    removed = true;
+    return "";
+  });
+  if (!removed) return text;
+  return stripped.replace(/[ \t]{2,}/gu, " ").trim();
+}
+
 function attachmentName(filePath: string): string {
   const base = filePath.split(/[\\/]/).filter((part) => part.length > 0).at(-1) ?? filePath;
   return base.length > maxAttachmentNameChars ? `${base.slice(0, maxAttachmentNameChars - 1)}…` : base;
@@ -606,9 +624,13 @@ export class TuiSession {
       this.#notify();
       return;
     }
-    const images = [...this.#attachments, ...this.#clipboardImages].map((attachment) => ({ content: attachment.content }));
-    if (text.length === 0 && images.length === 0) return;
-    this.#inputHistory.record(text);
+    const attached = [...this.#attachments, ...this.#clipboardImages];
+    const images = attached.map((attachment) => ({ content: attachment.content }));
+    // Inline `[Image #N]` placeholders are composer affordances: the images ride
+    // in the Turn's `images` payload, so the sent prompt carries plain text.
+    const cleanText = stripImagePlaceholders(text, attached.map((attachment) => attachment.name));
+    if (cleanText.length === 0 && images.length === 0) return;
+    this.#inputHistory.record(cleanText);
     this.#historyCursor = null;
     this.#historyDraft = "";
     this.#notice = options.notice === undefined ? null : { text: options.notice, tone: "muted" };
@@ -621,7 +643,7 @@ export class TuiSession {
       // The selection only takes effect for Turns submitted after it changed.
       const selection = this.#modelSelection;
       const overrides = selection === null ? {} : { configOverrides: { model: selection } };
-      const result = await this.#transport.runTurn(text, {
+      const result = await this.#transport.runTurn(cleanText, {
         ...overrides,
         ...(images.length > 0 ? { images } : {}),
       });
@@ -1299,27 +1321,55 @@ export class TuiSession {
   }
 
   /**
+   * Reconciles clipboard images with the `[Image #N]` placeholders currently in
+   * the composer: images whose placeholder disappeared are dropped, the survivors
+   * keep their order and are renumbered `1..k`. Returns the old-to-new number map
+   * for placeholders that need rewriting in the composer (empty when unchanged).
+   */
+  syncImagePlaceholders(active: readonly number[]): ReadonlyMap<number, number> {
+    if (this.#closed) return new Map();
+    const current = this.#clipboardImages;
+    if (current.length === 0) return new Map();
+    const keep = new Set(active);
+    const kept: { readonly old: number; readonly content: Uint8Array }[] = [];
+    current.forEach((image, index) => {
+      const old = index + 1;
+      if (keep.has(old)) kept.push({ old, content: image.content });
+    });
+    if (kept.length === current.length) return new Map();
+    const renumber = new Map<number, number>();
+    this.#clipboardImages = kept.map((image, index) => {
+      const next = index + 1;
+      if (image.old !== next) renumber.set(image.old, next);
+      return { name: `[Image #${next}]`, content: image.content };
+    });
+    this.#notify();
+    return renumber;
+  }
+
+  /**
    * Reads an image off the OS clipboard and attaches it for the next Turn. The
    * bytes go through the same validation as `/attach`, and the attachment shows
-   * as `[Image #N]` instead of a file name. A clipboard with no image, or a
-   * missing platform command, is a notice rather than an error.
+   * as `[Image #N]` instead of a file name. Resolves to the inserted composer
+   * placeholder on success, or null when nothing was attached. A clipboard with
+   * no image, or a missing platform command, is a notice rather than an error.
    */
-  async pasteImage(): Promise<void> {
-    if (this.#closed) return;
+  async pasteImage(): Promise<string | null> {
+    if (this.#closed) return null;
     if (this.#busy()) {
       this.#notice = { text: "Interrupt the Turn before attaching images", tone: "warning" };
       this.#notify();
-      return;
+      return null;
     }
     if (!this.#client.modelCapabilities.imageInput) {
       this.#notice = { text: "The selected model does not accept images", tone: "warning" };
       this.#notify();
-      return;
+      return null;
     }
     if (this.#attachments.length + this.#clipboardImages.length >= imageInputLimits.maxImages) {
       this.#notice = { text: "At most 4 images per Turn", tone: "warning" };
       this.#notify();
-      return;
+      return null;
     }
     let outcome: ClipboardImageOutcome;
     try {
@@ -1327,7 +1377,7 @@ export class TuiSession {
     } catch {
       outcome = { status: "failed" };
     }
-    if (this.#closed) return;
+    if (this.#closed) return null;
     switch (outcome.status) {
       case "ok": {
         try {
@@ -1339,15 +1389,16 @@ export class TuiSession {
         } catch (error) {
           this.#notice = { text: attachmentFailureNotice(error), tone: "danger" };
           this.#notify();
-          return;
+          return null;
         }
+        const placeholder = `[Image #${this.#clipboardImages.length + 1}]`;
         this.#clipboardImages = [...this.#clipboardImages, {
-          name: `[Image #${this.#clipboardImages.length + 1}]`,
+          name: placeholder,
           content: outcome.content,
         }];
         this.#notice = null;
         this.#notify();
-        return;
+        return placeholder;
       }
       case "no_image":
         this.#notice = { text: "No image on the clipboard", tone: "warning" };
@@ -1363,6 +1414,7 @@ export class TuiSession {
         break;
     }
     this.#notify();
+    return null;
   }
 
   approve(): boolean {
