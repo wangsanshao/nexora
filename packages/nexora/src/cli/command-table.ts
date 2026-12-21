@@ -10,6 +10,7 @@ import { runMcpCommand } from "./commands/mcp.js";
 import { runProtocolCommand } from "./commands/protocol.js";
 import { runThreadCommand } from "./commands/thread.js";
 import { runTuiCommand } from "./commands/tui.js";
+import { runUpdateCommand } from "./commands/update.js";
 import { configFailureMessage, readCliConfiguration, requireRunnableConfiguration } from "./configuration.js";
 import type { CliIo, CliRunOptions } from "./types.js";
 
@@ -251,6 +252,18 @@ export const commands: readonly CliCommand[] = Object.freeze([
       entries: [{ label: "gc", text: "Run the bounded retention sweep [--dry-run] [--state-dir <path>]" }],
     },
     run: ({ args, io, options }) => runGcCommand(args, io, options),
+  },
+  {
+    name: "update",
+    config: { phase: "stateful" },
+    help: {
+      usage: ["update [--check] [--state-dir <path>]"],
+      entries: [
+        { label: "update", text: "Check npm for a newer version and install it globally; restart nexora afterwards [--state-dir <path>]" },
+        { label: "update --check", text: "Only report whether an update is available, with current/latest version, tag and install command" },
+      ],
+    },
+    run: ({ args, io, options, version }) => runUpdateCommand(args, io, options, version),
   },
 ]);
 

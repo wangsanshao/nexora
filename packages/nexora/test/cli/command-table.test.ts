@@ -58,7 +58,28 @@ describe("command table", () => {
       mcp: "none",
       commands: "none",
       auth: "none",
+      update: "stateful",
     });
+  });
+
+  it("lists update and its --check mode, and includes them in --help", () => {
+    const update = commandNamed("update");
+    expect(update.help.entries.map((entry) => entry.label)).toEqual(["update", "update --check"]);
+    expect(update.help.usage).toEqual(["update [--check] [--state-dir <path>]"]);
+    expect(update.help.entries.find((entry) => entry.label === "update --check")!.text).toContain("Only report");
+    expect(HELP_TEXT).toContain("nexora update [--check] [--state-dir <path>]");
+    expect(HELP_TEXT).toContain("  update --check  Only report");
+    expect(HELP_TEXT).toContain("Check npm for a newer version and install it globally");
+  });
+
+  it("defaults the state directory for update without consuming --check", () => {
+    const output = capture();
+    const environment = { NEXORA_STATE_DIR: path.join(tempDirectory(), "state") };
+    const prepared = prepareCommand(commandNamed("update"), ["--check"], output.io, isolated(environment));
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) return;
+    expect(prepared.args).toEqual(["--check", "--state-dir", environment.NEXORA_STATE_DIR]);
+    expect(prepared.options.resolvedConfig?.config.stateDir).toBe(environment.NEXORA_STATE_DIR);
   });
 
   it("lists mcp status, add, login and logout, and lets the mcp command own --config", () => {
