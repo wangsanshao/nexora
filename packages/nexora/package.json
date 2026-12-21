@@ -1,6 +1,6 @@
 {
   "name": "@nexora-codeworks/nexora-code",
-  "version": "0.0.1-beta.2",
+  "version": "0.0.1-beta.3",
   "description": "A production-grade coding agent CLI.",
   "license": "Apache-2.0",
   "keywords": [

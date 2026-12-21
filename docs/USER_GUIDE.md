@@ -47,7 +47,7 @@ Nexora 在 macOS、Linux、Windows 上提供一致的领域语义，但写工具
 npm install -g @nexora-codeworks/nexora-code
 
 # 验证
-nexora --version     # 打印版本号（当前 0.0.1-beta.0）
+nexora --version     # 打印版本号（当前 0.0.1-beta.3）
 nexora --help        # 打印命令、选项与退出码总览（等价 nexora -h）
 ```
 
