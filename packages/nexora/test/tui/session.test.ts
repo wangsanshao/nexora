@@ -19,6 +19,7 @@ import { createFakeReadFileTool } from "../../src/application/tools/fake-tools.j
 import { HeuristicTokenEstimator } from "../../src/adapters/model/heuristic-token-estimator.js";
 import { createScriptedChatProvider } from "../../src/cli/scripted-chat-provider.js";
 import { threadId } from "../../src/domain/model.js";
+import { imageInputLimits } from "../../src/domain/image-input.js";
 import { InProcessApprovalController } from "../../src/tui/approval-controller.js";
 import { InputHistoryStore } from "../../src/tui/input-history.js";
 import type { TuiMcpServerSummary } from "../../src/tui/mcp-panel.js";
@@ -903,6 +904,7 @@ describe("TuiSession image attachments", () => {
     stateRoot: string,
     readImages?: (paths: readonly string[]) => readonly { readonly content: Uint8Array }[],
     readClipboardImage?: () => Promise<ClipboardImageOutcome>,
+    initialImagePaths?: readonly string[],
   ) {
     const requests: ModelRequest[] = [];
     const client = await AgentClient.open({
@@ -921,6 +923,7 @@ describe("TuiSession image attachments", () => {
       projection: false,
       ...(readImages ? { readImages } : {}),
       ...(readClipboardImage ? { readClipboardImage } : {}),
+      ...(initialImagePaths ? { initialImagePaths } : {}),
     });
     return { session, requests };
   }
@@ -1096,6 +1099,144 @@ describe("TuiSession image attachments", () => {
     }
   }, 30_000);
 
+  it("seeds startup images as initial attachments and forwards them", async () => {
+    const seen: (readonly string[])[] = [];
+    const env = await openImageSession(
+      tempRoot(),
+      (paths) => {
+        seen.push([...paths]);
+        return paths.map((file) => ({
+          content: new Uint8Array(file.endsWith(".png") ? PNG_IMAGE : JPEG_IMAGE),
+        }));
+      },
+      undefined,
+      ["images/one.png", "images/two.jpg"],
+    );
+    try {
+      expect(seen).toEqual([["images/one.png", "images/two.jpg"]]);
+      expect(env.session.view().attachments).toEqual(["one.png", "two.jpg"]);
+
+      await env.session.submit("Describe startup images.");
+      const user = env.requests[0]!.input.find((item) => item.type === "user_message");
+      if (user?.type !== "user_message") throw new Error("missing user message");
+      expect(user.text).toBe("Describe startup images.");
+      expect(user.images?.map((image) => image.base64)).toEqual([PNG_IMAGE.toString("base64"), JPEG_IMAGE.toString("base64")]);
+      expect(env.session.view().attachments).toEqual([]);
+    } finally {
+      await env.session.close();
+    }
+  }, 30_000);
+
+  it("combines startup images with /attach and pasted images, and /detach clears them", async () => {
+    const seen: (readonly string[])[] = [];
+    const env = await openImageSession(
+      tempRoot(),
+      (paths) => {
+        seen.push([...paths]);
+        return paths.map((file) => ({
+          content: new Uint8Array(file.endsWith(".png") ? PNG_IMAGE : JPEG_IMAGE),
+        }));
+      },
+      async () => ({ status: "ok", content: new Uint8Array(PNG_IMAGE) }),
+      ["images/one.png"],
+    );
+    try {
+      expect(env.session.view().attachments).toEqual(["one.png"]);
+
+      expect(env.session.attachImages(["images/two.jpg"])).toBe(true);
+      expect(seen.at(-1)).toEqual(["images/one.png", "images/two.jpg"]);
+      expect(env.session.view().attachments).toEqual(["one.png", "two.jpg"]);
+
+      await env.session.pasteImage();
+      expect(env.session.view().attachments).toEqual(["one.png", "two.jpg", "[Image #1]"]);
+
+      env.session.detachImages();
+      expect(env.session.view().attachments).toEqual([]);
+      await env.session.submit("");
+      expect(env.requests).toHaveLength(0);
+    } finally {
+      await env.session.close();
+    }
+  }, 30_000);
+
+  it("enforces startup image count, byte and format limits through the reader seam", async () => {
+    const tooMany = await openImageSession(
+      tempRoot(),
+      (paths) => paths.map(() => ({ content: new Uint8Array(PNG_IMAGE) })),
+      undefined,
+      ["a.png", "b.png", "c.png", "d.png", "e.png"],
+    );
+    try {
+      expect(tooMany.session.view().attachments).toEqual([]);
+      expect(tooMany.session.view().notice).toEqual({ text: "At most 4 images per Turn", tone: "danger" });
+    } finally {
+      await tooMany.session.close();
+    }
+
+    const oversized = await openImageSession(
+      tempRoot(),
+      () => [{ content: new Uint8Array(PNG_IMAGE.length + imageInputLimits.maxImageBytes) }],
+      undefined,
+      ["huge.png"],
+    );
+    try {
+      expect(oversized.session.view().attachments).toEqual([]);
+      expect(oversized.session.view().notice).toEqual({ text: "Images exceed the per-Turn size limit", tone: "danger" });
+    } finally {
+      await oversized.session.close();
+    }
+
+    const invalid = await openImageSession(
+      tempRoot(),
+      () => [{ content: new Uint8Array([1, 2, 3]) }],
+      undefined,
+      ["fake.png"],
+    );
+    try {
+      expect(invalid.session.view().attachments).toEqual([]);
+      expect(invalid.session.view().notice).toEqual({ text: "Only static PNG, JPEG or WebP images are supported", tone: "danger" });
+    } finally {
+      await invalid.session.close();
+    }
+  }, 30_000);
+
+  it("counts startup images against the per-Turn limit for /attach and clipboard paste", async () => {
+    const files = ["a.png", "b.png", "c.png", "d.png"];
+    const env = await openImageSession(
+      tempRoot(),
+      (paths) => paths.map(() => ({ content: new Uint8Array(PNG_IMAGE) })),
+      async () => ({ status: "ok", content: new Uint8Array(PNG_IMAGE) }),
+      files,
+    );
+    try {
+      expect(env.session.view().attachments).toEqual(files);
+      expect(env.session.attachImages(["e.png"])).toBe(false);
+      expect(env.session.view().attachments).toEqual(files);
+      expect(env.session.view().notice).toEqual({ text: "At most 4 images per Turn", tone: "danger" });
+
+      await env.session.pasteImage();
+      expect(env.session.view().attachments).toEqual(files);
+      expect(env.session.view().notice).toEqual({ text: "At most 4 images per Turn", tone: "warning" });
+    } finally {
+      await env.session.close();
+    }
+  }, 30_000);
+
+  it("refuses startup attachments when the model cannot accept images", async () => {
+    const stateRoot = tempRoot();
+    const client = await openClient(stateRoot, "thread-tui-startup-text-only");
+    const session = new TuiSession(client, {
+      projection: false,
+      readImages: () => [{ content: new Uint8Array(PNG_IMAGE) }],
+      initialImagePaths: ["one.png"],
+    });
+    try {
+      expect(session.view().attachments).toEqual([]);
+      expect(session.view().notice).toEqual({ text: "The selected model does not accept images", tone: "warning" });
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
 });
 
 describe("TuiSession model switching", () => {

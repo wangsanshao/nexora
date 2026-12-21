@@ -30,6 +30,8 @@ export interface SurfaceCommandArgs {
   readonly thread: ThreadId | null;
   readonly allowApplyPatch: boolean;
   readonly allowNodeExec: boolean;
+  /** Startup images (`--image`, repeatable) in caller order; only `tui` accepts it. */
+  readonly imagePaths: readonly string[];
 }
 
 export function parseSurfaceArgs(
@@ -43,6 +45,7 @@ export function parseSurfaceArgs(
   let thread: ThreadId | null = null;
   let allowApplyPatch = false;
   let allowNodeExec = false;
+  const imagePaths: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
     if (arg === "--workspace" || arg === "--cwd" || arg === "--state-dir" || arg === "--thread") {
@@ -55,6 +58,10 @@ export function parseSurfaceArgs(
         if (!/^[A-Za-z0-9._:-]{1,128}$/.test(value)) return { ok: false, error: "--thread requires a valid Thread ID" };
         thread = threadId(value);
       }
+    } else if (arg === "--image" && command === "tui") {
+      const value = args[++index];
+      if (!value || value.includes("\0")) return { ok: false, error: "--image requires a valid path" };
+      imagePaths.push(value);
     } else if (arg === "--allow-apply-patch") {
       allowApplyPatch = true;
     } else if (arg === "--allow-node-exec") {
@@ -63,7 +70,7 @@ export function parseSurfaceArgs(
       return { ok: false, error: `Unknown ${command} option` };
     }
   }
-  return { workspaceRoot: path.resolve(workspaceRoot), cwd, stateRoot: path.resolve(stateRoot), thread, allowApplyPatch, allowNodeExec };
+  return { workspaceRoot: path.resolve(workspaceRoot), cwd, stateRoot: path.resolve(stateRoot), thread, allowApplyPatch, allowNodeExec, imagePaths };
 }
 
 /**

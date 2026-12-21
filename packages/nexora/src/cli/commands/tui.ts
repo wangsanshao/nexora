@@ -1,17 +1,20 @@
 import { homedir } from "node:os";
 import path from "node:path";
 
+import { ImageFileError, readImageFiles } from "../../adapters/images/node-image-file-reader.js";
 import type { McpToolSource } from "../../adapters/mcp/stdio-mcp-tool-source.js";
 import { createFileCommandRuntime } from "../../adapters/commands/file-command-runtime.js";
 import { discoverSkills } from "../../adapters/context/skill-directory.js";
 import { readUserRuleDirectory } from "../../adapters/context/user-rule-directory.js";
 import { KeychainCredentialSource } from "../../adapters/credentials/keychain-credential-source.js";
 import { SafeCredentialProvider } from "../../adapters/credentials/safe-credential-provider.js";
+import { copyImageInputs } from "../../application/agent/image-input.js";
 import { AgentClient } from "../../application/client/agent-client.js";
 import type { ResolvedConfig } from "../../application/config/resolver.js";
 import { builtinProviders, providerKindCapabilities } from "../../application/model/provider-registry.js";
 import { threadId, type ThreadId } from "../../domain/model.js";
 import { BypassApprovalSwitch } from "../../application/tools/bypass-approval-switch.js";
+import { ModelProviderError } from "../../ports/model-provider.js";
 import { InProcessApprovalController } from "../../tui/approval-controller.js";
 import { shortenHome } from "../../tui/banner.js";
 import { builtinSlashNames } from "../../tui/slash-commands.js";
@@ -115,6 +118,26 @@ function buildTuiModels(
   return { current, options };
 }
 
+/**
+ * Validates caller-named startup images under the same bounds and structure
+ * checks the TUI attachment path uses. Returns a fixed error code, or null.
+ */
+function validateStartupImages(paths: readonly string[], cwd: string): string | null {
+  try {
+    copyImageInputs(readImageFiles(paths, { cwd }));
+    return null;
+  } catch (error) {
+    if (error instanceof ImageFileError) return error.code;
+    if (error instanceof ModelProviderError) {
+      const code = "code" in error.failure ? error.failure.code : null;
+      if (typeof code === "string" && /^image_[a-z_]{1,64}$|^invalid_image_input$|^unsupported_image_format$/.test(code)) {
+        return code;
+      }
+    }
+    throw error;
+  }
+}
+
 export async function runTuiCommand(args: readonly string[], io: CliIo, options: CliRunOptions): Promise<number> {
   const parsed = parseSurfaceArgs(args, "tui", options.resolvedConfig?.config.stateDir);
   if ("ok" in parsed) {
@@ -125,6 +148,15 @@ export async function runTuiCommand(args: readonly string[], io: CliIo, options:
   if (!stdin.isTTY) {
     io.stderr.write("tui_requires_tty: run 'nexora exec --jsonl' for non-interactive use\n");
     return 2;
+  }
+  const imageCwd = path.resolve(parsed.workspaceRoot, parsed.cwd);
+  const initialImagePaths = parsed.imagePaths.map((image) => path.resolve(imageCwd, image));
+  if (parsed.imagePaths.length > 0) {
+    const failure = validateStartupImages(parsed.imagePaths, imageCwd);
+    if (failure !== null) {
+      io.stderr.write(`${failure}\n`);
+      return 2;
+    }
   }
   const thread = parsed.thread ?? threadId(`thread-tui-${process.pid}-${Date.now()}`);
   let projectionAvailable = options.projection?.enabled !== false;
@@ -148,6 +180,10 @@ export async function runTuiCommand(args: readonly string[], io: CliIo, options:
     const openThread = (threadId: ThreadId): Promise<AgentClient> => AgentClient.open({ ...sharedOptions, threadId });
     client = await AgentClient.open({ ...sharedOptions, threadId: thread, signal: startup.signal });
     startup.throwIfInterrupted();
+    if (initialImagePaths.length > 0 && !client.modelCapabilities.imageInput) {
+      io.stderr.write("--image requires an image-capable provider (--provider openai)\n");
+      return 2;
+    }
     const credentialStatus = tuiCredentialStatus(options);
     const models = buildTuiModels(options.resolvedConfig, (provider) => credentialStatus(provider));
     const mcpServers: readonly TuiMcpServerSummary[] = (mcp?.servers ?? []).map((server) => ({
@@ -216,6 +252,7 @@ export async function runTuiCommand(args: readonly string[], io: CliIo, options:
       inputHistoryPath: path.join(parsed.stateRoot, "tui-input-history.json"),
       currentVersion: options.version ?? "0.0.0",
       stateDir: parsed.stateRoot,
+      ...(initialImagePaths.length === 0 ? {} : { initialImagePaths }),
       updateCheck: options.resolvedConfig?.config.tui?.updateCheck !== false,
       env: environment,
       ...(options.logger ? { logger: options.logger } : {}),
