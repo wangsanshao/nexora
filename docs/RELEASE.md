@@ -27,7 +27,7 @@
    - 在 `packages/nexora/package.json` 写入 SPDX 标识符；
    - 把 `packages/nexora/README.md` 的 "Release state" 段落更新为已发布状态。
 2. **首个版本号**：`0.1.0` 或 `0.0.1` 取决于是否宣称 Alpha；版本变更必须同时更新 ROADMAP 的阶段状态。
-3. **CHANGELOG**：仓库尚无 CHANGELOG；首个发布前需要一个从提交历史生成的版本条目（人工整理的说明优于脚本输出）。
+3. **CHANGELOG**：根 [`CHANGELOG.md`](../CHANGELOG.md) 记录按版本的发布变更（Keep a Changelog 风格，版本倒序）；每次发布前需补齐对应版本条目。`docs/CHANGELOG.md` 保留为阶段 6/7 的批次开发历史，不替代发布日志。
 
 ## 仓库外需要配置的部分
 

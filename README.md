@@ -79,7 +79,8 @@ nexora exec --allow-model-network \
 
 - [项目状态快照](./docs/STATUS.md)
 - [分阶段实施路线图](./docs/ROADMAP.md)
-- [变更历史](./docs/CHANGELOG.md)
+- [发布变更日志（按版本）](./CHANGELOG.md)
+- [阶段变更历史（按批次）](./docs/CHANGELOG.md)
 - [架构决策索引](./docs/ADR_INDEX.md)
 - [完整技术方案](./docs/TECHNICAL_DESIGN.md)
 - [威胁模型](./docs/THREAT_MODEL.md)
