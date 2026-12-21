@@ -15,7 +15,7 @@ Coding Agent 需要联网获取实时信息（最新 API 文档、依赖变更�
 
 - Claude Code 的 `WebSearch`/`WebFetch` 与 Codex 的 `web_search` 都是**绑厂商服务端**的 server-side tool：搜索、索引、排序全部发生在模型厂商云端，换一个模型（Gemini/DeepSeek/本地模型）这些工具即失效。
 - 因此社区出现大量「`codex-*-search-mcp`」插件，每个厂商的搜索靠一个 MCP server 手动接入，**碎片化**（换一次模型重新折腾一次）。
-- 主流模型厂商几乎都自带了搜索能力（见「厂商清单」），只有少数（Mistral、Cohere、Meta Llama 开源权重、本地模型）没有。
+- 主流模型厂商几乎都自带了搜索能力（见「厂商清单」），只有少数（Cohere、Meta Llama 开源权重、本地模型）没有；Mistral 的原生搜索只存在于 Agents/Conversations API，Chat Completions 不可用。
 
 nexora 是多 provider 的 CLI（openai / anthropic / deepseek / tokenlink，未来可扩 glm、step、qwen 等），不能像 Claude Code/Codex 那样把搜索绑死到单一厂商。需要一个**统一抽象 + 按 provider 路由 + 通用兜底**的方案。
 
@@ -62,23 +62,27 @@ resolveWebSearch(当前 provider, 配置):
 | `tokenlink`（openai-responses） | 待确认腾讯混元是否提供搜索，否则走兜底 | 待定 |
 | 未来 glm/step/qwen/本地模型 | 对应厂商 API 或兜底 | 主动 API / 兜底 |
 
-### 4. 厂商原生搜索清单（2026-12 调研）
+### 4. 厂商原生搜索清单（2026-12-21 复核）
+
+> 全量逐家字段、端点、请求/响应、计费、风险与待核实项见 `docs/spikes/web-search-vendors.md`；本表仅保留摘要。
 
 | 厂商 | 搜索 | 形态 |
 |------|------|------|
-| OpenAI | ✅ | `web_search`（Responses API server-side tool），$10/1000 调用 + token |
-| Anthropic | ✅ | `web_search`（Messages API server tool），$10/1000 搜索 + token |
-| Google Gemini | ✅ | `google_search`（Grounding），5,000 次/月免费 |
-| DeepSeek | ✅ | 独立 `/v1/tools/search` + `/v1/tools/fetch`，$0.75/1000 成功请求，复用模型 key |
-| GLM 智谱 | ✅ | 内置 `web_search` + 独立 Web Search/Reader API，$0.01/次 |
-| MiniMax | ✅ | Server Tools `web_search`（Beta） |
-| Step 阶跃星辰 | ✅ | 独立 `/v1/search` + StepSearch MCP |
-| Qwen 通义千问 | ✅ | `enable_search`（Chat）+ `web_search` 工具（Responses/Anthropic） |
-| Perplexity | ✅ | Sonar（本质是搜索答案引擎） |
-| xAI Grok | ✅ | live search |
-| Microsoft Copilot | ✅ | 底层 Bing |
+| OpenAI | ✅ | `web_search`（Responses API server-side tool，`web_search_preview` 为 legacy），$10/1,000 调用 + token |
+| Anthropic | ✅ | `web_search_20250305` / `20260209` / `20260318`（Messages API server tool）+ `web_fetch`，$10/1,000 搜索 + token |
+| Google Gemini | ✅ | `google_search`（Interactions API grounding），Gemini 3+ 5,000 次/月免费（共享）后 $14/1,000 查询；另有 `url_context` |
+| DeepSeek | ✅ | 独立 `/v1/tools/search` + `/v1/tools/fetch`（5 元/1,000 成功请求，复用模型 key）；另有 server-side `deepseek_web_search` / `deepseek_read_url`（免费仅 token） |
+| GLM 智谱 | ✅ | 独立 `POST /paas/v4/web_search` + `/paas/v4/reader`；Chat 内置 `web_search`；¥0.01~0.05/次（Reader 单价待核实） |
+| MiniMax | ✅ | Server Tools `web_search`（Beta，Anthropic `web_search_20250305` / Responses `web_search`），¥0.03/次 |
+| Step 阶跃星辰 | ✅ | 独立 `POST /v1/search`（0.04 元/次）+ StepSearch MCP（含 `web_fetch`） |
+| Qwen 通义千问 | ✅ | Chat `enable_search` + Responses/Anthropic `web_search`（3~4 元/千次，前 2,000 次一次性免费，15 RPS） |
+| Perplexity | ✅ | 独立 `POST /search`（$5/1,000 标准、$1/1,000 fast）；Sonar/Agent 为答案引擎 |
+| xAI Grok | ✅ | Responses API `web_search`（$5/1,000 calls）；旧 Chat Completions live search 仍存在 |
+| Kimi / Moonshot | ✅ | 独立 `/v1/tools/search(_pro)` + `/v1/tools/fetch`（¥0.01~0.015/次）；Responses `web_search`（¥0.03/次） |
+| Microsoft Copilot / Foundry | ✅ | Web IQ 独立 API `/v3/search/web`（$7/1,000）+ `/v3/browse`（$1/1,000）；Foundry Grounding with Bing（$14/1,000，结果不直出给应用）；消费端 Copilot 无公开 API |
+| Mistral | ✅（仅 Agents/Conversations API） | 内置 `web_search` / `web_search_premium`，**不支持 Chat Completions**；价格待核实，现有 provider kind 暂不适配 |
 
-无搜索（需兜底）：Mistral、Cohere、Meta Llama（开源权重）、本地模型、第三方中转。
+兜底类（当前不做原生接入）：Cohere（v2 无内置搜索，v1 connector 已弃用）、Meta Llama（开源权重）、本地模型、第三方中转、tokenlink（腾讯混元，待核实）。
 
 ### 5. 通用兜底
 
@@ -135,6 +139,7 @@ resolveWebSearch(当前 provider, 配置):
 - **安全**：URL 约束（http/https、无内嵌凭据）、内容上限（正文/摘要截断）、来源标注（`[source: url]` / URL 回显）、成本上限（每轮 search≤5 / fetch≤10）、redaction（网页内容不进日志/遥测/公开 JSONL）。
 - **路由**：`resolveWebSearch` 一期简化为「deepseek provider → DeepSeek 后端」，其余 provider 报可读错误 `web_search_unavailable_for_provider`。
 - **contract tests**：`web-search-tool.test.ts` / `web-fetch-tool.test.ts` / `provider-runtime.test.ts` 覆盖路由选择、URL 约束、次数上限、来源标注与错误码映射，全部不真联网。
+- **全量调研（2026-12-21）**：`docs/spikes/web-search-vendors.md` 逐家核对官方文档，给出总表、A 类主动 API 优先顺序（Kimi、GLM → StepFun/Perplexity/Microsoft Web IQ）、B 类 server-side tool 排期（OpenAI、Anthropic → xAI、MiniMax、Qwen → Gemini；Mistral 暂缓）与不推荐接入项。
 
 尚未完成（因此维持 Proposed，未升 Accepted）：通用兜底（Tavily / Brave / SearXNG）、server-side tool 形态（OpenAI / Anthropic）与多 provider 路由。
 
