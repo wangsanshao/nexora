@@ -1,3 +1,6 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 import type { AgentClient } from "../application/client/agent-client.js";
 import type { AgentStreamDelta } from "../application/agent/stream-delta.js";
 import {
@@ -283,6 +286,64 @@ function defaultReadImages(paths: readonly string[]): readonly { readonly conten
 function attachmentName(filePath: string): string {
   const base = filePath.split(/[\\/]/).filter((part) => part.length > 0).at(-1) ?? filePath;
   return base.length > maxAttachmentNameChars ? `${base.slice(0, maxAttachmentNameChars - 1)}…` : base;
+}
+
+/** Image extensions that a pasted path may carry to be treated as an image path. */
+const pastedImageExtensions = new Set([
+  ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff",
+  ".heic", ".heif", ".avif", ".ico", ".jp2",
+]);
+
+function parsePastedImageToken(line: string): string | null {
+  const trimmed = line.trim();
+  if (trimmed.length === 0) return null;
+  let token = trimmed;
+  const quoted = (token.startsWith("\"") && token.endsWith("\""))
+    || (token.startsWith("'") && token.endsWith("'"));
+  if (quoted) {
+    if (token.length < 2) return null;
+    token = token.slice(1, -1).trim();
+  } else if (/\s/u.test(token)) {
+    // A line containing whitespace is ordinary prose, not a single path.
+    return null;
+  }
+  if (token.length === 0) return null;
+  let extension: string;
+  if (token.startsWith("file://")) {
+    try {
+      const url = new URL(token);
+      if (url.protocol !== "file:") return null;
+      extension = path.extname(url.pathname).toLowerCase();
+      if (!pastedImageExtensions.has(extension)) return null;
+      try {
+        return fileURLToPath(url);
+      } catch {
+        return token;
+      }
+    } catch {
+      return null;
+    }
+  }
+  extension = path.extname(token).toLowerCase();
+  return pastedImageExtensions.has(extension) ? token : null;
+}
+
+/**
+ * Parses pasted text that consists only of image file paths (one per line,
+ * optionally quoted, absolute, relative to the working directory, or a
+ * `file://` URL). Returns null when the text is ordinary prose or contains
+ * any line that is not an image path, so the caller keeps it as text.
+ */
+export function parsePastedImagePaths(text: string): readonly string[] | null {
+  const lines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const paths: string[] = [];
+  for (const line of lines) {
+    if (line.trim().length === 0) continue;
+    const token = parsePastedImageToken(line);
+    if (token === null) return null;
+    paths.push(token);
+  }
+  return paths.length === 0 ? null : paths;
 }
 
 function attachmentFailureNotice(error: unknown): string {
@@ -1287,6 +1348,48 @@ export class TuiSession {
       this.#notify();
       return false;
     }
+  }
+
+  /**
+   * Consumes pasted text when it is exclusively one or more existing-style
+   * image paths (absolute, relative to cwd, quoted, or file:// URLs, one per
+   * line), attaching them through the same bounded reader as `/attach`.
+   * Returns true when the paste was handled (attached or refused with a
+   * notice); false keeps the text on the composer's ordinary paste path.
+   */
+  pasteImagePaths(text: string): boolean {
+    if (this.#closed) return false;
+    const paths = parsePastedImagePaths(text);
+    if (paths === null) return false;
+    if (this.#busy()) {
+      this.#notice = { text: "Interrupt the Turn before attaching images", tone: "warning" };
+      this.#notify();
+      return true;
+    }
+    if (!this.#client.modelCapabilities.imageInput) {
+      this.#notice = { text: "The selected model does not accept images", tone: "warning" };
+      this.#notify();
+      return true;
+    }
+    const next = [...this.#attachmentPaths, ...paths];
+    if (next.length + this.#clipboardImages.length > imageInputLimits.maxImages) {
+      this.#notice = { text: "At most 4 images per Turn", tone: "warning" };
+      this.#notify();
+      return true;
+    }
+    try {
+      const images = this.#readImages(next);
+      this.#attachmentPaths = next;
+      this.#attachments = images.map((image, index) => ({
+        name: attachmentName(next[index] ?? "image"),
+        content: image.content,
+      }));
+      this.#notice = { text: `Attached ${paths.length} image${paths.length === 1 ? "" : "s"}`, tone: "success" };
+    } catch (error) {
+      this.#notice = { text: attachmentFailureNotice(error), tone: "danger" };
+    }
+    this.#notify();
+    return true;
   }
 
   detachImages(): void {

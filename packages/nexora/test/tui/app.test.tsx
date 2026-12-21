@@ -436,6 +436,14 @@ class FakeSession implements TuiSessionPort {
     this.#notify();
   }
 
+  /** Mimics path-paste handling: `.png` pastes attach instead of inserting text. */
+  pasteImagePaths(text: string): boolean {
+    const trimmed = text.trim();
+    if (/\s/u.test(trimmed) || !trimmed.endsWith(".png")) return false;
+    this.attachImages([trimmed]);
+    return true;
+  }
+
   loginMcp(server: string): void {
     this.logins.push(server);
   }
@@ -750,6 +758,42 @@ describe("TuiApp", () => {
       await flush();
       expect(session.pastedImages).toEqual([]);
       expect(app.lastFrame()).toContain("> /▌");
+      app.unmount();
+    });
+
+    it("attaches bracketed pasted image paths instead of inserting the path text", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("\u001b[200~/tmp/shot.png\u001b[201~");
+      await flush();
+      expect(session.attached).toEqual(["/tmp/shot.png"]);
+      expect(app.lastFrame()).toContain("attachments: 1 image(s) · shot.png");
+      expect(app.lastFrame()).not.toContain("/tmp/shot.png");
+      expect(session.pastedImages).toEqual([]);
+      expect(session.submissions).toEqual([]);
+      app.unmount();
+    });
+
+    it("keeps ordinary bracketed paste as text when path paste does not consume it", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("\u001b[200~see /tmp/shot.png\u001b[201~");
+      await flush();
+      expect(session.attached).toEqual([]);
+      expect(app.lastFrame()).toContain("> see /tmp/shot.png▌");
+      expect(session.pastedImages).toEqual([]);
+      app.unmount();
+    });
+
+    it("does not attach pasted image paths while a modal or overlay owns the keyboard", async () => {
+      const session = new FakeSession(baseView({ help: ["Help"] }));
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("\u001b[200~/tmp/shot.png\u001b[201~");
+      await flush();
+      expect(session.attached).toEqual([]);
       app.unmount();
     });
 
