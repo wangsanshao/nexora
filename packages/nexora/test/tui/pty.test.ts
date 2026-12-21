@@ -472,7 +472,10 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
     }
   });
 
-  it("focuses, expands and exits a seeded tool entry with Ctrl+G/Enter/Esc", async () => {
+  // ConPTY does not deliver the Ctrl+G byte (U+0007, BEL) as terminal input on
+  // Windows, so the browse footer never renders and the wait times out; the
+  // Ctrl+G focus behaviour is covered without a PTY by the TuiSession and app tests.
+  it.skipIf(process.platform === "win32")("focuses, expands and exits a seeded tool entry with Ctrl+G/Enter/Esc", async () => {
     const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-pty-focus-"));
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) {
