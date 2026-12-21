@@ -37,6 +37,15 @@ const missing = (): never => {
 const PNGF_EXPR = "the clipboard as «class PNGf»";
 const FURL_PATH_EXPR = "POSIX path of (the clipboard as «class furl»)";
 const MAX_CLIPBOARD_READ_BYTES = 8 * 1024 * 1024;
+/** Probes that force plain-Linux behavior regardless of the host running the tests. */
+const NOT_WSL = { isWslInteropRegistered: () => false, readProcVersion: () => null };
+
+/** Extracts the temp PNG path embedded in the native Windows PowerShell script. */
+function windowsTempOutputPath(script: string): string {
+  const match = /\$image\.Save\('((?:[^']|'')*)'/u.exec(script);
+  if (match === null) throw new Error(`no Save path in script: ${script}`);
+  return match[1]!.replace(/''/gu, "'");
+}
 
 /** osascript writes data as the AppleScript literal `«data <type><hex>»`, not raw bytes. */
 function macosDataOutput(type: string, bytes: Buffer): Buffer {
@@ -346,7 +355,7 @@ describe("clipboard image reader", () => {
 
   it("reads X11 via xclip with the image/png target as raw bytes", async () => {
     const { run, calls } = fakeRunner(async () => ({ stdout: Buffer.from(PNG_IMAGE), exitCode: 0 }));
-    const read = createClipboardImageReader({ platform: "linux", env: { DISPLAY: ":0" }, run });
+    const read = createClipboardImageReader({ platform: "linux", env: { DISPLAY: ":0" }, run, wslProbes: NOT_WSL });
 
     await expect(read()).resolves.toEqual({ status: "ok", content: new Uint8Array(PNG_IMAGE) });
     expect(calls).toEqual([{ program: "xclip", args: ["-selection", "clipboard", "-t", "image/png", "-o"] }]);
@@ -354,7 +363,7 @@ describe("clipboard image reader", () => {
 
   it("reads Wayland via wl-paste when WAYLAND_DISPLAY is set", async () => {
     const { run, calls } = fakeRunner(async () => ({ stdout: Buffer.from(PNG_IMAGE), exitCode: 0 }));
-    const read = createClipboardImageReader({ platform: "linux", env: { WAYLAND_DISPLAY: "wayland-0", DISPLAY: ":0" }, run });
+    const read = createClipboardImageReader({ platform: "linux", env: { WAYLAND_DISPLAY: "wayland-0", DISPLAY: ":0" }, run, wslProbes: NOT_WSL });
 
     await expect(read()).resolves.toEqual({ status: "ok", content: new Uint8Array(PNG_IMAGE) });
     expect(calls).toEqual([{ program: "wl-paste", args: ["--type", "image/png"] }]);
@@ -362,27 +371,194 @@ describe("clipboard image reader", () => {
 
   it("reports no_command for the X11 command when xclip is not installed", async () => {
     const { run } = fakeRunner(() => missing());
-    const read = createClipboardImageReader({ platform: "linux", env: { DISPLAY: ":0" }, run });
+    const read = createClipboardImageReader({ platform: "linux", env: { DISPLAY: ":0" }, run, wslProbes: NOT_WSL });
     await expect(read()).resolves.toEqual({ status: "no_command", program: "xclip" });
   });
 
   it("reports no_image when xclip exits non-zero", async () => {
     const { run } = fakeRunner(async () => ({ stdout: Buffer.alloc(0), exitCode: 1 }));
-    const read = createClipboardImageReader({ platform: "linux", env: { DISPLAY: ":0" }, run });
+    const read = createClipboardImageReader({ platform: "linux", env: { DISPLAY: ":0" }, run, wslProbes: NOT_WSL });
     await expect(read()).resolves.toEqual({ status: "no_image" });
   });
 
   it("reports failed on headless Linux with no display server", async () => {
     const { run, calls } = fakeRunner(async () => ({ stdout: Buffer.from(PNG_IMAGE), exitCode: 0 }));
-    const read = createClipboardImageReader({ platform: "linux", env: {}, run });
+    const read = createClipboardImageReader({ platform: "linux", env: {}, run, wslProbes: NOT_WSL });
     await expect(read()).resolves.toEqual({ status: "failed" });
     expect(calls).toEqual([]);
   });
 
-  it("reports unsupported_platform for Windows (deferred to a later phase)", async () => {
+  it("reads native Windows clipboard images via PowerShell temp file and cleans it up", async () => {
+    await withTempDir(async (baseDir) => {
+      let outputPathSeen = "";
+      const { run, calls } = fakeRunner(async ({ program, args }) => {
+        expect(program).toBe("powershell.exe");
+        expect(args.slice(0, 3)).toEqual(["-NoProfile", "-STA", "-Command"]);
+        expect(args).toHaveLength(4);
+        const script = args[3]!;
+        expect(script).toContain("System.Windows.Forms.Clipboard]::GetImage()");
+        expect(script).toContain("[System.Drawing.Imaging.ImageFormat]::Png");
+        outputPathSeen = windowsTempOutputPath(script);
+        await writeFile(outputPathSeen, PNG_IMAGE);
+        return { stdout: Buffer.alloc(0), exitCode: 0 };
+      });
+
+      const read = createClipboardImageReader({ platform: "win32", run, tempDir: baseDir });
+      await expect(read()).resolves.toEqual({ status: "ok", content: new Uint8Array(PNG_IMAGE) });
+      expect(calls).toHaveLength(1);
+      expect(outputPathSeen.startsWith(`${baseDir}${path.sep}`)).toBe(true);
+      expect(await readdir(baseDir)).toEqual([]);
+    });
+  });
+
+  it("reports no_image when the Windows clipboard has no bitmap", async () => {
+    await withTempDir(async (baseDir) => {
+      const { run } = fakeRunner(async () => ({ stdout: Buffer.alloc(0), exitCode: 2 }));
+      const read = createClipboardImageReader({ platform: "win32", run, tempDir: baseDir });
+      await expect(read()).resolves.toEqual({ status: "no_image" });
+      expect(await readdir(baseDir)).toEqual([]);
+    });
+  });
+
+  it("reports failed when the Windows PowerShell command exits non-zero", async () => {
+    await withTempDir(async (baseDir) => {
+      const { run } = fakeRunner(async () => ({ stdout: Buffer.alloc(0), exitCode: 3 }));
+      const read = createClipboardImageReader({ platform: "win32", run, tempDir: baseDir });
+      await expect(read()).resolves.toEqual({ status: "failed" });
+      expect(await readdir(baseDir)).toEqual([]);
+    });
+  });
+
+  it("reports failed when the Windows PowerShell command throws", async () => {
+    await withTempDir(async (baseDir) => {
+      const { run } = fakeRunner(async () => {
+        throw Object.assign(new Error("boom"), { code: "clipboard_command_failed" });
+      });
+      const read = createClipboardImageReader({ platform: "win32", run, tempDir: baseDir });
+      await expect(read()).resolves.toEqual({ status: "failed" });
+      expect(await readdir(baseDir)).toEqual([]);
+    });
+  });
+
+  it("reports no_command when powershell.exe is missing on Windows", async () => {
+    await withTempDir(async (baseDir) => {
+      const { run } = fakeRunner(() => missing());
+      const read = createClipboardImageReader({ platform: "win32", run, tempDir: baseDir });
+      await expect(read()).resolves.toEqual({ status: "no_command", program: "powershell.exe" });
+      expect(await readdir(baseDir)).toEqual([]);
+    });
+  });
+
+  it("reports failed when the Windows PowerShell command times out", async () => {
+    await withTempDir(async (baseDir) => {
+      const { run } = fakeRunner(async () => {
+        throw Object.assign(new Error("command timed out"), { code: "clipboard_command_timeout" });
+      });
+      const read = createClipboardImageReader({ platform: "win32", run, tempDir: baseDir });
+      await expect(read()).resolves.toEqual({ status: "failed" });
+      expect(await readdir(baseDir)).toEqual([]);
+    });
+  });
+
+  it("reports failed for a malformed or missing Windows output file", async () => {
+    await withTempDir(async (baseDir) => {
+      for (const mode of ["missing", "empty", "not-png"] as const) {
+        const { run } = fakeRunner(async ({ args }) => {
+          const outputPath = windowsTempOutputPath(args[3]!);
+          if (mode === "empty") await writeFile(outputPath, Buffer.alloc(0));
+          if (mode === "not-png") await writeFile(outputPath, Buffer.from("not a png", "utf8"));
+          return { stdout: Buffer.alloc(0), exitCode: 0 };
+        });
+        const read = createClipboardImageReader({ platform: "win32", run, tempDir: baseDir });
+        await expect(read()).resolves.toEqual({ status: "failed" });
+        expect(await readdir(baseDir)).toEqual([]);
+      }
+    });
+  });
+
+  it.each([
+    { label: "WSL_DISTRO_NAME", env: { WSL_DISTRO_NAME: "Ubuntu" } },
+    { label: "WSL_INTEROP", env: { WSL_INTEROP: "/run/WSL/1_interop" } },
+  ])("reads the Windows clipboard via powershell.exe in WSL detected by $label", async ({ env }) => {
+    const base64 = Buffer.from(PNG_IMAGE).toString("base64");
+    const { run, calls } = fakeRunner(async () => ({ stdout: Buffer.from(base64, "utf8"), exitCode: 0 }));
+    const read = createClipboardImageReader({ platform: "linux", env, run });
+
+    await expect(read()).resolves.toEqual({ status: "ok", content: new Uint8Array(PNG_IMAGE) });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.program).toBe("powershell.exe");
+    expect(calls[0]!.args.slice(0, 3)).toEqual(["-NoProfile", "-STA", "-Command"]);
+    expect(calls[0]!.args[3]).toContain("System.Windows.Forms.Clipboard]::GetImage()");
+    expect(calls[0]!.args[3]).toContain("[Convert]::ToBase64String");
+  });
+
+  it.each([
+    {
+      label: "binfmt_misc WSLInterop marker",
+      wslProbes: { isWslInteropRegistered: () => true, readProcVersion: () => null },
+    },
+    {
+      label: "/proc/version mentioning Microsoft",
+      wslProbes: {
+        isWslInteropRegistered: () => false,
+        readProcVersion: () => "Linux version 5.15.153.1-microsoft-standard-WSL2 (root@foo)\n",
+      },
+    },
+    {
+      label: "/proc/version mentioning WSL",
+      wslProbes: { isWslInteropRegistered: () => false, readProcVersion: () => "Linux version 4.4.0-19041-Microsoft #1 WSL\n" },
+    },
+  ])("detects WSL from host probes: $label", async ({ wslProbes }) => {
+    const base64 = Buffer.from(PNG_IMAGE).toString("base64");
+    const { run, calls } = fakeRunner(async () => ({ stdout: Buffer.from(base64, "utf8"), exitCode: 0 }));
+    const read = createClipboardImageReader({ platform: "linux", env: {}, run, wslProbes });
+
+    await expect(read()).resolves.toEqual({ status: "ok", content: new Uint8Array(PNG_IMAGE) });
+    expect(calls.map((call) => call.program)).toEqual(["powershell.exe"]);
+  });
+
+  it("reports no_image / failed / no_command for WSL PowerShell failures", async () => {
+    const cases = [
+      { stdout: Buffer.alloc(0), exitCode: 2, expected: { status: "no_image" } },
+      { stdout: Buffer.alloc(0), exitCode: 3, expected: { status: "failed" } },
+      { stdout: Buffer.from("not base64!!", "utf8"), exitCode: 0, expected: { status: "failed" } },
+      { stdout: Buffer.from(Buffer.from("hello").toString("base64"), "utf8"), exitCode: 0, expected: { status: "failed" } },
+      { stdout: Buffer.alloc(0), exitCode: 0, expected: { status: "failed" } },
+    ];
+    for (const testCase of cases) {
+      const { run } = fakeRunner(async () => ({ stdout: testCase.stdout, exitCode: testCase.exitCode }));
+      const read = createClipboardImageReader({ platform: "linux", env: { WSL_DISTRO_NAME: "Ubuntu" }, run });
+      await expect(read()).resolves.toEqual(testCase.expected);
+    }
+
+    const { run: missingRun } = fakeRunner(() => missing());
+    const missingRead = createClipboardImageReader({ platform: "linux", env: { WSL_DISTRO_NAME: "Ubuntu" }, run: missingRun });
+    await expect(missingRead()).resolves.toEqual({ status: "no_command", program: "powershell.exe" });
+
+    const { run: timeoutRun } = fakeRunner(async () => {
+      throw Object.assign(new Error("command timed out"), { code: "clipboard_command_timeout" });
+    });
+    const timeoutRead = createClipboardImageReader({ platform: "linux", env: { WSL_DISTRO_NAME: "Ubuntu" }, run: timeoutRun });
+    await expect(timeoutRead()).resolves.toEqual({ status: "failed" });
+  });
+
+  it("decodes UTF-16LE base64 stdout from WSL powershell.exe", async () => {
+    const base64 = Buffer.from(PNG_IMAGE).toString("base64");
+    const utf16 = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(base64, "utf16le")]);
+    const { run } = fakeRunner(async () => ({ stdout: utf16, exitCode: 0 }));
+    const read = createClipboardImageReader({ platform: "linux", env: { WSL_DISTRO_NAME: "Ubuntu" }, run });
+    await expect(read()).resolves.toEqual({ status: "ok", content: new Uint8Array(PNG_IMAGE) });
+  });
+
+  it("keeps plain Linux behavior when WSL probes and env markers are absent", async () => {
     const { run, calls } = fakeRunner(async () => ({ stdout: Buffer.from(PNG_IMAGE), exitCode: 0 }));
-    const read = createClipboardImageReader({ platform: "win32", run });
-    await expect(read()).resolves.toEqual({ status: "unsupported_platform", platform: "win32" });
-    expect(calls).toEqual([]);
+    const read = createClipboardImageReader({
+      platform: "linux",
+      env: { DISPLAY: ":0" },
+      run,
+      wslProbes: { isWslInteropRegistered: () => false, readProcVersion: () => "Linux version 6.8.0-generic\n" },
+    });
+    await expect(read()).resolves.toEqual({ status: "ok", content: new Uint8Array(PNG_IMAGE) });
+    expect(calls).toEqual([{ program: "xclip", args: ["-selection", "clipboard", "-t", "image/png", "-o"] }]);
   });
 });

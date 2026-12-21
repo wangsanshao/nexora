@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -9,8 +10,9 @@ import { fileURLToPath } from "node:url";
  *
  * This adapter only owns "run the right system command and return the bytes";
  * format and byte-budget validation happens later in the image pipeline
- * (`copyImageInputs`), exactly as it does for `/attach`. Phase 2 covers macOS
- * and Linux (X11 + Wayland); Windows and WSL are deferred.
+ * (`copyImageInputs`), exactly as it does for `/attach`. macOS and Linux
+ * (X11 + Wayland) are covered here, plus Windows and WSL via the system
+ * `powershell.exe` (zero npm dependencies).
  *
  * macOS first asks osascript to coerce the clipboard to PNG (`«class PNGf»`),
  * which sidesteps the default TIFF representation a screenshot leaves behind.
@@ -20,11 +22,16 @@ import { fileURLToPath } from "node:url";
  * JPEG, ...) is extracted and converted with the system `sips` tool via a
  * private temporary directory; a Finder file URL is read directly from disk.
  * Linux X11 asks xclip for the `image/png` target and Wayland asks wl-paste for
- * `image/png`; both already emit raw PNG bytes.
+ * `image/png`; both already emit raw PNG bytes. WSL (detected before the
+ * X11/Wayland branch) calls Windows `powershell.exe` to read the Windows
+ * clipboard and receives base64 PNG on stdout. Native Windows calls
+ * `powershell.exe -NoProfile -STA` to save the clipboard bitmap as PNG into a
+ * private temp directory that this adapter always removes.
  *
  * A clipboard with no image is not an error: macOS confirms via `clipboard info`
- * that no image type is present and reports `no_image`. Command failures and
- * failed conversions report `failed` so they are not misreported as an empty
+ * that no image type is present and reports `no_image`; Windows PowerShell
+ * exits with a dedicated "no image" code. Command failures and failed
+ * conversions report `failed` so they are not misreported as an empty
  * clipboard. A missing command reports a fixed code so the UI can suggest what
  * to install.
  */
@@ -51,12 +58,23 @@ export type ClipboardCommandRunner = (
   args: readonly string[],
 ) => Promise<ClipboardCommandResult>;
 
+/**
+ * Filesystem probes used to confirm WSL when environment markers are absent.
+ * Tests inject these so the real `/proc` filesystem is never consulted.
+ */
+export interface WslDetectionProbes {
+  readonly isWslInteropRegistered?: () => boolean;
+  readonly readProcVersion?: () => string | null;
+}
+
 export interface ClipboardImageReaderOptions {
   readonly platform?: NodeJS.Platform;
   readonly env?: NodeJS.ProcessEnv;
   readonly run?: ClipboardCommandRunner;
   /** Base directory for conversion scratch files; defaults to `os.tmpdir()`. */
   readonly tempDir?: string;
+  /** WSL detection probes; default to `/proc/sys/fs/binfmt_misc/WSLInterop` and `/proc/version`. */
+  readonly wslProbes?: WslDetectionProbes;
 }
 
 /** Upper bound on a single clipboard read; the real 512 KiB limit is enforced later. */
@@ -68,18 +86,79 @@ const osascriptTimeoutMs = 5_000;
 const sipsTimeoutMs = 15_000;
 const fallbackCommandTimeoutMs = 5_000;
 
+const powershellProgram = "powershell.exe";
+/** Base64 expands the PNG by 4/3; leave headroom for whitespace/newlines. */
+const maxPowershellStdoutBytes = Math.ceil((maxClipboardReadBytes * 4) / 3) + 64 * 1024;
+const powershellTimeoutMs = 15_000;
+/** PowerShell exits with 2 when Clipboard::GetImage() returns no bitmap. */
+const powershellNoImageExitCode = 2;
+
 type ResolvedCommand =
-  | { readonly kind: "command"; readonly program: string; readonly args: readonly string[] }
+  | { readonly kind: "darwin"; readonly program: string; readonly args: readonly string[] }
+  | { readonly kind: "windows-temp-file" }
+  | { readonly kind: "windows-base64" }
+  | { readonly kind: "linux"; readonly program: string; readonly args: readonly string[] }
   | { readonly kind: "unsupported"; readonly platform: string }
   | { readonly kind: "unavailable" };
 
-function resolveCommand(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): ResolvedCommand {
+function defaultIsWslInteropRegistered(): boolean {
+  try {
+    return existsSync("/proc/sys/fs/binfmt_misc/WSLInterop");
+  } catch {
+    return false;
+  }
+}
+
+function defaultReadProcVersion(): string | null {
+  try {
+    return readFileSync("/proc/version", "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * WSL detection (Linux platform only), in order:
+ * 1. `WSL_DISTRO_NAME` is non-empty (set by WSL on launch), or
+ * 2. `WSL_INTEROP` is non-empty (WSL2 interop socket), or
+ * 3. `/proc/sys/fs/binfmt_misc/WSLInterop` exists (interop registered), or
+ * 4. `/proc/version` mentions "Microsoft" or "WSL" (WSL1/WSL2 kernels).
+ * Any single signal is sufficient; plain Linux matches none of them.
+ */
+function isWslEnvironment(env: NodeJS.ProcessEnv, probes: WslDetectionProbes): boolean {
+  if ((env.WSL_DISTRO_NAME ?? "").trim().length > 0) return true;
+  if ((env.WSL_INTEROP ?? "").trim().length > 0) return true;
+  const isInteropRegistered = probes.isWslInteropRegistered ?? defaultIsWslInteropRegistered;
+  try {
+    if (isInteropRegistered()) return true;
+  } catch {
+    // A broken probe must not be mistaken for WSL.
+  }
+  const readProcVersion = probes.readProcVersion ?? defaultReadProcVersion;
+  try {
+    const version = readProcVersion();
+    if (version !== null && /microsoft|wsl/iu.test(version)) return true;
+  } catch {
+    // Treat unreadable /proc/version as "not WSL".
+  }
+  return false;
+}
+
+function resolveCommand(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  wslProbes: WslDetectionProbes,
+): ResolvedCommand {
   if (platform === "darwin") {
-    return { kind: "command", program: "osascript", args: ["-e", "the clipboard as «class PNGf»"] };
+    return { kind: "darwin", program: "osascript", args: ["-e", "the clipboard as «class PNGf»"] };
+  }
+  if (platform === "win32") {
+    return { kind: "windows-temp-file" };
   }
   if (platform === "linux") {
-    if (env.WAYLAND_DISPLAY) return { kind: "command", program: "wl-paste", args: ["--type", "image/png"] };
-    if (env.DISPLAY) return { kind: "command", program: "xclip", args: ["-selection", "clipboard", "-t", "image/png", "-o"] };
+    if (isWslEnvironment(env, wslProbes)) return { kind: "windows-base64" };
+    if (env.WAYLAND_DISPLAY) return { kind: "linux", program: "wl-paste", args: ["--type", "image/png"] };
+    if (env.DISPLAY) return { kind: "linux", program: "xclip", args: ["-selection", "clipboard", "-t", "image/png", "-o"] };
     // Headless Linux has no clipboard server to read from.
     return { kind: "unavailable" };
   }
@@ -121,6 +200,7 @@ function isMissingCommand(error: unknown): boolean {
 function commandLimits(program: string): { readonly timeout: number; readonly maxBuffer: number } {
   if (program === "osascript") return { timeout: osascriptTimeoutMs, maxBuffer: maxOsascriptStdoutBytes };
   if (program === "sips") return { timeout: sipsTimeoutMs, maxBuffer: 64 * 1024 };
+  if (program === powershellProgram) return { timeout: powershellTimeoutMs, maxBuffer: maxPowershellStdoutBytes };
   return { timeout: fallbackCommandTimeoutMs, maxBuffer: maxClipboardReadBytes };
 }
 
@@ -471,10 +551,139 @@ async function readLinuxClipboard(
   return { status: "ok", content };
 }
 
+function quotePowerShellLiteral(value: string): string {
+  return `'${value.replace(/'/gu, "''")}'`;
+}
+
+function powershellArgs(script: string): readonly string[] {
+  return ["-NoProfile", "-STA", "-Command", script];
+}
+
+/**
+ * PowerShell script that saves the clipboard bitmap as PNG to `outputPath`.
+ * Exit codes: 0 = saved, 2 = clipboard has no image, anything else = failure.
+ * Output goes to a file rather than stdout so no image bytes ever reach logs.
+ */
+function windowsTempFileScript(outputPath: string): string {
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "$code = 3",
+    "try {",
+    "Add-Type -AssemblyName System.Windows.Forms",
+    "Add-Type -AssemblyName System.Drawing",
+    "$image = [System.Windows.Forms.Clipboard]::GetImage()",
+    "if ($null -eq $image) { $code = 2 }",
+    "else {",
+    "try {",
+    `$image.Save(${quotePowerShellLiteral(outputPath)}, [System.Drawing.Imaging.ImageFormat]::Png)`,
+    "$code = 0",
+    "} finally { $image.Dispose() }",
+    "}",
+    "} catch { $code = 3 }",
+    "exit $code",
+  ].join(" ");
+}
+
+/**
+ * PowerShell script for WSL: Windows PowerShell cannot reach a WSL temp path,
+ * so the PNG is base64-encoded on stdout. Exit codes match the native script.
+ */
+function windowsBase64Script(): string {
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "$code = 3",
+    "try {",
+    "Add-Type -AssemblyName System.Windows.Forms",
+    "Add-Type -AssemblyName System.Drawing",
+    "$image = [System.Windows.Forms.Clipboard]::GetImage()",
+    "if ($null -eq $image) { $code = 2 }",
+    "else {",
+    "$stream = New-Object System.IO.MemoryStream",
+    "try {",
+    "$image.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)",
+    "[Console]::Out.Write([Convert]::ToBase64String($stream.ToArray()))",
+    "[Console]::Out.Flush()",
+    "$code = 0",
+    "} finally { $stream.Dispose(); $image.Dispose() }",
+    "}",
+    "} catch { $code = 3 }",
+    "exit $code",
+  ].join(" ");
+}
+
+/**
+ * Decodes PowerShell stdout as base64 PNG. Handles UTF-8 (with optional BOM),
+ * UTF-16LE with BOM, and NUL-interleaved ASCII output defensively; anything
+ * that is not strict base64 returns null so the caller reports `failed`.
+ */
+function decodeWindowsBase64(stdout: Buffer): Uint8Array | null {
+  let text: string;
+  if (stdout.byteLength >= 2 && stdout[0] === 0xff && stdout[1] === 0xfe) {
+    text = stdout.subarray(2).toString("utf16le");
+  } else {
+    text = stdout.toString("utf8").replace(/^\uFEFF/u, "").replace(/\0/gu, "");
+  }
+  const compact = text.replace(/\s+/gu, "");
+  if (compact.length === 0 || compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(compact)) {
+    return null;
+  }
+  const bytes = Buffer.from(compact, "base64");
+  if (bytes.byteLength === 0) return null;
+  return new Uint8Array(bytes);
+}
+
+async function readWindowsClipboardViaTempFile(
+  run: ClipboardCommandRunner,
+  tempRoot: string,
+): Promise<ClipboardImageOutcome> {
+  let scratchDir: string | null = null;
+  try {
+    scratchDir = await mkdtemp(path.join(tempRoot, "nexora-clipboard-"));
+    const outputPath = path.join(scratchDir, "clipboard.png");
+    const outcome = await runSafely(
+      run,
+      powershellProgram,
+      powershellArgs(windowsTempFileScript(outputPath)),
+    );
+    if (outcome.kind === "no_command") return { status: "no_command", program: outcome.program };
+    if (outcome.kind === "failed") return { status: "failed" };
+    if (outcome.kind === "nonzero") {
+      return outcome.exitCode === powershellNoImageExitCode ? { status: "no_image" } : { status: "failed" };
+    }
+    await chmod(outputPath, 0o600).catch(() => { /* absent output is reported as failed below */ });
+    const outputStat = await stat(outputPath).catch(() => null);
+    if (outputStat === null || !outputStat.isFile() || outputStat.size === 0 || outputStat.size > maxClipboardReadBytes) {
+      return { status: "failed" };
+    }
+    const bytes = await readFile(outputPath).catch(() => null);
+    if (bytes === null || !fitsLimit(bytes) || !isPngBytes(bytes)) return { status: "failed" };
+    return { status: "ok", content: new Uint8Array(bytes) };
+  } catch {
+    return { status: "failed" };
+  } finally {
+    if (scratchDir !== null) {
+      await rm(scratchDir, { recursive: true, force: true }).catch(() => { /* best-effort cleanup */ });
+    }
+  }
+}
+
+async function readWslClipboard(run: ClipboardCommandRunner): Promise<ClipboardImageOutcome> {
+  const outcome = await runSafely(run, powershellProgram, powershellArgs(windowsBase64Script()));
+  if (outcome.kind === "no_command") return { status: "no_command", program: outcome.program };
+  if (outcome.kind === "failed") return { status: "failed" };
+  if (outcome.kind === "nonzero") {
+    return outcome.exitCode === powershellNoImageExitCode ? { status: "no_image" } : { status: "failed" };
+  }
+  const content = decodeWindowsBase64(outcome.stdout);
+  if (content === null || !fitsLimit(content) || !isPngBytes(content)) return { status: "failed" };
+  return { status: "ok", content };
+}
+
 /**
  * Returns a function that reads the clipboard image for the resolved platform.
  * The returned reader is pure with respect to the injected `platform`/`env`/
- * `run`/`tempDir`, so tests exercise every branch without a real clipboard.
+ * `run`/`tempDir`/`wslProbes`, so tests exercise every branch without a real
+ * clipboard.
  */
 export function createClipboardImageReader(
   options: ClipboardImageReaderOptions = {},
@@ -483,11 +692,18 @@ export function createClipboardImageReader(
   const env = options.env ?? process.env;
   const run = options.run ?? defaultRun;
   const tempRoot = options.tempDir ?? tmpdir();
-  const command = resolveCommand(platform, env);
+  const wslProbes = options.wslProbes ?? {};
+  const command = resolveCommand(platform, env, wslProbes);
   return async () => {
     if (command.kind === "unsupported") return { status: "unsupported_platform", platform: command.platform };
     if (command.kind === "unavailable") return { status: "failed" };
-    if (platform === "darwin") {
+    if (command.kind === "windows-temp-file") {
+      return readWindowsClipboardViaTempFile(run, tempRoot);
+    }
+    if (command.kind === "windows-base64") {
+      return readWslClipboard(run);
+    }
+    if (command.kind === "darwin") {
       return readMacOsClipboard(run, tempRoot, { program: command.program, args: command.args });
     }
     return readLinuxClipboard(run, command.program, command.args);
