@@ -7,6 +7,7 @@ import {
   MOUSE_REPORT_ENABLE,
   parseMouseSequence,
 } from "../../src/tui/mouse.js";
+import type { TuiApprovalRequest } from "../../src/tui/approval-controller.js";
 import type { TuiSessionView } from "../../src/tui/session.js";
 import type { TuiEntry } from "../../src/tui/transcript.js";
 import { FakeStdin, FakeStdout, stripAnsi } from "./render-harness.js";
@@ -89,6 +90,10 @@ function dragSession(
   const emit = (): void => {
     for (const listener of listeners) listener();
   };
+  const update = (overrides: Partial<TuiSessionView>): void => {
+    view = { ...view, ...overrides };
+    emit();
+  };
   const session = {
     view: () => view,
     onChange: (listener: () => void) => {
@@ -115,7 +120,7 @@ function dragSession(
     confirmPicker: () => false,
     close: () => undefined,
   } as unknown as TuiSessionPort;
-  return { session, copied, view: () => view };
+  return { session, copied, view: () => view, update };
 }
 
 async function mountMouseApp(
@@ -266,7 +271,7 @@ describe("TuiApp mouse scrolling", () => {
 });
 
 describe("TuiApp mouse drag selection", () => {
-  it("selects with press, motion and release and copies once on release", async () => {
+  it("highlights on drag, does not copy on release, and copies the selection on right-click", async () => {
     const app = await mountMouseApp([agent("a", "hello world")]);
     try {
       // Transcript starts on terminal row 3 (header + separator). Agent text
@@ -276,10 +281,20 @@ describe("TuiApp mouse drag selection", () => {
       await flush();
       expect(app.copied).toEqual([]);
 
+      // Releasing finishes the selection but leaves copying to right-click.
       app.stdin.feed("\u001b[<0;7;3m");
+      await flush();
+      expect(app.copied).toEqual([]);
+
+      app.stdin.feed("\u001b[<2;10;10M");
       await flush();
       expect(app.copied).toEqual(["hello"]);
       expect(app.stdout.frames.map((frame) => stripAnsi(frame)).join("")).toContain("! Copied to clipboard");
+
+      // The selection survives the copy and can be copied again.
+      app.stdin.feed("\u001b[<2;10;10M");
+      await flush();
+      expect(app.copied).toEqual(["hello", "hello"]);
     } finally {
       app.instance.unmount();
       await app.instance.waitUntilExit();
@@ -301,6 +316,9 @@ describe("TuiApp mouse drag selection", () => {
       app.stdin.feed("\u001b[<32;4;3M");
       app.stdin.feed("\u001b[<0;4;3m");
       await flush();
+      expect(app.copied).toEqual([]);
+      app.stdin.feed("\u001b[<2;10;10M");
+      await flush();
       expect(app.copied).toEqual(["m1"]);
     } finally {
       app.instance.unmount();
@@ -320,6 +338,9 @@ describe("TuiApp mouse drag selection", () => {
       app.stdin.feed("\u001b[<0;1;4M");
       app.stdin.feed("\u001b[<0;1;4m");
       await flush();
+      expect(app.copied).toEqual([]);
+      app.stdin.feed("\u001b[<2;5;5M");
+      await flush();
       expect(app.copied).toEqual(["7"]);
     } finally {
       app.instance.unmount();
@@ -334,6 +355,9 @@ describe("TuiApp mouse drag selection", () => {
       app.stdin.feed("\u001b[<0;3;3M");
       app.stdin.feed("\u001b[<32;5;4M");
       app.stdin.feed("\u001b[<0;5;4m");
+      await flush();
+      expect(app.copied).toEqual([]);
+      app.stdin.feed("\u001b[<2;10;10M");
       await flush();
       expect(app.copied).toEqual(["alpha\nbet"]);
     } finally {
@@ -351,7 +375,42 @@ describe("TuiApp mouse drag selection", () => {
       app.stdin.feed("\u001b[<0;1;3M");
       app.stdin.feed("\u001b[<0;1;3m");
       await flush();
+      app.stdin.feed("\u001b[<2;10;10M");
+      await flush();
       expect(app.copied).toEqual([]);
+      expect(app.stdout.frames.map((frame) => stripAnsi(frame)).join("")).not.toContain("! Copied to clipboard");
+    } finally {
+      app.instance.unmount();
+      await app.instance.waitUntilExit();
+      app.instance.cleanup();
+    }
+  });
+
+  it("clears the old selection on a click elsewhere and replaces it on a new drag", async () => {
+    const app = await mountMouseApp([agent("a", "hello world")]);
+    try {
+      app.stdin.feed("\u001b[<0;3;3M");
+      app.stdin.feed("\u001b[<32;7;3M");
+      app.stdin.feed("\u001b[<0;7;3m");
+      await flush();
+      // A click on the header clears the transcript selection.
+      app.stdin.feed("\u001b[<0;1;1M");
+      app.stdin.feed("\u001b[<0;1;1m");
+      await flush();
+      app.stdin.feed("\u001b[<2;10;10M");
+      await flush();
+      expect(app.copied).toEqual([]);
+
+      // A new drag replaces the previous selection.
+      app.stdin.feed("\u001b[<0;3;3M");
+      app.stdin.feed("\u001b[<0;7;3m");
+      app.stdin.feed("\u001b[<0;9;3M");
+      app.stdin.feed("\u001b[<32;13;3M");
+      app.stdin.feed("\u001b[<0;13;3m");
+      await flush();
+      app.stdin.feed("\u001b[<2;10;10M");
+      await flush();
+      expect(app.copied).toEqual(["world"]);
     } finally {
       app.instance.unmount();
       await app.instance.waitUntilExit();
@@ -374,6 +433,55 @@ describe("TuiApp mouse drag selection", () => {
     }
   });
 
+  it("ignores right-click while an overlay is open, keeping the selection afterwards", async () => {
+    const overlays: ReadonlyArray<{
+      readonly label: string;
+      readonly open: Partial<TuiSessionView>;
+      readonly close: Partial<TuiSessionView>;
+    }> = [
+      { label: "help", open: { help: ["help line"] }, close: { help: null } },
+      {
+        label: "approval",
+        open: { approval: { title: "approval · read_file (read)", target: null } as TuiApprovalRequest },
+        close: { approval: null },
+      },
+      { label: "resume picker", open: { picker: { items: [], index: 0 } }, close: { picker: null } },
+      { label: "model picker", open: { modelPicker: { items: [], index: 0 } }, close: { modelPicker: null } },
+      { label: "skill picker", open: { skillPicker: { items: [], index: 0 } }, close: { skillPicker: null } },
+      { label: "permissions picker", open: { permissionsPicker: { items: [], index: 0 } }, close: { permissionsPicker: null } },
+      { label: "mcp panel", open: { mcpPanel: [] }, close: { mcpPanel: null } },
+      { label: "rule panel", open: { rulePanel: [] }, close: { rulePanel: null } },
+    ];
+    const app = await mountMouseApp([agent("a", "hello")]);
+    try {
+      app.stdin.feed("\u001b[<0;3;3M");
+      app.stdin.feed("\u001b[<32;7;3M");
+      app.stdin.feed("\u001b[<0;7;3m");
+      await flush();
+      expect(app.copied).toEqual([]);
+
+      for (const overlay of overlays) {
+        app.update(overlay.open);
+        await flush();
+        app.stdin.feed("\u001b[<2;10;10M");
+        await flush();
+        expect(app.copied, overlay.label).toEqual([]);
+
+        app.update(overlay.close);
+        await flush();
+        app.stdin.feed("\u001b[<2;10;10M");
+        await flush();
+        expect(app.copied, overlay.label).toEqual(["hello"]);
+        // Clear the spy and keep exercising the same retained selection.
+        app.copied.length = 0;
+      }
+    } finally {
+      app.instance.unmount();
+      await app.instance.waitUntilExit();
+      app.instance.cleanup();
+    }
+  });
+
   it.each([
     { label: "a modal dialog", overrides: { help: ["help line"] } },
     { label: "keyboard tool focus", overrides: { toolFocus: { active: true, id: null } } },
@@ -385,7 +493,172 @@ describe("TuiApp mouse drag selection", () => {
       app.stdin.feed("\u001b[<32;7;3M");
       app.stdin.feed("\u001b[<0;7;3m");
       await flush();
+      app.stdin.feed("\u001b[<2;10;10M");
+      await flush();
       expect(app.copied).toEqual([]);
+    } finally {
+      app.instance.unmount();
+      await app.instance.waitUntilExit();
+      app.instance.cleanup();
+    }
+  });
+});
+
+describe("TuiApp composer mouse selection", () => {
+  it("selects composer text with left drag, keeps the highlight, and copies on right-click", async () => {
+    const app = await mountMouseApp([agent("a", "hello world")]);
+    try {
+      app.stdin.feed("hello world");
+      await flush();
+      // Composer content row 1 is terminal row 6 (header 1, separator 2,
+      // transcript 3, separator 4, top border 5). Content column 1 starts at
+      // terminal column 3 after the border and paddingX; the `> ` prefix takes
+      // content columns 1-2, so `h` is at content column 3 / terminal column 5.
+      app.stdin.feed("\u001b[<0;5;6M");
+      app.stdin.feed("\u001b[<32;7;6M");
+      app.stdin.feed("\u001b[<0;7;6m");
+      await flush();
+      expect(app.copied).toEqual([]);
+
+      app.stdin.feed("\u001b[<2;10;6M");
+      await flush();
+      expect(app.copied).toEqual(["hel"]);
+      expect(app.stdout.frames.map((frame) => stripAnsi(frame)).join("")).toContain("! Copied to clipboard");
+
+      // The composer selection stays highlighted after copying.
+      app.stdin.feed("\u001b[<2;10;6M");
+      await flush();
+      expect(app.copied).toEqual(["hel", "hel"]);
+    } finally {
+      app.instance.unmount();
+      await app.instance.waitUntilExit();
+      app.instance.cleanup();
+    }
+  });
+
+  it("maps composer text across soft-wrapped rows and ignores border/padding presses", async () => {
+    const app = await mountMouseApp([agent("a", "x")], { columns: 12 });
+    try {
+      app.stdin.feed("abcdefghij");
+      await flush();
+      // A press on the border/padding does not start a composer selection.
+      app.stdin.feed("\u001b[<0;1;6M");
+      app.stdin.feed("\u001b[<32;5;6M");
+      app.stdin.feed("\u001b[<0;5;6m");
+      await flush();
+      app.stdin.feed("\u001b[<2;5;6M");
+      await flush();
+      expect(app.copied).toEqual([]);
+
+      // Content width is 8: row 1 holds `> abcdef` (f at content col 8) and
+      // row 2 holds `ghij` (g at content col 1). Drag d..g across the soft wrap.
+      app.stdin.feed("\u001b[<0;8;6M");
+      app.stdin.feed("\u001b[<32;3;7M");
+      app.stdin.feed("\u001b[<0;3;7m");
+      await flush();
+      app.stdin.feed("\u001b[<2;5;6M");
+      await flush();
+      expect(app.copied).toEqual(["defg"]);
+    } finally {
+      app.instance.unmount();
+      await app.instance.waitUntilExit();
+      app.instance.cleanup();
+    }
+  });
+
+  it("maps composer mouse selection across explicit newlines", async () => {
+    const app = await mountMouseApp([agent("a", "hello world")]);
+    try {
+      app.stdin.feed("ab");
+      app.stdin.feed("\u001b[13;2u"); // Shift+Enter -> hard newline
+      app.stdin.feed("cd");
+      await flush();
+      // Row 1 is `> ab▌`, row 2 is `cd` with the cursor at its end.
+      app.stdin.feed("\u001b[<0;5;6M"); // `a`: content col 3 -> terminal col 5
+      app.stdin.feed("\u001b[<32;4;7M"); // `d`: row 2 content col 2 -> terminal col 4
+      app.stdin.feed("\u001b[<0;4;7m");
+      await flush();
+      app.stdin.feed("\u001b[<2;5;6M");
+      await flush();
+      expect(app.copied).toEqual(["ab\ncd"]);
+    } finally {
+      app.instance.unmount();
+      await app.instance.waitUntilExit();
+      app.instance.cleanup();
+    }
+  });
+
+  it("clears a composer selection when a transcript drag starts", async () => {
+    const app = await mountMouseApp([agent("a", "hello world")]);
+    try {
+      app.stdin.feed("alpha beta");
+      await flush();
+      // Select "al" in the composer first.
+      app.stdin.feed("\u001b[<0;5;6M");
+      app.stdin.feed("\u001b[<32;6;6M");
+      app.stdin.feed("\u001b[<0;6;6m");
+      await flush();
+      // Starting a transcript selection clears the composer selection.
+      app.stdin.feed("\u001b[<0;3;3M");
+      app.stdin.feed("\u001b[<32;7;3M");
+      app.stdin.feed("\u001b[<0;7;3m");
+      await flush();
+      app.stdin.feed("\u001b[<2;10;10M");
+      await flush();
+      expect(app.copied).toEqual(["hello"]);
+    } finally {
+      app.instance.unmount();
+      await app.instance.waitUntilExit();
+      app.instance.cleanup();
+    }
+  });
+
+  it("clears a transcript selection when a composer drag starts", async () => {
+    const app = await mountMouseApp([agent("a", "hello world")]);
+    try {
+      app.stdin.feed("alpha beta");
+      await flush();
+      // Select "hello" in the transcript, then "al" in the composer.
+      app.stdin.feed("\u001b[<0;3;3M");
+      app.stdin.feed("\u001b[<32;7;3M");
+      app.stdin.feed("\u001b[<0;7;3m");
+      app.stdin.feed("\u001b[<0;5;6M");
+      app.stdin.feed("\u001b[<32;6;6M");
+      app.stdin.feed("\u001b[<0;6;6m");
+      await flush();
+      // Typing replaces the composer selection without touching the clipboard.
+      app.stdin.feed("X");
+      await flush();
+      app.stdin.feed("\u001b[<2;10;10M");
+      await flush();
+      expect(app.copied).toEqual([]);
+    } finally {
+      app.instance.unmount();
+      await app.instance.waitUntilExit();
+      app.instance.cleanup();
+    }
+  });
+
+  it("copies a browse-mode keyboard selection with right-click", async () => {
+    const app = await mountMouseApp([agent("a", "hello world")], {
+      overrides: { toolFocus: { active: true, id: "a" } },
+    });
+    try {
+      app.stdin.feed("\u001b[<2;10;10M");
+      await flush();
+      expect(app.copied).toEqual([]);
+
+      app.stdin.feed("\u001b[1;2C"); // Shift+Right -> select "h"
+      await flush();
+      app.stdin.feed("\u001b[<2;10;10M");
+      await flush();
+      expect(app.copied).toEqual(["h"]);
+
+      app.stdin.feed("\u001b[1;2C"); // Shift+Right -> select "he"
+      await flush();
+      app.stdin.feed("\u001b[<2;10;10M");
+      await flush();
+      expect(app.copied).toEqual(["h", "he"]);
     } finally {
       app.instance.unmount();
       await app.instance.waitUntilExit();
