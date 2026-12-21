@@ -87,6 +87,7 @@ export async function surfaceOptions(
     allowWriteTools: parsed.allowApplyPatch && options.durabilityAcceptance === true,
     dangerouslyBypassApprovals: bypassApprovals,
     allowNodeExec: parsed.allowNodeExec,
+    allowWebSearch: options.allowWebSearch === true,
     ...(mcpTools.length === 0 ? {} : { extraTools: mcpTools }),
     ...(options.configuration?.environment ? { environment: options.configuration.environment } : {}),
     ...(options.providerRuntime ? { overrides: options.providerRuntime } : {}),

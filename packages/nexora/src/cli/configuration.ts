@@ -89,6 +89,9 @@ export function readCliConfiguration(
     dangerouslyBypassApprovals: parsed.dangerouslyBypassApprovals,
     ...(parsed.mcpConfigPath === undefined ? {} : { mcpConfigPath: parsed.mcpConfigPath }),
     allowMcpNetwork: parsed.allowMcpNetwork || user?.allowMcpNetwork === true || user?.network_access === true,
+    // Web search is a stricter, invocation-only consent: never inheritable from
+    // user or project configuration and never persisted (ADR-0058).
+    allowWebSearch: parsed.allowWebSearch,
   };
 }
 
@@ -123,6 +126,7 @@ export function parseConfigurationArgs(args: readonly string[]) {
   let metadataLossAcceptance = false;
   let mcpConfigPath: string | undefined;
   let allowMcpNetwork = false;
+  let allowWebSearch = false;
   let dangerouslyBypassApprovals = false;
   const consumed = new Set<string>();
   for (let index = 0; index < args.length; index += 1) {
@@ -149,6 +153,10 @@ export function parseConfigurationArgs(args: readonly string[]) {
       if (consumed.has(arg)) throw new ConfigError();
       consumed.add(arg);
       allowMcpNetwork = true;
+    } else if (arg === "--allow-web-search") {
+      if (consumed.has(arg)) throw new ConfigError();
+      consumed.add(arg);
+      allowWebSearch = true;
     } else if (arg === "-c" || arg === "--config") {
       // Repeatable: the same key given twice keeps the last value.
       const value = args[++index];
@@ -195,6 +203,7 @@ export function parseConfigurationArgs(args: readonly string[]) {
     metadataLossAcceptance,
     mcpConfigPath,
     allowMcpNetwork,
+    allowWebSearch,
     dangerouslyBypassApprovals,
   };
 }

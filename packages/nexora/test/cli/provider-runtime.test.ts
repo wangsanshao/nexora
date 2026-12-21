@@ -161,6 +161,28 @@ describe("createProviderRuntime", () => {
       .toEqual({ outcome: "deny", reasonCode: "write_tool_not_allowed" });
   });
 
+  it("registers web_search/web_fetch only when --allow-web-search is granted", async () => {
+    const input = liveInput();
+    const readOnly = await createProviderRuntime({
+      ...input,
+      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
+    });
+    const readOnlyNames = readOnly.tools.snapshot().entries.map((entry) => entry.name);
+    expect(readOnlyNames).not.toContain("web_search");
+    expect(readOnlyNames).not.toContain("web_fetch");
+
+    const enabled = await createProviderRuntime({
+      ...input,
+      allowWebSearch: true,
+      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
+    });
+    const names = enabled.tools.snapshot().entries.map((entry) => entry.name);
+    expect(names).toContain("web_search");
+    expect(names).toContain("web_fetch");
+    expect(enabled.tools.snapshot().resolve("web_search")).toMatchObject({ sideEffect: "read", backend: { kind: "web-search" } });
+    expect(enabled.tools.snapshot().resolve("web_fetch")).toMatchObject({ sideEffect: "read", backend: { kind: "web-search" } });
+  });
+
   it("rejects missing network consent before touching credential or stream seams", async () => {
     const input = { ...liveInput(), allowModelNetwork: false };
     const credentials = credentialSource();

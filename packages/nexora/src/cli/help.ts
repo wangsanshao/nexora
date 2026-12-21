@@ -23,7 +23,8 @@ const optionsSection = `Options:
   --allow-node-exec  Register the structured node_exec tool (shell:false argv, bounded output/timeout; requires dangerous-host-access and per-call approval)
   --accept-process-crash-durability  Acknowledge the durability tier detected for the state directory (process-crash, or os-crash covering power loss) before write tools run
   --accept-metadata-loss  Acknowledge that file ACL/xattr/timestamps may change when applying a patch
-  --allow-mcp-network  Permit MCP servers reached over HTTP(S) (or persist network_access: true in the user config)`;
+  --allow-mcp-network  Permit MCP servers reached over HTTP(S) (or persist network_access: true in the user config)
+  --allow-web-search  Permit outbound web search/fetch (web_search/web_fetch tools; uses DEEPSEEK_API_KEY; never persisted)`;
 
 const configSection = `Config:
   The user config (~/.nexora/config.jsonc or config.toml) may persist invocation consent

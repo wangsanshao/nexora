@@ -22,6 +22,10 @@ import { createNodeExecTool } from "../adapters/tools/node-exec-tool.js";
 import { createNodeReadFileTool } from "../adapters/tools/node-read-file-tool.js";
 import { createNodeReadUserContentTool } from "../adapters/tools/node-read-user-content-tool.js";
 import { createNodeSearchTextTool } from "../adapters/tools/node-search-text-tool.js";
+import { DeepSeekWebSearchBackend } from "../adapters/web/deepseek-web-search.js";
+import { createWebSearchTool } from "../adapters/tools/web-search-tool.js";
+import { createWebFetchTool } from "../adapters/tools/web-fetch-tool.js";
+import { WebSearchBudget } from "../adapters/tools/web-search-common.js";
 import type { ModelRetryPolicy } from "../application/agent/model-request-retry.js";
 import type { ResolvedConfig } from "../application/config/resolver.js";
 import type { ConfigContextBudget, ConfigModelSelection } from "../application/config/schema.js";
@@ -36,7 +40,7 @@ import { ProductionSideEffectSafetyGate, type SideEffectSafetyGate } from "../ap
 import type { DurabilityCapability } from "../domain/durability.js";
 import { ToolRegistry } from "../application/tools/tool-registry.js";
 import type { JsonObject } from "../domain/json-value.js";
-import { CredentialProviderError, type CredentialFallback, type CredentialProvider } from "../ports/credential-provider.js";
+import { CredentialProviderError, credentialEnvName, type CredentialFallback, type CredentialProvider } from "../ports/credential-provider.js";
 import { ModelProviderError, type ModelProvider } from "../ports/model-provider.js";
 import type { TokenEstimator } from "../ports/token-estimator.js";
 import type { ToolDefinition } from "../application/tools/tool-registry.js";
@@ -88,6 +92,8 @@ export async function createProviderRuntime(input: {
   readonly dangerouslyBypassApprovals?: boolean;
   /** Registers the structured `node_exec` process tool (opt-in; requires dangerous-host-access + on-risk approval). */
   readonly allowNodeExec?: boolean;
+  /** Registers the web_search/web_fetch tools (opt-in; requires --allow-web-search). */
+  readonly allowWebSearch?: boolean;
   /** Tools assembled outside the built-ins, such as MCP servers. */
   readonly extraTools?: readonly ToolDefinition[];
   /** User home directory for read_user_content; defaults to the process home. */
@@ -237,6 +243,18 @@ export async function createProviderRuntime(input: {
       cwd: input.cwd,
       backend: new ExecaProcessExecBackend(),
     }));
+  }
+  if (input.allowWebSearch === true) {
+    // Web search reuses the DeepSeek key (or `providers.deepseek.credential.env`)
+    // independently of the model provider: zero extra registration (ADR-0058).
+    const environment = input.environment ?? process.env;
+    const deepseekEntry = effective.providers?.["deepseek"];
+    const envName = deepseekEntry?.credential?.env ?? credentialEnvName("deepseek");
+    const credentialProvider = new SafeCredentialProvider({ env: environment, envNames: { deepseek: envName } });
+    const backend = new DeepSeekWebSearchBackend({ credentialProvider, credentialRef: "deepseek" });
+    const budget = new WebSearchBudget({ maxSearch: 5, maxFetch: 10 });
+    tools.register(createWebSearchTool({ backend, budget }));
+    tools.register(createWebFetchTool({ backend, budget }));
   }
   for (const tool of input.extraTools ?? []) tools.register(tool);
   assertNotAborted(input.signal);

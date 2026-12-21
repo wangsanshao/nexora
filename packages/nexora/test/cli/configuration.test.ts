@@ -260,6 +260,19 @@ describe("provider configuration and invocation-only consent", () => {
     expect(() => read(options)).toThrow(ConfigError);
   });
 
+  it("treats --allow-web-search as an invocation-only consent, never persisted or config-settable", () => {
+    const options = fixture();
+    expect(read(options).allowWebSearch).toBe(false);
+    const allowed = read(options, ["--allow-web-search"]);
+    expect(allowed.allowWebSearch).toBe(true);
+    expect(allowed.config).not.toHaveProperty("allowWebSearch");
+    expect(allowed.origins).not.toHaveProperty("allowWebSearch");
+    // A project config cannot grant it: the key is rejected by the schema, and
+    // the flag never survives into `configuration.args`.
+    writeConfig(options.workspaceRoot, { allowWebSearch: true });
+    expect(() => read(options)).toThrow(ConfigError);
+  });
+
   it.each(["", "OPENAI", " openai", "openai\n", "unsupported-secret-fixture"])("rejects invalid env provider even under a valid CLI override (%j)", (provider) => {
     const options = fixture();
     options.environment.NEXORA_PROVIDER = provider;

@@ -36,6 +36,8 @@ export interface CliRunOptions {
   readonly mcpConfigPath?: string;
   /** Per-invocation consent for MCP servers reached over the network. */
   readonly allowMcpNetwork?: boolean;
+  /** Per-invocation consent for outbound web search/fetch (never persisted). */
+  readonly allowWebSearch?: boolean;
   /** Internal composition seam for offline tests of `mcp login` (timeout, browser launcher). */
   readonly mcpLogin?: McpLoginOverrides;
   /** Set by the invocation wrapper for MCP client identity. */

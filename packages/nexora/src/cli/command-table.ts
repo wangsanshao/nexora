@@ -310,6 +310,9 @@ export function prepareCommand(
           dangerouslyBypassApprovals: configuration.dangerouslyBypassApprovals,
           ...(configuration.mcpConfigPath ? { mcpConfigPath: configuration.mcpConfigPath } : {}),
           allowMcpNetwork: options.allowMcpNetwork === true || configuration.allowMcpNetwork,
+          // Invocation-only: strictly CLI-flag driven, never persisted and never
+          // inheritable from a caller or configuration.
+          allowWebSearch: configuration.allowWebSearch,
         },
       };
     }
