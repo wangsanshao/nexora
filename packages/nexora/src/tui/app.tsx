@@ -1093,6 +1093,14 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       void session.openPicker();
       return;
     }
+    // Ctrl+V attaches a clipboard image while the composer owns the keyboard.
+    // Text paste stays on Ink's bracketed-paste channel (usePaste), and no
+    // overlay (modals/pickers/approval/tool focus return above) or slash
+    // candidate list may be open when the chord fires.
+    if (key.ctrl && (input === "v" || input === "V" || input === "\u0016")) {
+      if (suggestions.length === 0) void session.pasteImage?.();
+      return;
+    }
     if (key.tab && key.shift) {
       session.toggleBypass?.();
       return;
@@ -1396,7 +1404,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     threadId: view.threadId,
     usage: view.usage,
   });
-  const statusHint = view.running ? "Ctrl+C interrupts" : "Enter sends · Shift+Enter newline · Ctrl+R resume · /model · /attach <path> · /help · Ctrl+G browse";
+  const statusHint = view.running ? "Ctrl+C interrupts" : "Enter sends · Shift+Enter newline · Ctrl+V paste image · Ctrl+R resume · /model · /attach <path> · /help · Ctrl+G browse";
   const skippedToolsHint = view.skippedTools.length === 0 ? [] : [`${view.skippedTools.length} tools skipped (snapshot limit)`];
   const statusLineText = modalStatus ?? [...skippedToolsHint, ...statusItems, statusHint].join(" · ");
 

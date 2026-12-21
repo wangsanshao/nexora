@@ -69,6 +69,8 @@ describe("buildWelcomeLines", () => {
     expect(text).toContain("not an OS sandbox");
     expect(text).toContain("prompts and read files go to deepseek");
     expect(text).toContain("/model");
+    expect(text).toContain("Ctrl+V");
+    expect(text).toContain("/paste-image");
     expect(text).toContain("Ctrl+R");
   });
 

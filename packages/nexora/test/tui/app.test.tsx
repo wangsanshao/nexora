@@ -672,6 +672,84 @@ describe("TuiApp", () => {
     app.unmount();
   });
 
+  describe("Ctrl+V clipboard image paste", () => {
+    const ctrlV = "\u0016";
+
+    it("attaches a clipboard image once per Ctrl+V without touching composer text", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("hi");
+      await flush();
+      app.stdin.write(ctrlV);
+      await flush();
+      expect(session.pastedImages).toEqual(["clipboard"]);
+      expect(session.submissions).toEqual([]);
+      expect(app.lastFrame()).toContain("> hi▌");
+      expect(app.lastFrame()).toContain("attachments: 1 image(s) · [Image #1]");
+      app.unmount();
+    });
+
+    it("keeps bracketed text paste on usePaste and leaves the clipboard untouched", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("\u001b[200~pasted text\u001b[201~");
+      await flush();
+      expect(app.lastFrame()).toContain("> pasted text▌");
+      expect(session.pastedImages).toEqual([]);
+      expect(session.submissions).toEqual([]);
+      app.unmount();
+    });
+
+    it("does not trigger while a modal, picker or tool focus owns the keyboard", async () => {
+      const overlays: Array<[string, Partial<TuiSessionView>]> = [
+        ["approval", { approval: { title: "approval · read_file (read)", target: null } as TuiApprovalRequest }],
+        ["resume picker", { picker: { items: [], index: 0 } }],
+        ["model picker", { modelPicker: { items: [], index: 0 } }],
+        ["help", { help: ["Help"] }],
+        ["mcp panel", { mcpPanel: [] }],
+        ["rule panel", { rulePanel: [] }],
+        ["skill picker", { skillPicker: { items: [], index: 0 } }],
+        ["permissions picker", { permissionsPicker: { items: permissionTiers, index: 0 } }],
+        ["tool focus", { toolFocus: { active: true, id: null } }],
+      ];
+      for (const [label, view] of overlays) {
+        const { instance, session, stdin } = renderTerminal(baseView(view), 80);
+        stdin.feed(ctrlV);
+        await flush();
+        expect(session.pastedImages, label).toEqual([]);
+        instance.unmount();
+      }
+    });
+
+    it("does not trigger while slash candidates are open", async () => {
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/");
+      await flush();
+      expect(app.lastFrame()).toContain("> /model");
+      app.stdin.write(ctrlV);
+      await flush();
+      expect(session.pastedImages).toEqual([]);
+      expect(app.lastFrame()).toContain("> /▌");
+      app.unmount();
+    });
+
+    it("does not crash when the session exposes no pasteImage", async () => {
+      const session = new FakeSession(baseView());
+      Object.defineProperty(session, "pasteImage", { value: undefined });
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write(ctrlV);
+      await flush();
+      expect(session.submissions).toEqual([]);
+      expect(app.lastFrame()).toContain("Enter sends");
+      app.unmount();
+    });
+  });
+
   it("submits a pasted chunk that ends with a newline", async () => {
     const session = new FakeSession(baseView());
     const app = render(<TuiApp session={session} onExit={() => undefined} />);
@@ -822,7 +900,7 @@ describe("TuiApp", () => {
     app.stdin.write("\u001b");
     await flush();
     expect(app.lastFrame()).not.toContain("resume · 2 thread(s)");
-    expect(app.lastFrame()).toContain("ready · scripted-chat · Enter sends · Shift+Enter newline · Ctrl+R resume · /model · /attach <path>");
+    expect(app.lastFrame()).toContain("ready · scripted-chat · Enter sends · Shift+Enter newline · Ctrl+V paste image");
     app.unmount();
   });
 
@@ -1038,7 +1116,7 @@ describe("TuiApp", () => {
     const frame = stripAnsi(stdout.frames.at(-1) ?? "");
     expect(frame).toContain("scripted-chat · scripted · 20%");
     // The key hints stay last so discoverability does not depend on the order.
-    expect(frame).toContain("Enter sends · Shift+Enter newline · Ctrl+R resume");
+    expect(frame).toContain("Enter sends · Shift+Enter newline · Ctrl+V paste image · Ctrl+R resume");
   });
 
   describe("startup card and composer", () => {
