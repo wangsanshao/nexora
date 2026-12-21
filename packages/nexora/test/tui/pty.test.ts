@@ -94,6 +94,28 @@ function expectCtrlCExit(exit: PtyExit): void {
   }
 }
 
+/**
+ * Stops the TUI child and removes its state directory. On Windows an open
+ * SQLite handle keeps `projection.sqlite` locked with EBUSY until the child
+ * process has actually exited; `term.kill()` only starts that teardown, so
+ * cleanup must await the exit and still retry transient unlink errors.
+ */
+async function stopAndRemoveStateRoot(
+  term: IPty,
+  exited: Promise<PtyExit>,
+  hasExited: () => boolean,
+  stateRoot: string,
+): Promise<void> {
+  if (!hasExited()) {
+    term.kill();
+    await Promise.race([
+      exited,
+      new Promise<void>((resolve) => setTimeout(resolve, 5_000)),
+    ]);
+  }
+  rmSync(stateRoot, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+}
+
 interface PtyHarness {
   readonly term: IPty;
   readonly stateRoot: string;
@@ -198,7 +220,7 @@ function spawnTui(columns: number, configured = false, prepare?: (home: string) 
     },
     dispose() {
       if (readExit() === null) term.kill();
-      rmSync(stateRoot, { recursive: true, force: true });
+      rmSync(stateRoot, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
     },
   };
 }
@@ -397,7 +419,15 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
   // which does not exercise the pty's byte delivery or Ink's chunked escape
   // parser; this test writes the real bytes through node-pty and asserts the
   // bypass warning line appears, so the macOS iTerm/Terminal path is covered.
-  it("toggles the approval bypass with a real Shift+Tab (ESC[Z) sequence", async () => {
+  // On Windows ConPTY (observed on Node 22.13.1; Node 24 happened to pass) does
+  // not reliably deliver the ESC[Z sequence to the TUI, so the warning line
+  // never renders and the case times out at the 30s test limit. Like the plain
+  // Tab and Ctrl+G/BEL cases in this file, this is a ConPTY input-delivery
+  // limit, not a nexora bug: the Shift+Tab handling is covered
+  // platform-independently by the app.test.tsx cases "toggles bypass with
+  // Shift+Tab and shows the warning indicator" and "Shift+Tab toggles bypass
+  // instead of completing a slash command, while plain Tab still completes".
+  it.skipIf(process.platform === "win32")("toggles the approval bypass with a real Shift+Tab (ESC[Z) sequence", async () => {
     const harness = spawnTui(100);
     try {
       await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
@@ -535,8 +565,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
 
       expectCtrlCExit(await sendCtrlC(term, exited));
     } finally {
-      if (exitRecord === null) term.kill();
-      rmSync(stateRoot, { recursive: true, force: true });
+      await stopAndRemoveStateRoot(term, exited, () => exitRecord !== null, stateRoot);
     }
   });
 
@@ -628,8 +657,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
 
       expectCtrlCExit(await sendCtrlC(term, exited));
     } finally {
-      if (exitRecord === null) term.kill();
-      rmSync(stateRoot, { recursive: true, force: true });
+      await stopAndRemoveStateRoot(term, exited, () => exitRecord !== null, stateRoot);
     }
   });
 

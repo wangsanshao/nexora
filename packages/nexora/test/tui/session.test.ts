@@ -414,7 +414,14 @@ describe("TuiSession", () => {
     }
   }, 30_000);
 
-  it("auto-approves tool calls while bypass is on", async () => {
+  // apply_patch requires POSIX directory fsync (ADR-0031), which Windows does
+  // not support; every apply_patch adapter/CLI suite is already gated off on
+  // win32 via `describe.runIf(process.platform !== "win32")`. On Windows the
+  // write tool therefore fails before commit and the card stays "error". The
+  // bypass auto-approval itself is platform-independent and covered by
+  // bypass-approval-switch.test.ts plus the TUI toggle/picker tests, while the
+  // POSIX run keeps the end-to-end apply_patch auto-approval coverage.
+  it.skipIf(process.platform === "win32")("auto-approves tool calls while bypass is on", async () => {
     const workspace = tempRoot();
     const target = path.join(workspace, "a.txt");
     writeFileSync(target, "hello\nworld\n");
