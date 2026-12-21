@@ -21,6 +21,7 @@
     "spike:sqlite": "tsc -p spikes/sqlite/tsconfig.json && node ./.cache/spikes/sqlite/run-spike.js",
     "spike:ink": "tsc -p spikes/ink/tsconfig.json && node ./.cache/spikes/ink/run-spike.js",
     "spike:ink-cell-diff": "tsc -p spikes/ink-cell-diff/tsconfig.json && node ./.cache/spikes/ink-cell-diff/run-spike.js",
+    "spike:osc8": "tsc -p spikes/osc8/tsconfig.json && node ./.cache/spikes/osc8/run-spike.js",
     "spike:execa": "tsc -p spikes/execa/tsconfig.json && node ./.cache/spikes/execa/run-spike.js",
     "spike:openai": "tsc -p spikes/openai/tsconfig.json && node ./.cache/spikes/openai/run-spike.js",
     "spike:lock-fencing": "tsc -p spikes/lock-fencing/tsconfig.json && node ./.cache/spikes/lock-fencing/run-spike.js",
