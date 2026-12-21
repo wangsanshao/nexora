@@ -78,6 +78,71 @@ function scrollSession(entries: readonly TuiEntry[]) {
   return { session, view: () => view };
 }
 
+/** Stateful drag-selection session with a clipboard spy and notice feedback. */
+function dragSession(
+  entries: readonly TuiEntry[],
+  overrides: Partial<TuiSessionView> = {},
+) {
+  let view = baseView({ entries, ...overrides });
+  const listeners = new Set<() => void>();
+  const copied: string[] = [];
+  const emit = (): void => {
+    for (const listener of listeners) listener();
+  };
+  const session = {
+    view: () => view,
+    onChange: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    scrollTranscript: (delta: number) => {
+      view = { ...view, scrollOffset: Math.max(0, view.scrollOffset + delta) };
+      emit();
+    },
+    copyText: async (text: string) => {
+      copied.push(text);
+      view = { ...view, notice: { text: "Copied to clipboard", tone: "success" } };
+      emit();
+      return { status: "ok" };
+    },
+    submit: () => undefined,
+    interrupt: () => undefined,
+    approve: () => undefined,
+    deny: () => undefined,
+    openPicker: () => undefined,
+    movePicker: () => false,
+    closePicker: () => undefined,
+    confirmPicker: () => false,
+    close: () => undefined,
+  } as unknown as TuiSessionPort;
+  return { session, copied, view: () => view };
+}
+
+async function mountMouseApp(
+  entries: readonly TuiEntry[],
+  options: { readonly columns?: number; readonly rows?: number; readonly overrides?: Partial<TuiSessionView> } = {},
+) {
+  const env = dragSession(entries, options.overrides ?? {});
+  const stdout = new FakeStdout(options.columns ?? 80);
+  stdout.rows = options.rows ?? 24;
+  const stdin = new FakeStdin();
+  const stderr = new FakeStdout(options.columns ?? 80);
+  const instance = renderInk(
+    <TuiApp session={env.session} onExit={() => undefined} />,
+    {
+      exitOnCtrlC: false,
+      interactive: true,
+      patchConsole: false,
+      stdin: stdin as unknown as NodeJS.ReadStream,
+      stdout: stdout as unknown as NodeJS.WriteStream,
+      stderr: stderr as unknown as NodeJS.WriteStream,
+    },
+  );
+  await instance.waitUntilRenderFlush();
+  await flush();
+  return { ...env, stdin, stdout, instance };
+}
+
 describe("parseMouseSequence", () => {
   it("parses a wheel-up press, with or without the leading ESC", () => {
     expect(parseMouseSequence("[<64;10;20M")).toEqual({ button: 64, x: 10, y: 20, kind: "press" });
@@ -197,6 +262,135 @@ describe("TuiApp mouse scrolling", () => {
     instance.unmount();
     await instance.waitUntilExit();
     instance.cleanup();
+  });
+});
+
+describe("TuiApp mouse drag selection", () => {
+  it("selects with press, motion and release and copies once on release", async () => {
+    const app = await mountMouseApp([agent("a", "hello world")]);
+    try {
+      // Transcript starts on terminal row 3 (header + separator). Agent text
+      // starts at column 3 after the two-column `  ` prefix.
+      app.stdin.feed("\u001b[<0;3;3M");
+      app.stdin.feed("\u001b[<32;7;3M");
+      await flush();
+      expect(app.copied).toEqual([]);
+
+      app.stdin.feed("\u001b[<0;7;3m");
+      await flush();
+      expect(app.copied).toEqual(["hello"]);
+      expect(app.stdout.frames.map((frame) => stripAnsi(frame)).join("")).toContain("! Copied to clipboard");
+    } finally {
+      app.instance.unmount();
+      await app.instance.waitUntilExit();
+      app.instance.cleanup();
+    }
+  });
+
+  it("maps scrolled coordinates using scrollOffset", async () => {
+    const entries = Array.from({ length: 8 }, (_, index) => agent(`a${index}`, `m${index}`));
+    const app = await mountMouseApp(entries, { rows: 18 });
+    try {
+      // One wheel notch scrolls up by scrollSpeed (3) rows; viewport row 1 then
+      // shows `m1`, not the newest `m4` or top `m0`.
+      app.stdin.feed("\u001b[<64;10;20M");
+      await flush();
+      expect(app.view().scrollOffset).toBe(3);
+
+      app.stdin.feed("\u001b[<0;3;3M");
+      app.stdin.feed("\u001b[<32;4;3M");
+      app.stdin.feed("\u001b[<0;4;3m");
+      await flush();
+      expect(app.copied).toEqual(["m1"]);
+    } finally {
+      app.instance.unmount();
+      await app.instance.waitUntilExit();
+      app.instance.cleanup();
+    }
+  });
+
+  it("reserves the scrollbar column when mapping wrapped rows", async () => {
+    // With two entries a one-column scrollbar shows, so content wraps at 9
+    // columns: row 1 is `  0123456`, row 2 starts with `7`.
+    const app = await mountMouseApp([
+      agent("a", "0123456789"),
+      agent("b", "x"),
+    ], { columns: 10 });
+    try {
+      app.stdin.feed("\u001b[<0;1;4M");
+      app.stdin.feed("\u001b[<0;1;4m");
+      await flush();
+      expect(app.copied).toEqual(["7"]);
+    } finally {
+      app.instance.unmount();
+      await app.instance.waitUntilExit();
+      app.instance.cleanup();
+    }
+  });
+
+  it("selects across entries and rows", async () => {
+    const app = await mountMouseApp([agent("a", "alpha"), agent("b", "beta")]);
+    try {
+      app.stdin.feed("\u001b[<0;3;3M");
+      app.stdin.feed("\u001b[<32;5;4M");
+      app.stdin.feed("\u001b[<0;5;4m");
+      await flush();
+      expect(app.copied).toEqual(["alpha\nbet"]);
+    } finally {
+      app.instance.unmount();
+      await app.instance.waitUntilExit();
+      app.instance.cleanup();
+    }
+  });
+
+  it("does not copy an empty selection", async () => {
+    const app = await mountMouseApp([agent("a", "hi")]);
+    try {
+      // Column 1 is only the prefix chrome; releasing on the same cell selects
+      // no source text.
+      app.stdin.feed("\u001b[<0;1;3M");
+      app.stdin.feed("\u001b[<0;1;3m");
+      await flush();
+      expect(app.copied).toEqual([]);
+    } finally {
+      app.instance.unmount();
+      await app.instance.waitUntilExit();
+      app.instance.cleanup();
+    }
+  });
+
+  it("ignores non-left buttons and wheel releases", async () => {
+    const app = await mountMouseApp([agent("a", "hello")]);
+    try {
+      app.stdin.feed("\u001b[<2;3;3M");
+      app.stdin.feed("\u001b[<2;7;3m");
+      app.stdin.feed("\u001b[<64;3;3m");
+      await flush();
+      expect(app.copied).toEqual([]);
+    } finally {
+      app.instance.unmount();
+      await app.instance.waitUntilExit();
+      app.instance.cleanup();
+    }
+  });
+
+  it.each([
+    { label: "a modal dialog", overrides: { help: ["help line"] } },
+    { label: "keyboard tool focus", overrides: { toolFocus: { active: true, id: null } } },
+    { label: "a running Turn", overrides: { running: true, status: "sampling" as const } },
+  ])("ignores drag selection while $label is active", async ({ overrides }) => {
+    const app = await mountMouseApp([agent("a", "hello")], { overrides });
+    try {
+      app.stdin.feed("\u001b[<0;3;3M");
+      app.stdin.feed("\u001b[<32;7;3M");
+      app.stdin.feed("\u001b[<0;7;3m");
+      await flush();
+      expect(app.copied).toEqual([]);
+    } finally {
+      app.instance.unmount();
+      await app.instance.waitUntilExit();
+      app.instance.cleanup();
+    }
   });
 });
 

@@ -2,6 +2,7 @@ import type { AgentClient } from "../application/client/agent-client.js";
 import type { AgentStreamDelta } from "../application/agent/stream-delta.js";
 import { copyImageInputs } from "../application/agent/image-input.js";
 import { createClipboardImageReader, type ClipboardImageOutcome } from "../adapters/images/clipboard-image-reader.js";
+import { createClipboardWriter, type ClipboardWriteOutcome } from "../adapters/terminal/clipboard-writer.js";
 import { ImageFileError, readImageFiles } from "../adapters/images/node-image-file-reader.js";
 import { emptyCommandCatalog as emptyCatalog } from "../application/commands/catalog.js";
 import type { CommandRuntime } from "../application/commands/invoke.js";
@@ -219,6 +220,8 @@ export interface TuiSessionOptions {
   readonly readImages?: (paths: readonly string[]) => readonly { readonly content: Uint8Array }[];
   /** Test seam: reads an image off the OS clipboard; defaults to osascript/xclip/wl-paste. */
   readonly readClipboardImage?: () => Promise<ClipboardImageOutcome>;
+  /** Test seam: writes text to the OS clipboard; defaults to pbcopy/wl-copy/xclip/clip.exe + OSC 52. */
+  readonly writeClipboard?: (text: string) => Promise<ClipboardWriteOutcome>;
   /** Runtime approval bypass switch; absent means Shift+Tab is unavailable. */
   readonly bypass?: BypassApprovalSwitch;
 }
@@ -399,6 +402,7 @@ export class TuiSession {
   #flushPending = false;
   readonly #readImages: (paths: readonly string[]) => readonly { readonly content: Uint8Array }[];
   readonly #readClipboardImage: () => Promise<ClipboardImageOutcome>;
+  readonly #writeClipboard: (text: string) => Promise<ClipboardWriteOutcome>;
   #attachmentPaths: readonly string[] = [];
   #attachments: readonly { readonly name: string; readonly content: Uint8Array }[] = [];
   /** Clipboard images, kept apart from paths so a later `/attach` re-read never loses them. */
@@ -413,6 +417,7 @@ export class TuiSession {
     this.#rules = [...(options.rules ?? [])].sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
     this.#readImages = options.readImages ?? defaultReadImages;
     this.#readClipboardImage = options.readClipboardImage ?? createClipboardImageReader();
+    this.#writeClipboard = options.writeClipboard ?? createClipboardWriter();
     this.#deltaScheduler = options.deltaScheduler ?? createTimerScheduler(options.notifyIntervalMs ?? defaultNotifyIntervalMs);
     this.#scrollSpeed = options.scrollSpeed ?? defaultScrollSpeed;
     this.#approvalUnsubscribe = this.#options.approval?.onChange(() => this.#notify()) ?? null;
@@ -1089,6 +1094,38 @@ export class TuiSession {
     if (this.#closed) return;
     this.#notice = { text: message, tone };
     this.#notify();
+  }
+
+  /**
+   * Copies selected transcript text to the clipboard and reports the outcome
+   * through the existing notice line. Empty selections are ignored without
+   * touching the clipboard. Returns the adapter outcome, or null when skipped.
+   */
+  async copyText(text: string): Promise<ClipboardWriteOutcome | null> {
+    if (this.#closed || text.length === 0) return null;
+    let outcome: ClipboardWriteOutcome;
+    try {
+      outcome = await this.#writeClipboard(text);
+    } catch {
+      outcome = { status: "failed" };
+    }
+    if (this.#closed) return outcome;
+    switch (outcome.status) {
+      case "ok":
+        this.#notice = { text: "Copied to clipboard", tone: "success" };
+        break;
+      case "no_command":
+        this.#notice = { text: `Install ${outcome.program} to copy to the clipboard`, tone: "warning" };
+        break;
+      case "unsupported_platform":
+        this.#notice = { text: "Clipboard copy is not supported on this platform", tone: "warning" };
+        break;
+      case "failed":
+        this.#notice = { text: "Clipboard could not be written", tone: "danger" };
+        break;
+    }
+    this.#notify();
+    return outcome;
   }
 
   /**

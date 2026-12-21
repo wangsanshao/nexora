@@ -58,6 +58,8 @@ import {
   type TuiRenderDiagnostics,
 } from "./render-diagnostics.js";
 import {
+  MOUSE_BUTTON_LEFT,
+  MOUSE_MOTION,
   MOUSE_REPORT_DISABLE,
   MOUSE_REPORT_ENABLE,
   MOUSE_WHEEL_DOWN,
@@ -65,6 +67,17 @@ import {
   parseMouseSequence,
   type TuiMouseEvent,
 } from "./mouse.js";
+import {
+  buildTranscriptLayout,
+  IDLE_DRAG_SELECTION,
+  reduceDragSelection,
+  screenToAnchor,
+  selectionText,
+  type DragSelectionState,
+  type SelectionPoint,
+  type SelectionRow,
+  type TranscriptLayout,
+} from "./selection.js";
 
 /** Semantic tones map onto terminal colours Ink/chalk actually know. */
 const toneColors: Readonly<Record<TuiTone, string | undefined>> = Object.freeze({
@@ -99,6 +112,66 @@ const VIEWPORT_SAFETY_ROWS = 4;
 
 /** Indent applied to a tool entry's diff details and output preview lines. */
 const BODY_INDENT = "    ";
+
+/**
+ * Terminal row where the transcript viewport begins (1-based): the header and
+ * its separator occupy rows 1-2. SGR mouse reports carry terminal coordinates,
+ * so drag selection subtracts these chrome rows before mapping to the layout.
+ */
+const TRANSCRIPT_TOP_ROW = 3;
+
+interface SelectionHighlightRange {
+  readonly fromColumn: number;
+  readonly toColumn: number;
+}
+
+/** Selected inclusive column range on one viewport row, or null when unselected. */
+function selectionRangeForRow(
+  selection: DragSelectionState,
+  row: number,
+  columns: number,
+): SelectionHighlightRange | null {
+  if (selection.phase === "idle" || selection.anchor === null || selection.current === null) return null;
+  let start = selection.anchor;
+  let end = selection.current;
+  if (start.row > end.row || (start.row === end.row && start.col > end.col)) {
+    const swap = start;
+    start = end;
+    end = swap;
+  }
+  if (row < start.row || row > end.row) return null;
+  return {
+    fromColumn: row === start.row ? start.col : 1,
+    toColumn: row === end.row ? end.col : columns,
+  };
+}
+
+interface SelectionRowSegment {
+  readonly text: string;
+  readonly selected: boolean;
+}
+
+/** Splits one layout row into contiguous inverse/normal segments for rendering. */
+function selectionRowSegments(
+  row: SelectionRow,
+  range: SelectionHighlightRange | null,
+): readonly SelectionRowSegment[] {
+  if (range === null) {
+    return row.cells.length === 0 ? [] : [{ text: row.cells.map((cell) => cell.char).join(""), selected: false }];
+  }
+  const segments: SelectionRowSegment[] = [];
+  for (const cell of row.cells) {
+    const cellEnd = cell.col + Math.max(1, cell.width) - 1;
+    const selected = cellEnd >= range.fromColumn && cell.col <= range.toColumn;
+    const last = segments[segments.length - 1];
+    if (last !== undefined && last.selected === selected) {
+      segments[segments.length - 1] = { text: last.text + cell.char, selected };
+    } else {
+      segments.push({ text: cell.char, selected });
+    }
+  }
+  return segments;
+}
 
 /** A cleared composer; shared so every reset lands on the same shape. */
 const EMPTY_COMPOSER: ComposerState = Object.freeze({ text: "", cursor: 0 });
@@ -181,6 +254,8 @@ export interface TuiSessionPort {
   detachImages?(): void;
   /** Reads an image off the OS clipboard; optional so read-only render fakes stay small. */
   pasteImage?(): Promise<void> | void;
+  /** Copies selected transcript text to the clipboard; optional so read-only render fakes stay small. */
+  copyText?(text: string): Promise<unknown> | void;
   close(): Promise<void> | void;
   onChange(listener: () => void): () => void;
 }
@@ -737,6 +812,13 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   // Maximum scrollable rows this frame (total rows - viewport budget), so wheel
   // and PgUp can clamp without recomputing line heights in the key handler.
   const maxScrollRef = useRef(0);
+  // Mouse drag selection lives in viewport coordinates (1-based row/col inside
+  // the transcript layout). The ref is the source of truth for rapid SGR events;
+  // state triggers the inverse highlight repaint.
+  const dragSelectionRef = useRef<DragSelectionState>(IDLE_DRAG_SELECTION);
+  const [dragSelection, setDragSelection] = useState<DragSelectionState>(IDLE_DRAG_SELECTION);
+  // Layout for the visible transcript, shared by drag mapping and highlight rendering.
+  const transcriptLayoutRef = useRef<TranscriptLayout | null>(null);
   // The cursor blink is the one thing that is time-driven: a low-frequency clock
   // re-renders an idle composer so the glyph keeps toggling. Colour off needs no
   // clock (steady block), and the spinner above stays frame-driven.
@@ -816,18 +898,67 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   };
 
   // Wheel / touchpad scroll the transcript history; the release half of a wheel
-  // report carries no action, and any other button is ignored this round (a
-  // scrollbar click/drag is not implemented yet).
+  // report carries no action. Left-button press/motion/release drives transcript
+  // drag selection (ignored while a modal / keyboard focus / Turn owns the
+  // surface), and any other button is ignored.
   const handleMouseEvent = (event: TuiMouseEvent): void => {
-    if (event.kind !== "press") return;
     const speed = view.scrollSpeed;
-    if (event.button === MOUSE_WHEEL_UP) {
+    if (event.kind === "press" && event.button === MOUSE_WHEEL_UP) {
       if (view.scrollOffset < maxScrollRef.current) {
         session.scrollTranscript?.(Math.min(speed, maxScrollRef.current - view.scrollOffset));
       }
-    } else if (event.button === MOUSE_WHEEL_DOWN) {
-      session.scrollTranscript?.(-speed);
+      return;
     }
+    if (event.kind === "press" && event.button === MOUSE_WHEEL_DOWN) {
+      session.scrollTranscript?.(-speed);
+      return;
+    }
+    if (event.button >= 64) return;
+    const layout = transcriptLayoutRef.current;
+    if (layout === null) return;
+    // Modal dialogs and keyboard browsing share the surface; a running Turn
+    // also disables selection so drags cannot race the streaming transcript.
+    if (modalOpen || view.running) return;
+    const isLeft = (event.button & 64) === 0 && (event.button & 3) === MOUSE_BUTTON_LEFT;
+    if (!isLeft) return;
+
+    const motion = (event.button & MOUSE_MOTION) !== 0;
+    const point: SelectionPoint = {
+      row: event.y - TRANSCRIPT_TOP_ROW + 1,
+      col: event.x,
+    };
+    if (event.kind === "press" && !motion) {
+      // A new press must land inside the transcript viewport (and on a row that
+      // maps to source text) to start a selection; clicks on chrome or the
+      // scrollbar only clear any previous highlight.
+      const inViewport =
+        point.row >= 1
+        && point.row <= layout.rows.length
+        && point.col >= 1
+        && point.col <= layout.columns
+        && screenToAnchor(layout, point) !== null;
+      if (!inViewport) {
+        if (dragSelectionRef.current.phase !== "idle") {
+          dragSelectionRef.current = IDLE_DRAG_SELECTION;
+          setDragSelection(IDLE_DRAG_SELECTION);
+        }
+        return;
+      }
+    }
+    const viewportEvent: TuiMouseEvent = { ...event, x: point.col, y: point.row };
+    const next = reduceDragSelection(dragSelectionRef.current, viewportEvent);
+    if (next === dragSelectionRef.current) return;
+    dragSelectionRef.current = next;
+    setDragSelection(next);
+    if (next.phase !== "done" || next.anchor === null || next.current === null) return;
+    const text = selectionText(layout, next.anchor, next.current);
+    if (text.length === 0) {
+      // Empty selections do not touch the clipboard and leave no highlight.
+      dragSelectionRef.current = IDLE_DRAG_SELECTION;
+      setDragSelection(IDLE_DRAG_SELECTION);
+      return;
+    }
+    void session.copyText?.(text);
   };
 
   useInput((input, key) => {
@@ -1222,10 +1353,12 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const chromeRows = chromeRowCount(view, composer, composerCursorGlyph, modalOpen, suggestions, slashIndex, columns, usageBar, usageLine, compactionLine);
   let visibleEntries = view.entries;
   let maxScrollLines = 0;
+  let transcriptBudget: number | undefined;
   if (terminalRows !== undefined && view.entries.length > 0) {
     // One extra row is reserved for the jump-to-bottom hint so the scrollable
     // range stays stable whether or not the hint is currently visible.
     const budget = terminalRows - chromeRows - VIEWPORT_SAFETY_ROWS - 1;
+    transcriptBudget = budget;
     if (view.toolFocus.active && view.toolFocus.id !== null) {
       // Tool focus owns the viewport: anchor the focused entry at the top and
       // show what follows within budget, so navigation never points at an
@@ -1241,6 +1374,18 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     maxScrollLines = Math.max(0, totalLines - Math.max(1, budget));
   }
   maxScrollRef.current = maxScrollLines;
+
+  // The same viewport layout used for mouse coordinate mapping and inverse
+  // selection rendering; windowing and scroll offset stay in lockstep with the
+  // entries rendered above.
+  const transcriptLayout = useMemo(
+    () => buildTranscriptLayout(view.entries, {
+      columns: transcriptColumns,
+      ...(transcriptBudget === undefined ? {} : { maxRows: transcriptBudget, offsetLines: view.scrollOffset }),
+    }),
+    [view.entries, transcriptColumns, transcriptBudget, view.scrollOffset],
+  );
+  transcriptLayoutRef.current = transcriptLayout;
 
   // Rows the visible transcript occupies this frame; also the scrollbar's height.
   const transcriptRows = visibleEntries.reduce((sum, entry) => sum + entryLineCount(entry, transcriptColumns), 0);
@@ -1264,6 +1409,8 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       estimatedFrameHeight: chromeRows + transcriptRows,
     });
   }
+
+  const selectionLayout = dragSelection.phase !== "idle" && !modalOpen ? transcriptLayout : null;
 
   return (
     <Box flexDirection="column">
@@ -1292,7 +1439,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       )}
       <Box flexDirection="row">
         <Box flexDirection="column" flexGrow={1}>
-          {visibleEntries.map((entry) => {
+          {selectionLayout === null ? visibleEntries.map((entry) => {
             if (entry.kind === "tool_call") {
               const focused = view.toolFocus.active && view.toolFocus.id === entry.id;
               const focusPrefix = view.toolFocus.active ? (focused ? "› " : "  ") : "";
@@ -1339,6 +1486,24 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
                   </Text>
                 ))}
               </Box>
+            );
+          }) : selectionLayout.rows.map((row) => {
+            const entry = row.entryIndex === null ? undefined : view.entries[row.entryIndex];
+            const range = selectionRangeForRow(dragSelection, row.row, selectionLayout.columns);
+            const segments = selectionRowSegments(row, range);
+            const rowStyle = entry === undefined
+              ? {}
+              : entry.kind === "tool_call"
+                ? { ...paint(theme, theme.tone.tool_call), bold: theme.bold.tool_call }
+                : { ...paint(theme, theme.tone[entry.kind]), bold: theme.bold[entry.kind] };
+            return (
+              <Text key={`selection-row-${row.row}`} {...rowStyle}>
+                {segments.length === 0
+                  ? " "
+                  : segments.map((segment, index) => (segment.selected
+                    ? <Text key={`selection-seg-${row.row}-${index}`} inverse>{segment.text}</Text>
+                    : segment.text))}
+              </Text>
             );
           })}
         </Box>
