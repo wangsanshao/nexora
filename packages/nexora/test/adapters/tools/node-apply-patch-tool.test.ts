@@ -351,4 +351,262 @@ describe.runIf(process.platform !== "win32")("createNodeApplyPatchTool", () => {
       backend: { kind: "file", revision: "node-file-patch:v2" },
     });
   });
+
+  it("creates files with temp+rename and supports empty content", async () => {
+    const root = workspace();
+    const tool = createNodeApplyPatchTool({ workspaceRoot: root, cwd: "src" });
+
+    const result = await execute(tool, {
+      changes: [
+        { op: "create", relativePath: "new.txt", content: "created\n" },
+        { op: "create", relativePath: "empty.txt", content: "" },
+      ],
+    }, { signal: new AbortController().signal });
+
+    expect(result).toMatchObject({
+      status: "committed",
+      files: [
+        { op: "create", relativePath: "src/new.txt", outcome: "committed" },
+        { op: "create", relativePath: "src/empty.txt", outcome: "committed" },
+      ],
+    });
+    expect(readFileSync(path.join(root, "src", "new.txt"), "utf8")).toBe("created\n");
+    expect(readFileSync(path.join(root, "src", "empty.txt"), "utf8")).toBe("");
+    expect(statSync(path.join(root, "src", "new.txt")).mode & 0o777).toBe(0o644);
+  });
+
+  it("rejects invalid create targets, parents, size and encoding before writing", async () => {
+    const root = workspace();
+    const tool = createNodeApplyPatchTool({ workspaceRoot: root, cwd: "src" });
+    const signal = new AbortController().signal;
+
+    await expect(execute(tool, { changes: [{ op: "create", relativePath: "a.txt", content: "x" }] }, { signal }))
+      .resolves.toMatchObject({ status: "failed_before_commit", error: { code: "target_exists" } });
+    await expect(execute(tool, { changes: [{ op: "create", relativePath: "missing/new.txt", content: "x" }] }, { signal }))
+      .resolves.toMatchObject({ status: "failed_before_commit", error: { code: "parent_not_found" } });
+    await expect(execute(tool, { changes: [{ op: "create", relativePath: "../../escape.txt", content: "x" }] }, { signal }))
+      .resolves.toMatchObject({ status: "failed_before_commit", error: { code: "path_outside_workspace" } });
+    await expect(execute(tool, { changes: [{ op: "create", relativePath: "bom.txt", content: "\uFEFFx" }] }, { signal }))
+      .resolves.toMatchObject({ error: { code: "bom_not_allowed" } });
+    await expect(execute(tool, { changes: [{ op: "create", relativePath: "nul.txt", content: "a\0b" }] }, { signal }))
+      .resolves.toMatchObject({ error: { code: "binary_not_allowed" } });
+    await expect(execute(tool, { changes: [{ op: "create", relativePath: "surrogate.txt", content: "\ud800" }] }, { signal }))
+      .resolves.toMatchObject({ error: { code: "invalid_utf8" } });
+
+    const small = createNodeApplyPatchTool({ workspaceRoot: root, cwd: "src", maxFileBytes: 8 });
+    await expect(execute(small, { changes: [{ op: "create", relativePath: "too-large.txt", content: "0123456789" }] }, { signal }))
+      .resolves.toMatchObject({ status: "failed_before_commit", error: { code: "postimage_too_large" } });
+    expect(existsSync(path.join(root, "src", "too-large.txt"))).toBe(false);
+    expect(existsSync(path.join(root, ".nexora-patch-registry"))).toBe(false);
+  });
+
+  it("deletes existing files and rejects mismatched or missing targets", async () => {
+    const root = workspace();
+    const tool = createNodeApplyPatchTool({ workspaceRoot: root, cwd: "src" });
+    const signal = new AbortController().signal;
+
+    await expect(execute(tool, { changes: [{ op: "delete", relativePath: "a.txt", expectedSha256: digest("wrong") }] }, { signal }))
+      .resolves.toMatchObject({ status: "failed_before_commit", error: { code: "preimage_mismatch" } });
+    expect(readFileSync(path.join(root, "src", "a.txt"), "utf8")).toBe("hello\nworld\n");
+
+    const result = await execute(tool, { changes: [{ op: "delete", relativePath: "a.txt", expectedSha256: digest("hello\nworld\n") }] }, { signal });
+    expect(result).toMatchObject({ status: "committed", files: [{ op: "delete", relativePath: "src/a.txt", outcome: "committed" }] });
+    expect(existsSync(path.join(root, "src", "a.txt"))).toBe(false);
+
+    await expect(execute(tool, { changes: [{ op: "delete", relativePath: "a.txt", expectedSha256: digest("hello\nworld\n") }] }, { signal }))
+      .resolves.toMatchObject({ status: "failed_before_commit", error: { code: "not_found" } });
+  });
+
+  it("moves files across directories and through same-directory renames", async () => {
+    const root = workspace();
+    mkdirSync(path.join(root, "src", "dest"));
+    const tool = createNodeApplyPatchTool({ workspaceRoot: root, cwd: "src" });
+    const signal = new AbortController().signal;
+
+    const cross = await execute(tool, {
+      changes: [{ op: "move", relativePath: "a.txt", expectedSha256: digest("hello\nworld\n"), destinationPath: "dest/a.txt" }],
+    }, { signal });
+    expect(cross).toMatchObject({
+      status: "committed",
+      files: [{ op: "move", relativePath: "src/a.txt", destinationPath: "src/dest/a.txt", outcome: "committed" }],
+    });
+    expect(existsSync(path.join(root, "src", "a.txt"))).toBe(false);
+    expect(readFileSync(path.join(root, "src", "dest", "a.txt"), "utf8")).toBe("hello\nworld\n");
+
+    const rename = await execute(tool, {
+      changes: [{ op: "move", relativePath: "dest/a.txt", expectedSha256: digest("hello\nworld\n"), destinationPath: "renamed.txt" }],
+    }, { signal });
+    expect(rename).toMatchObject({ status: "committed", files: [{ op: "move", relativePath: "src/dest/a.txt", destinationPath: "src/renamed.txt", outcome: "committed" }] });
+    expect(existsSync(path.join(root, "src", "dest", "a.txt"))).toBe(false);
+    expect(readFileSync(path.join(root, "src", "renamed.txt"), "utf8")).toBe("hello\nworld\n");
+  });
+
+  it("rejects unsafe, conflicting and mismatched move targets", async () => {
+    const root = workspace();
+    writeFileSync(path.join(root, "src", "c.txt"), "move\n");
+    const tool = createNodeApplyPatchTool({ workspaceRoot: root, cwd: "src" });
+    const signal = new AbortController().signal;
+    const hash = digest("move\n");
+
+    await expect(execute(tool, { changes: [{ op: "move", relativePath: "c.txt", expectedSha256: digest("wrong"), destinationPath: "nope.txt" }] }, { signal }))
+      .resolves.toMatchObject({ error: { code: "preimage_mismatch" } });
+    await expect(execute(tool, { changes: [{ op: "move", relativePath: "c.txt", expectedSha256: hash, destinationPath: "a.txt" }] }, { signal }))
+      .resolves.toMatchObject({ error: { code: "target_exists" } });
+    await expect(execute(tool, { changes: [{ op: "move", relativePath: "c.txt", expectedSha256: hash, destinationPath: "../../escape.txt" }] }, { signal }))
+      .resolves.toMatchObject({ error: { code: "path_outside_workspace" } });
+    await expect(execute(tool, { changes: [{ op: "move", relativePath: "c.txt", expectedSha256: hash, destinationPath: "/absolute.txt" }] }, { signal }))
+      .resolves.toMatchObject({ error: { code: "absolute_path_not_allowed" } });
+    await expect(execute(tool, { changes: [{ op: "move", relativePath: "c.txt", expectedSha256: hash, destinationPath: "missing/c.txt" }] }, { signal }))
+      .resolves.toMatchObject({ error: { code: "parent_not_found" } });
+    await expect(execute(tool, {
+      changes: [
+        { op: "move", relativePath: "a.txt", expectedSha256: digest("hello\nworld\n"), destinationPath: "same.txt" },
+        { op: "move", relativePath: "b.txt", expectedSha256: digest("goodbye\nworld\n"), destinationPath: "same.txt" },
+      ],
+    }, { signal })).resolves.toMatchObject({ status: "failed_before_commit", error: { code: "duplicate_target" } });
+    expect(readFileSync(path.join(root, "src", "c.txt"), "utf8")).toBe("move\n");
+  });
+
+  it("applies mixed update, create, delete and move operations atomically with ordered hooks", async () => {
+    const root = workspace();
+    writeFileSync(path.join(root, "src", "c.txt"), "moved\n");
+    mkdirSync(path.join(root, "src", "dest"));
+    const events: string[] = [];
+    const tool = createNodeApplyPatchTool({ workspaceRoot: root, cwd: "src", hooks: {
+      beforeDirectorySync({ directory, phase }) { events.push(`sync:${phase}:${path.relative(root, directory).split(path.sep).join("/")}`); },
+      beforeCommit({ index, op, relativePath }) { events.push(`commit:${index}:${op}:${relativePath}`); },
+      beforePublish({ index, op }) { events.push(`publish:${index}:${op}`); },
+      afterCommit({ index, op }) { events.push(`after:${index}:${op}`); },
+    } });
+
+    const result = await execute(tool, {
+      changes: [
+        { relativePath: "a.txt", expectedSha256: digest("hello\nworld\n"), find: "world", replace: "nexora" },
+        { op: "create", relativePath: "new.txt", content: "new\n" },
+        { op: "delete", relativePath: "b.txt", expectedSha256: digest("goodbye\nworld\n") },
+        { op: "move", relativePath: "c.txt", expectedSha256: digest("moved\n"), destinationPath: "dest/c.txt" },
+      ],
+    }, { signal: new AbortController().signal });
+
+    expect(result).toMatchObject({
+      status: "committed",
+      files: [
+        { op: "update", relativePath: "src/a.txt", outcome: "committed" },
+        { op: "create", relativePath: "src/new.txt", outcome: "committed" },
+        { op: "delete", relativePath: "src/b.txt", outcome: "committed" },
+        { op: "move", relativePath: "src/c.txt", destinationPath: "src/dest/c.txt", outcome: "committed" },
+      ],
+    });
+    expect(readFileSync(path.join(root, "src", "a.txt"), "utf8")).toBe("hello\nnexora\n");
+    expect(readFileSync(path.join(root, "src", "new.txt"), "utf8")).toBe("new\n");
+    expect(existsSync(path.join(root, "src", "b.txt"))).toBe(false);
+    expect(existsSync(path.join(root, "src", "c.txt"))).toBe(false);
+    expect(readFileSync(path.join(root, "src", "dest", "c.txt"), "utf8")).toBe("moved\n");
+    expect(events.filter((event) => event.startsWith("commit:"))).toEqual([
+      "commit:0:update:src/a.txt", "commit:1:create:src/new.txt", "commit:2:delete:src/b.txt", "commit:3:move:src/c.txt",
+    ]);
+    expect(events.filter((event) => event.startsWith("publish:"))).toHaveLength(4);
+    expect(events.filter((event) => event.startsWith("after:"))).toHaveLength(4);
+    expect(events.slice(0, 2)).toEqual(["sync:preflight:src", "sync:preflight:src/dest"]);
+    expect(events.indexOf("commit:0:update:src/a.txt")).toBeLessThan(events.indexOf("publish:0:update"));
+    expect(events.indexOf("publish:0:update")).toBeLessThan(events.indexOf("after:0:update"));
+  });
+
+  it("rolls back committed update/create/delete/move changes when a later change fails", async () => {
+    const root = workspace();
+    writeFileSync(path.join(root, "src", "c.txt"), "moved\n");
+    writeFileSync(path.join(root, "src", "d.txt"), "delta\n");
+    mkdirSync(path.join(root, "src", "dest"));
+    const tool = createNodeApplyPatchTool({ workspaceRoot: root, cwd: "src", hooks: {
+      beforeCommit({ index }) { if (index === 4) throw new Error("later failure"); },
+    } });
+
+    const result = await execute(tool, {
+      changes: [
+        { relativePath: "a.txt", expectedSha256: digest("hello\nworld\n"), find: "world", replace: "nexora" },
+        { op: "create", relativePath: "new.txt", content: "new\n" },
+        { op: "delete", relativePath: "b.txt", expectedSha256: digest("goodbye\nworld\n") },
+        { op: "move", relativePath: "c.txt", expectedSha256: digest("moved\n"), destinationPath: "dest/c.txt" },
+        { relativePath: "d.txt", expectedSha256: digest("delta\n"), find: "delta", replace: "changed" },
+      ],
+    }, { signal: new AbortController().signal });
+
+    expect(result).toMatchObject({
+      status: "partially_applied",
+      files: [
+        { op: "update", outcome: "rolled_back_with_metadata_limits" },
+        { op: "create", outcome: "rolled_back_with_metadata_limits" },
+        { op: "delete", outcome: "rolled_back_with_metadata_limits" },
+        { op: "move", outcome: "rolled_back_with_metadata_limits" },
+        { op: "update", outcome: "failed" },
+      ],
+    });
+    expect(readFileSync(path.join(root, "src", "a.txt"), "utf8")).toBe("hello\nworld\n");
+    expect(existsSync(path.join(root, "src", "new.txt"))).toBe(false);
+    expect(readFileSync(path.join(root, "src", "b.txt"), "utf8")).toBe("goodbye\nworld\n");
+    expect(readFileSync(path.join(root, "src", "c.txt"), "utf8")).toBe("moved\n");
+    expect(existsSync(path.join(root, "src", "dest", "c.txt"))).toBe(false);
+    expect(readFileSync(path.join(root, "src", "d.txt"), "utf8")).toBe("delta\n");
+  }, 20_000);
+
+  it("binds and revalidates create, delete and move preconditions", async () => {
+    const root = workspace();
+    writeFileSync(path.join(root, "src", "c.txt"), "c\n");
+    mkdirSync(path.join(root, "src", "dest"));
+    const tool = createNodeApplyPatchTool({ workspaceRoot: root, cwd: "src" });
+    const signal = new AbortController().signal;
+
+    const createBinding = await tool.prepareIntentBinding!({ changes: [{ op: "create", relativePath: "new.txt", content: "secret body\n" }] }, { signal });
+    expect(createBinding.preconditions).toMatchObject({
+      files: [{ kind: "workspace_patch_create", op: "create", relativePath: "src/new.txt", targetExists: false, parent: { realPath: expect.any(String), inode: expect.any(String) } }],
+    });
+    expect(JSON.stringify(createBinding.preconditions)).not.toContain("secret body");
+    writeFileSync(path.join(root, "src", "new.txt"), "surprise\n");
+    expect(() => createBinding.revalidate(signal)).toThrow("already exists");
+
+    const deleteBinding = await tool.prepareIntentBinding!({ changes: [{ op: "delete", relativePath: "b.txt", expectedSha256: digest("goodbye\nworld\n") }] }, { signal });
+    expect(deleteBinding.preconditions).toMatchObject({
+      files: [{ kind: "workspace_patch_preimage", op: "delete", relativePath: "src/b.txt", sha256: digest("goodbye\nworld\n") }],
+    });
+    writeFileSync(path.join(root, "src", "b.txt"), "changed\n");
+    expect(() => deleteBinding.revalidate(signal)).toThrow("preimage changed");
+
+    const moveBinding = await tool.prepareIntentBinding!({ changes: [{ op: "move", relativePath: "c.txt", expectedSha256: digest("c\n"), destinationPath: "dest/c.txt" }] }, { signal });
+    expect(moveBinding.preconditions).toMatchObject({
+      files: [{ kind: "workspace_patch_preimage", op: "move", relativePath: "src/c.txt", destination: { relativePath: "src/dest/c.txt", targetExists: false, parent: { realPath: expect.any(String), inode: expect.any(String) } } }],
+    });
+    writeFileSync(path.join(root, "src", "dest", "c.txt"), "occupant\n");
+    expect(() => moveBinding.revalidate(signal)).toThrow("already exists");
+  });
+
+  it("rejects repeated execution of create, delete and move patches", async () => {
+    const root = workspace();
+    writeFileSync(path.join(root, "src", "c.txt"), "c\n");
+    mkdirSync(path.join(root, "src", "dest"));
+    const tool = createNodeApplyPatchTool({ workspaceRoot: root, cwd: "src" });
+    const signal = new AbortController().signal;
+
+    const createInput = { changes: [{ op: "create" as const, relativePath: "new.txt", content: "new\n" }] };
+    await execute(tool, createInput, { signal });
+    await expect(execute(tool, createInput, { signal })).resolves.toMatchObject({ status: "failed_before_commit", error: { code: "target_exists" } });
+
+    const moveInput = { changes: [{ op: "move" as const, relativePath: "c.txt", expectedSha256: digest("c\n"), destinationPath: "dest/c.txt" }] };
+    await execute(tool, moveInput, { signal });
+    await expect(execute(tool, moveInput, { signal })).resolves.toMatchObject({ status: "failed_before_commit", error: { code: "not_found" } });
+
+    const deleteInput = { changes: [{ op: "delete" as const, relativePath: "b.txt", expectedSha256: digest("goodbye\nworld\n") }] };
+    await execute(tool, deleteInput, { signal });
+    await expect(execute(tool, deleteInput, { signal })).resolves.toMatchObject({ status: "failed_before_commit", error: { code: "not_found" } });
+  });
+
+  it("validates operation-specific change fields", () => {
+    const root = workspace();
+    const tool = createNodeApplyPatchTool({ workspaceRoot: root });
+    expect(() => tool.input.parse({ changes: [{ op: "bogus", relativePath: "a.txt" }] })).toThrow("op");
+    expect(() => tool.input.parse({ changes: [{ op: "create", relativePath: "a.txt", content: "x", find: "y" }] })).toThrow("unknown");
+    expect(() => tool.input.parse({ changes: [{ op: "create", relativePath: "a.txt" }] })).toThrow("content");
+    expect(() => tool.input.parse({ changes: [{ op: "delete", relativePath: "a.txt" }] })).toThrow("expectedSha256");
+    expect(() => tool.input.parse({ changes: [{ op: "move", relativePath: "a.txt", expectedSha256: digest("x") }] })).toThrow("destinationPath");
+    expect(() => tool.input.parse({ changes: [{ op: "update", relativePath: "a.txt", expectedSha256: digest("x"), find: "a", replace: "b", content: "x" }] })).toThrow("unknown");
+  });
 });
