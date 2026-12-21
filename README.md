@@ -8,6 +8,7 @@
 - 多 Provider：OpenAI Responses、Chat Completions（OpenAI 兼容）、Anthropic Messages
 - MCP 工具生态：stdio 与 Streamable HTTP（含 OAuth 授权）
 - 联网搜索（DeepSeek 后端）：`web_search`/`web_fetch` 工具，`--allow-web-search` 开关（或用户配置 `allowWebSearch: true`）
+- 图片输入：`Ctrl+V` 粘贴剪贴板图片（输入框内 `[Image #N]` 占位）、`/attach`、`/image`、`@` 文件选择器、`--image` 启动参数
 - 默认只读；写文件、进程、网络等副作用需显式开关，统一经过权限、审批与取消
 - JSONL 会话事实源 + SQLite 可重建索引，支持崩溃恢复
 - 本地结构化日志（默认关闭）、opt-in 遥测、只读诊断 `doctor`

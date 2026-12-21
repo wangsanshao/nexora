@@ -600,7 +600,7 @@ Surface 提交口径：
 
 - `nexora exec --image <path>`（可重复，仅 OpenAI）：在读文件前先按上限检查 count/单张/合计，用描述符 fstat 判定 regular file、固定 size 读取，并检测读取期间增长；结构校验在创建 storage 与任何出站请求之前完成。空 prompt + 图片是合法 Turn。
 - `nexora app-server` 的 `turn/start` 接受 `images: [{ dataBase64 }]`：严格 canonical base64、逐项与合计字节上限，NDJSON 单行上限提升到 2 MiB 以容纳完整图片预算；结构校验在创建 Turn 前完成，失败返回 `invalid_params`。模型无图片能力返回 `image_input_not_supported`。
-- `nexora tui` 用 `/attach <path>` 与 `/detach`：attach 时立即做同样的有界读取与结构校验，失败只设置 notice 并保留原有集合；submit 后清空附件。附件只显示 basename 与数量，不显示 artifact 路径或 hash。
+- `nexora tui` 图片入口：`Ctrl+V`/`/paste-image`（系统剪贴板读取，含多格式与 file URL 兜底；Windows/WSL 经 PowerShell）、`/attach <path>`（别名 `/image`、`/mention`）、`@` 文件选择器、粘贴图片路径自动附加、启动 `--image <path>`（可重复）。attach 时立即做同样的有界读取与结构校验，失败只设置 notice 并保留原有集合；剪贴板图片在输入框光标处显示 `[Image #N]` 占位，删除/破坏占位会移除对应附件并重编号，`/detach` 清空，submit 后清空附件。不显示 artifact 路径或 hash。
 
 生命周期：GC 从用户消息与 steer 提取图片引用，在 Thread ownership 内扫描并删除 orphan，活动 writer 跳过，dry-run 不写源存储；export 用只读 journal reader 捕获 manifested durable prefix，不修尾、不回写 manifest，不把未 barrier 的新图片当成已确认记录。
 

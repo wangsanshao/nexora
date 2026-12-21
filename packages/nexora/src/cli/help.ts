@@ -17,7 +17,7 @@ const optionsSection = `Options:
   --max-output-tokens <n>  Override the model output token limit
   --retry-attempts <n>  Override the bounded model request attempt budget
   --context-window-tokens <n>  Override the context window budget
-  --image <path>  Attach a bounded PNG/JPEG/WebP file to this Turn or TUI startup (repeatable, OpenAI only)
+  --image <path>  Attach a bounded PNG/JPEG/WebP file to this Turn or TUI startup (repeatable; exec: OpenAI provider; TUI: image-capable model)
   --allow-apply-patch  Register the apply_patch tool (requires --accept-process-crash-durability)
   --dangerously-bypass-approvals  DANGEROUS: auto-approve every tool call with no confirmation, no sandbox isolation, possibly irreversible side effects. Codex equivalent: --dangerously-bypass-approvals-and-sandbox (also accepted as an alias). Never persisted; does not register apply_patch by itself
   --allow-node-exec  Register the structured node_exec tool (shell:false argv, bounded output/timeout; requires dangerous-host-access and per-call approval)

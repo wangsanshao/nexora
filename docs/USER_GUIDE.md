@@ -347,10 +347,10 @@ nexora exec --allow-apply-patch --scripted-tool-call '{"name":"apply_patch","arg
 ### 4.2 TUI（交互式）
 
 ```bash
-nexora tui --allow-model-network [--workspace <path>] [--cwd <path>] [--state-dir <path>] [--thread <id>]
+nexora tui --allow-model-network [--workspace <path>] [--cwd <path>] [--state-dir <path>] [--thread <id>] [--image <path> ...]
 ```
 
-需要 TTY；非 TTY 下运行报 `tui_requires_tty`（提示改用 `nexora exec --jsonl`）。
+需要 TTY；非 TTY 下运行报 `tui_requires_tty`（提示改用 `nexora exec --jsonl`）。`--image <path>` 可重复，在启动时附带图片（要求模型支持图片输入；格式/大小/数量上限见 [4.4 图片输入](#44-图片输入)）。
 
 **斜杠命令**（输入框以 `/` 开头）：
 
@@ -359,8 +359,10 @@ nexora tui --allow-model-network [--workspace <path>] [--cwd <path>] [--state-di
 | `/model` | 打开模型选择器（j/k 或方向键移动，Enter 切换，Esc 取消）；`/model <id>`、`/model @provider <id>` |
 | `/provider` | 列出已配置的 provider |
 | `/attach <path>` | 附加图片 |
-| `/detach` | 清空已附加图片 |
-| `/paste-image` | 从剪贴板附加图片 |
+| `/image <path>` | 附加图片（`/attach` 的别名） |
+| `/mention <path>` | 附加图片（`/attach` 的别名） |
+| `/detach` | 清空已附加图片（包括输入框中的 `[Image #N]` 占位） |
+| `/paste-image` | 从剪贴板附加图片（等价 `Ctrl+V`，在输入框光标处插入 `[Image #N]` 占位） |
 | `/help` | 列出命令及来源 |
 | `/mcp` | 列出 MCP server，或 `/mcp login <name>` 授权 |
 | `/skill` | 按名称插入 skill |
@@ -380,6 +382,8 @@ nexora tui --allow-model-network [--workspace <path>] [--cwd <path>] [--state-di
 | `Ctrl+K` | 删除到行尾 |
 | `Ctrl+U` | 删除行首到光标 |
 | `↑` / `↓` | 召回更旧/更新的已发送文本（多行时先移动光标；modal/picker/slash 候选等场景保持原行为） |
+| `Ctrl+V` | 从剪贴板粘贴图片（等价 `/paste-image`；在输入框光标处插入 `[Image #N]` 占位；modal/slash 候选/`@` 浮层打开时不触发） |
+| `@` | 打开文件选择器（行首或空白后触发）：选图片会附加，选其他文件插入 `@path`；`↑`/`↓` 选择、`Enter`/`Tab` 确认、`Esc` 取消 |
 | `Ctrl+G` | 进入/退出对话区浏览模式（`←` / `→` 移动选择光标，`Shift+←` / `Shift+→` 扩展选区；`Esc` 退出） |
 | `Shift+←` / `Shift+→` | 扩展选区（输入区；对话区 Ctrl+G 浏览模式） |
 | 鼠标左键拖选 | 在对话区或输入区选中并高亮文本（只选中，不自动复制） |
@@ -400,7 +404,7 @@ nexora tui --allow-model-network [--workspace <path>] [--cwd <path>] [--state-di
 
 - 已发送的用户文本会记录到 `<stateDir>/tui-input-history.json`（默认 `~/.nexora/tui-input-history.json`，可用 `--state-dir` 改变位置），仅存于本机状态目录、为私有文件（权限 `0600`）。
 - 在输入框按 `↑` 召回更旧的一条、按 `↓` 召回更新的一条，继续按 `↓` 可回到当前草稿。多行输入时，光标不在第一行则 `↑` 先上移光标、不在最后一行则 `↓` 先下移光标，到达首/末行后才切换历史。
-- 记录范围：只保存已发送的文本；**不记录**以 `/` 开头的 slash 命令，也不保存图片 bytes 或附件。历史召回只恢复文本，不恢复附件，图片需重新用 `/attach` 或 `/paste-image` 附加。
+- 记录范围：只保存已发送的文本；**不记录**以 `/` 开头的 slash 命令，也不保存图片 bytes 或附件。历史召回只恢复文本，不恢复附件，图片需重新用 `/attach`（或 `/image` / `/mention` / `/paste-image` / `@` 选择器）附加。
 - 上限与去重：最多保留 100 条；单条超过 32K 字符会被截断；连续重复的发送内容只保留一条。
 - 隐私与清理：历史仅写入本地 `<stateDir>/tui-input-history.json`，不写入日志、遥测或协议 JSONL；要清理输入历史，删除该文件即可。
 - 以下场景 `↑` / `↓` 保持原有行为、不触发历史召回：`/model` 选择器等 modal/picker、slash 命令候选列表、工具聚焦/审批等占用方向键的交互态。
@@ -419,17 +423,26 @@ nexora app-server --allow-model-network [--workspace <path>] [--state-dir <path>
 
 ### 4.4 图片输入
 
-图片只在一次请求中携带 base64；会话事实源保存 artifact 引用与 metadata，不保存 base64。三个入口（`exec`/`tui`/`app-server`）共用同一套上限与结构校验：每轮最多 4 张、单张 512 KiB、合计 1 MiB，只接受静态 PNG/JPEG/WebP，且要求模型具备图片能力。
+图片只在一次请求中携带 base64；会话事实源保存 artifact 引用与 metadata，不保存 base64。三个入口（`exec`/`tui`/`app-server`）共用同一套上限与结构校验：每轮最多 4 张、单张 512 KiB、合计 1 MiB，只接受静态 PNG/JPEG/WebP，且要求当前模型具备图片能力（`imageInput`）。
 
 ```bash
-# 可重复 --image；有图片时可以省略任务文本
+# exec：可重复 --image；有图片时可以省略任务文本
 nexora exec --provider openai --model <id> --allow-model-network \
   --image docs/architecture.png "解释这张图里的模块关系"
+
+# TUI：启动时附带图片（可重复；要求 image-capable 模型）
+nexora tui --allow-model-network --image docs/architecture.png
 ```
 
-TUI 内：`/attach docs/architecture.png` → 回车发送；`/detach` 清空；`/paste-image` 从剪贴板附加。
+**TUI 内的图片入口**：
+- `Ctrl+V` 或 `/paste-image`：从系统剪贴板附加图片。macOS 支持 `PNGf` 及 TIFF/JPEG/GIF/HEIC/BMP/JP2/PICT 等位图转换与 file URL；Linux 用 `wl-paste`/`xclip`；Windows/WSL 通过 PowerShell。粘贴成功后会在输入框光标处插入 `[Image #N]` 占位。
+- `/attach <path>`（别名 `/image <path>`、`/mention <path>`）：按路径附加图片。
+- `@` 文件选择器：在输入框行首或空白后输入 `@` 触发，实时过滤项目文件；选中图片文件会附加为图片，选中其他文件会在输入框插入 `@path`。
+- 粘贴图片文件路径：粘贴文本每行都是图片路径（绝对、相对 cwd、引号包裹、`file://`，可多行）时自动附加为图片，不插入路径文本；混有普通文本时按普通文本粘贴。
+- `[Image #N]` 占位是普通输入文本，可编辑/删除；删除或破坏占位会立即移除对应附件并重新编号，`/detach` 清空所有占位与附件；提交时清除占位文本并按剩余顺序发送附件（仅占位时可作为 image-only Turn 发送）。
+- 提示：macOS 截图默认保存为文件；要直接复制到剪贴板请用 `Ctrl+Cmd+Shift+4`，或先复制图片再按 `Ctrl+V`。
 
-- `nexora exec --image` 仅适用于 OpenAI 类 provider；文件在创建 storage 与任何出站请求之前完成有界读取与结构校验，失败退出码为 2。
+- `nexora exec --image` 仅适用于 OpenAI 类 provider；文件在创建 storage 与任何出站请求之前完成有界读取与结构校验，失败退出码为 2。`nexora tui --image` 在启动前校验格式/大小/数量与模型 `imageInput`，失败退出码 2。
 - app-server 的 `turn/start` 接受 `images: [{ "dataBase64": "..." }]`，要求 canonical base64；非图片字节、超量或模型无图片能力都会在创建 Turn 前拒绝。
 - 图片预算超限会触发既有的 durable compaction，只保留当前 Turn 的图片与工具调用配对；没有 summarizer 时不生成视觉摘要。
 - 结构检查不解码像素，也不构成对恶意图片内容的保证；GC、export、公开 JSONL 与 app-server 快照都不会输出图片 bytes、路径或 hash。
