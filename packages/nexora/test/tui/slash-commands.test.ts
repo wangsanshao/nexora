@@ -17,7 +17,7 @@ const names = (list: readonly SlashCommand[]): string[] => list.map((command) =>
 
 describe("slashSuggestions", () => {
   it("lists every command for a bare slash", () => {
-    expect(names(slashSuggestions("/"))).toEqual(["/model", "/attach", "/detach", "/paste-image", "/help", "/mcp", "/skill", "/rule", "/scroll-speed", "/permissions", "/update"]);
+    expect(names(slashSuggestions("/"))).toEqual(["/model", "/attach", "/image", "/mention", "/detach", "/paste-image", "/help", "/mcp", "/skill", "/rule", "/scroll-speed", "/permissions", "/update"]);
   });
 
   it("filters by prefix, ignoring case", () => {
@@ -40,15 +40,16 @@ describe("slashSuggestions", () => {
 
   it("reads from the table it is given", () => {
     const extra: SlashCommand = { name: "/mock", description: "x", takesArgument: false };
-    expect(names(slashSuggestions("/m", [...slashCommands, extra]))).toEqual(["/model", "/mcp", "/mock"]);
+    expect(names(slashSuggestions("/m", [...slashCommands, extra]))).toEqual(["/model", "/mention", "/mcp", "/mock"]);
   });
 });
 
 describe("completeSlashCommand", () => {
   it("leaves a space after commands that take an argument", () => {
-    const [model, attach, detach] = slashCommands as readonly [SlashCommand, SlashCommand, SlashCommand];
+    const [model, attach, image, , detach] = slashCommands as readonly [SlashCommand, SlashCommand, SlashCommand, SlashCommand, SlashCommand];
     expect(completeSlashCommand(model)).toBe("/model ");
     expect(completeSlashCommand(attach)).toBe("/attach ");
+    expect(completeSlashCommand(image)).toBe("/image ");
     expect(completeSlashCommand(detach)).toBe("/detach");
   });
 });
@@ -67,7 +68,7 @@ describe("formatSlashRows", () => {
     const rows = formatSlashRows(slashCommands, 1, 80);
     expect(rows[0]!.startsWith("  /model")).toBe(true);
     expect(rows[1]!.startsWith("> /attach")).toBe(true);
-    expect(rows[2]!.startsWith("  /detach")).toBe(true);
+    expect(rows[2]!.startsWith("  /image")).toBe(true);
   });
 
   it("truncates by display width, including CJK descriptions", () => {
@@ -111,6 +112,19 @@ describe("builtinSlashNames", () => {
   it("names every command the surface dispatches itself", () => {
     for (const command of slashCommands) expect(builtinSlashNames).toContain(command.name);
     expect(builtinSlashNames).toContain("/provider");
+  });
+
+  it("registers /image and /mention as image aliases taking a path", () => {
+    for (const name of ["/image", "/mention"]) {
+      expect(slashCommands.find((command) => command.name === name)).toEqual({
+        name,
+        description: `attach an image: ${name} <path>`,
+        takesArgument: true,
+      });
+      expect(builtinSlashNames).toContain(name);
+    }
+    expect(names(slashSuggestions("/im"))).toEqual(["/image"]);
+    expect(names(slashSuggestions("/ment"))).toEqual(["/mention"]);
   });
 
   it("registers /update as a no-argument built-in with a description", () => {
