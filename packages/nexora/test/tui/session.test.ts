@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ImageFileError } from "../../src/adapters/images/node-image-file-reader.js";
 import type { ClipboardImageOutcome } from "../../src/adapters/images/clipboard-image-reader.js";
+import type { ClipboardWriteOutcome } from "../../src/adapters/terminal/clipboard-writer.js";
 import { AgentClient } from "../../src/application/client/agent-client.js";
 import { PolicyEngine } from "../../src/application/tools/policy-engine.js";
 import { BypassApprovalSwitch } from "../../src/application/tools/bypass-approval-switch.js";
@@ -18,7 +19,6 @@ import { createScriptedChatProvider } from "../../src/cli/scripted-chat-provider
 import { threadId } from "../../src/domain/model.js";
 import { InProcessApprovalController } from "../../src/tui/approval-controller.js";
 import type { TuiMcpServerSummary } from "../../src/tui/mcp-panel.js";
-import type { ClipboardWriteOutcome } from "../../src/adapters/terminal/clipboard-writer.js";
 import type { UrlOpenOutcome } from "../../src/adapters/terminal/url-opener.js";
 import type { TuiEntry } from "../../src/tui/transcript.js";
 import { TuiSession, capPartialText, type TuiDeltaScheduler, type TuiSessionOptions, defaultScrollSpeed, parseScrollSpeed } from "../../src/tui/session.js";
@@ -1727,6 +1727,77 @@ describe("TuiSession stream partial cap direction", () => {
 
       gate.release();
       await submitted;
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+});
+
+describe("TuiSession clipboard copy", () => {
+  it("writes through the injected clipboard seam and reports each outcome via notice", async () => {
+    const client = await openClient(tempRoot(), "thread-tui-copy");
+    let outcome: ClipboardWriteOutcome = { status: "ok" };
+    const writes: string[] = [];
+    const session = new TuiSession(client, {
+      projection: false,
+      writeClipboard: async (text) => {
+        writes.push(text);
+        return outcome;
+      },
+    });
+    try {
+      await expect(session.copyText("hello")).resolves.toEqual({ status: "ok" });
+      expect(writes).toEqual(["hello"]);
+      expect(session.view().notice).toEqual({ text: "Copied to clipboard", tone: "success" });
+
+      outcome = { status: "no_command", program: "xclip" };
+      await expect(session.copyText("hello")).resolves.toEqual({ status: "no_command", program: "xclip" });
+      expect(session.view().notice).toEqual({ text: "Install xclip to copy to the clipboard", tone: "warning" });
+
+      outcome = { status: "unsupported_platform", platform: "freebsd" };
+      await expect(session.copyText("hello")).resolves.toEqual({ status: "unsupported_platform", platform: "freebsd" });
+      expect(session.view().notice).toEqual({ text: "Clipboard copy is not supported on this platform", tone: "warning" });
+
+      outcome = { status: "failed" };
+      await expect(session.copyText("hello")).resolves.toEqual({ status: "failed" });
+      expect(session.view().notice).toEqual({ text: "Clipboard could not be written", tone: "danger" });
+
+      expect(writes).toEqual(["hello", "hello", "hello", "hello"]);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("skips empty text without touching the clipboard or changing the notice", async () => {
+    const client = await openClient(tempRoot(), "thread-tui-copy-empty");
+    let calls = 0;
+    const session = new TuiSession(client, {
+      projection: false,
+      writeClipboard: async () => {
+        calls += 1;
+        return { status: "ok" };
+      },
+    });
+    try {
+      await expect(session.copyText("")).resolves.toBeNull();
+      expect(calls).toBe(0);
+      expect(session.view().notice).toBeNull();
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("reports a failed notice when the clipboard writer rejects", async () => {
+    const client = await openClient(tempRoot(), "thread-tui-copy-throw");
+    const session = new TuiSession(client, {
+      projection: false,
+      writeClipboard: async () => {
+        throw new Error("unexpected");
+      },
+    });
+    try {
+      await expect(session.copyText("hello")).resolves.toEqual({ status: "failed" });
+      expect(session.view().notice).toEqual({ text: "Clipboard could not be written", tone: "danger" });
     } finally {
       await session.close();
     }

@@ -2,6 +2,7 @@ import type { AgentClient } from "../application/client/agent-client.js";
 import type { AgentStreamDelta } from "../application/agent/stream-delta.js";
 import { copyImageInputs } from "../application/agent/image-input.js";
 import { createClipboardImageReader, type ClipboardImageOutcome } from "../adapters/images/clipboard-image-reader.js";
+import { createClipboardWriter, type ClipboardWriteOutcome } from "../adapters/terminal/clipboard-writer.js";
 import { ImageFileError, readImageFiles } from "../adapters/images/node-image-file-reader.js";
 import { emptyCommandCatalog as emptyCatalog } from "../application/commands/catalog.js";
 import type { CommandRuntime } from "../application/commands/invoke.js";
@@ -14,7 +15,6 @@ import { InProcessTransport } from "../transports/in-process/in-process-transpor
 import type { TuiApprovalController, TuiApprovalRequest } from "./approval-controller.js";
 import type { BypassApprovalSwitch } from "../application/tools/bypass-approval-switch.js";
 import type { ThreadCatalog, TuiThreadSummary } from "./catalog.js";
-import { createClipboardWriter, type ClipboardWriteOutcome } from "../adapters/terminal/clipboard-writer.js";
 import { createUrlOpener, type UrlOpenOutcome } from "../adapters/terminal/url-opener.js";
 import { buildHelpLines } from "./help.js";
 import { findLinks, isAllowedUrl } from "./linkify.js";
@@ -222,10 +222,10 @@ export interface TuiSessionOptions {
   readonly readImages?: (paths: readonly string[]) => readonly { readonly content: Uint8Array }[];
   /** Test seam: reads an image off the OS clipboard; defaults to osascript/xclip/wl-paste. */
   readonly readClipboardImage?: () => Promise<ClipboardImageOutcome>;
+  /** Test seam: writes text to the OS clipboard; defaults to pbcopy/wl-copy/xclip/clip.exe + OSC 52. */
+  readonly writeClipboard?: (text: string) => Promise<ClipboardWriteOutcome>;
   /** Runtime approval bypass switch; absent means Shift+Tab is unavailable. */
   readonly bypass?: BypassApprovalSwitch;
-  /** Test seam: writes text to the OS clipboard; defaults to native command + OSC 52 fallback. */
-  readonly writeClipboard?: (text: string) => Promise<ClipboardWriteOutcome>;
   /** Test seam: opens an http(s) URL in the browser; defaults to open/xdg-open/cmd start. */
   readonly openUrl?: (url: string) => Promise<UrlOpenOutcome>;
 }
@@ -1241,6 +1241,38 @@ export class TuiSession {
     if (this.#closed) return;
     this.#notice = { text: message, tone };
     this.#notify();
+  }
+
+  /**
+   * Copies selected transcript text to the clipboard and reports the outcome
+   * through the existing notice line. Empty selections are ignored without
+   * touching the clipboard. Returns the adapter outcome, or null when skipped.
+   */
+  async copyText(text: string): Promise<ClipboardWriteOutcome | null> {
+    if (this.#closed || text.length === 0) return null;
+    let outcome: ClipboardWriteOutcome;
+    try {
+      outcome = await this.#writeClipboard(text);
+    } catch {
+      outcome = { status: "failed" };
+    }
+    if (this.#closed) return outcome;
+    switch (outcome.status) {
+      case "ok":
+        this.#notice = { text: "Copied to clipboard", tone: "success" };
+        break;
+      case "no_command":
+        this.#notice = { text: `Install ${outcome.program} to copy to the clipboard`, tone: "warning" };
+        break;
+      case "unsupported_platform":
+        this.#notice = { text: "Clipboard copy is not supported on this platform", tone: "warning" };
+        break;
+      case "failed":
+        this.#notice = { text: "Clipboard could not be written", tone: "danger" };
+        break;
+    }
+    this.#notify();
+    return outcome;
   }
 
   /**
