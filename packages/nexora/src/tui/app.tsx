@@ -52,6 +52,7 @@ import {
   type ComposerState,
 } from "./composer.js";
 import { createTheme, diffTone, runningFrame, type TuiTheme, type TuiTone } from "./theme.js";
+import { linkify, wrapOsc8 } from "./linkify.js";
 import {
   noopTuiRenderDiagnostics,
   startTuiRenderDiagnostics,
@@ -79,6 +80,26 @@ const toneColors: Readonly<Record<TuiTone, string | undefined>> = Object.freeze(
 function paint(theme: TuiTheme, tone: TuiTone): { readonly color?: string } {
   const color = toneColors[tone];
   return theme.color && color !== undefined ? { color } : {};
+}
+
+/**
+ * Renders transcript text with each link highlighted (accent + underline) and
+ * wrapped in an OSC 8 hyperlink via the linkify helper. Text without links is
+ * returned as one plain string so its rendered bytes are unchanged.
+ */
+function renderLinkedText(text: string, theme: TuiTheme) {
+  const segments = linkify(text);
+  if (segments.length === 0) return "";
+  if (segments.length === 1 && segments[0]!.kind === "text") return text;
+  return segments.map((segment, index) =>
+    segment.kind === "text"
+      ? segment.text
+      : (
+        <Text key={index} {...paint(theme, "accent")} underline>
+          {wrapOsc8(segment.url, segment.text)}
+        </Text>
+      ),
+  );
 }
 
 /** Pastes larger than this are collapsed to a placeholder instead of rendering inline. */
@@ -1331,7 +1352,8 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
             return (
               <Box key={entry.id} flexDirection="column">
                 <Text {...paint(theme, theme.tone[entry.kind])} bold={theme.bold[entry.kind]}>
-                  {`${entryPrefixes[entry.kind]}${entry.text}`}
+                  {entryPrefixes[entry.kind]}
+                  {renderLinkedText(entry.text, theme)}
                 </Text>
                 {(entry.details ?? []).map((line, index) => (
                   <Text key={`${entry.id}-detail-${index}`} {...paint(theme, diffTone(line))}>
