@@ -109,6 +109,41 @@ class FakeSession implements TuiSessionPort {
   mcpServers: readonly TuiMcpServerSummary[] = [];
   skills: readonly TuiSkillSummary[] = [];
   rules: readonly TuiRuleSummary[] = [];
+  readonly historyEntries: string[] = [];
+  #historyCursor: number | null = null;
+  #historyDraft = "";
+
+  inputHistoryEntries(): readonly string[] {
+    return [...this.historyEntries];
+  }
+
+  historyPrevious(draft: string): string | null {
+    if (this.historyEntries.length === 0) return null;
+    if (this.#historyCursor === null) {
+      this.#historyDraft = draft;
+      this.#historyCursor = this.historyEntries.length - 1;
+    } else if (this.#historyCursor > 0) {
+      this.#historyCursor -= 1;
+    }
+    return this.historyEntries[this.#historyCursor] ?? null;
+  }
+
+  historyNext(): string | null {
+    if (this.#historyCursor === null) return null;
+    if (this.#historyCursor >= this.historyEntries.length - 1) {
+      const draft = this.#historyDraft;
+      this.#historyCursor = null;
+      this.#historyDraft = "";
+      return draft;
+    }
+    this.#historyCursor += 1;
+    return this.historyEntries[this.#historyCursor] ?? null;
+  }
+
+  resetHistoryNavigation(): void {
+    this.#historyCursor = null;
+    this.#historyDraft = "";
+  }
 
   openMcpPanel(): void {
     this.#view = { ...this.#view, mcpPanel: this.mcpServers };
@@ -1672,6 +1707,183 @@ describe("TuiApp", () => {
       app.stdin.write("\u001bf"); // Alt+F
       await flush();
       expect(app.lastFrame()).toContain("one two three▌");
+      app.unmount();
+    });
+  });
+
+  describe("composer input history", () => {
+    const up = "\u001b[A";
+    const down = "\u001b[B";
+
+    it("recalls older entries with Up, newer with Down, and restores the draft", async () => {
+      const session = new FakeSession(baseView());
+      session.historyEntries.push("first", "second");
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("draft");
+      await flush();
+      app.stdin.write(up);
+      await flush();
+      expect(app.lastFrame()).toContain("> second▌");
+
+      app.stdin.write(up);
+      await flush();
+      expect(app.lastFrame()).toContain("> first▌");
+
+      app.stdin.write(up);
+      await flush();
+      expect(app.lastFrame()).toContain("> first▌");
+
+      app.stdin.write(down);
+      await flush();
+      expect(app.lastFrame()).toContain("> second▌");
+
+      app.stdin.write(down);
+      await flush();
+      expect(app.lastFrame()).toContain("> draft▌");
+
+      app.stdin.write(down);
+      await flush();
+      expect(app.lastFrame()).toContain("> draft▌");
+      expect(session.submissions).toEqual([]);
+      app.unmount();
+    });
+
+    it("moves the cursor up before recalling history in a multi-line draft", async () => {
+      const session = new FakeSession(baseView());
+      session.historyEntries.push("older");
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("ab");
+      app.stdin.write("\u001b[13;2u"); // Shift+Enter
+      app.stdin.write("cd");
+      await flush();
+      expect(app.lastFrame()).toContain("cd▌");
+
+      app.stdin.write(up);
+      await flush();
+      expect(app.lastFrame()).toContain("ab▌");
+      expect(app.lastFrame()).not.toContain("> older");
+
+      app.stdin.write(up);
+      await flush();
+      expect(app.lastFrame()).toContain("> older▌");
+      app.unmount();
+    });
+
+    it("moves through a recalled multi-line entry before switching history again", async () => {
+      const session = new FakeSession(baseView());
+      session.historyEntries.push("older", "line1\nline2");
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write(up);
+      await flush();
+      expect(app.lastFrame()).toContain("line2▌");
+
+      app.stdin.write(up);
+      await flush();
+      expect(app.lastFrame()).toContain("line1▌");
+
+      app.stdin.write(down);
+      await flush();
+      expect(app.lastFrame()).toContain("line2▌");
+
+      app.stdin.write(down);
+      await flush();
+      expect(app.lastFrame()).not.toContain("line1");
+      expect(app.lastFrame()).not.toContain("line2");
+
+      app.stdin.write(up);
+      await flush();
+      expect(app.lastFrame()).toContain("line2▌");
+      app.stdin.write(up);
+      await flush();
+      expect(app.lastFrame()).toContain("line1▌");
+      app.stdin.write(up);
+      await flush();
+      expect(app.lastFrame()).toContain("> older▌");
+      app.unmount();
+    });
+
+    it("leaves arrow keys to slash candidates instead of recalling history", async () => {
+      const session = new FakeSession(baseView());
+      session.historyEntries.push("old prompt");
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/");
+      await flush();
+      expect(app.lastFrame()).toContain("> /model");
+
+      app.stdin.write(down);
+      await flush();
+      expect(app.lastFrame()).toContain("> /attach");
+
+      app.stdin.write(up);
+      await flush();
+      expect(app.lastFrame()).toContain("> /model");
+      expect(app.lastFrame()).not.toContain("> old prompt");
+      app.unmount();
+    });
+
+    it("does not recall history while a modal, picker, approval or browse mode owns the keys", async () => {
+      const pickerSession = new FakeSession(baseView());
+      const cases: Array<[string, Partial<TuiSessionView>]> = [
+        ["model picker", {
+          modelPicker: {
+            items: [{ provider: "scripted", id: "scripted-chat", kind: "openai-responses", available: true, note: null }],
+            index: 0,
+          },
+        }],
+        ["help", { help: ["help line"] }],
+        ["approval", { approval: { title: "approval · apply_patch (write)", target: "src/a.ts" } as TuiApprovalRequest }],
+        ["resume picker", { picker: { items: pickerSession.threadItems, index: 0 } }],
+        ["tool focus", {
+          entries: [{ id: "tool-a", kind: "tool_call", title: "read_file", text: "", status: "ok", summary: "a.txt" }],
+          toolFocus: { active: true, id: "tool-a" },
+        }],
+      ];
+      for (const [label, overrides] of cases) {
+        const session = new FakeSession(baseView(overrides));
+        session.historyEntries.push("old prompt");
+        const app = render(<TuiApp session={session} onExit={() => undefined} />);
+        app.stdin.write(up);
+        app.stdin.write(down);
+        await flush();
+        expect(app.lastFrame() ?? "", label).not.toContain("old prompt");
+        app.unmount();
+      }
+    });
+
+    it("keeps a large-paste draft across history recall and clears it on submit", async () => {
+      const session = new FakeSession(baseView());
+      session.historyEntries.push("previous prompt");
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      const big = "word ".repeat(300); // 1500 chars, above the placeholder threshold
+      app.stdin.write(`\u001b[200~${big}\u001b[201~`);
+      await flush();
+      expect(app.lastFrame()).toContain("[Pasted Content 1500 chars]");
+
+      app.stdin.write(up);
+      await flush();
+      expect(app.lastFrame()).toContain("> previous prompt▌");
+
+      app.stdin.write(down);
+      await flush();
+      expect(app.lastFrame()).toContain("[Pasted Content 1500 chars]");
+
+      app.stdin.write("\r");
+      await flush();
+      expect(session.submissions).toEqual([big]);
+
+      app.stdin.write("\u0003"); // interrupt so the next submit is accepted
+      await flush();
+      app.stdin.write(up);
+      await flush();
+      expect(app.lastFrame()).toContain("> previous prompt▌");
+      app.stdin.write("\r");
+      await flush();
+      expect(session.submissions).toEqual([big, "previous prompt"]);
       app.unmount();
     });
   });

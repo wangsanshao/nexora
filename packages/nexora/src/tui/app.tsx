@@ -35,6 +35,7 @@ import {
   composerBorderState,
   composerLines,
   cursorGlyph,
+  cursorLineIndex,
   deleteAfter,
   deleteBefore,
   deleteToLineEnd,
@@ -282,6 +283,11 @@ export interface TuiSessionPort {
   pasteImage?(): Promise<void> | void;
   /** Copies selected transcript text to the clipboard; optional so read-only render fakes stay small. */
   copyText?(text: string): Promise<unknown> | void;
+  /** Input history browsing; optional so read-only render fakes stay small. */
+  inputHistoryEntries?(): readonly string[];
+  historyPrevious?(draft: string): string | null;
+  historyNext?(): string | null;
+  resetHistoryNavigation?(): void;
   close(): Promise<void> | void;
   onChange(listener: () => void): () => void;
 }
@@ -1258,6 +1264,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       if ((text.length === 0 && view.attachments.length === 0) || view.running) return;
       setComposer(EMPTY_COMPOSER);
       setPendingPastes([]);
+      session.resetHistoryNavigation?.();
       void session.submit(text);
       return;
     }
@@ -1269,8 +1276,37 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     // slash candidates are open the up/down branch above owns them instead.
     if (key.leftArrow) { setComposer((state) => moveLeft(state)); return; }
     if (key.rightArrow) { setComposer((state) => moveRight(state)); return; }
-    if (key.upArrow) { setComposer((state) => moveVertical(state, -1)); return; }
-    if (key.downArrow) { setComposer((state) => moveVertical(state, 1)); return; }
+    if (key.upArrow) {
+      // In a multi-line draft Up moves the cursor first; only on the first line
+      // does it recall the previous history entry.
+      if (cursorLineIndex(composer.text, composer.cursor) > 0) {
+        setComposer((state) => moveVertical(state, -1));
+        return;
+      }
+      const recalled = session.historyPrevious?.(composer.text) ?? null;
+      if (recalled !== null) {
+        setComposer(fromText(recalled));
+        return;
+      }
+      setComposer((state) => moveVertical(state, -1));
+      return;
+    }
+    if (key.downArrow) {
+      // Down moves the cursor until the last line; there it advances through
+      // newer history entries, restoring the saved draft past the newest one.
+      const lastLineIndex = composer.text.split("\n").length - 1;
+      if (cursorLineIndex(composer.text, composer.cursor) < lastLineIndex) {
+        setComposer((state) => moveVertical(state, 1));
+        return;
+      }
+      const recalled = session.historyNext?.() ?? null;
+      if (recalled !== null) {
+        setComposer(fromText(recalled));
+        return;
+      }
+      setComposer((state) => moveVertical(state, 1));
+      return;
+    }
     // Ctrl+Home jumps to the oldest line, Ctrl+End to the newest. Plain Home/End
     // (handled below) keep moving the composer cursor; Ctrl+A/E stay line start/end.
     if (key.ctrl && key.home) {

@@ -18,6 +18,7 @@ import { HeuristicTokenEstimator } from "../../src/adapters/model/heuristic-toke
 import { createScriptedChatProvider } from "../../src/cli/scripted-chat-provider.js";
 import { threadId } from "../../src/domain/model.js";
 import { InProcessApprovalController } from "../../src/tui/approval-controller.js";
+import { InputHistoryStore } from "../../src/tui/input-history.js";
 import type { TuiMcpServerSummary } from "../../src/tui/mcp-panel.js";
 import type { UrlOpenOutcome } from "../../src/adapters/terminal/url-opener.js";
 import type { TuiEntry } from "../../src/tui/transcript.js";
@@ -1798,6 +1799,86 @@ describe("TuiSession clipboard copy", () => {
     try {
       await expect(session.copyText("hello")).resolves.toEqual({ status: "failed" });
       expect(session.view().notice).toEqual({ text: "Clipboard could not be written", tone: "danger" });
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+});
+
+describe("TuiSession input history", () => {
+  it("records accepted non-empty submissions, ignores blank text, and persists across reloads", async () => {
+    const root = tempRoot();
+    const historyPath = path.join(root, "tui-input-history.json");
+    const client = await openClient(root, "thread-tui-history");
+    const session = new TuiSession(client, { projection: false, inputHistoryPath: historyPath });
+    try {
+      await session.submit("  first prompt  ");
+      await session.submit("   ");
+      await session.submit("second prompt");
+      expect(session.inputHistoryEntries()).toEqual(["first prompt", "second prompt"]);
+      expect(JSON.parse(readFileSync(historyPath, "utf8")) as unknown).toEqual({
+        version: 1,
+        entries: ["first prompt", "second prompt"],
+      });
+    } finally {
+      await session.close();
+    }
+
+    const reloadedClient = await openClient(root, "thread-tui-history-reload");
+    const reloaded = new TuiSession(reloadedClient, { projection: false, inputHistoryPath: historyPath });
+    try {
+      expect(reloaded.inputHistoryEntries()).toEqual(["first prompt", "second prompt"]);
+      expect(reloaded.historyPrevious("draft")).toBe("second prompt");
+    } finally {
+      await reloaded.close();
+    }
+  }, 30_000);
+
+  it("navigates from newest to oldest and restores the saved draft past the newest", async () => {
+    const client = await openClient(tempRoot(), "thread-tui-history-nav");
+    const store = new InputHistoryStore();
+    store.record("one");
+    store.record("two");
+    store.record("three");
+    const session = new TuiSession(client, { projection: false, inputHistory: store });
+    try {
+      expect(session.historyNext()).toBeNull();
+      expect(session.historyPrevious("draft")).toBe("three");
+      expect(session.historyPrevious("ignored")).toBe("two");
+      expect(session.historyPrevious("ignored")).toBe("one");
+      expect(session.historyPrevious("ignored")).toBe("one");
+      expect(session.historyNext()).toBe("two");
+      expect(session.historyNext()).toBe("three");
+      expect(session.historyNext()).toBe("draft");
+      expect(session.historyNext()).toBeNull();
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("resets browsing state after an accepted submit and records the new entry", async () => {
+    const client = await openClient(tempRoot(), "thread-tui-history-reset");
+    const store = new InputHistoryStore();
+    store.record("one");
+    const session = new TuiSession(client, { projection: false, inputHistory: store });
+    try {
+      expect(session.historyPrevious("draft")).toBe("one");
+      await session.submit("two");
+      expect(session.inputHistoryEntries()).toEqual(["one", "two"]);
+      expect(session.historyNext()).toBeNull();
+      expect(session.historyPrevious("draft2")).toBe("two");
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("keeps history empty without entering browsing when the store has no entries", async () => {
+    const client = await openClient(tempRoot(), "thread-tui-history-empty");
+    const session = new TuiSession(client, { projection: false });
+    try {
+      expect(session.historyPrevious("draft")).toBeNull();
+      expect(session.historyNext()).toBeNull();
+      expect(session.inputHistoryEntries()).toEqual([]);
     } finally {
       await session.close();
     }

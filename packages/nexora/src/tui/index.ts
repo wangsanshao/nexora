@@ -52,6 +52,8 @@ export interface RunTuiOptions {
   readonly onReady?: () => void;
   /** Runtime approval bypass switch; absent means Shift+Tab is unavailable. */
   readonly bypass?: BypassApprovalSwitch;
+  /** JSON file backing input history; absent keeps history in memory only. */
+  readonly inputHistoryPath?: string;
 }
 
 /**
@@ -96,6 +98,7 @@ export async function runTui(options: RunTuiOptions): Promise<number> {
     ...(options.scrollSpeed === undefined ? {} : { scrollSpeed: options.scrollSpeed }),
     ...(options.logger ? { logger: options.logger } : {}),
     ...(options.bypass ? { bypass: options.bypass } : {}),
+    ...(options.inputHistoryPath === undefined ? {} : { inputHistoryPath: options.inputHistoryPath }),
   });
   try {
     return await app.renderTui({ session, stdin, stdout, stderr,

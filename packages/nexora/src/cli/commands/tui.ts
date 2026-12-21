@@ -1,4 +1,5 @@
 import { homedir } from "node:os";
+import path from "node:path";
 
 import type { McpToolSource } from "../../adapters/mcp/stdio-mcp-tool-source.js";
 import { createFileCommandRuntime } from "../../adapters/commands/file-command-runtime.js";
@@ -212,6 +213,7 @@ export async function runTuiCommand(args: readonly string[], io: CliIo, options:
       skills,
       rules,
       ...(scrollSpeed === undefined ? {} : { scrollSpeed }),
+      inputHistoryPath: path.join(parsed.stateRoot, "tui-input-history.json"),
       ...(options.logger ? { logger: options.logger } : {}),
       startupSignal: startup.signal,
       onReady: () => startup.dispose(),

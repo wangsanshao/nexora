@@ -17,6 +17,7 @@ import type { BypassApprovalSwitch } from "../application/tools/bypass-approval-
 import type { ThreadCatalog, TuiThreadSummary } from "./catalog.js";
 import { createUrlOpener, type UrlOpenOutcome } from "../adapters/terminal/url-opener.js";
 import { buildHelpLines } from "./help.js";
+import { InputHistoryStore } from "./input-history.js";
 import { findLinks, isAllowedUrl } from "./linkify.js";
 import type { TuiMcpServerSummary } from "./mcp-panel.js";
 import { buildSlashTable, slashCommands, type SlashCommand } from "./slash-commands.js";
@@ -228,6 +229,10 @@ export interface TuiSessionOptions {
   readonly bypass?: BypassApprovalSwitch;
   /** Test seam: opens an http(s) URL in the browser; defaults to open/xdg-open/cmd start. */
   readonly openUrl?: (url: string) => Promise<UrlOpenOutcome>;
+  /** Test seam: replaces the persistent input history store. */
+  readonly inputHistory?: InputHistoryStore;
+  /** JSON file backing input history; absent keeps history in memory only. */
+  readonly inputHistoryPath?: string;
 }
 
 const maxAttachmentNameChars = 64;
@@ -432,6 +437,11 @@ export class TuiSession {
   readonly #readClipboardImage: () => Promise<ClipboardImageOutcome>;
   readonly #writeClipboard: (text: string) => Promise<ClipboardWriteOutcome>;
   readonly #openUrl: (url: string) => Promise<UrlOpenOutcome>;
+  readonly #inputHistory: InputHistoryStore;
+  /** Index into history entries while browsing; null means the composer draft is live. */
+  #historyCursor: number | null = null;
+  /** Composer text saved when history browsing begins, restored past the newest entry. */
+  #historyDraft = "";
   #attachmentPaths: readonly string[] = [];
   #attachments: readonly { readonly name: string; readonly content: Uint8Array }[] = [];
   /** Clipboard images, kept apart from paths so a later `/attach` re-read never loses them. */
@@ -448,6 +458,9 @@ export class TuiSession {
     this.#readClipboardImage = options.readClipboardImage ?? createClipboardImageReader();
     this.#writeClipboard = options.writeClipboard ?? createClipboardWriter();
     this.#openUrl = options.openUrl ?? createUrlOpener();
+    this.#inputHistory = options.inputHistory ?? new InputHistoryStore(
+      options.inputHistoryPath === undefined ? {} : { filePath: options.inputHistoryPath },
+    );
     this.#deltaScheduler = options.deltaScheduler ?? createTimerScheduler(options.notifyIntervalMs ?? defaultNotifyIntervalMs);
     this.#scrollSpeed = options.scrollSpeed ?? defaultScrollSpeed;
     this.#approvalUnsubscribe = this.#options.approval?.onChange(() => this.#notify()) ?? null;
@@ -530,6 +543,9 @@ export class TuiSession {
     }
     const images = [...this.#attachments, ...this.#clipboardImages].map((attachment) => ({ content: attachment.content }));
     if (text.length === 0 && images.length === 0) return;
+    this.#inputHistory.record(text);
+    this.#historyCursor = null;
+    this.#historyDraft = "";
     this.#notice = options.notice === undefined ? null : { text: options.notice, tone: "muted" };
     // Set before the first await, so a second submit in the same tick is refused.
     this.#submitting = true;
@@ -565,6 +581,54 @@ export class TuiSession {
       this.#clipboardImages = [];
       this.#notify();
     }
+  }
+
+  /** Snapshot of submitted input history, oldest to newest. */
+  inputHistoryEntries(): readonly string[] {
+    return this.#inputHistory.entries();
+  }
+
+  /**
+   * Recalls the previous (older) history entry. The first call enters browsing
+   * from the newest entry and saves `draft`; once at the oldest entry the same
+   * entry is returned. Returns null when history is empty.
+   */
+  historyPrevious(draft: string): string | null {
+    if (this.#closed) return null;
+    const entries = this.#inputHistory.entries();
+    if (entries.length === 0) return null;
+    if (this.#historyCursor === null) {
+      this.#historyDraft = draft;
+      this.#historyCursor = entries.length - 1;
+    } else if (this.#historyCursor > 0) {
+      this.#historyCursor -= 1;
+    }
+    return entries[Math.min(this.#historyCursor, entries.length - 1)] ?? null;
+  }
+
+  /**
+   * Recalls the next (newer) history entry while browsing. Pressing it past the
+   * newest entry restores the saved draft and exits browsing. Returns null when
+   * not browsing.
+   */
+  historyNext(): string | null {
+    if (this.#closed) return null;
+    if (this.#historyCursor === null) return null;
+    const entries = this.#inputHistory.entries();
+    if (this.#historyCursor >= entries.length - 1) {
+      const draft = this.#historyDraft;
+      this.#historyCursor = null;
+      this.#historyDraft = "";
+      return draft;
+    }
+    this.#historyCursor += 1;
+    return entries[this.#historyCursor] ?? null;
+  }
+
+  /** Leaves history browsing without discarding stored entries. */
+  resetHistoryNavigation(): void {
+    this.#historyCursor = null;
+    this.#historyDraft = "";
   }
 
   /** The command table for completion: built-ins, then the custom commands found so far. */
@@ -1418,6 +1482,7 @@ export class TuiSession {
     this.#focusedToolId = null;
     this.#expandedTools.clear();
     this.#scrollOffset = 0;
+    this.resetHistoryNavigation();
     this.#notify();
     return true;
   }
