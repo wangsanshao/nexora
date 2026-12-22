@@ -96,3 +96,9 @@ modal 开合、welcome 切换只改变 chrome 行预算 → `visibleEntries` 窗
 - 行高估算因新增组件（新的 chrome 行）再次与 Yoga 布局系统性偏差，导致安全余量不够、帧重新溢出。
 - 产品需要保留完整 scrollback 内的老 transcript（届时视口虚拟化需改为可滚动历史，而非只保留最新 N 条）。
 - 出现真实可测量的 idle 重绘 CPU 开销（例如被 profiler 证实），再考虑相位对齐的自调度 blink 时钟。
+
+## 实施更新（2026-12-22）
+
+- transcript 投影不再按 2000 字符截断消息、不再只保留最后 50 条；历史消息、推理摘要、工具输入/输出与 `apply_patch` diff 完整保留，流式临时文本不再按 8000 字符截断。
+- 视口虚拟化改为按终端显示行展开与切片（`tui/transcript-rows.ts`），不再对旧 transcript 做条目级裁剪或单条破坏性截断；隐藏提示使用真实显示行数，中文长段落折行后可连续滚动。
+- 帧高仍通过显示行预算与安全余量保持低于终端高度，避免 overflow `clearTerminal`；上文「只保留最新 N 条」的旧描述以本节为准。

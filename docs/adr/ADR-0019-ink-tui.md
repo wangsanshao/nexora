@@ -25,6 +25,7 @@ GitHub Actions run `33180866893` 已在 macOS、Linux、Windows × Node 22.13.1/
 - delta 帧级合并：`#applyDelta` 只更新内存 partial，经 `#scheduleNotify` 合并为每 16 ms 最多一次重绘（`notifyIntervalMs`/`deltaScheduler` 可注入）；durable 事件与 submit/interrupt/resume 仍立即重绘并取消待处理帧，terminal 状态不会被延迟。
 - 分发：`scripts/build-tui.mjs` 用 esbuild 把 `app.tsx` + ink + react + yoga（base64 wasm）打成单个 ESM 文件，覆盖 tsc 产出的 `dist/tui/app.js`（`app.d.ts` 保留）。发布包 `dependencies` 继续为空，`verify-pack` 的空缓存离线安装不受影响；安装后 smoke 直接 `import` 该 bundle 并断言导出，证明没有裸依赖残留。ink 的 `react-devtools-core`（DEV 模式可选依赖）在构建期替换为 no-op stub，CJS 依赖的 `require('assert')` 由 banner 注入的 `createRequire` 承接。构建自检要求 bundle 可被 `import` 且导出 `renderTui`/`TuiApp`。
 
+- 完整历史与显示行视口（2026-12-22）：transcript 投影删除默认 2000 字符截断与最后 50 条裁剪，历史消息、推理摘要、工具输入/输出与 `apply_patch` diff 完整保留；流式临时文本不再按 8000 字符截断。视口改为按终端显示行展开与切片（`tui/transcript-rows.ts`），折叠工具保持单行摘要、展开查看完整正文，选择/复制与渲染共用同一行模型。
 - 真实 PTY 验收：`test/tui/pty.test.ts` 用 node-pty 驱动构建产物（`dist/bin/nexora.js tui`），在 macOS/Linux/Windows 三平台覆盖 80/120 列、运行中 resize、Ctrl+C 退出 130、光标隐藏/恢复，以及真实键盘输入与流式回复（六格 CI run `41449590436`，Windows 复用 ConPTY）；PTY 工具能力由 `spikes/pty` 独立验证（run `41428372384`）。
 
 ## 背景

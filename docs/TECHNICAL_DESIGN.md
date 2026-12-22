@@ -908,6 +908,13 @@ TUI、headless 和 app-server 共用该接口，但不直接序列化同一个�
 
 首版不做完整终端模拟器、交互式 stdin 和多 pane IDE。
 
+TUI transcript 与视口（实现约束）：
+
+- **完整历史投影**：`buildTranscript` 默认不截断消息文本、不裁剪条目（`maxEntries`/`maxTextChars` 仅在显式传入时生效）；历史消息、推理摘要、工具输入/输出与 `apply_patch` diff 完整保留，流式临时文本不再设 8000 字符截断。展开的工具卡片显示完整历史内容，折叠态维持单行摘要。
+- **显示行模型**：`tui/transcript-rows.ts` 按终端列宽把条目展开为 `DisplayRow`（含前缀、折行、折叠摘要、展开正文与状态样式）及记录源文本 span 的 `DisplayLineMeta`；渲染、视口切片与选择/复制都消费同一模型，不各自维护换行估算。
+- **视口虚拟化**：视口按显示行切片（`offset` 从底部计，`hiddenAbove`/`hiddenBelow` 为真实显示行数），滚轮、`PgUp`/`PgDn`、跳转均按显示行计算；中文长段落折行后可连续滚动无重复/跳行。帧高仍须恒定低于终端高度以规避 Ink overflow `clearTerminal`。
+- **selection 布局同源**：鼠标/键盘选择与复制复用同一 `DisplayRow` 的 cell 与源文本 span，选区边界与渲染折行一致。
+
 ### 12.5 Experimental app-server（protocol revision 1）
 
 JSON-RPC 2.0 over NDJSON/stdio。首版方法：

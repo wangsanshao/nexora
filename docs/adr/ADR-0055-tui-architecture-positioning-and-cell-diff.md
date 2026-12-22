@@ -105,3 +105,9 @@ nexora 的 TUI 是 page CLI（全屏 TUI）方案：进入终端备用屏独占�
 3. **组件增长**：新增 chrome 行使行高估算系统性偏差、安全余量失效、帧重新溢出，且 surface 层规避成本超过 fork 成本。
 4. **历史浏览复杂化**：产品要求跨条选择、滚动锚定、完整 scrollback 保留等，使手写虚拟滚动的复杂度逼近需要组件化（`ScrollBox`/`VirtualMessageList` 级别）的程度。
 5. **Ink 上游变化**：Ink 上游合并了 cell 级 diff / 双缓冲能力，或 fork 所需的输出后端 API 发生破坏性变更。
+
+## 实施更新（2026-12-22）
+
+- 手写视口虚拟化已升级为按终端显示行展开/切片的行模型（`tui/transcript-rows.ts` 的 `DisplayRow`/`DisplayLineMeta`），`windowTranscriptEntries` + 整条截断的旧方案被替换；`offset` 按显示行从底部计数，隐藏计数为真实显示行数。
+- 鼠标/键盘选择与复制复用同一显示行 cell 与源文本 span，不再维护独立的屏幕行估算；折叠工具保持单行摘要，展开显示完整工具输入/输出与 `apply_patch` diff。
+- 仍维持 stock Ink 7 + 行级 diff + 备用屏路线，未触发 fork Ink 的复审条件。
