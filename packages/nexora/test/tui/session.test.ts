@@ -26,7 +26,7 @@ import { InputHistoryStore } from "../../src/tui/input-history.js";
 import type { TuiMcpServerSummary } from "../../src/tui/mcp-panel.js";
 import type { UrlOpenOutcome } from "../../src/adapters/terminal/url-opener.js";
 import type { TuiEntry } from "../../src/tui/transcript.js";
-import { TuiSession, capPartialText, parsePastedImagePaths, type TuiDeltaScheduler, type TuiSessionOptions, defaultScrollSpeed, parseScrollSpeed } from "../../src/tui/session.js";
+import { TuiSession, parsePastedImagePaths, type TuiDeltaScheduler, type TuiSessionOptions, defaultScrollSpeed, parseScrollSpeed } from "../../src/tui/session.js";
 import { ModelProviderError, type ModelProvider, type ModelRequest, type ModelStreamEvent, type ResolvedModel } from "../../src/ports/model-provider.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "../adapters/persistence/test-state-directory-hooks.js";
 import { approvalResolverInput } from "./approval-fixture.js";
@@ -1884,6 +1884,49 @@ describe("TuiSession browse copy and link actions", () => {
     }
   }, 30_000);
 
+  it("copies complete long messages, tool diffs and tool output", async () => {
+    const longMessage = `START\n${"m".repeat(9_000)}\nEND`;
+    const diffLines = Array.from({ length: 12 }, (_, index) => `+ line-${index} ${"d".repeat(180)}`);
+    const outputLines = Array.from({ length: 20 }, (_, index) => `out-${index} ${"o".repeat(120)}`);
+    const entries: readonly TuiEntry[] = [
+      { id: "a-long", kind: "agent", title: "agent", text: longMessage },
+      {
+        id: "t-full",
+        kind: "tool_call",
+        title: "apply_patch",
+        text: "",
+        summary: "6 files (+48 -48)",
+        details: ["src/file-0.ts (+8 -8)", ...diffLines],
+        outputLines,
+      },
+    ];
+    const writes: string[] = [];
+    const session = await openBrowseSession(entries, {
+      writeClipboard: async (text) => {
+        writes.push(text);
+        return { status: "ok" };
+      },
+    });
+    try {
+      expect(session.toggleToolFocus()).toBe(true);
+      expect(await session.copyFocusedEntry()).toBe(true);
+      expect(writes[0]).toBe(longMessage);
+
+      expect(session.moveToolFocus(1)).toBe(true);
+      expect(await session.copyFocusedEntry()).toBe(true);
+      const toolText = ["apply_patch 6 files (+48 -48)", "src/file-0.ts (+8 -8)", ...diffLines, ...outputLines].join("\n");
+      expect(writes[1]).toBe(toolText);
+
+      expect(await session.copyConversation()).toBe(true);
+      expect(writes[2]).toBe(`${longMessage}\n\n${toolText}`);
+      expect(writes[2]!.startsWith("START\n")).toBe(true);
+      expect(writes[2]!.endsWith(`out-19 ${"o".repeat(120)}`)).toBe(true);
+      expect(writes[2]!.includes("…")).toBe(false);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
   it("copies the whole conversation plain text with Shift+Y", async () => {
     const writes: string[] = [];
     const session = await openBrowseSession(browseEntries, {
@@ -2150,39 +2193,11 @@ describe("parseScrollSpeed", () => {
   });
 });
 
-describe("capPartialText", () => {
-  it("returns text unchanged when it fits", () => {
-    expect(capPartialText("hello", 10)).toBe("hello");
-    expect(capPartialText("hello", 5)).toBe("hello");
-  });
-
-  it("keeps the newest characters and marks the dropped head with a leading ellipsis", () => {
-    // The tail (newest content) survives; the ellipsis sits at the top so the
-    // bottom never freezes into a bare "…" while a reply keeps streaming.
-    expect(capPartialText("abcdefghij", 5)).toBe("…fghij");
-    expect(capPartialText("a".repeat(9), 5)).toBe(`…${"a".repeat(5)}`);
-  });
-
-  it("slides a prior ellipsis out of the kept tail without doubling it", () => {
-    // A capped partial already starts with "…"; accumulating a new delta and
-    // re-capping must keep exactly one ellipsis at the newest cut point.
-    const first = capPartialText("abcdefghij", 5); // "…fghij"
-    const second = capPartialText(`${first}klmno`, 5);
-    // The five newest raw characters ("klmno") survive; the prior "…fghij" is
-    // dropped and a single fresh ellipsis marks the cut.
-    expect(second).toBe("…klmno");
-    expect(second.startsWith("…")).toBe(true);
-    expect(second.slice(1).includes("…")).toBe(false);
-  });
-});
-
-describe("TuiSession stream partial cap direction", () => {
-  it("keeps the tail of a partial that grows past the cap while streaming", async () => {
-    // A reply longer than the 8000-char partial cap must keep its newest content
-    // (the tail), never drop it into a trailing "…". This is the rendering-side
-    // counterpart to the viewport's tail-keeping: it proves the "bottom cut off"
-    // symptom is our truncation direction, not the model's maxOutputTokens.
-    const head = "H".repeat(8_000);
+describe("TuiSession stream partial preservation", () => {
+  it("keeps the complete prefix and tail of a partial that grows past 8000 characters", async () => {
+    // Streaming partials must never be truncated by the display layer: both the
+    // original prefix and the newest content stay available while streaming.
+    const head = "HEAD-SENTINEL" + "H".repeat(8_000);
     const tail = "TAIL-SENTINEL";
     const gate = deferred();
     const provider = gatedTextProvider([head, tail], `${head}${tail}`, gate.promise);
@@ -2204,13 +2219,15 @@ describe("TuiSession stream partial cap direction", () => {
 
       const partial = session.view().entries.find((entry) => entry.pending === true);
       expect(partial).toBeDefined();
-      // The newest content (the sentinel) is preserved at the tail, with the
-      // ellipsis marking the cut point at the head — not a trailing "…".
+      expect(partial!.text).toBe(`${head}${tail}`);
+      expect(partial!.text.startsWith("HEAD-SENTINEL")).toBe(true);
       expect(partial!.text.endsWith("TAIL-SENTINEL")).toBe(true);
-      expect(partial!.text.startsWith("…")).toBe(true);
+      expect(partial!.text.startsWith("…")).toBe(false);
 
       gate.release();
       await submitted;
+      const committed = session.view().entries.find((entry) => entry.pending !== true && entry.kind === "agent");
+      expect(committed?.text).toBe(`${head}${tail}`);
     } finally {
       await session.close();
     }

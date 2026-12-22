@@ -6,11 +6,14 @@ export interface ToolCardLimits {
 }
 
 const defaultLimits: Required<ToolCardLimits> = {
-  maxChanges: 3,
-  maxDiffLinesPerSide: 4,
-  maxLineChars: 120,
-  maxArgumentsChars: 32_768,
+  maxChanges: Number.POSITIVE_INFINITY,
+  maxDiffLinesPerSide: Number.POSITIVE_INFINITY,
+  maxLineChars: Number.POSITIVE_INFINITY,
+  maxArgumentsChars: Number.POSITIVE_INFINITY,
 };
+
+/** Folded summaries stay a concise single line; expanded details carry full input. */
+const summaryMaxChars = 120;
 
 export interface ToolArgumentSummary {
   /** One-line argument summary; empty means the surface shows only the tool name. */
@@ -25,13 +28,12 @@ const emptySummary: ToolArgumentSummary = Object.freeze({ summary: "", command: 
  * Builds the body lines of a tool card from committed tool arguments.
  *
  * Cards are local-surface only: they are derived from `ThreadState`, never
- * from protocol payloads, and never enter `jsonl/v1`. Output is bounded in
- * files, lines and characters so a large patch cannot grow a frame without
- * limit. Only `apply_patch` produces a body: `update` changes render as a
- * unified-style diff preview, `create`/`delete` changes render as added or
- * removed previews, and `move` changes render as a path transition, while
- * command text and other arguments surface as the one-line summary built by
- * `summarizeToolArguments`.
+ * from protocol payloads, and never enter `jsonl/v1`. By default the card is
+ * complete: every file, every diff line and every line's full text are kept so
+ * expansion never loses content. Callers may still pass explicit limits for
+ * bounded surfaces. Only `apply_patch` produces a patch body: `update` changes
+ * render as a unified-style diff, `create`/`delete` changes render as added or
+ * removed contents, and `move` changes render as a path transition.
  */
 export function buildToolCard(toolName: string, argumentsJson: string, limits: ToolCardLimits = {}): readonly string[] {
   const resolved = { ...defaultLimits, ...withoutUndefined(limits) };
@@ -55,22 +57,22 @@ export function summarizeToolArguments(toolName: string, argumentsJson: string):
   const command = typeof args["command"] === "string" ? args["command"]
     : typeof args["program"] === "string" ? args["program"] : null;
   if (command !== null) {
-    return { summary: commandText(command, args), command: true };
+    return { summary: commandText(command, args, summaryMaxChars), command: true };
   }
 
   if (toolName === "read_file" || toolName === "list_files") {
     return typeof args["path"] === "string"
-      ? { summary: clip(sanitize(args["path"]), defaultLimits.maxLineChars), command: false }
+      ? { summary: clip(sanitize(args["path"]), summaryMaxChars), command: false }
       : emptySummary;
   }
   if (toolName === "search_text") {
     const query = args["query"];
     const pattern = args["pattern"];
     if (typeof query === "string" && query.length > 0) {
-      return { summary: clip(sanitize(query), defaultLimits.maxLineChars), command: false };
+      return { summary: clip(sanitize(query), summaryMaxChars), command: false };
     }
     if (typeof pattern === "string" && pattern.length > 0) {
-      return { summary: clip(sanitize(pattern), defaultLimits.maxLineChars), command: false };
+      return { summary: clip(sanitize(pattern), summaryMaxChars), command: false };
     }
     return emptySummary;
   }
@@ -108,8 +110,61 @@ export function summarizeToolArguments(toolName: string, argumentsJson: string):
   return emptySummary;
 }
 
+/**
+ * Extra detail lines that preserve the complete tool input behind a folded
+ * one-line summary. Recognised tools whose summary already carries the full
+ * input produce no extra lines; clipped summaries, MCP/unknown tools and
+ * unparsable arguments expose their complete text instead of losing it.
+ */
+export function buildToolInputLines(toolName: string, argumentsJson: string): readonly string[] {
+  if (argumentsJson.length === 0) return [];
+  const args = parseArguments(argumentsJson, Number.POSITIVE_INFINITY);
+  if (args === null) return [`arguments: ${sanitize(argumentsJson)}`];
+
+  const command = typeof args["command"] === "string" ? args["command"]
+    : typeof args["program"] === "string" ? args["program"] : null;
+  if (command !== null) {
+    const lines: string[] = [];
+    const full = commandText(command, args, Number.POSITIVE_INFINITY);
+    if (full !== clip(full, summaryMaxChars)) lines.push(`command: ${full}`);
+    const extraKeys = Object.keys(args).filter((key) => key !== "command" && key !== "program" && key !== "args" && key !== "argv");
+    if (extraKeys.length > 0) lines.push(`arguments: ${sanitize(argumentsJson)}`);
+    return lines;
+  }
+
+  if (toolName === "read_file" || toolName === "list_files") {
+    if (typeof args["path"] !== "string") return [];
+    const full = sanitize(args["path"]);
+    return full === clip(full, summaryMaxChars) ? [] : [`path: ${full}`];
+  }
+  if (toolName === "search_text") {
+    const lines: string[] = [];
+    const query = args["query"];
+    const pattern = args["pattern"];
+    const hasQuery = typeof query === "string" && query.length > 0;
+    if (hasQuery) {
+      const full = sanitize(query);
+      if (full !== clip(full, summaryMaxChars)) lines.push(`query: ${full}`);
+    }
+    if (typeof pattern === "string" && pattern.length > 0) {
+      const full = sanitize(pattern);
+      if (hasQuery || full !== clip(full, summaryMaxChars)) lines.push(`pattern: ${full}`);
+    }
+    return lines;
+  }
+  if (toolName === "apply_patch") {
+    const changes = Array.isArray(args["changes"]) ? args["changes"] : null;
+    if (changes !== null && changes.length > 0) return [];
+    return [`arguments: ${sanitize(argumentsJson)}`];
+  }
+  if (toolName.startsWith("mcp__")) {
+    return Object.keys(args).length === 0 ? [] : [`arguments: ${sanitize(argumentsJson)}`];
+  }
+  return Object.keys(args).length === 0 ? [] : [`arguments: ${sanitize(argumentsJson)}`];
+}
+
 function parseArguments(argumentsJson: string, maxChars: number): Record<string, unknown> | null {
-  if (argumentsJson.length > maxChars) return null;
+  if (Number.isFinite(maxChars) && argumentsJson.length > maxChars) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(argumentsJson);
@@ -215,7 +270,7 @@ function appendDiffSide(
   }
 }
 
-function commandText(command: string, args: Record<string, unknown>): string {
+function commandText(command: string, args: Record<string, unknown>, maxChars: number): string {
   const parts = [command];
   const argArray = Array.isArray(args["args"]) ? args["args"] : Array.isArray(args["argv"]) ? args["argv"] : null;
   if (argArray !== null) {
@@ -223,18 +278,18 @@ function commandText(command: string, args: Record<string, unknown>): string {
       if (typeof value === "string") parts.push(value);
     }
   }
-  return clip(sanitize(parts.join(" ")), defaultLimits.maxLineChars);
+  return clip(sanitize(parts.join(" ")), maxChars);
 }
 
 /** First string argument, else the first argument rendered as `key=value`. */
 function mcpSummary(args: Record<string, unknown>): string {
   for (const value of Object.values(args)) {
-    if (typeof value === "string" && value.length > 0) return clip(sanitize(value), defaultLimits.maxLineChars);
+    if (typeof value === "string" && value.length > 0) return clip(sanitize(value), summaryMaxChars);
   }
   const first = Object.entries(args)[0];
   if (first === undefined) return "";
   const [key, value] = first;
-  return clip(sanitize(`${key}=${scalarText(value)}`), defaultLimits.maxLineChars);
+  return clip(sanitize(`${key}=${scalarText(value)}`), summaryMaxChars);
 }
 
 function scalarText(value: unknown): string {

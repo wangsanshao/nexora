@@ -450,17 +450,7 @@ const activeStatuses: ReadonlySet<TurnStatus> = new Set<TurnStatus>([
   "compacting",
 ]);
 
-const maxPartialChars = 8_000;
 const maxPartials = 8;
-
-/** Visible text parts of an entry in reading order, used for copy and link lookup. */
-function entryTextParts(entry: TuiEntry): readonly string[] {
-  if (entry.kind === "tool_call") {
-    const head = [entry.title, entry.summary ?? ""].filter((part) => part.length > 0).join(" ");
-    return [head, ...(entry.details ?? []), ...(entry.outputLines ?? [])].filter((part) => part.length > 0);
-  }
-  return [entry.text, ...(entry.details ?? [])].filter((part) => part.length > 0);
-}
 
 /** Plain-text rendering of one transcript entry (no styling or prefixes). */
 function entryPlainText(entry: TuiEntry): string {
@@ -477,15 +467,13 @@ function entryFirstLink(entry: TuiEntry): string | null {
   return null;
 }
 
-/**
- * Caps a streaming partial to its newest `maxChars` characters, marking any
- * dropped older content with a leading ellipsis. Streaming must keep the tail
- * (the newest tokens) so the bottom never freezes into a bare "…" while the
- * reply keeps growing; the ellipsis marks the cut point at the top instead.
- */
-export function capPartialText(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  return `…${text.slice(text.length - maxChars)}`;
+/** Visible text parts of an entry in reading order, used for copy and link lookup. */
+function entryTextParts(entry: TuiEntry): readonly string[] {
+  if (entry.kind === "tool_call") {
+    const head = [entry.title, entry.summary ?? ""].filter((part) => part.length > 0).join(" ");
+    return [head, ...(entry.details ?? []), ...(entry.outputLines ?? [])].filter((part) => part.length > 0);
+  }
+  return [entry.text, ...(entry.details ?? [])].filter((part) => part.length > 0);
 }
 
 const defaultNotifyIntervalMs = 16;
@@ -1979,7 +1967,7 @@ export class TuiSession {
       const oldest = this.#partials.keys().next().value;
       if (oldest !== undefined) this.#partials.delete(oldest);
     }
-    const text = capPartialText(`${existing?.text ?? ""}${delta.delta}`, maxPartialChars);
+    const text = `${existing?.text ?? ""}${delta.delta}`;
     this.#partials.set(key, {
       turnId: delta.turnId,
       kind: delta.kind,

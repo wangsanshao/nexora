@@ -1,5 +1,5 @@
 import type { ModelItem, ThreadState } from "../domain/model.js";
-import { buildToolCard, summarizeToolArguments } from "./cards.js";
+import { buildToolCard, buildToolInputLines, summarizeToolArguments } from "./cards.js";
 import { previewToolOutput } from "./tool-output.js";
 
 export type TuiEntryKind = "user" | "agent" | "reasoning" | "tool_call";
@@ -11,7 +11,7 @@ export interface TuiEntry {
   readonly kind: TuiEntryKind;
   readonly title: string;
   readonly text: string;
-  /** Extra card body lines (patch diff) rendered under the entry. */
+  /** Extra card body lines (full patch diff and any clipped input details). */
   readonly details?: readonly string[];
   /** True while the text is an uncommitted stream delta. */
   readonly pending?: boolean;
@@ -21,10 +21,10 @@ export interface TuiEntry {
   readonly command?: boolean;
   /** One-line argument summary rendered dim after the tool name. */
   readonly summary?: string;
-  /** Bounded output preview lines rendered indented under the summary line. */
+  /** Complete tool output lines rendered indented under the summary line. */
   readonly outputLines?: readonly string[];
   /**
-   * True when this tool entry is expanded (its output preview and diff details
+   * True when this tool entry is expanded (its full output and diff details
    * are shown). Absent means folded. Only the session's in-memory fold state
    * sets this; `buildTranscript` itself always leaves tool entries folded.
    */
@@ -32,12 +32,11 @@ export interface TuiEntry {
 }
 
 export interface TranscriptOptions {
+  /** Optional cap on returned entries; absent keeps every committed entry. */
   readonly maxEntries?: number;
+  /** Optional explicit character cap; absent keeps message text complete. */
   readonly maxTextChars?: number;
 }
-
-const defaultMaxEntries = 50;
-const defaultMaxTextChars = 2_000;
 
 type ToolCallItem = Extract<ModelItem, { readonly type: "tool_call" }>;
 type ToolOutputItem = Extract<ModelItem, { readonly type: "tool_output" }>;
@@ -73,23 +72,39 @@ export function toolVerb(status: ToolOutputStatus | undefined, command: boolean)
  */
 export function buildTranscript(state: ThreadState | null, options: TranscriptOptions = {}): readonly TuiEntry[] {
   if (!state) return [];
-  const maxEntries = options.maxEntries ?? defaultMaxEntries;
-  const maxTextChars = options.maxTextChars ?? defaultMaxTextChars;
+  const maxEntries = options.maxEntries;
+  const maxTextChars = options.maxTextChars;
+  const renderText = (text: string): string => (maxTextChars === undefined ? text : truncate(text, maxTextChars));
 
   const outputs = new Map<string, ToolOutputItem>();
   for (const item of state.modelItems) {
     if (item.type === "tool_output") outputs.set(item.callId, item);
   }
 
+  const committedAgentSources = new Set(
+    state.agentItems.map((item) => item.sourceModelItemId as string),
+  );
+  const userModelItemIds = new Set<string>();
   const entries: Array<{ readonly sequence: number; readonly entry: TuiEntry }> = [];
   for (const item of state.modelItems) {
     if (item.type === "user_message") {
+      userModelItemIds.add(item.id);
       entries.push({
         sequence: item.appendedRecordSequence,
         entry: {
-          id: item.id, kind: "user", title: "user", text: truncate(item.text, maxTextChars),
+          id: item.id, kind: "user", title: "user", text: renderText(item.text),
           ...(item.images?.length ? { details: [`[${item.images.length} image${item.images.length === 1 ? "" : "s"} attached]`] } : {}),
         },
+      });
+    } else if (item.type === "assistant_message" || item.type === "reasoning_summary") {
+      // Agent items project these model items; only surface the model item when
+      // no agent projection exists, so no committed message disappears and no
+      // message is duplicated.
+      if (committedAgentSources.has(item.id)) continue;
+      const kind: TuiEntryKind = item.type === "assistant_message" ? "agent" : "reasoning";
+      entries.push({
+        sequence: item.appendedRecordSequence,
+        entry: { id: item.id, kind, title: kind, text: renderText(item.text) },
       });
     } else if (item.type === "tool_call") {
       entries.push({
@@ -99,23 +114,36 @@ export function buildTranscript(state: ThreadState | null, options: TranscriptOp
     }
   }
   for (const item of state.agentItems) {
-    // The user's message already comes from the steered model item.
-    if (item.type === "userMessage") continue;
+    // The user's message already comes from the steered model item; keep the
+    // agent copy only when no corresponding model item exists.
+    if (item.type === "userMessage") {
+      if (userModelItemIds.has(item.sourceModelItemId)) continue;
+      entries.push({
+        sequence: item.appendedRecordSequence,
+        entry: { id: item.id, kind: "user", title: "user", text: renderText(item.text) },
+      });
+      continue;
+    }
     const kind: TuiEntryKind = item.type === "agentMessage" ? "agent" : "reasoning";
     entries.push({
       sequence: item.appendedRecordSequence,
-      entry: { id: item.id, kind, title: kind, text: truncate(item.text, maxTextChars) },
+      entry: { id: item.id, kind, title: kind, text: renderText(item.text) },
     });
   }
 
   entries.sort((left, right) => left.sequence - right.sequence);
-  const visible = entries.length > maxEntries ? entries.slice(entries.length - maxEntries) : entries;
+  const visible = maxEntries !== undefined && entries.length > maxEntries
+    ? entries.slice(entries.length - maxEntries)
+    : entries;
   return visible.map(({ entry }) => entry);
 }
 
 function toolEntry(call: ToolCallItem, output: ToolOutputItem | undefined): TuiEntry {
   const { summary, command } = summarizeToolArguments(call.name, call.argumentsJson);
-  const details = buildToolCard(call.name, call.argumentsJson);
+  const details = [
+    ...buildToolCard(call.name, call.argumentsJson),
+    ...buildToolInputLines(call.name, call.argumentsJson),
+  ];
   const outputLines = output === undefined ? undefined : previewToolOutput(output.output, call.name, command);
   return {
     id: call.id,

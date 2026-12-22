@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AgentClient, type AgentClientOptions } from "../../src/application/client/agent-client.js";
 import { createFakeReadFileTool } from "../../src/application/tools/fake-tools.js";
 import { ToolRegistry } from "../../src/application/tools/tool-registry.js";
-import { threadId, type ThreadState } from "../../src/domain/model.js";
+import { threadId, type AgentItem, type ModelItem, type ThreadState } from "../../src/domain/model.js";
 import { buildTranscript, toolStatusSymbol, toolVerb } from "../../src/tui/transcript.js";
 import type { ModelProvider, ModelRequest, ModelStreamEvent, ResolvedModel } from "../../src/ports/model-provider.js";
 import { testDurabilityHooks, testStateDirectoryHooks } from "../adapters/persistence/test-state-directory-hooks.js";
@@ -144,19 +144,151 @@ describe("buildTranscript", () => {
     }
   }, 30_000);
 
-  it("truncates long text keeping the newest characters and the newest entries", async () => {
+  it("truncates explicitly configured text and entries without changing default full history", async () => {
     const state = await completedTurnState();
 
-    // Character truncation keeps the tail (the newest content), marking the
-    // dropped head with a leading ellipsis, so a long reply never loses its
-    // conclusion ("bottom cut off" symptom).
+    // Explicit limits keep their opt-in behaviour for bounded callers.
     const truncated = buildTranscript(state, { maxTextChars: 4 });
     expect(truncated[0]?.text).toBe("…ompt");
 
     const newest = buildTranscript(state, { maxEntries: 2 });
     expect(newest.map((entry) => entry.kind)).toEqual(["tool_call", "agent"]);
   }, 30_000);
+
+  it("keeps an 8555-character, 251-line assistant reply complete from the first line", () => {
+    const lines = Array.from({ length: 251 }, (_, index) => `line-${String(index).padStart(3, "0")}: 内容`);
+    const base = lines.join("\n");
+    const reply = `${base}${"x".repeat(8555 - base.length)}`;
+    expect(reply).toHaveLength(8555);
+    expect(reply.split("\n")).toHaveLength(251);
+
+    const state = syntheticState({
+      modelItems: [userItem("u1", 1, "user request")],
+      agentItems: [agentMessage("a1", "a1", 2, reply)],
+    });
+    const entries = buildTranscript(state);
+    expect(entries).toHaveLength(2);
+    const agent = entries[1]!;
+    expect(agent.kind).toBe("agent");
+    expect(agent.text).toBe(reply);
+    expect(agent.text.startsWith("line-000: 内容")).toBe(true);
+    expect(agent.text.split("\n")).toHaveLength(251);
+    expect(agent.text.includes("…一遍")).toBe(false);
+  });
+
+  it("keeps every entry beyond the old 50-entry default and both message projections", () => {
+    const userText = "U".repeat(4_500);
+    const reasoningText = "R".repeat(4_500);
+    const modelItems: ModelItem[] = [];
+    const agentItems: AgentItem[] = [];
+    for (let index = 0; index < 40; index += 1) {
+      const sequence = index * 2 + 1;
+      modelItems.push(userItem(`u-${index}`, sequence, index === 0 ? userText : `prompt ${index}`));
+    }
+    // Committed assistant/reasoning model items projected by agent items.
+    modelItems.push(
+      { id: "model-reasoning", type: "reasoning_summary", appendedRecordSequence: 81, text: reasoningText } as unknown as ModelItem,
+      { id: "model-agent", type: "assistant_message", appendedRecordSequence: 82, text: "projected reply" } as unknown as ModelItem,
+      // A model-only assistant message with no agent projection must not vanish.
+      { id: "model-only", type: "assistant_message", appendedRecordSequence: 83, text: "model only reply" } as unknown as ModelItem,
+    );
+    agentItems.push(
+      reasoningSummary("agent-reasoning", "model-reasoning", 81, reasoningText),
+      agentMessage("agent-reply", "model-agent", 82, "projected reply"),
+      // An agent-only user message with no model projection must not vanish.
+      { id: "agent-user", type: "userMessage", sourceModelItemId: "missing-model", appendedRecordSequence: 84, text: "agent only user" } as unknown as AgentItem,
+    );
+
+    const entries = buildTranscript(syntheticState({ modelItems, agentItems }));
+    expect(entries).toHaveLength(44);
+    expect(entries.filter((entry) => entry.kind === "user")).toHaveLength(41);
+    expect(entries.filter((entry) => entry.kind === "agent")).toHaveLength(2);
+    expect(entries.filter((entry) => entry.kind === "reasoning")).toHaveLength(1);
+    expect(entries[0]?.text).toBe(userText);
+    expect(entries.find((entry) => entry.id === "agent-reasoning")?.text).toBe(reasoningText);
+    expect(entries.filter((entry) => entry.text === "projected reply")).toHaveLength(1);
+    expect(entries.find((entry) => entry.id === "model-only")?.text).toBe("model only reply");
+    expect(entries.find((entry) => entry.id === "agent-user")?.text).toBe("agent only user");
+  });
+
+  it("exposes complete tool inputs, apply_patch diffs and tool output in expandable fields", () => {
+    const longPath = `${"deep/".repeat(40)}file.ts`;
+    const longCommand = "echo";
+    const longArgs = Array.from({ length: 60 }, (_, index) => `arg-${index}-${"x".repeat(12)}`);
+    const changes = Array.from({ length: 6 }, (_, fileIndex) => {
+      const find = Array.from({ length: 8 }, (_, line) => `old-${fileIndex}-${line}-${"f".repeat(150)}`).join("\n");
+      const replace = Array.from({ length: 8 }, (_, line) => `new-${fileIndex}-${line}-${"r".repeat(150)}`).join("\n");
+      return { relativePath: `src/file-${fileIndex}.ts`, expectedSha256: "sha256:one", find, replace };
+    });
+    const outputText = Array.from({ length: 30 }, (_, index) => `out-${index} ${"o".repeat(100)}`).join("\n");
+    const state = syntheticState({
+      modelItems: [
+        {
+          id: "patch-call", type: "tool_call", callId: "call-patch", appendedRecordSequence: 1,
+          name: "apply_patch", argumentsJson: JSON.stringify({ changes }),
+        } as unknown as ModelItem,
+        {
+          id: "patch-output", type: "tool_output", callId: "call-patch", appendedRecordSequence: 2,
+          status: "ok", output: outputText,
+        } as unknown as ModelItem,
+        {
+          id: "shell-call", type: "tool_call", callId: "call-shell", appendedRecordSequence: 3,
+          name: "shell", argumentsJson: JSON.stringify({ command: longCommand, args: longArgs }),
+        } as unknown as ModelItem,
+        {
+          id: "read-call", type: "tool_call", callId: "call-read", appendedRecordSequence: 4,
+          name: "read_file", argumentsJson: JSON.stringify({ path: longPath }),
+        } as unknown as ModelItem,
+        {
+          id: "read-output", type: "tool_output", callId: "call-read", appendedRecordSequence: 5,
+          status: "ok", output: "z".repeat(20_000),
+        } as unknown as ModelItem,
+      ],
+      agentItems: [],
+    });
+    const entries = buildTranscript(state);
+    expect(entries).toHaveLength(3);
+
+    const patch = entries[0]!;
+    expect(patch.summary).toBe("6 files (+48 -48)");
+    expect(patch.details?.[0]).toBe("src/file-0.ts (+8 -8)");
+    expect(patch.details).toContain(`- old-0-0-${"f".repeat(150)}`);
+    expect(patch.details).toContain(`+ new-5-7-${"r".repeat(150)}`);
+    expect(patch.details).toContain("src/file-5.ts (+8 -8)");
+    expect(patch.details?.some((line) => line.includes("more file(s)"))).toBe(false);
+    expect(patch.details?.some((line) => line.includes("more line(s)"))).toBe(false);
+    expect(patch.outputLines).toHaveLength(30);
+    expect(patch.outputLines?.[0]).toBe(`out-0 ${"o".repeat(100)}`);
+    expect(patch.outputLines?.[29]).toBe(`out-29 ${"o".repeat(100)}`);
+    expect(patch.outputLines?.some((line) => line.includes("lines"))).toBe(false);
+
+    const shell = entries[1]!;
+    const fullCommand = `${longCommand} ${longArgs.join(" ")}`;
+    expect(shell.summary).toMatch(/…$/);
+    expect(shell.details).toContain(`command: ${fullCommand}`);
+
+    const read = entries[2]!;
+    expect(read.summary).toMatch(/…$/);
+    expect(read.details).toContain(`path: ${longPath}`);
+    expect(read.outputLines).toEqual(["z".repeat(20_000)]);
+  });
 });
+
+function syntheticState(partial: Pick<ThreadState, "modelItems" | "agentItems">): ThreadState {
+  return { modelItems: partial.modelItems, agentItems: partial.agentItems } as unknown as ThreadState;
+}
+
+function userItem(id: string, sequence: number, text: string): ModelItem {
+  return { id, type: "user_message", appendedRecordSequence: sequence, text } as unknown as ModelItem;
+}
+
+function agentMessage(id: string, sourceModelItemId: string, sequence: number, text: string): AgentItem {
+  return { id, type: "agentMessage", sourceModelItemId, appendedRecordSequence: sequence, text } as unknown as AgentItem;
+}
+
+function reasoningSummary(id: string, sourceModelItemId: string, sequence: number, text: string): AgentItem {
+  return { id, type: "reasoningSummary", sourceModelItemId, appendedRecordSequence: sequence, text } as unknown as AgentItem;
+}
 
 describe("tool status glyphs and verbs", () => {
   it("maps each paired status to its glyph", () => {

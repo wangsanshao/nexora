@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { buildToolCard, summarizeToolArguments } from "../../src/tui/cards.js";
+import { buildToolCard, buildToolInputLines, summarizeToolArguments } from "../../src/tui/cards.js";
 
 function patchArguments(changes: readonly Record<string, unknown>[]): string {
   return JSON.stringify({ changes });
@@ -18,7 +18,7 @@ describe("buildToolCard", () => {
     expect(lines).toEqual(["src/a.ts (+2 -2)", "- hello", "- world", "+ hello", "+ nexora"]);
   });
 
-  it("separates multiple files with a divider and bounds files, lines and length", () => {
+  it("keeps every file, every diff line and full long lines by default", () => {
     const changes = Array.from({ length: 4 }, (_, index) => ({
       relativePath: `src/file-${index}.ts`,
       expectedSha256: "sha256:one",
@@ -28,11 +28,38 @@ describe("buildToolCard", () => {
     const lines = buildToolCard("apply_patch", patchArguments(changes));
 
     expect(lines[0]).toBe("src/file-0.ts (+6 -6)");
-    expect(lines).toContain("⋮");
-    expect(lines.filter((line) => line === "⋮")).toHaveLength(2);
-    expect(lines).toContain("- … 2 more line(s)");
-    expect(lines.at(-1)).toBe("… 1 more file(s)");
-    expect(lines.filter((line) => line.startsWith("- "))).toHaveLength(15);
+    expect(lines.filter((line) => line === "⋮")).toHaveLength(3);
+    expect(lines).toContain("+ one");
+    expect(lines).toContain("+ 6");
+    expect(lines.some((line) => line.includes("more line(s)"))).toBe(false);
+    expect(lines.some((line) => line.includes("more file(s)"))).toBe(false);
+    expect(lines.filter((line) => line.startsWith("- "))).toHaveLength(24);
+
+    const longLine = "x".repeat(400);
+    const long = buildToolCard(
+      "apply_patch",
+      patchArguments([
+        { relativePath: `src/${longLine}.ts`, expectedSha256: "sha256:one", find: longLine, replace: "y".repeat(300) },
+      ]),
+    );
+    expect(long[0]).toBe(`src/${longLine}.ts (+1 -1)`);
+    expect(long[1]).toBe(`- ${longLine}`);
+    expect(long[2]).toBe(`+ ${"y".repeat(300)}`);
+    expect(long.join("\n")).not.toContain("…");
+  });
+
+  it("still honours explicitly supplied card limits", () => {
+    const changes = Array.from({ length: 4 }, (_, index) => ({
+      relativePath: `src/file-${index}.ts`,
+      expectedSha256: "sha256:one",
+      find: "1\n2\n3\n4\n5\n6",
+      replace: "one\n2\n3\n4\n5\n6",
+    }));
+    const lines = buildToolCard("apply_patch", patchArguments(changes), { maxChanges: 2, maxDiffLinesPerSide: 2, maxLineChars: 20 });
+    expect(lines.filter((line) => line === "⋮")).toHaveLength(1);
+    expect(lines).toContain("- 1");
+    expect(lines).toContain("- … 4 more line(s)");
+    expect(lines.at(-1)).toBe("… 2 more file(s)");
 
     const long = buildToolCard(
       "apply_patch",
@@ -49,11 +76,19 @@ describe("buildToolCard", () => {
     expect(buildToolCard("shell", JSON.stringify({ command: "npm", args: ["test", "--watch"] }))).toEqual([]);
   });
 
-  it("ignores malformed, non-object and oversized arguments", () => {
+  it("ignores malformed and non-object arguments, while parsing very large valid arguments", () => {
     expect(buildToolCard("apply_patch", "not json")).toEqual([]);
     expect(buildToolCard("apply_patch", JSON.stringify(["changes"]))).toEqual([]);
     expect(buildToolCard("apply_patch", JSON.stringify(null))).toEqual([]);
     expect(buildToolCard("apply_patch", JSON.stringify({ changes: [], padding: "x".repeat(40_000) }))).toEqual([]);
+
+    const content = Array.from({ length: 600 }, (_, index) => `line ${index} ${"z".repeat(80)}`).join("\n");
+    const huge = JSON.stringify({ changes: [{ op: "create", relativePath: "src/big.ts", content }] });
+    expect(huge.length).toBeGreaterThan(32_768);
+    const lines = buildToolCard("apply_patch", huge);
+    expect(lines[0]).toBe("src/big.ts (+600 -0)");
+    expect(lines).toHaveLength(601);
+    expect(lines.at(-1)).toBe(`+ line 599 ${"z".repeat(80)}`);
   });
 
   it("sanitises control characters instead of emitting them", () => {
@@ -173,6 +208,40 @@ describe("buildToolCard", () => {
     expect(buildToolCard("apply_patch", patchArguments([{ op: "move", destinationPath: "b.ts" }]))).toEqual([
       "b.ts (moved)",
     ]);
+  });
+});
+
+describe("buildToolInputLines", () => {
+  it("returns no extra lines when the folded summary already carries the full input", () => {
+    expect(buildToolInputLines("read_file", JSON.stringify({ path: "prompt.txt" }))).toEqual([]);
+    expect(buildToolInputLines("shell", JSON.stringify({ command: "npm", args: ["test"] }))).toEqual([]);
+    expect(buildToolInputLines("apply_patch", patchArguments([{ relativePath: "a.ts", find: "x", replace: "y" }]))).toEqual([]);
+  });
+
+  it("restores complete commands, paths, queries and arguments clipped in the summary", () => {
+    const longPath = `${"dir/".repeat(40)}file.ts`;
+    expect(summarizeToolArguments("read_file", JSON.stringify({ path: longPath })).summary).toMatch(/…$/);
+    expect(buildToolInputLines("read_file", JSON.stringify({ path: longPath }))).toEqual([`path: ${longPath}`]);
+
+    const longCommand = `echo ${"a".repeat(200)}`;
+    const shellArgs = JSON.stringify({ command: "echo", args: ["a".repeat(200)] });
+    expect(summarizeToolArguments("shell", shellArgs).summary).toMatch(/…$/);
+    expect(buildToolInputLines("shell", shellArgs)).toEqual([`command: ${longCommand}`]);
+
+    const longQuery = `needle ${"q".repeat(200)}`;
+    const searchArgs = JSON.stringify({ query: longQuery, pattern: "p+" });
+    expect(buildToolInputLines("search_text", searchArgs)).toEqual([`query: ${longQuery}`, "pattern: p+"]);
+
+    const mcpArgs = JSON.stringify({ url: "https://example.com", body: "x".repeat(200) });
+    expect(buildToolInputLines("mcp__server__tool", mcpArgs)).toEqual([`arguments: ${mcpArgs}`]);
+    expect(buildToolInputLines("custom_tool", JSON.stringify({ value: 1 })))
+      .toEqual([`arguments: ${JSON.stringify({ value: 1 })}`]);
+  });
+
+  it("exposes malformed or oversized arguments and sanitises control characters", () => {
+    expect(buildToolInputLines("apply_patch", "not json")).toEqual(["arguments: not json"]);
+    expect(buildToolInputLines("read_file", JSON.stringify({ path: `a\u0000b/${"x".repeat(200)}` })))
+      .toEqual([`path: a b/${"x".repeat(200)}`]);
   });
 });
 
