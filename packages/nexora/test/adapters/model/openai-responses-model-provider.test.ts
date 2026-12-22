@@ -10,7 +10,7 @@ import {
 import { collectCompletedModelResponse } from "../../../src/application/agent/model-response-collector.js";
 import { modelItemId } from "../../../src/domain/model.js";
 import { parseStepSnapshot } from "../../../src/domain/step-snapshot.js";
-import { createModelRequest, ModelProviderError } from "../../../src/ports/model-provider.js";
+import { createModelRequest, ModelProviderError, type ModelStreamEvent } from "../../../src/ports/model-provider.js";
 import { createStepSnapshotInput, TEST_STEP_SNAPSHOT_LIMITS } from "../../fixtures/step-snapshot-fixture.js";
 import { requestFixture } from "../../application/agent/model-response-collector-fixture.js";
 
@@ -326,6 +326,30 @@ describe("mapOpenAiResponsesEvent", () => {
     expect(map({})).toBeNull();
   });
 
+  it("ignores hosted web_search_call events, output items and annotations", () => {
+    const events: readonly OpenAiResponsesRawEvent[] = [
+      { type: "response.web_search_call.in_progress", item_id: "ws-1", output_index: 0 },
+      { type: "response.web_search_call.searching", item_id: "ws-1", output_index: 0 },
+      { type: "response.web_search_call.completed", item_id: "ws-1", output_index: 0 },
+      {
+        type: "response.output_item.added",
+        output_index: 0,
+        item: { type: "web_search_call", id: "ws-1", status: "in_progress" },
+      },
+      {
+        type: "response.output_item.done",
+        output_index: 0,
+        item: { type: "web_search_call", id: "ws-1", status: "completed", action: { type: "search", query: "nexora" } },
+      },
+      {
+        type: "response.output_text.annotation.added",
+        item_id: "msg-1",
+        annotation: { type: "url_citation", url: "https://example.invalid", title: "Example" },
+      },
+    ];
+    for (const event of events) expect(map(event)).toBeNull();
+  });
+
   it("keeps the handled type list free of duplicates", () => {
     expect(new Set(HANDLED_OPENAI_EVENT_TYPES).size).toBe(HANDLED_OPENAI_EVENT_TYPES.length);
   });
@@ -427,6 +451,56 @@ describe("OpenAiResponsesModelProvider", () => {
       },
       serviceTier: "flex",
     });
+  });
+
+  it("ignores hosted web_search_call events without affecting text or completion", async () => {
+    const provider = new OpenAiResponsesModelProvider({
+      model: "hy4",
+      client: streamOf([
+        { type: "response.created", response: { id: "resp-hy4" } },
+        {
+          type: "response.output_item.added",
+          output_index: 0,
+          item: { type: "web_search_call", id: "ws-1", status: "in_progress" },
+        },
+        { type: "response.web_search_call.in_progress", item_id: "ws-1", output_index: 0 },
+        { type: "response.web_search_call.searching", item_id: "ws-1", output_index: 0 },
+        { type: "response.web_search_call.completed", item_id: "ws-1", output_index: 0 },
+        {
+          type: "response.output_item.done",
+          output_index: 0,
+          item: { type: "web_search_call", id: "ws-1", status: "completed" },
+        },
+        { type: "response.output_item.added", output_index: 1, item: { type: "message", id: "msg-1" } },
+        { type: "response.output_text.delta", item_id: "msg-1", delta: "answer" },
+        {
+          type: "response.output_text.annotation.added",
+          item_id: "msg-1",
+          annotation: { type: "url_citation", url: "https://example.invalid" },
+        },
+        { type: "response.output_text.done", item_id: "msg-1", text: "answer" },
+        {
+          type: "response.completed",
+          response: {
+            id: "resp-hy4",
+            status: "completed",
+            usage: {
+              input_tokens: 10,
+              output_tokens: 5,
+              total_tokens: 15,
+              tool_usage: { web_search_call: 1 },
+            },
+          },
+        },
+      ]),
+    });
+    const collected: ModelStreamEvent[] = [];
+    for await (const event of provider.sample(openAiRequest(), new AbortController().signal)) collected.push(event);
+
+    expect(collected).toContainEqual({ type: "output_text.delta", providerItemId: "msg-1", delta: "answer" });
+    expect(collected).toContainEqual({ type: "output_text.done", providerItemId: "msg-1", text: "answer" });
+    expect(collected).toContainEqual({ type: "response.completed", responseId: "resp-hy4" });
+    expect(collected.some((event) => event.type === "tool_call.started" || event.type === "tool_call.done")).toBe(false);
   });
 
   it("keeps opaque state per reasoning item when the request allows it", async () => {

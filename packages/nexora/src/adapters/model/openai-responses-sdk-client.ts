@@ -48,6 +48,8 @@ interface OpenAiResponsesSdkClientBaseOptions {
   readonly maxRequestBodyBytes?: number;
   readonly userAgent?: string;
   readonly now?: () => number;
+  /** Append the Responses API server-side `web_search` tool to every request. */
+  readonly hostedWebSearch?: boolean;
 }
 
 export type OpenAiResponsesSdkClientOptions = OpenAiResponsesSdkClientBaseOptions & (
@@ -85,6 +87,7 @@ export class OpenAiResponsesSdkClient implements OpenAiResponsesStreamClient {
   readonly #maxRequestBodyBytes: number;
   readonly #userAgent: string;
   readonly #now: () => number;
+  readonly #hostedWebSearch: boolean;
 
   constructor(options: OpenAiResponsesSdkClientOptions) {
     const base = parseBaseUrl(options.baseUrl);
@@ -114,11 +117,12 @@ export class OpenAiResponsesSdkClient implements OpenAiResponsesStreamClient {
     this.#maxRequestBodyBytes = options.maxRequestBodyBytes ?? defaultMaxRequestBodyBytes;
     this.#userAgent = options.userAgent ?? "nexora";
     this.#now = options.now ?? Date.now;
+    this.#hostedWebSearch = options.hostedWebSearch === true;
   }
 
   async stream(request: ModelRequest, signal: AbortSignal): Promise<OpenAiResponsesStreamResponse> {
     if (signal.aborted) throw abortedFailure();
-    const payload = buildOpenAiResponsesBody(request);
+    const payload = buildOpenAiResponsesBody(request, { hostedWebSearch: this.#hostedWebSearch });
     assertRequestBodyFits(payload, this.#maxRequestBodyBytes);
     const apiKey = await this.#resolveApiKey(signal);
     if (signal.aborted) throw abortedFailure();

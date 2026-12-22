@@ -25,6 +25,10 @@ export interface ProviderModelDescriptor {
   readonly capabilities?: Partial<ModelCapabilities>;
 }
 
+export interface ProviderWebSearchConfig {
+  readonly mode: "hosted";
+}
+
 export interface ProviderEntry {
   readonly kind: ProviderKind;
   /** http is only allowed for loopback, mirroring the MCP endpoint rule. */
@@ -32,6 +36,8 @@ export interface ProviderEntry {
   readonly credential?: ProviderCredentialConfig;
   readonly models: readonly ProviderModelDescriptor[];
   readonly discovery?: { readonly enabled: boolean };
+  /** Server-side hosted tools this provider's protocol offers (Phase 1: web_search only). */
+  readonly webSearch?: ProviderWebSearchConfig;
 }
 
 export type ProviderRegistry = Readonly<Record<string, ProviderEntry>>;
@@ -108,6 +114,7 @@ export interface ResolvedProviderTarget {
   /** Declared by the model descriptor, otherwise the caller's budget applies. */
   readonly contextWindowTokens: number | null;
   readonly maxOutputTokens: number | null;
+  readonly webSearch?: ProviderWebSearchConfig;
 }
 
 /**
@@ -142,6 +149,7 @@ export function resolveProviderTarget(
     credential: Object.freeze(credential),
     contextWindowTokens: declared?.contextWindowTokens ?? null,
     maxOutputTokens: declared?.maxOutputTokens ?? null,
+    ...(entry.webSearch === undefined ? {} : { webSearch: entry.webSearch }),
   });
 }
 
@@ -160,6 +168,7 @@ export function summarizeProviderRegistry(registry: ProviderRegistry): readonly 
       ...(entry.credential?.keychain === undefined ? {} : { keychain: entry.credential.keychain }),
     },
     ...(entry.discovery === undefined ? {} : { discovery: entry.discovery }),
+    ...(entry.webSearch === undefined ? {} : { webSearch: entry.webSearch }),
   }));
 }
 

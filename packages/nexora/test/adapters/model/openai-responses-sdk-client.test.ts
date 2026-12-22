@@ -110,6 +110,22 @@ describe("OpenAiResponsesSdkClient", () => {
     });
   });
 
+  it("appends hosted web_search to the request body only when configured", async () => {
+    const fake = await start([{ chunks: [] }, { chunks: [] }]);
+    const request = requestFixture();
+
+    await collectEvents(await transport(fake.baseUrl, { hostedWebSearch: true }).stream(request, new AbortController().signal));
+    await collectEvents(await transport(fake.baseUrl).stream(request, new AbortController().signal));
+
+    const hostedBody = JSON.parse(fake.requests[0]?.body ?? "{}") as { tools: { type: string }[] };
+    expect(hostedBody.tools.at(-1)).toEqual({ type: "web_search" });
+    expect(fake.requests[0]?.body).toBe(
+      JSON.stringify(buildOpenAiResponsesBody(request, { hostedWebSearch: true })),
+    );
+    expect(fake.requests[1]?.body).toBe(JSON.stringify(buildOpenAiResponsesBody(request)));
+    expect(fake.requests[1]?.body).not.toContain('"web_search"');
+  });
+
   it("falls back to alternate request id headers and drops unsafe values", async () => {
     const fake = await start([
       { headers: { "x-request-id": 'bad"value', "openai-request-id": "req-fallback" }, chunks: [] },
