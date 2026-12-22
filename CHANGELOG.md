@@ -11,6 +11,8 @@
 - **联网搜索（tokenlink hosted server-side）**：`tokenlink` provider（hy4 / hy4-flash）新增可选的 `webSearch: { "mode": "hosted" }` 配置；开启 `--allow-web-search` 或用户配置 `allowWebSearch: true` 后，请求 `tools` 追加 `{"type":"web_search"}`，由服务端执行搜索，复用 `TOKENLINK_API_KEY`。hosted 模式不注册本地 `web_search`/`web_fetch`，Phase 1 不支持 `web_fetch`；未声明 hosted 的 provider 仍返回 `web_search_unavailable_for_provider`。
   - 已知限制：非流式响应暂未返回 `annotations`（来源依赖正文链接），`search_source`/`search_context_size` 暂不透传；费用按 TokenHub 口径约 7/12 元/千次（以网关确认为准），可用 `usage.tool_usage.web_search_call` 观测调用次数。
 
+- **TUI 模型切换持久化**：在 TUI 中通过 `/model` 选择器、`/model <id>` 或 `/model @provider <id>` 切换成功后，将顶层 `model: { provider, id }` 原子写回用户配置 `~/.nexora/config.jsonc`（保留其它字段与 JSONC 注释、写前校验完整配置、文件权限 `0600`；不修改项目配置，项目配置也不允许声明 `model`）。下次启动未传 `--model` / `-c model=...` / profile 覆盖时自动使用该模型；同时支持安全写回已有 `~/.nexora/config.toml` 的顶层 `model`（结构无法安全编辑时返回 `model_persist_unsupported`）。写入失败时当前会话仍切换并提示未保存（固定错误码，如 `model_persist_failed`），不改写原文件。
+
 ### Changed
 
 - 更新 `--allow-web-search` 帮助文案、`docs/USER_GUIDE.md`、`README.md` 与 ADR-0058，说明按 provider 路由（deepseek 主动 API / tokenlink hosted server-side）及限制与费用提示。
