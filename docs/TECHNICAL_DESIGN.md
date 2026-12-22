@@ -914,6 +914,7 @@ TUI transcript 与视口（实现约束）：
 - **显示行模型**：`tui/transcript-rows.ts` 按终端列宽把条目展开为 `DisplayRow`（含前缀、折行、折叠摘要、展开正文与状态样式）及记录源文本 span 的 `DisplayLineMeta`；渲染、视口切片与选择/复制都消费同一模型，不各自维护换行估算。
 - **视口虚拟化**：视口按显示行切片（`offset` 从底部计，`hiddenAbove`/`hiddenBelow` 为真实显示行数），滚轮、`PgUp`/`PgDn`、跳转均按显示行计算；中文长段落折行后可连续滚动无重复/跳行。帧高仍须恒定低于终端高度以规避 Ink overflow `clearTerminal`。
 - **selection 布局同源**：鼠标/键盘选择与复制复用同一 `DisplayRow` 的 cell 与源文本 span，选区边界与渲染折行一致。
+- **输入区占位与历史候选**：空闲空输入框占位为 `Ask nexora anything · @ reference resources · / commands & skills`（运行中 `working…`，modal/picker/slash/`@` 浮层打开或开始输入后隐藏）；无浮层且输入前缀匹配本地输入历史时，composer 仅本地展示弱化 ghost 后缀，`Tab` 填入完整文本（不自动提交、光标末尾）、`Esc` 临时关闭、`Enter` 仅提交实际输入；与 `↑`/`↓` 历史召回、`Shift+Tab` 审批绕过、`/` 与 `@` 浮层既有 `Tab` 行为并存；不额外请求模型、不改协议。
 
 ### 12.5 Experimental app-server（protocol revision 1）
 
