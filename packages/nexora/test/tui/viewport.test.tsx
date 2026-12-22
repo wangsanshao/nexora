@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { render as renderInk } from "ink";
 
-import { TuiApp, entryLineCount, truncateEntryToRows, windowEntriesFrom, windowTranscriptByLines, wrappedLineCount } from "../../src/tui/app.js";
+import { TuiApp, entryLineCount, wrappedLineCount } from "../../src/tui/app.js";
+import {
+  expandTranscriptRows,
+  formatHiddenHint,
+  windowDisplayRows,
+  type DisplayRow,
+} from "../../src/tui/transcript-rows.js";
 import type { TuiSessionPort } from "../../src/tui/app.js";
 import type { TuiSessionView } from "../../src/tui/session.js";
 import type { TuiEntry } from "../../src/tui/transcript.js";
@@ -165,226 +171,149 @@ describe("entryLineCount", () => {
   });
 });
 
-describe("windowTranscriptByLines", () => {
+describe("display-row viewport windowing", () => {
+  const expand = (entries: readonly TuiEntry[], columns = 80) =>
+    expandTranscriptRows(entries, { columns });
+
+  const rowTexts = (rows: readonly DisplayRow[]): string[] => rows.map((row) => row.text);
+
   it("keeps the newest rows when the budget is limited at offset 0", () => {
     const entries = [agent("0", "m0"), agent("1", "m1"), agent("2", "m2"), agent("3", "m3")];
-    // 4 rows, budget 2: offset 0 shows the newest two rows [2,3].
-    expect(windowTranscriptByLines(entries, 2, 80, 0).map((entry) => entry.id)).toEqual(["2", "3"]);
+    const rows = expand(entries).rows;
+    const window = windowDisplayRows(rows, 2, 0);
+    // Four one-row entries, budget 2: offset 0 shows the newest two.
+    expect(window.rows.map((row) => row.entryId)).toEqual(["2", "3"]);
+    expect(window.hiddenAbove).toBe(2);
+    expect(window.hiddenBelow).toBe(0);
+    expect(window.rows).toHaveLength(Math.min(rows.length, 2));
   });
 
-  it("returns the same array when everything fits", () => {
+  it("returns every row when everything fits", () => {
     const entries = [agent("0", "m0"), agent("1", "m1")];
-    expect(windowTranscriptByLines(entries, 10, 80, 0)).toBe(entries);
+    const rows = expand(entries).rows;
+    const window = windowDisplayRows(rows, 10, 0);
+    expect(window.rows).toBe(rows);
+    expect(window.hiddenAbove).toBe(0);
+    expect(window.hiddenBelow).toBe(0);
   });
 
-  it("keeps the newest entry when the budget is non-positive instead of clearing", () => {
-    expect(windowTranscriptByLines([agent("0", "m0")], 0, 80, 0).map((entry) => entry.id)).toEqual(["0"]);
-    const entries = [agent("0", "m0"), agent("1", "m1")];
-    expect(windowTranscriptByLines(entries, 0, 80, 0).map((entry) => entry.id)).toEqual(["1"]);
+  it("keeps the newest row when the budget is non-positive instead of clearing", () => {
+    const single = expand([agent("0", "m0")]).rows;
+    expect(rowTexts(windowDisplayRows(single, 0, 0).rows)).toEqual(["  m0"]);
+    const entries = expand([agent("0", "m0"), agent("1", "m1")]).rows;
+    expect(windowDisplayRows(entries, 0, 0).rows.map((row) => row.text)).toEqual(["  m1"]);
   });
 
-  it("scrolling up by rows reveals older history", () => {
+  it("scrolling up by one row moves the content by exactly one display row", () => {
     const entries = Array.from({ length: 6 }, (_, index) => agent(String(index), `m${index}`));
-    // One row per entry: offset 0 shows the last 3, offset 2 shows [1,2,3].
-    expect(windowTranscriptByLines(entries, 3, 80, 0).map((entry) => entry.id)).toEqual(["3", "4", "5"]);
-    expect(windowTranscriptByLines(entries, 3, 80, 2).map((entry) => entry.id)).toEqual(["1", "2", "3"]);
+    const rows = expand(entries).rows;
+    expect(rowTexts(windowDisplayRows(rows, 3, 0).rows)).toEqual(["  m3", "  m4", "  m5"]);
+    expect(rowTexts(windowDisplayRows(rows, 3, 1).rows)).toEqual(["  m2", "  m3", "  m4"]);
+    expect(rowTexts(windowDisplayRows(rows, 3, 2).rows)).toEqual(["  m1", "  m2", "  m3"]);
   });
 
   it("clamps the offset so the oldest row is reachable and never empties", () => {
-    const entries = [agent("0", "m0"), agent("1", "m1"), agent("2", "m2")];
-    // offset beyond the top clamps to the top row.
-    expect(windowTranscriptByLines(entries, 1, 80, 99).map((entry) => entry.id)).toEqual(["0"]);
-    // A negative offset behaves like follow-the-newest.
-    expect(windowTranscriptByLines(entries, 1, 80, -5).map((entry) => entry.id)).toEqual(["2"]);
-    expect(windowTranscriptByLines([], 1, 80, 0)).toEqual([]);
+    const rows = expand([agent("0", "m0"), agent("1", "m1"), agent("2", "m2")]).rows;
+    expect(rowTexts(windowDisplayRows(rows, 1, 99).rows)).toEqual(["  m0"]);
+    expect(rowTexts(windowDisplayRows(rows, 1, -5).rows)).toEqual(["  m2"]);
+    expect(expand([], 80).rows).toEqual([]);
   });
 
   it("follows the newest rows as new entries are appended at offset 0", () => {
-    const before = [agent("0", "m0"), agent("1", "m1"), agent("2", "m2")];
-    expect(windowTranscriptByLines(before, 2, 80, 0).map((entry) => entry.id)).toEqual(["1", "2"]);
-    const after = [...before, agent("3", "m3")];
-    // Offset still 0: the window advances to the newest rows.
-    expect(windowTranscriptByLines(after, 2, 80, 0).map((entry) => entry.id)).toEqual(["2", "3"]);
+    const before = expand([agent("0", "m0"), agent("1", "m1"), agent("2", "m2")]).rows;
+    expect(rowTexts(windowDisplayRows(before, 2, 0).rows)).toEqual(["  m1", "  m2"]);
+    const after = expand([agent("0", "m0"), agent("1", "m1"), agent("2", "m2"), agent("3", "m3")]).rows;
+    expect(rowTexts(windowDisplayRows(after, 2, 0).rows)).toEqual(["  m2", "  m3"]);
   });
 
-  it("keeps the operator's place when scrolled up while entries stream in", () => {
-    const before = [agent("0", "m0"), agent("1", "m1"), agent("2", "m2"), agent("3", "m3")];
-    // Scrolled up two rows (of four): the window shows the rows that are two up.
-    expect(windowTranscriptByLines(before, 2, 80, 2).map((entry) => entry.id)).toEqual(["0", "1"]);
-    const after = [...before, agent("4", "m4"), agent("5", "m5")];
-    // Six rows total, offset still 2: window bottom = 6-2 = 4, so rows [2,4) = [2,3].
-    expect(windowTranscriptByLines(after, 2, 80, 2).map((entry) => entry.id)).toEqual(["2", "3"]);
-  });
+  it("wraps a long no-space CJK paragraph into display rows and scrolls one row per step", () => {
+    // One source line, no spaces: 20 CJK glyphs -> 10 display rows at width 20.
+    const text = "中文长段落".repeat(4);
+    const rows = expand([agent("long", text)], 20).rows;
+    expect(rows.length).toBeGreaterThan(1);
+    // Every rendered display row fits within the column budget.
+    for (const row of rows) {
+      const width = row.cells.reduce((sum, cell) => sum + cell.width, 0);
+      expect(width).toBeLessThanOrEqual(20);
+    }
+    // First row carries the entry prefix (2 columns) + 9 CJK glyphs (18 cols).
+    expect(rows[0]!.text).toBe(`  ${text.slice(0, 9)}`);
+    expect(rows[1]!.text).toBe(text.slice(9, 19));
 
-  it("truncates a single over-tall entry at its head while following, keeping within budget", () => {
-    const long = agent("long", Array.from({ length: 40 }, (_, index) => `x${index}`).join("\n"));
-    const entries = [agent("0", "m0"), agent("1", "m1"), long];
-    // Following the newest: the tall entry's newest rows are kept, truncated to fit.
-    const follow = windowTranscriptByLines(entries, 10, 80, 0);
-    expect(follow.map((entry) => entry.id)).toEqual(["long"]);
-    expect(entryLineCount(follow[0]!, 80)).toBeLessThanOrEqual(10);
-    // Scrolling up one row keeps the same tall entry visible (now middle-sliced).
-    expect(windowTranscriptByLines(entries, 10, 80, 1).map((entry) => entry.id)).toEqual(["long"]);
-  });
-
-  it("cuts a tall entry at the top while scrolling up through it", () => {
-    const long = agent("long", Array.from({ length: 6 }, (_, index) => `line-${index}`).join("\n"));
-    const entries = [long, agent("b", "m1"), agent("c", "m2")];
-    // totalLines = 8, budget 3 => maxOffset 5. Offset 1: window bottom = 7, top = 4.
-    // long [0,6): visible rows [4,6), head hidden, tail kept; b [6,7) fully visible.
-    const window = windowTranscriptByLines(entries, 3, 80, 1);
-    expect(window.map((entry) => entry.id)).toEqual(["long", "b"]);
-    // The tall entry is head-truncated: its newest lines survive, the oldest drop.
-    const longVisible = window.find((entry) => entry.id === "long")!;
-    expect(longVisible.text).toContain("line-5");
-    expect(longVisible.text).not.toContain("line-0");
-    expect(entryLineCount(longVisible, 80)).toBeLessThanOrEqual(2);
-  });
-
-  it("cuts a tall entry at the bottom when scrolled to the oldest rows", () => {
-    const long = agent("long", Array.from({ length: 6 }, (_, index) => `line-${index}`).join("\n"));
-    const entries = [long, agent("tail", "m1")];
-    // totalLines = 7, budget 3 => maxOffset 4. Offset 4 (top): window [0,3).
-    const window = windowTranscriptByLines(entries, 3, 80, 4);
-    expect(window.map((entry) => entry.id)).toEqual(["long"]);
-    // Tail-truncated: the oldest lines of the entry survive, the newest drop.
-    const longVisible = window[0]!;
-    expect(longVisible.text).toContain("line-0");
-    expect(longVisible.text).not.toContain("line-5");
-    expect(entryLineCount(longVisible, 80)).toBeLessThanOrEqual(3);
-  });
-
-  it("keeps a middle slice when a single entry is taller than the whole viewport", () => {
-    const long = agent("long", Array.from({ length: 40 }, (_, index) => `line-${index}`).join("\n"));
-    const entries = [long];
-    // One 40-row entry, budget 10 => maxOffset 30. Offset 10 keeps the middle.
-    const window = windowTranscriptByLines(entries, 10, 80, 10);
-    expect(window.map((entry) => entry.id)).toEqual(["long"]);
-    const sliced = window[0]!;
-    expect(entryLineCount(sliced, 80)).toBeLessThanOrEqual(10);
-    // A single top notice marks the hidden head; the first source line is
-    // dropped and the notice is present. The last line is still reachable by
-    // scrolling further (it is not shown in this window slice).
-    expect(sliced.text).toContain("lines hidden");
-    expect(sliced.text).not.toContain("line-0");
-    expect(sliced.text).not.toContain("line-39");
-  });
-
-  it("scrolls a single tall entry by exactly one row per step without jumping", () => {
-    const long = agent("long", Array.from({ length: 100 }, (_, index) => `line-${index}`).join("\n"));
-    const entries = [long];
-    // Following the newest (offset 0) keeps the tail: the newest line is on the
-    // bottom row and the top row is the truncation notice.
-    const atBottom = windowTranscriptByLines(entries, 10, 80, 0)[0]!;
-    expect(atBottom.text).toContain("line-99");
-    expect(atBottom.text).toContain("lines hidden");
-
-    // Scrolling up by one row must shift the content by exactly one row, not
-    // jump two rows when the "… N lines hidden" notice switches sides.
-    const oneUp = windowTranscriptByLines(entries, 10, 80, 1)[0]!;
-    const twoUp = windowTranscriptByLines(entries, 10, 80, 2)[0]!;
-    const threeUp = windowTranscriptByLines(entries, 10, 80, 3)[0]!;
-
-    // Each frame keeps exactly one notice line and moves the newest visible
-    // content up by exactly one source row per offset step.
-    for (const [offset, frame] of [[1, oneUp], [2, twoUp], [3, threeUp]] as const) {
-      const lines = frame.text.split("\n");
-      expect(lines.filter((line) => line.includes("hidden"))).toHaveLength(1);
-      expect(lines.at(-1)).toBe(`line-${100 - 1 - offset}`);
+    const budget = 4;
+    let previous: readonly DisplayRow[] = [];
+    for (let offset = 0; offset <= rows.length - budget; offset += 1) {
+      const window = windowDisplayRows(rows, budget, offset);
+      expect(window.rows).toHaveLength(Math.min(rows.length, budget));
+      expect(window.hiddenAbove).toBe(rows.length - budget - offset);
+      expect(window.hiddenBelow).toBe(offset);
+      expect(window.hiddenAbove + window.rows.length + window.hiddenBelow).toBe(rows.length);
+      if (offset > 0) {
+        // The newer stop joined the bottom and the oldest dropped off the top:
+        // each offset step moves content by exactly one display row.
+        expect(window.rows.slice(0, -1).map((row) => row.text)).toEqual(previous.slice(1).map((row) => row.text));
+        expect(window.rows.at(-1)!.text).toBe(rows[rows.length - offset]!.text);
+      }
+      previous = window.rows;
     }
   });
 
-  it("keeps the tail of the newest partial entry when following a growing stream", () => {
-    // A streaming assistant reply is the last entry and grows past the budget;
-    // following (offset 0) must keep its tail (newest lines) on screen, with
-    // the truncation notice at the top — never cutting the bottom.
-    const make = (lines: number) => [
-      agent("user", "prompt"),
-      agent("partial", Array.from({ length: lines }, (_, index) => `line-${index}`).join("\n")),
+  it("shows the real content when only one row fits instead of only a hint", () => {
+    const rows = expand([agent("long", "abcdefghijklmnopqrstuvwxyz")], 10).rows;
+    const window = windowDisplayRows(rows, 1, 0);
+    expect(window.rows).toHaveLength(1);
+    expect(window.rows[0]!.text.length).toBeGreaterThan(0);
+    expect(window.rows[0]!.text).not.toContain("hidden");
+    expect(window.hiddenAbove).toBe(rows.length - 1);
+    expect(formatHiddenHint(window.hiddenAbove, "above", 24)).toBe(
+      `… ${rows.length - 1} line${rows.length - 1 === 1 ? "" : "s"} hidden above`,
+    );
+    // Zero hidden rows never renders a "0 lines hidden" hint.
+    expect(formatHiddenHint(0, "above", 20)).toBe("");
+  });
+
+  it("windows mixed entries (text, reasoning, folded/expanded tools, details) within budget", () => {
+    const entries: readonly TuiEntry[] = [
+      { id: "u", kind: "user", title: "user", text: "你好".repeat(12) },
+      { id: "r", kind: "reasoning", title: "reasoning", text: "thinking hard about layout" },
+      {
+        id: "folded",
+        kind: "tool_call",
+        title: "read_file",
+        text: "",
+        status: "ok",
+        summary: "a.txt",
+        details: ["- old", "+ new"],
+        outputLines: ["out1", "out2"],
+      },
+      {
+        id: "expanded",
+        kind: "tool_call",
+        title: "apply_patch",
+        text: "",
+        status: "ok",
+        summary: "1 file",
+        expanded: true,
+        details: ["src/a.ts (+1 -1)", "- world", "+ 你好世界".repeat(8)],
+        outputLines: ["line-a", "line-b"],
+      },
+      agent("a", "最后一段很长中文".repeat(6)),
     ];
-    for (const size of [5, 12, 40]) {
-      const window = windowTranscriptByLines(make(size), 8, 80, 0);
-      const partial = window.find((entry) => entry.id === "partial");
-      expect(partial).toBeDefined();
-      const lines = partial!.text.split("\n");
-      // The newest line is always the last rendered line (bottom anchored).
-      expect(lines.at(-1)).toBe(`line-${size - 1}`);
-      // The notice (when present) sits at the top, not the bottom.
-      const noticeIndex = lines.findIndex((line) => line.includes("hidden"));
-      if (noticeIndex !== -1) expect(noticeIndex).toBe(0);
+    const rows = expand(entries, 16).rows;
+    const budget = 5;
+    for (let offset = 0; offset <= rows.length - budget; offset += 1) {
+      const window = windowDisplayRows(rows, budget, offset);
+      expect(window.rows.length).toBeLessThanOrEqual(budget);
+      expect(window.rows).toHaveLength(budget);
+      expect(window.hiddenAbove + window.rows.length + window.hiddenBelow).toBe(rows.length);
+      expect(window.hiddenAbove).toBe(rows.length - budget - offset);
+      expect(window.hiddenBelow).toBe(offset);
+      const shown = new Set(window.rows.map((row) => row.lineId));
+      const skipped = rows.filter((row) => !shown.has(row.lineId));
+      // Hidden counts describe skipped display rows, counting each row once.
+      expect(window.hiddenAbove + window.hiddenBelow).toBe(rows.length - window.rows.length);
+      expect(skipped.length).toBeGreaterThan(0);
     }
-  });
-});
-
-describe("truncateEntryToRows", () => {
-  const longText = (lines: number): string => Array.from({ length: lines }, (_, index) => `line-${index}`).join("\n");
-
-  it("leaves an entry unchanged when it already fits", () => {
-    const entry = agent("a", "hello");
-    expect(truncateEntryToRows(entry, 80, 10)).toBe(entry);
-  });
-
-  it("truncates an over-tall agent entry to the budget, keeping the newest lines", () => {
-    const entry = agent("a", longText(89));
-    const truncated = truncateEntryToRows(entry, 80, 37);
-    expect(entryLineCount(truncated, 80)).toBeLessThanOrEqual(37);
-    // The newest content is kept, the oldest dropped, and a notice is shown.
-    expect(truncated.text).toContain("line-88");
-    expect(truncated.text).not.toContain("line-0");
-    expect(truncated.text).toContain("53 lines hidden");
-  });
-
-  it("never truncates an entry below one visible row", () => {
-    const truncated = truncateEntryToRows(agent("a", longText(89)), 80, 1);
-    expect(entryLineCount(truncated, 80)).toBe(1);
-  });
-
-  it("truncates a tool output preview by rows, adding a notice", () => {
-    const entry: TuiEntry = {
-      id: "t", kind: "tool_call", title: "run", text: "", expanded: true,
-      details: [], outputLines: longText(89).split("\n"),
-    };
-    const truncated = truncateEntryToRows(entry, 80, 37);
-    expect(entryLineCount(truncated, 80)).toBeLessThanOrEqual(37);
-    expect(truncated.outputLines?.[0]).toContain("lines hidden");
-    expect(truncated.outputLines).toContain("line-88");
-    expect(truncated.outputLines).not.toContain("line-0");
-  });
-
-  it("bounds an expanded tool's diff details and output preview together", () => {
-    const entry: TuiEntry = {
-      id: "t", kind: "tool_call", title: "apply_patch", text: "", expanded: true,
-      details: Array.from({ length: 20 }, (_, index) => `- diff ${index}`),
-      outputLines: Array.from({ length: 20 }, (_, index) => `out ${index}`),
-    };
-    const truncated = truncateEntryToRows(entry, 80, 12);
-    expect(entryLineCount(truncated, 80)).toBeLessThanOrEqual(12);
-  });
-
-  it("clips a single over-wide line so it wraps to at most the budget", () => {
-    // One line with no newlines that would wrap far beyond the budget.
-    const entry = agent("a", "x".repeat(1000));
-    const truncated = truncateEntryToRows(entry, 80, 5);
-    expect(entryLineCount(truncated, 80)).toBeLessThanOrEqual(5);
-  });
-});
-
-describe("windowEntriesFrom", () => {
-  it("anchors the focused entry at the top and drops the overflowing tail", () => {
-    const entries = Array.from({ length: 5 }, (_, index) => agent(String(index), `m${index}`));
-    expect(windowEntriesFrom(entries, 2, 2, 80).map((entry) => entry.id)).toEqual(["2", "3"]);
-  });
-
-  it("keeps the anchored entry even when the budget cannot hold it", () => {
-    const entries = [agent("0", "m0"), agent("1", "m1")];
-    expect(windowEntriesFrom(entries, 0, 0, 80).map((entry) => entry.id)).toEqual(["0"]);
-  });
-
-  it("returns empty for an out-of-range start index", () => {
-    const entries = [agent("0", "m0")];
-    expect(windowEntriesFrom(entries, 5, 10, 80)).toEqual([]);
-    expect(windowEntriesFrom(entries, -1, 10, 80)).toEqual([]);
-    expect(windowEntriesFrom([], 0, 10, 80)).toEqual([]);
   });
 });
 
@@ -644,5 +573,154 @@ describe("transcript jump and page controls", () => {
     instance.unmount();
     await instance.waitUntilExit();
     instance.cleanup();
+  });
+});
+
+
+describe("display-row transcript viewport integration", () => {
+  function transcriptLines(frame: string): string[] {
+    const lines = stripAnsi(frame).replace(/\n$/, "").split("\n");
+    const end = lines.findIndex((line, index) => index >= 2 && /^─+$/.test(line));
+    return lines
+      .slice(2, end === -1 ? undefined : end)
+      .filter((line) => !line.startsWith("↑ Jump to bottom"));
+  }
+
+  function isHintLine(line: string): boolean {
+    return /hidden (above|below)/.test(line);
+  }
+
+  function stripScrollbar(line: string): string {
+    return line.replace(/\s*[│█]$/u, "");
+  }
+
+  function mutableScrollSession(initial: readonly TuiEntry[]) {
+    let view = baseView({ entries: initial });
+    const listeners = new Set<() => void>();
+    const notify = (): void => {
+      for (const listener of listeners) listener();
+    };
+    const session = {
+      view: () => view,
+      onChange: (listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      scrollTranscript: (delta: number) => {
+        view = { ...view, scrollOffset: Math.max(0, view.scrollOffset + delta) };
+        notify();
+      },
+      jumpToBottom: () => {
+        view = { ...view, scrollOffset: 0 };
+        notify();
+      },
+      submit: () => undefined,
+      interrupt: () => undefined,
+      approve: () => undefined,
+      deny: () => undefined,
+      openPicker: () => undefined,
+      movePicker: () => false,
+      closePicker: () => undefined,
+      confirmPicker: () => false,
+      close: () => undefined,
+    } as unknown as TuiSessionPort;
+    return {
+      session,
+      setEntries: (entries: readonly TuiEntry[]) => {
+        view = { ...view, entries };
+        notify();
+      },
+      setScrollOffset: (scrollOffset: number) => {
+        view = { ...view, scrollOffset };
+        notify();
+      },
+    };
+  }
+
+  it("scrolls a long no-space CJK paragraph one display row per offset with stable frame height", async () => {
+    const text = "中文长段落没有空格".repeat(60);
+    const entries = [agent("long", text)];
+    const { session } = scrollSession(entries);
+    const { instance, stdout } = renderViewport(24, session);
+    try {
+      await instance.waitUntilRenderFlush();
+      await waitForFrame(() => stdout.frames.some((frame) => stripAnsi(frame).includes("中文")));
+      await flush();
+
+      const columns = 80;
+      const expectedRows = expandTranscriptRows(entries, { columns }).rows;
+      expect(expectedRows.length).toBeGreaterThan(4);
+      const first = transcriptLines(lastContentFrame(stdout));
+      expect(first.length).toBeLessThanOrEqual(24);
+      // Offset 0: bottom-anchored content plus a hidden-above hint.
+      expect(first.filter(isHintLine).every((line) => line.includes("hidden above"))).toBe(true);
+      expect(first.some((line) => line.includes("hidden below"))).toBe(false);
+      const contentAtBottom = first.filter((line) => !isHintLine(line));
+      expect(contentAtBottom.at(-1)).toBe(expectedRows.at(-1)!.text);
+      const budget = contentAtBottom.length;
+      expect(budget).toBeGreaterThan(0);
+
+      let previousContent = contentAtBottom;
+      for (let offset = 1; offset <= 3; offset += 1) {
+        session.scrollTranscript?.(1);
+        await flush();
+        const frame = lastContentFrame(stdout);
+        const lines = transcriptLines(frame);
+        expect(lines.length).toBeLessThanOrEqual(24);
+        const content = lines.filter((line) => !isHintLine(line));
+        expect(content).toHaveLength(Math.min(expectedRows.length, budget));
+        // Each offset step shifts the content window by exactly one row:
+        // an older row enters at the top and the newest leaves the bottom.
+        expect(content.slice(1)).toEqual(previousContent.slice(0, -1));
+        const window = windowDisplayRows(expectedRows, budget, offset);
+        expect(content).toEqual(window.rows.map((row) => row.text));
+        expect(lines.filter(isHintLine).join("\n")).toContain(`${window.hiddenAbove} line`);
+        previousContent = content;
+      }
+    } finally {
+      instance.unmount();
+      await instance.waitUntilExit();
+      instance.cleanup();
+    }
+  });
+
+  it("streaming appends keep offset 0 bottom-anchored and offset > 0 window-stable", async () => {
+    const initial = Array.from({ length: 20 }, (_, index) => agent(`a${index}`, `msg-${String(index).padStart(2, "0")}`));
+    const mutable = mutableScrollSession(initial);
+    const { instance, stdout } = renderViewport(24, mutable.session);
+    try {
+      await instance.waitUntilRenderFlush();
+      await waitForFrame(() => stdout.frames.some((frame) => stripAnsi(frame).includes("msg-19")));
+      await flush();
+
+      // Offset 0 follows the newest row as content streams in.
+      mutable.setEntries([...initial, agent("new", "msg-new")]);
+      await flush();
+      expect(lastContentFrame(stdout)).toContain("msg-new");
+      expect(lastContentFrame(stdout)).toContain("msg-19");
+
+      // Scrolled up: the visible source rows stay stable while newer rows are
+      // appended below (hidden count grows instead of shifting the window).
+      mutable.setScrollOffset(3);
+      await flush();
+      const beforeLines = transcriptLines(lastContentFrame(stdout));
+      const beforeContent = beforeLines.filter((line) => !isHintLine(line)).map(stripScrollbar);
+      expect(beforeContent.length).toBeGreaterThan(0);
+
+      mutable.setEntries([...initial, agent("new", "msg-new"), agent("newer", "msg-newer")]);
+      await flush();
+      const afterFrame = stripAnsi(lastContentFrame(stdout));
+      const afterLines = transcriptLines(afterFrame);
+      const afterContent = afterLines.filter((line) => !isHintLine(line)).map(stripScrollbar);
+      expect(afterContent).toEqual(beforeContent);
+      expect(afterFrame).not.toContain("msg-newer");
+      expect(afterFrame).toContain("hidden below");
+      expect(afterFrame).not.toContain("0 lines hidden");
+      expect(afterFrame.replace(/\n$/, "").split("\n").length).toBeLessThanOrEqual(24);
+    } finally {
+      instance.unmount();
+      await instance.waitUntilExit();
+      instance.cleanup();
+    }
   });
 });
