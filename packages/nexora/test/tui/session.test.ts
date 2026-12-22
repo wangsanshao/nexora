@@ -752,6 +752,22 @@ describe("TuiSession", () => {
     }
   }, 30_000);
 
+  it("opens an empty /commands picker when no command runtime is configured", async () => {
+    const client = await openClient(tempRoot());
+    const session = new TuiSession(client, { projection: false });
+    try {
+      expect(session.view().commandPicker).toBeNull();
+      expect(session.openCommandPicker()).toBe(true);
+      expect(session.view().commandPicker).toEqual({ items: [], index: 0 });
+      expect(session.moveCommandPicker(1)).toBe(false);
+      expect(session.confirmCommandPicker()).toBeNull();
+      session.closeCommandPicker();
+      expect(session.view().commandPicker).toBeNull();
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
   it("opens the /rule panel sorted by file name and closes it", async () => {
     const client = await openClient(tempRoot());
     const rules = [{ name: "b.md" }, { name: "a.md" }];

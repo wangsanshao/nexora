@@ -37,6 +37,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     mcpPanel: null,
     mcpLogin: null,
     skillPicker: null,
+    commandPicker: null,
     rulePanel: null,
     permissionsPicker: null,
     toolFocus: { active: false, id: null },

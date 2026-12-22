@@ -57,6 +57,7 @@ function baseView(overrides: Partial<TuiSessionView> = {}): TuiSessionView {
     mcpPanel: null,
     mcpLogin: null,
     skillPicker: null,
+    commandPicker: null,
     rulePanel: null,
     permissionsPicker: null,
     toolFocus: { active: false, id: null },
@@ -825,6 +826,7 @@ describe("TuiApp", () => {
         ["mcp panel", { mcpPanel: [] }],
         ["rule panel", { rulePanel: [] }],
         ["skill picker", { skillPicker: { items: [], index: 0 } }],
+        ["command picker", { commandPicker: { items: [], index: 0 } }],
         ["permissions picker", { permissionsPicker: { items: permissionTiers, index: 0 } }],
         ["tool focus", { toolFocus: { active: true, id: null } }],
       ];

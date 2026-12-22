@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { createFileCommandRuntime } from "../../src/adapters/commands/file-command-runtime.js";
+import type { CommandRuntime } from "../../src/application/commands/invoke.js";
 import { AgentClient } from "../../src/application/client/agent-client.js";
 import { ToolRegistry } from "../../src/application/tools/tool-registry.js";
 import { threadId } from "../../src/domain/model.js";
@@ -40,7 +41,7 @@ function recordingProvider(sent: string[]): ModelProvider {
   };
 }
 
-async function openSession(fixture: ReturnType<typeof makeCommandHome>, options: { codexPrompts?: boolean } = {}) {
+async function openSession(fixture: ReturnType<typeof makeCommandHome>, options: { codexPrompts?: boolean; runtime?: CommandRuntime } = {}) {
   const sent: string[] = [];
   const stateRoot = path.join(fixture.root, "state");
   mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
@@ -57,7 +58,7 @@ async function openSession(fixture: ReturnType<typeof makeCommandHome>, options:
     idPrefix: "samples",
     resolveModelProvider: async () => provider,
   });
-  const runtime = createFileCommandRuntime({
+  const runtime = options.runtime ?? createFileCommandRuntime({
     homeDirectory: fixture.home,
     codexPrompts: options.codexPrompts ?? true,
     builtinNames: builtin,
@@ -276,6 +277,7 @@ describe("running a command from the session", () => {
       expect(text).toMatch(/\/model\s+switch the model/u);
       expect(text).toMatch(/\/update\s+check for and install the latest version/u);
       expect(text).toMatch(/\/image\s+attach an image: \/image <path>/u);
+      expect(text).toMatch(/\/commands\s+pick a custom command to insert/u);
       expect(text).not.toContain("/mention");
       expect(text).toMatch(/\/review \[pr\]\s+\[user\] Review it/u);
       expect(text).toMatch(/\/same\s+\[user\]/u);
@@ -288,6 +290,71 @@ describe("running a command from the session", () => {
       expect(lines.length).toBeLessThanOrEqual(40);
       session.closeHelp();
       expect(session.view().help).toBeNull();
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+});
+
+describe("the /commands picker", () => {
+  it("refreshes the runtime and lists usable commands in catalog order with hints and sources", async () => {
+    const fixture = makeCommandHome();
+    putCommandFile(fixture.user, "review.md", "---\ndescription: Review the branch\nargument-hint: [pr]\n---\nReview $1");
+    putCommandFile(fixture.compat, "opsx-apply.md", "---\ndescription: Implement a change\n---\nApply");
+    const base = createFileCommandRuntime({ homeDirectory: fixture.home, codexPrompts: true, builtinNames: builtin });
+    let refreshes = 0;
+    const runtime: CommandRuntime = {
+      catalog: () => base.catalog(),
+      refresh: () => {
+        refreshes += 1;
+        return base.refresh();
+      },
+      invoke: (text) => base.invoke(text),
+      read: (name) => base.read(name),
+    };
+    const { session, client, sent } = await openSession(fixture, { runtime });
+    try {
+      expect(session.view().commandPicker).toBeNull();
+      expect(session.openCommandPicker()).toBe(true);
+      expect(refreshes).toBe(1);
+      expect(session.view().commandPicker).toEqual({
+        items: [
+          { name: "opsx-apply", description: "Implement a change", source: "compat" },
+          { name: "review", description: "Review the branch", source: "user", argumentHint: "[pr]" },
+        ],
+        index: 0,
+      });
+      expect(session.view().notice).toBeNull();
+
+      expect(session.moveCommandPicker(-1)).toBe(true);
+      expect(session.view().commandPicker?.index).toBe(0);
+      expect(session.moveCommandPicker(5)).toBe(true);
+      expect(session.view().commandPicker?.index).toBe(1);
+
+      expect(session.confirmCommandPicker()).toBe("review");
+      expect(session.view().commandPicker).toBeNull();
+      expect(session.confirmCommandPicker()).toBeNull();
+      // Confirming only returns the name: nothing is submitted or expanded.
+      expect(sent).toEqual([]);
+      expect(client.snapshot()?.turns ?? []).toHaveLength(0);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("opens an empty picker when the catalog has no commands and closes it", async () => {
+    const fixture = makeCommandHome();
+    const { session, client, sent } = await openSession(fixture);
+    try {
+      expect(session.openCommandPicker()).toBe(true);
+      expect(session.view().commandPicker).toEqual({ items: [], index: 0 });
+      expect(session.moveCommandPicker(1)).toBe(false);
+      expect(session.confirmCommandPicker()).toBeNull();
+      expect(session.view().commandPicker).toEqual({ items: [], index: 0 });
+      session.closeCommandPicker();
+      expect(session.view().commandPicker).toBeNull();
+      expect(sent).toEqual([]);
+      expect(client.snapshot()?.turns ?? []).toHaveLength(0);
     } finally {
       await session.close();
     }
