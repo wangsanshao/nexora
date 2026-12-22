@@ -306,15 +306,24 @@ describe("TuiApp mouse drag selection", () => {
     const entries = Array.from({ length: 8 }, (_, index) => agent(`a${index}`, `m${index}`));
     const app = await mountMouseApp(entries, { rows: 18 });
     try {
-      // One wheel notch scrolls up by scrollSpeed (3) rows; viewport row 1 then
-      // shows `m1`, not the newest `m4` or top `m0`.
+      // One wheel notch scrolls up by scrollSpeed (3) rows. The window shows
+      // an above-hint row first (terminal row 3), then content `m1` at
+      // terminal row 4 — not the newest `m4` or top `m0`.
       app.stdin.feed("\u001b[<64;10;20M");
       await flush();
       expect(app.view().scrollOffset).toBe(3);
 
+      // The edge hint row is chrome and maps to no source text.
       app.stdin.feed("\u001b[<0;3;3M");
-      app.stdin.feed("\u001b[<32;4;3M");
-      app.stdin.feed("\u001b[<0;4;3m");
+      app.stdin.feed("\u001b[<0;5;3m");
+      await flush();
+      app.stdin.feed("\u001b[<2;10;10M");
+      await flush();
+      expect(app.copied).toEqual([]);
+
+      app.stdin.feed("\u001b[<0;3;4M");
+      app.stdin.feed("\u001b[<32;4;4M");
+      app.stdin.feed("\u001b[<0;4;4m");
       await flush();
       expect(app.copied).toEqual([]);
       app.stdin.feed("\u001b[<2;10;10M");

@@ -16,7 +16,7 @@ import {
   usageBarTone,
 } from "./status.js";
 import type { TuiStatusItem } from "../application/config/schema.js";
-import { toolStatusSymbol, toolVerb, type TuiEntry } from "./transcript.js";
+import type { TuiEntry } from "./transcript.js";
 import { stripImagePlaceholders, type TuiSessionView } from "./session.js";
 import {
   completeSlashCommand,
@@ -73,7 +73,19 @@ import {
   type ComposerState,
 } from "./composer.js";
 import { createTheme, diffTone, runningFrame, type TuiTheme, type TuiTone } from "./theme.js";
-import { linkify, wrapOsc8 } from "./linkify.js";
+import { wrapOsc8 } from "./linkify.js";
+import {
+  anchorDisplayRows,
+  entryDisplayRowCount,
+  expandTranscriptRows,
+  formatHiddenHint,
+  windowDisplayRows,
+  wrappedLineCount as wrappedLineCountImpl,
+  type DisplayCell,
+  type DisplayCellStyle,
+  type DisplayRow,
+  type ViewportWindow,
+} from "./transcript-rows.js";
 import {
   noopTuiRenderDiagnostics,
   startTuiRenderDiagnostics,
@@ -124,26 +136,6 @@ function paint(theme: TuiTheme, tone: TuiTone): { readonly color?: string } {
   return theme.color && color !== undefined ? { color } : {};
 }
 
-/**
- * Renders transcript text with each link highlighted (accent + underline) and
- * wrapped in an OSC 8 hyperlink via the linkify helper. Text without links is
- * returned as one plain string so its rendered bytes are unchanged.
- */
-function renderLinkedText(text: string, theme: TuiTheme) {
-  const segments = linkify(text);
-  if (segments.length === 0) return "";
-  if (segments.length === 1 && segments[0]!.kind === "text") return text;
-  return segments.map((segment, index) =>
-    segment.kind === "text"
-      ? segment.text
-      : (
-        <Text key={index} {...paint(theme, "accent")} underline>
-          {wrapOsc8(segment.url, segment.text)}
-        </Text>
-      ),
-  );
-}
-
 /** Pastes larger than this are collapsed to a placeholder instead of rendering inline. */
 const LARGE_PASTE_CHAR_THRESHOLD = 1000;
 
@@ -159,9 +151,6 @@ const LARGE_PASTE_CHAR_THRESHOLD = 1000;
  * fullscreen jump an overflow causes).
  */
 const VIEWPORT_SAFETY_ROWS = 4;
-
-/** Indent applied to a tool entry's diff details and output preview lines. */
-const BODY_INDENT = "    ";
 
 /**
  * Terminal row where the transcript viewport begins (1-based): the header and
@@ -406,12 +395,6 @@ export interface TuiAppProps {
   readonly diagnostics?: TuiRenderDiagnostics;
 }
 
-const entryPrefixes: Readonly<Record<Exclude<TuiEntry["kind"], "tool_call">, string>> = {
-  user: "> ",
-  agent: "  ",
-  reasoning: "~ ",
-};
-
 /** Semantic tone for a tool status symbol; carries meaning even without colour. */
 function toolStatusTone(status: TuiEntry["status"]): TuiTone {
   switch (status) {
@@ -425,420 +408,124 @@ function toolStatusTone(status: TuiEntry["status"]): TuiTone {
   }
 }
 
-/** Number of body lines a folded tool entry hides (diff details + output preview). */
-function toolFoldedLineCount(entry: TuiEntry): number {
-  return (entry.details?.length ?? 0) + (entry.outputLines?.length ?? 0);
-}
-
-/** True when a tool entry has a body to unfold. */
-function toolIsFoldable(entry: TuiEntry): boolean {
-  return toolFoldedLineCount(entry) > 0;
-}
-
-/**
- * One-line suffix for a tool summary: the disclosure indicator plus, while
- * folded, a count of the hidden body lines. Empty when there is nothing to fold.
- */
-function toolSummarySuffix(entry: TuiEntry): string {
-  if (!toolIsFoldable(entry)) return "";
-  if (entry.expanded === true) return "▾";
-  const hidden = toolFoldedLineCount(entry);
-  return `▸ … ${hidden} line${hidden === 1 ? "" : "s"}`;
-}
-
-/**
- * Splits a tool summary line into its render segments, trimming the summary to
- * the width left after the prefix, suffix and fixed parts. `reserved` is the
- * width already committed to the focus prefix and the disclosure suffix.
- */
-function toolSummaryLine(entry: TuiEntry, columns: number, reserved: number): { readonly symbol: string; readonly verb: string; readonly summary: string } {
-  const symbol = toolStatusSymbol(entry.status);
-  const verb = toolVerb(entry.status, entry.command === true);
-  const raw = entry.summary ?? "";
-  if (raw.length === 0) return { symbol, verb, summary: "" };
-  const budget = Math.max(0, columns - reserved - displayWidth(symbol) - 1 - displayWidth(verb) - 1 - displayWidth(entry.title) - 1);
-  return { symbol, verb, summary: truncateToColumns(raw, budget) };
-}
-
-/**
- * Display rows `text` occupies after wrapping at `columns`.
- *
- * Mirrors Ink's actual layout (Yoga + `wrap-ansi`): text word-wraps at spaces
- * and an over-wide word is hard-broken grapheme by grapheme. The previous
- * `Math.ceil(displayWidth / columns)` lower bound ignored both word-boundary
- * waste and wide-glyph wrap-around, so a frame could render 2+ rows taller than
- * estimated and trip Ink's fullscreen clear.
- */
+/** Display rows `text` occupies after wrapping at `columns` (Ink parity). */
 export function wrappedLineCount(text: string, columns: number): number {
-  const width = Math.max(1, Math.floor(columns));
-  let rows = 0;
-  for (const line of text.split("\n")) {
-    rows += wrappedRowsForLine(line, width);
-  }
-  return rows;
+  return wrappedLineCountImpl(text, columns);
 }
 
-/** Rows one hard line occupies after word wrapping at `width`. */
-function wrappedRowsForLine(line: string, width: number): number {
-  let rows = 1;
-  let rowLength = 0;
-  const words = line.split(" ");
-  for (let index = 0; index < words.length; index += 1) {
-    const word = words[index]!;
-    const wordWidth = displayWidth(word);
-    if (index > 0) {
-      // The separating space always counts (wrap-ansi runs with trim:false) and
-      // wraps to a fresh row once the current row is already full.
-      if (rowLength >= width) {
-        rows += 1;
-        rowLength = 0;
-      }
-      rowLength += 1;
-    }
-    if (wordWidth > width) {
-      // An over-wide word hard-breaks; lay its graphemes out greedily so a wide
-      // glyph that cannot fit the tail wraps instead of overflowing the row.
-      for (const grapheme of word) {
-        const glyphWidth = displayWidth(grapheme);
-        if (glyphWidth <= 0) continue;
-        if (rowLength > 0 && rowLength + glyphWidth > width) {
-          rows += 1;
-          rowLength = 0;
-        }
-        rowLength += glyphWidth;
-      }
-    } else if (wordWidth > 0 && rowLength > 0 && rowLength + wordWidth > width) {
-      // A word that fits its own row but not the current one wraps whole.
-      rows += 1;
-      rowLength = wordWidth;
-    } else {
-      rowLength += wordWidth;
-    }
-  }
-  return rows;
-}
-
-/**
- * Estimated display rows one transcript entry occupies in the frame. Tool
- * entries are a single (truncated) summary row while folded; expanded tools add
- * their diff details and output preview. Text entries count the prefix line plus
- * any attached detail rows, wrapping at the terminal width.
- */
+/** Display rows one entry occupies in the shared row model. */
 export function entryLineCount(entry: TuiEntry, columns: number): number {
-  if (entry.kind === "tool_call") {
-    let rows = 1;
-    if (entry.expanded === true) {
-      for (const detail of entry.details ?? []) rows += wrappedLineCount(`${BODY_INDENT}${detail}`, columns);
-      for (const output of entry.outputLines ?? []) rows += wrappedLineCount(`${BODY_INDENT}${output}`, columns);
+  return entryDisplayRowCount(entry, columns);
+}
+
+interface DisplayCellGroup {
+  readonly text: string;
+  readonly style: DisplayCellStyle;
+  readonly link: string | null;
+}
+
+function groupDisplayCells(cells: readonly DisplayCell[]): DisplayCellGroup[] {
+  const groups: DisplayCellGroup[] = [];
+  for (const cell of cells) {
+    const last = groups[groups.length - 1];
+    if (last !== undefined && last.style === cell.style && last.link === cell.link) {
+      groups[groups.length - 1] = { text: last.text + cell.char, style: last.style, link: last.link };
+    } else {
+      groups.push({ text: cell.char, style: cell.style, link: cell.link });
     }
-    return rows;
   }
-  let rows = wrappedLineCount(`${entryPrefixes[entry.kind]}${entry.text}`, columns);
-  for (const detail of entry.details ?? []) rows += wrappedLineCount(`${BODY_INDENT}${detail}`, columns);
-  return rows;
+  return groups;
 }
 
-/**
- * One-line truncation notice rendered when a single entry is taller than its
- * row budget. It says how many source lines were dropped (above, for tail-kept
- * content; below, for head-kept content).
- */
-function truncationHint(hidden: number): string {
-  return `… ${hidden} line${hidden === 1 ? "" : "s"} hidden`;
+function summaryStyleProps(
+  style: DisplayCellStyle,
+  theme: TuiTheme,
+  entry: TuiEntry | undefined,
+): { readonly color?: string; readonly bold?: boolean } {
+  switch (style) {
+    case "summary-symbol":
+      return paint(theme, toolStatusTone(entry?.status));
+    case "summary-verb":
+      return { bold: true };
+    case "summary-title":
+      return { bold: true, ...paint(theme, "accent") };
+    case "summary-arg":
+    case "summary-suffix":
+    case "hint":
+      return paint(theme, "muted");
+    default:
+      return {};
+  }
 }
 
-/** Rows one indented tool body line (diff detail or output preview) occupies. */
-function bodyLineRows(line: string, columns: number): number {
-  return wrappedLineCount(`${BODY_INDENT}${line}`, columns);
-}
-
-/**
- * Keeps the newest (`tail` true) or oldest (`tail` false) source lines so the
- * wrapped row count — each line prefixed by `indent` — fits within `maxRows`.
- * A single over-wide line is clipped to the remaining rows (with a trailing
- * `…`). Returns the kept lines and the number of source lines dropped.
- */
-function truncateLines(
-  lines: readonly string[],
-  indent: string,
-  columns: number,
-  maxRows: number,
-  tail: boolean,
-): { readonly lines: readonly string[]; readonly hidden: number } {
-  const budget = Math.max(0, Math.floor(maxRows));
-  if (lines.length === 0) return { lines, hidden: 0 };
-  let total = 0;
-  for (const line of lines) total += wrappedLineCount(`${indent}${line}`, columns);
-  if (total <= budget) return { lines, hidden: 0 };
-
-  const width = Math.max(1, Math.floor(columns));
-  const indentCols = displayWidth(indent);
-  const kept: string[] = [];
-  let used = 0;
-  const take = (line: string): boolean => {
-    const cost = wrappedLineCount(`${indent}${line}`, columns);
-    if (cost <= budget - used) {
-      kept.push(line);
-      used += cost;
-      return true;
+/** Renders one display row's cells with their per-style/link formatting. */
+function renderDisplayRowCells(
+  row: DisplayRow,
+  theme: TuiTheme,
+  entry: TuiEntry | undefined,
+) {
+  const groups = groupDisplayCells(row.cells);
+  return groups.map((group, index) => {
+    if (group.link !== null) {
+      return (
+        <Text key={index} {...paint(theme, "accent")} underline>
+          {wrapOsc8(group.link, group.text)}
+        </Text>
+      );
     }
-    const remaining = budget - used;
-    if (remaining <= 0) return false;
-    kept.push(truncateToColumns(line, Math.max(0, remaining * width - indentCols)));
-    used = budget;
-    return true;
+    if (group.style === "summary-verb" || group.style === "summary-title") {
+      return (
+        <Text key={index} {...summaryStyleProps(group.style, theme, entry)}>
+          {group.text}
+        </Text>
+      );
+    }
+    if (
+      group.style === "focus-prefix"
+      || group.style === "summary-symbol"
+      || group.style === "summary-arg"
+      || group.style === "summary-suffix"
+      || group.style === "hint"
+    ) {
+      if (group.style === "focus-prefix") {
+        return (
+          <Text key={index} {...paint(theme, row.focused ? "accent" : "plain")}>
+            {group.text}
+          </Text>
+        );
+      }
+      return (
+        <Text key={index} {...summaryStyleProps(group.style, theme, entry)}>
+          {group.text}
+        </Text>
+      );
+    }
+    return (
+      <Text key={index}>{group.text}</Text>
+    );
+  });
+}
+
+function displayRowOuterProps(
+  row: DisplayRow,
+  theme: TuiTheme,
+  entry: TuiEntry | undefined,
+): { readonly color?: string; readonly bold?: boolean; readonly inverse?: boolean } {
+  if (row.part === "summary") {
+    return { inverse: Boolean(theme.color && row.focused) };
+  }
+  if (row.part === "details") {
+    const detail = entry?.details?.[row.partIndex] ?? "";
+    return { ...paint(theme, diffTone(detail)) };
+  }
+  if (row.part === "output") {
+    return { ...paint(theme, "muted") };
+  }
+  return {
+    ...paint(theme, theme.tone[row.entryKind]),
+    bold: theme.bold[row.entryKind],
+    inverse: Boolean(theme.color && row.focused),
   };
-
-  if (tail) {
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
-      if (!take(lines[index]!)) break;
-    }
-    kept.reverse();
-  } else {
-    for (let index = 0; index < lines.length; index += 1) {
-      if (!take(lines[index]!)) break;
-    }
-  }
-  return { lines: kept, hidden: lines.length - kept.length };
-}
-
-/**
- * Truncates a text entry (user/agent/reasoning) so its rendered rows fit
- * within `budget`, keeping the newest (tail) content. The one-line truncation
- * notice is folded into the text as its first hard line when lines are dropped.
- */
-function truncateTextEntry(entry: TuiEntry, columns: number, budget: number): TuiEntry {
-  // Only non-tool entries reach here; the caller narrows on `kind === "tool_call"`.
-  const prefix = entryPrefixes[entry.kind as Exclude<TuiEntry["kind"], "tool_call">];
-  const details = entry.details ?? [];
-  let detailsRows = 0;
-  for (const detail of details) detailsRows += bodyLineRows(detail, columns);
-  // Details (image placeholders) are only kept when the text still gets a row.
-  const keepDetails = detailsRows < budget;
-  const textRows = keepDetails ? budget - detailsRows : budget;
-  const contentRows = Math.max(0, textRows - 1); // reserve one row for the notice
-  const truncated = truncateLines(entry.text.split("\n"), prefix, columns, contentRows, true);
-  const text = truncated.hidden > 0
-    ? [truncationHint(truncated.hidden), ...truncated.lines].join("\n")
-    : truncated.lines.join("\n");
-  return { ...entry, text, ...(keepDetails ? { details } : { details: [] }) };
-}
-
-/**
- * Truncates an expanded tool's body (diff details + output preview) so the
- * entry fits within `budget`. The summary row is always kept; diff details
- * keep their head and the output preview keeps its tail (the newest lines).
- */
-function truncateExpandedTool(entry: TuiEntry, columns: number, budget: number): TuiEntry {
-  if (budget <= 1) return { ...entry, details: [], outputLines: [] };
-  const details = entry.details ?? [];
-  const outputLines = entry.outputLines ?? [];
-  const bodyBudget = budget - 1;
-  const detailsRows = details.reduce((sum, detail) => sum + bodyLineRows(detail, columns), 0);
-  const contentBudget = Math.max(0, bodyBudget - 1); // reserve one row for the notice
-  if (detailsRows <= contentBudget) {
-    const outBudget = contentBudget - detailsRows;
-    const out = truncateLines(outputLines, BODY_INDENT, columns, outBudget, true);
-    const keptOutput = out.hidden > 0 ? [truncationHint(out.hidden), ...out.lines] : out.lines;
-    return { ...entry, details, outputLines: keptOutput };
-  }
-  const det = truncateLines(details, BODY_INDENT, columns, contentBudget, false);
-  const keptDetails = det.hidden > 0 ? [...det.lines, truncationHint(det.hidden)] : det.lines;
-  return { ...entry, details: keptDetails, outputLines: [] };
-}
-
-/**
- * Returns `entry` unchanged when it already fits within `maxRows` display
- * rows, otherwise a copy truncated so `entryLineCount` never exceeds `maxRows`
- * (clamped to at least one visible row). This is the per-entry counterpart to
- * the entry-count virtualization: windowing decides *which* entries to show,
- * this decides *how much* of a single entry to show.
- */
-export function truncateEntryToRows(entry: TuiEntry, columns: number, maxRows: number): TuiEntry {
-  const budget = Math.max(1, Math.floor(maxRows));
-  if (entryLineCount(entry, columns) <= budget) return entry;
-  if (entry.kind === "tool_call") {
-    return entry.expanded === true
-      ? truncateExpandedTool(entry, columns, budget)
-      : entry; // a folded tool is one summary row and already fits
-  }
-  return truncateTextEntry(entry, columns, budget);
-}
-
-/**
- * Slices a text entry to the `visibleRows`-row window [visibleTop, visibleBottom),
- * where `headHidden` rows of the entry are above the window and `tailHidden`
- * below it. Exactly one truncation notice is rendered — above the content when
- * the head is cut (`headHidden > 0`), below it when only the tail is cut — so
- * the notice budget stays a constant one row across the whole scroll through a
- * single tall entry. A variable budget (one notice at the top, then two in the
- * middle) made the "… N lines hidden" line appear and disappear as the window
- * re-anchored, shifting every content row by an extra line on each transition.
- */
-function sliceTextEntryWindow(
-  entry: TuiEntry,
-  columns: number,
-  headHidden: number,
-  tailHidden: number,
-  visibleRows: number,
-): TuiEntry {
-  const prefix = entryPrefixes[entry.kind as Exclude<TuiEntry["kind"], "tool_call">];
-  const contentRows = Math.max(0, Math.floor(visibleRows) - 1); // one notice row
-  if (headHidden > 0) {
-    // Cut at the top: skip the hidden head plus the notice slot, keep the newest
-    // rows of the window (the entry's tail survives when the window is bottom-anchored).
-    const sliced = sliceLinesMiddle(entry.text.split("\n"), prefix, columns, headHidden + 1, contentRows);
-    return { ...entry, text: [truncationHint(sliced.hiddenHead), ...sliced.lines].join("\n"), details: [] };
-  }
-  // Cut at the bottom only: keep the oldest rows of the window, notice below.
-  const sliced = sliceLinesMiddle(entry.text.split("\n"), prefix, columns, 0, contentRows);
-  return { ...entry, text: [...sliced.lines, truncationHint(sliced.hiddenTail)].join("\n"), details: [] };
-}
-
-/**
- * Slices a list of source lines (each rendered prefixed by `indent`) to the
- * wrapped rows `[skipRows, skipRows + keepRows)`. Whole source lines are kept
- * and the boundary line is clipped, mirroring `truncateLines` but allowing a
- * non-zero head offset, so a single over-tall entry can be scrolled through.
- */
-function sliceLinesMiddle(
-  lines: readonly string[],
-  indent: string,
-  columns: number,
-  skipRows: number,
-  keepRows: number,
-): { readonly lines: readonly string[]; readonly hiddenHead: number; readonly hiddenTail: number } {
-  const budget = Math.max(0, Math.floor(keepRows));
-  const skip = Math.max(0, Math.floor(skipRows));
-  const width = Math.max(1, Math.floor(columns));
-  const indentCols = displayWidth(indent);
-  const cost = (line: string): number => wrappedLineCount(`${indent}${line}`, columns);
-
-  let start = 0;
-  let skipped = 0;
-  while (start < lines.length && skipped + cost(lines[start]!) <= skip) {
-    skipped += cost(lines[start]!);
-    start += 1;
-  }
-  const hiddenHead = start;
-
-  const kept: string[] = [];
-  let used = 0;
-  let index = start;
-  for (; index < lines.length; index += 1) {
-    const c = cost(lines[index]!);
-    if (c <= budget - used) {
-      kept.push(lines[index]!);
-      used += c;
-    } else {
-      const remaining = budget - used;
-      if (remaining <= 0) break;
-      kept.push(truncateToColumns(lines[index]!, Math.max(0, remaining * width - indentCols)));
-      used = budget;
-      index += 1;
-      break;
-    }
-  }
-  const hiddenTail = lines.length - index;
-  return { lines: kept, hiddenHead, hiddenTail };
-}
-
-/**
- * The transcript entries to render for a viewport of `maxRows` display rows,
- * scrolled up from the newest entry by `offsetLines` rows (0 = follow the
- * newest). The offset is row-granular: a window can cut into the middle of a
- * tall entry, truncating that entry from the top (newest lines kept) or the
- * bottom (oldest lines kept) as needed, so one long output scrolls smoothly
- * instead of jumping by whole entries.
- *
- * The newest visible content is always kept, even when the row budget is
- * exhausted or non-positive, so a full chrome never clears the transcript.
- * Returns the input array unchanged when everything fits so React keeps the
- * same reference across frames.
- */
-export function windowTranscriptByLines(
-  entries: readonly TuiEntry[],
-  maxRows: number,
-  columns: number,
-  offsetLines: number,
-): readonly TuiEntry[] {
-  const count = entries.length;
-  if (count === 0) return [];
-  const budget = Math.max(1, Math.floor(maxRows));
-
-  const heights = entries.map((entry) => entryLineCount(entry, columns));
-  const totalLines = heights.reduce((sum, height) => sum + height, 0);
-  if (totalLines <= budget) return entries;
-  const maxOffset = Math.max(0, totalLines - budget);
-  const offset = Math.max(0, Math.min(Math.floor(offsetLines), maxOffset));
-
-  // `offset` counts rows scrolled up from the bottom: 0 shows the newest rows
-  // (window bottom aligned to the newest line), the maximum shows the oldest.
-  const windowBottom = totalLines - offset; // exclusive, rows from the oldest line
-  const windowTop = windowBottom - budget; // inclusive
-
-  const result: TuiEntry[] = [];
-  let position = 0;
-  for (let index = 0; index < count; index += 1) {
-    const entry = entries[index]!;
-    const height = heights[index]!;
-    const entryTop = position;
-    const entryBottom = position + height;
-    position = entryBottom;
-    if (entryBottom <= windowTop || entryTop >= windowBottom) continue;
-
-    const visibleTop = Math.max(entryTop, windowTop);
-    const visibleBottom = Math.min(entryBottom, windowBottom);
-    const visibleRows = visibleBottom - visibleTop;
-    const headHidden = visibleTop - entryTop; // oldest rows of the entry hidden above
-    const tailHidden = entryBottom - visibleBottom; // newest rows hidden below
-
-    if (headHidden === 0 && tailHidden === 0) {
-      result.push(entry);
-    } else if (entry.kind === "tool_call" && entry.expanded === true) {
-      // An expanded tool keeps its summary row and truncates its body; tools
-      // are bounded to a handful of rows so the newest-kept approximation is
-      // visually indistinguishable from a precise slice.
-      result.push(truncateEntryToRows(entry, columns, visibleRows));
-    } else if (tailHidden === 0) {
-      // Cut at the top: keep the entry's newest lines (and any detail rows).
-      result.push(truncateEntryToRows(entry, columns, visibleRows));
-    } else {
-      // The entry extends below the window (head cut or mid-entry): slice it
-      // with a single notice so the notice budget never changes while scrolling.
-      result.push(sliceTextEntryWindow(entry, columns, headHidden, tailHidden, visibleRows));
-    }
-  }
-  return result;
-}
-
-/**
- * The transcript entries from `startIndex` (inclusive) onward that fit within
- * `maxRows` display rows, dropping the tail that does not fit. Browse mode
- * anchors the focused entry at the top of the viewport, so navigation never
- * points at an off-screen entry while the frame still stays within budget.
- */
-export function windowEntriesFrom(
-  entries: readonly TuiEntry[],
-  startIndex: number,
-  maxRows: number,
-  columns: number,
-): readonly TuiEntry[] {
-  const count = entries.length;
-  if (count === 0 || startIndex < 0 || startIndex >= count) return [];
-  let used = 0;
-  let end = startIndex;
-  for (let index = startIndex; index < count; index += 1) {
-    const cost = entryLineCount(entries[index]!, columns);
-    if (used + cost > maxRows) break;
-    used += cost;
-    end = index + 1;
-  }
-  if (end === startIndex) {
-    // Keep at least the anchored entry, truncated to fit the budget.
-    return [truncateEntryToRows(entries[startIndex]!, columns, maxRows)];
-  }
-  return entries.slice(startIndex, end);
 }
 
 /** Placeholder hint shown in an empty composer. */
@@ -944,6 +631,10 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   // Maximum scrollable rows this frame (total rows - viewport budget), so wheel
   // and PgUp can clamp without recomputing line heights in the key handler.
   const maxScrollRef = useRef(0);
+  // Effective scroll offset (display rows above the bottom). It tracks the
+  // session's scrollOffset while compensating for rows appended at the bottom
+  // so a scrolled-up viewport keeps the same window as content streams in.
+  const scrollAnchorRef = useRef({ sessionOffset: 0, effective: 0, totalRows: 0 });
   // Mouse drag selection lives in viewport coordinates (1-based row/col inside
   // the transcript layout). The ref is the source of truth for rapid SGR events;
   // state triggers the inverse highlight repaint.
@@ -1166,8 +857,9 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const handleMouseEvent = (event: TuiMouseEvent): void => {
     const speed = view.scrollSpeed;
     if (event.kind === "press" && event.button === MOUSE_WHEEL_UP) {
-      if (view.scrollOffset < maxScrollRef.current) {
-        session.scrollTranscript?.(Math.min(speed, maxScrollRef.current - view.scrollOffset));
+      const currentOffset = scrollAnchorRef.current.effective;
+      if (currentOffset < maxScrollRef.current) {
+        session.scrollTranscript?.(Math.min(speed, maxScrollRef.current - currentOffset));
       }
       return;
     }
@@ -1683,7 +1375,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     // Ctrl+Home jumps to the oldest line, Ctrl+End to the newest. Plain Home/End
     // (handled below) keep moving the composer cursor; Ctrl+A/E stay line start/end.
     if (key.ctrl && key.home) {
-      const delta = maxScrollRef.current - view.scrollOffset;
+      const delta = maxScrollRef.current - scrollAnchorRef.current.effective;
       if (delta > 0) session.scrollTranscript?.(delta);
       return;
     }
@@ -1700,8 +1392,9 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     if (key.pageUp) {
       // Half-screen page: scroll up by the visible rows / 2, clamped so the
       // offset stays within [0, maxScrollRef.current].
-      if (view.scrollOffset < maxScrollRef.current) {
-        session.scrollTranscript?.(Math.min(visiblePageRef.current, maxScrollRef.current - view.scrollOffset));
+      const currentOffset = scrollAnchorRef.current.effective;
+      if (currentOffset < maxScrollRef.current) {
+        session.scrollTranscript?.(Math.min(visiblePageRef.current, maxScrollRef.current - currentOffset));
       }
       return;
     }
@@ -1790,20 +1483,52 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const composerBorderTone: TuiTone = borderState === "approval" ? "warning" : borderState === "unfocused" ? "muted" : theme.tone.header;
   const composerCursorGlyph = modalOpen ? "" : cursorGlyph(now(), theme.color);
 
-  // Viewport budgeting: render a window of transcript entries that fit in the
-  // rows left after the fixed chrome (header, separators, any open modal,
-  // composer, slash suggestions, attachments and the status footer). The window
-  // is scrollable via `scrollOffset`, so history stays reachable rather than
-  // being truncated away. Keeping the frame below the terminal height is what
-  // stops Ink's `shouldClearTerminalForFrame` from erasing the whole screen each
-  // time the transcript overflows.
+  // Viewport budgeting: expand every entry into display rows once and slice
+  // that row array for the window of rows left after fixed chrome. Offset 0
+  // anchors the newest row at the bottom; each scroll step moves by exactly one
+  // display row. Hidden-row edge hints are rendered as separate chrome rows so
+  // they never change the content window or its movement.
   const terminalRows = typeof stdout?.rows === "number" && stdout.rows > 0 ? Math.floor(stdout.rows) : undefined;
   // History longer than one entry reserves the rightmost column for a scrollbar
   // indicator; the transcript wraps one column earlier so the two stay aligned.
   const showScrollbar = view.entries.length > 1;
   const transcriptColumns = showScrollbar ? Math.max(1, columns - 1) : columns;
   const chromeRows = chromeRowCount(view, composer, composerCursorGlyph, modalOpen, suggestions, slashIndex, columns, usageBar, usageLine, compactionLine, mentionChromeRows);
-  let visibleEntries = view.entries;
+  const toolFocusActive = view.toolFocus.active;
+  const focusedEntryId = view.toolFocus.id;
+  const transcriptExpansion = useMemo(
+    () => expandTranscriptRows(view.entries, {
+      columns: transcriptColumns,
+      toolFocusActive,
+      focusedEntryId,
+    }),
+    [view.entries, transcriptColumns, toolFocusActive, focusedEntryId],
+  );
+
+  // Reconcile the session's scroll offset with the display-row model. When
+  // scrolled up (offset > 0), rows appended at the bottom grow the distance
+  // from the bottom so the visible window stays stable; offset 0 stays
+  // bottom-anchored. Changes to the session offset (wheel/PgUp/jump) move the
+  // effective offset by the same delta.
+  const scrollAnchor = scrollAnchorRef.current;
+  const totalDisplayRows = transcriptExpansion.rows.length;
+  if (view.scrollOffset === 0) {
+    scrollAnchor.effective = 0;
+  } else {
+    const delta = view.scrollOffset - scrollAnchor.sessionOffset;
+    if (delta !== 0) scrollAnchor.effective = Math.max(0, scrollAnchor.effective + delta);
+    const appended = Math.max(0, totalDisplayRows - scrollAnchor.totalRows);
+    if (appended > 0 && scrollAnchor.effective > 0) scrollAnchor.effective += appended;
+  }
+  scrollAnchor.sessionOffset = view.scrollOffset;
+  scrollAnchor.totalRows = totalDisplayRows;
+  const effectiveScrollOffset = scrollAnchor.effective;
+
+  let viewport: ViewportWindow = windowDisplayRows(
+    transcriptExpansion.rows,
+    Math.max(1, transcriptExpansion.rows.length),
+    0,
+  );
   let maxScrollLines = 0;
   let transcriptBudget: number | undefined;
   if (terminalRows !== undefined && view.entries.length > 0) {
@@ -1811,49 +1536,77 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     // range stays stable whether or not the hint is currently visible.
     const budget = terminalRows - chromeRows - VIEWPORT_SAFETY_ROWS - 1;
     transcriptBudget = budget;
-    if (view.toolFocus.active && view.toolFocus.id !== null) {
-      // Browse mode owns the viewport: anchor the focused entry at the top and
-      // show what follows within budget, so navigation never points at an
-      // off-screen entry and the frame still fits.
-      const focusIndex = view.entries.findIndex((entry) => entry.id === view.toolFocus.id);
-      visibleEntries = focusIndex === -1
-        ? windowTranscriptByLines(view.entries, budget, transcriptColumns, view.scrollOffset)
-        : windowEntriesFrom(view.entries, focusIndex, budget, transcriptColumns);
+    maxScrollLines = Math.max(0, transcriptExpansion.rows.length - Math.max(1, budget));
+    if (toolFocusActive && focusedEntryId !== null) {
+      // Browse mode owns the viewport: anchor the focused entry's first display
+      // row at the top and show following rows within budget.
+      const focusIndex = view.entries.findIndex((entry) => entry.id === focusedEntryId);
+      const startRow = focusIndex === -1
+        ? -1
+        : transcriptExpansion.rows.findIndex((row) => row.entryIndex === focusIndex);
+      viewport = startRow === -1
+        ? windowDisplayRows(transcriptExpansion.rows, budget, effectiveScrollOffset)
+        : anchorDisplayRows(transcriptExpansion.rows, startRow, budget);
     } else {
-      visibleEntries = windowTranscriptByLines(view.entries, budget, transcriptColumns, view.scrollOffset);
+      viewport = windowDisplayRows(transcriptExpansion.rows, budget, effectiveScrollOffset);
     }
-    const totalLines = view.entries.reduce((sum, entry) => sum + entryLineCount(entry, transcriptColumns), 0);
-    maxScrollLines = Math.max(0, totalLines - Math.max(1, budget));
   }
   maxScrollRef.current = maxScrollLines;
 
   // The same viewport layout used for mouse coordinate mapping and inverse
   // selection rendering; windowing and scroll offset stay in lockstep with the
-  // entries rendered above.
+  // display rows rendered above (including edge hint rows as chrome).
   const transcriptLayout = useMemo(
     () => buildTranscriptLayout(view.entries, {
       columns: transcriptColumns,
-      ...(transcriptBudget === undefined ? {} : { maxRows: transcriptBudget, offsetLines: view.scrollOffset }),
+      ...(transcriptBudget === undefined || toolFocusActive
+        ? {}
+        : { maxRows: transcriptBudget, offsetLines: effectiveScrollOffset }),
+      ...(toolFocusActive ? { toolFocusActive: true, focusedEntryId } : {}),
     }),
-    [view.entries, transcriptColumns, transcriptBudget, view.scrollOffset],
+    [view.entries, transcriptColumns, transcriptBudget, effectiveScrollOffset, toolFocusActive, focusedEntryId],
   );
   transcriptLayoutRef.current = transcriptLayout;
   const browseLayout = useMemo(
-    () => view.toolFocus.active
-      ? buildTranscriptLayout(view.entries, { columns: transcriptColumns })
+    () => toolFocusActive
+      ? buildTranscriptLayout(view.entries, {
+          columns: transcriptColumns,
+          toolFocusActive: true,
+          focusedEntryId,
+        })
       : null,
-    [view.entries, transcriptColumns, view.toolFocus.active],
+    [view.entries, transcriptColumns, toolFocusActive, focusedEntryId],
   );
   browseLayoutRef.current = browseLayout;
 
-  // Rows the visible transcript occupies this frame; also the scrollbar's height.
-  const transcriptRows = visibleEntries.reduce((sum, entry) => sum + entryLineCount(entry, transcriptColumns), 0);
+  const topHintText = viewport.hiddenAbove > 0
+    ? formatHiddenHint(viewport.hiddenAbove, "above", transcriptColumns)
+    : null;
+  const bottomHintText = viewport.hiddenBelow > 0
+    ? formatHiddenHint(viewport.hiddenBelow, "below", transcriptColumns)
+    : null;
+  // Rows the visible transcript occupies this frame (content + edge hints);
+  // also the scrollbar's height and the composer coordinate offset.
+  const transcriptRows = viewport.rows.length + (topHintText === null ? 0 : 1) + (bottomHintText === null ? 0 : 1);
   // PgUp/PgDn page by half a screen of visible rows.
   visiblePageRef.current = Math.max(1, Math.floor(transcriptRows / 2));
-  // Scrollbar thumb: bottom while following the newest entry, top at the oldest.
+  // Scrollbar thumb: bottom while following the newest row, top at the oldest.
   const scrollbarThumbIndex = !showScrollbar || maxScrollLines === 0 || transcriptRows <= 1
     ? 0
-    : Math.round((1 - Math.min(view.scrollOffset, maxScrollLines) / maxScrollLines) * (transcriptRows - 1));
+    : Math.round((1 - Math.min(effectiveScrollOffset, maxScrollLines) / maxScrollLines) * (transcriptRows - 1));
+
+  // Keep the session's scroll offset in sync with the compensated effective
+  // offset after rows stream in below a scrolled-up viewport, so later wheel /
+  // PgDn scrolls move from the visible position instead of the stale offset.
+  useEffect(() => {
+    const anchor = scrollAnchorRef.current;
+    const diff = anchor.effective - view.scrollOffset;
+    if (diff <= 0 || session.scrollTranscript === undefined) return;
+    const nextOffset = view.scrollOffset + diff;
+    anchor.sessionOffset = nextOffset;
+    anchor.effective = nextOffset;
+    session.scrollTranscript(diff);
+  }, [view.scrollOffset, effectiveScrollOffset, session]);
 
   // Composer inner content geometry: mirror the rendered box (top border +
   // rows above the composer) so terminal mouse coordinates map to the
@@ -1894,13 +1647,14 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   // Render diagnostics (opt-in only): report the frame's size estimate so an
   // overflow that would trip Ink's fullscreen clear is visible in the log.
   if (diagnostics !== noopTuiRenderDiagnostics) {
+    const visibleEntries = new Set(viewport.rows.map((row) => row.entryIndex)).size;
     diagnostics.frame({
       frame: frame.current,
       columns,
       rows: terminalRows,
       chromeRows,
       entryCount: view.entries.length,
-      visibleEntries: visibleEntries.length,
+      visibleEntries,
       estimatedFrameHeight: chromeRows + transcriptRows,
     });
   }
@@ -1917,23 +1671,32 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     && !modalOpen;
   let selectionRows: readonly RenderSelectionRow[] | null = null;
   if (keyboardSelectionActive && browseLayout !== null) {
-    const visibleIds = new Set(visibleEntries.map((entry) => entry.id));
-    const visibleIndices = new Set<number>();
-    view.entries.forEach((entry, index) => {
-      if (visibleIds.has(entry.id)) visibleIndices.add(index);
-    });
     const highlight = selectionHighlightRows(browseLayout, keyboardSelection.anchor, keyboardSelection.focus);
     const rows: RenderSelectionRow[] = [];
-    highlight.forEach((highlightRow, index) => {
-      const layoutRow = browseLayout.rows[index];
-      if (layoutRow === undefined) return;
-      if (layoutRow.entryIndex === null || !visibleIndices.has(layoutRow.entryIndex)) return;
+    if (topHintText !== null) {
+      rows.push({
+        key: "selection-hint-above",
+        entryIndex: null,
+        segments: [{ text: topHintText, selected: false }],
+      });
+    }
+    for (let globalIndex = viewport.startIndex; globalIndex < viewport.endIndex; globalIndex += 1) {
+      const highlightRow = highlight[globalIndex];
+      const layoutRow = browseLayout.rows[globalIndex];
+      if (highlightRow === undefined || layoutRow === undefined) continue;
       rows.push({
         key: `selection-row-${highlightRow.row}`,
         entryIndex: layoutRow.entryIndex,
         segments: highlightCellSegments(highlightRow.cells),
       });
-    });
+    }
+    if (bottomHintText !== null) {
+      rows.push({
+        key: "selection-hint-below",
+        entryIndex: null,
+        segments: [{ text: bottomHintText, selected: false }],
+      });
+    }
     selectionRows = rows;
   } else if (dragSelectionActive) {
     selectionRows = transcriptLayout.rows.map((row) => ({
@@ -1970,62 +1733,27 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       )}
       <Box flexDirection="row">
         <Box flexDirection="column" flexGrow={1}>
-          {selectionRows === null ? visibleEntries.map((entry) => {
-            if (entry.kind === "tool_call") {
-              const focused = view.toolFocus.active && view.toolFocus.id === entry.id;
-              const focusPrefix = view.toolFocus.active ? (focused ? "› " : "  ") : "";
-              const suffix = toolSummarySuffix(entry);
-              const reserved = (focusPrefix.length === 0 ? 0 : displayWidth(focusPrefix))
-                + (suffix.length === 0 ? 0 : displayWidth(suffix) + 1);
-              const line = toolSummaryLine(entry, transcriptColumns, reserved);
-              const expanded = entry.expanded === true;
-              return (
-                <Box key={entry.id} flexDirection="column">
-                  <Text inverse={theme.color && focused}>
-                    {focusPrefix.length === 0 ? null : <Text {...paint(theme, focused ? "accent" : "plain")}>{focusPrefix}</Text>}
-                    <Text {...paint(theme, toolStatusTone(entry.status))}>{`${line.symbol} `}</Text>
-                    <Text bold>{`${line.verb} `}</Text>
-                    <Text bold {...paint(theme, "accent")}>{entry.title}</Text>
-                    {line.summary.length === 0 ? null : <Text {...paint(theme, "muted")}>{` ${line.summary}`}</Text>}
-                    {suffix.length === 0 ? null : <Text {...paint(theme, "muted")}>{` ${suffix}`}</Text>}
+          {selectionRows === null ? (
+            <>
+              {topHintText === null ? null : (
+                <Text key="hidden-above" {...paint(theme, "muted")}>{topHintText}</Text>
+              )}
+              {viewport.rows.map((row) => {
+                const entry = view.entries[row.entryIndex];
+                return (
+                  <Text key={row.key} {...displayRowOuterProps(row, theme, entry)}>
+                    {row.cells.length === 0 ? " " : renderDisplayRowCells(row, theme, entry)}
                   </Text>
-                  {!expanded ? null : (
-                    <>
-                      {(entry.details ?? []).map((detail, index) => (
-                        <Text key={`${entry.id}-detail-${index}`} {...paint(theme, diffTone(detail))}>
-                          {`    ${detail}`}
-                        </Text>
-                      ))}
-                      {(entry.outputLines ?? []).map((outputLine, index) => (
-                        <Text key={`${entry.id}-output-${index}`} {...paint(theme, "muted")}>
-                          {`    ${outputLine}`}
-                        </Text>
-                      ))}
-                    </>
-                  )}
-                </Box>
-              );
-            }
-            const focused = view.toolFocus.active && view.toolFocus.id === entry.id;
-            const focusPrefix = view.toolFocus.active ? (focused ? "› " : "  ") : "";
-            return (
-              <Box key={entry.id} flexDirection="column">
-                <Text {...paint(theme, theme.tone[entry.kind])} bold={theme.bold[entry.kind]} inverse={theme.color && focused}>
-                  {focusPrefix.length === 0 ? null : <Text {...paint(theme, focused ? "accent" : "plain")}>{focusPrefix}</Text>}
-                  {entryPrefixes[entry.kind]}
-                  {renderLinkedText(entry.text, theme)}
-                </Text>
-                {(entry.details ?? []).map((line, index) => (
-                  <Text key={`${entry.id}-detail-${index}`} {...paint(theme, diffTone(line))}>
-                    {`    ${line}`}
-                  </Text>
-                ))}
-              </Box>
-            );
-          }) : selectionRows.map((row) => {
+                );
+              })}
+              {bottomHintText === null ? null : (
+                <Text key="hidden-below" {...paint(theme, "muted")}>{bottomHintText}</Text>
+              )}
+            </>
+          ) : selectionRows.map((row) => {
             const entry = row.entryIndex === null ? undefined : view.entries[row.entryIndex];
             const rowStyle = entry === undefined
-              ? {}
+              ? paint(theme, "muted")
               : entry.kind === "tool_call"
                 ? { ...paint(theme, theme.tone.tool_call), bold: theme.bold.tool_call }
                 : { ...paint(theme, theme.tone[entry.kind]), bold: theme.bold[entry.kind] };

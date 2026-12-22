@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { entryLineCount, windowTranscriptByLines } from "../../src/tui/app.js";
+import { entryLineCount } from "../../src/tui/app.js";
+import { expandTranscriptRows, formatHiddenHint, windowDisplayRows } from "../../src/tui/transcript-rows.js";
 import { parseMouseSequence } from "../../src/tui/mouse.js";
 import {
   buildTranscriptLayout,
@@ -80,11 +81,12 @@ describe("buildTranscriptLayout parity with app.tsx", () => {
     { columns: 12, maxRows: 4, offsetLines: 999 },
     { columns: 20, maxRows: 6, offsetLines: 2 },
     { columns: 40, maxRows: 5, offsetLines: 0 },
-  ])("matches windowTranscriptByLines layout for %o", ({ columns, maxRows, offsetLines }) => {
+  ])("matches the viewport row window for %o", ({ columns, maxRows, offsetLines }) => {
     const layout = buildTranscriptLayout(entries, { columns, maxRows, offsetLines });
-    const visible = windowTranscriptByLines(entries, maxRows, columns, offsetLines);
-    const expected = visible.reduce((sum, entry) => sum + entryLineCount(entry, columns), 0);
-    expect(layout.rows).toHaveLength(expected);
+    const expanded = expandTranscriptRows(entries, { columns });
+    const window = windowDisplayRows(expanded.rows, maxRows, offsetLines);
+    const hintCount = (window.hiddenAbove > 0 ? 1 : 0) + (window.hiddenBelow > 0 ? 1 : 0);
+    expect(layout.rows).toHaveLength(window.rows.length + hintCount);
   });
 });
 
@@ -308,7 +310,10 @@ describe("prefix and indent handling", () => {
   });
 });
 
-describe("truncation", () => {
+describe("display-row windowing, hints and truncation", () => {
+  const rowText = (layout: TranscriptLayout, row: number): string =>
+    layout.rows[row - 1]!.cells.map((cell) => cell.char).join("");
+
   it("truncates a tool summary by display width and maps its ellipsis cell", () => {
     const tool: TuiEntry = {
       id: "t",
@@ -325,81 +330,75 @@ describe("truncation", () => {
     expect(screenToAnchor(layout, { row: 1, col: 20 })).toMatchObject({ part: "summary", offset: 19 });
   });
 
-  it("clips an over-wide line to the row budget without exposing hidden text", () => {
+  it("windows a wrapped over-wide line at display-row granularity without exposing hidden text", () => {
     const entry = agent("a", "0123456789abcdefghij");
     const layout = buildTranscriptLayout([entry], { columns: 10, maxRows: 2, offsetLines: 0 });
-    const visible = windowTranscriptByLines([entry], 2, 10, 0);
-    const expectedRows = visible.reduce((sum, item) => sum + entryLineCount(item, 10), 0);
-    expect(layout.rows).toHaveLength(expectedRows);
-    expect(layout.rows).toHaveLength(1);
-    expect(rowText(layout, 1)).toBe("  0123456…");
-
-    expect(screenToAnchor(layout, { row: 1, col: 3 })).toEqual({
+    const expanded = expandTranscriptRows([entry], { columns: 10 });
+    const window = windowDisplayRows(expanded.rows, 2, 0);
+    const hintCount = (window.hiddenAbove > 0 ? 1 : 0) + (window.hiddenBelow > 0 ? 1 : 0);
+    expect(layout.rows).toHaveLength(window.rows.length + hintCount);
+    // The full line wraps into 3 rows: prefix + 8 chars, then 10 chars, then 2.
+    expect(expanded.rows.map((row) => row.text)).toEqual(["  01234567", "89abcdefgh", "ij"]);
+    // Offset 0 keeps the newest 2 display rows with a real hidden-above hint.
+    expect(rowText(layout, 1)).toBe(formatHiddenHint(1, "above", 10));
+    expect(screenToAnchor(layout, { row: 1, col: 1 })).toBeNull();
+    expect(rowText(layout, 2)).toBe("89abcdefgh");
+    expect(rowText(layout, 3)).toBe("ij");
+    expect(screenToAnchor(layout, { row: 2, col: 1 })).toEqual({
       entryIndex: 0,
       part: "text",
       partIndex: 0,
-      offset: 0,
+      offset: 8,
     });
-    // The ellipsis cell is chrome and snaps to the end boundary of the kept prefix.
-    expect(layout.rows[0]!.cells.at(-1)?.anchor).toBeNull();
-    expect(screenToAnchor(layout, { row: 1, col: 10 })).toEqual({
-      entryIndex: 0,
-      part: "text",
-      partIndex: 0,
-      offset: 7,
-    });
-    expect(selectionText(layout, { row: 1, col: 3 }, { row: 1, col: 10 })).toBe("0123456");
-    expect(selectionText(layout, { row: 1, col: 3 }, { row: 1, col: 40 })).toBe("0123456");
+    expect(selectionText(layout, { row: 2, col: 1 }, { row: 2, col: 8 })).toBe("89abcdef");
+    // Hidden rows are not selectable.
+    expect(selectionText(layout, { row: 1, col: 1 }, { row: 1, col: 10 })).toBe("");
   });
 
-  it("renders a head-truncated entry with a chrome hint and maps kept source lines", () => {
+  it("renders a bottom-anchored window with an above hint counting hidden display rows", () => {
     const entry = agent("a", "line1\nline2\nline3\nline4");
-    const layout = buildTranscriptLayout([entry], { columns: 20, maxRows: 2, offsetLines: 0 });
-    const visible = windowTranscriptByLines([entry], 2, 20, 0);
-    const expectedRows = visible.reduce((sum, item) => sum + entryLineCount(item, 20), 0);
-    expect(layout.rows).toHaveLength(expectedRows);
-    expect(layout.rows).toHaveLength(2);
-    expect(rowText(layout, 1)).toBe("  … 3 lines hidden");
-    expect(rowText(layout, 2)).toBe("line4");
-
+    const layout = buildTranscriptLayout([entry], { columns: 24, maxRows: 2, offsetLines: 0 });
+    expect(layout.rows).toHaveLength(3);
+    expect(rowText(layout, 1)).toBe("… 2 lines hidden above");
+    expect(rowText(layout, 2)).toBe("line3");
+    expect(rowText(layout, 3)).toBe("line4");
     expect(screenToAnchor(layout, { row: 1, col: 1 })).toBeNull();
     expect(screenToAnchor(layout, { row: 2, col: 1 })).toEqual({
       entryIndex: 0,
       part: "text",
       partIndex: 0,
+      offset: 12,
+    });
+    expect(screenToAnchor(layout, { row: 3, col: 1 })).toEqual({
+      entryIndex: 0,
+      part: "text",
+      partIndex: 0,
       offset: 18,
     });
-    expect(selectionText(layout, { row: 2, col: 1 }, { row: 2, col: 5 })).toBe("line4");
-    expect(selectionText(layout, { row: 1, col: 1 }, { row: 2, col: 5 })).toBe("line4");
+    expect(selectionText(layout, { row: 2, col: 1 }, { row: 3, col: 5 })).toBe("line3\nline4");
   });
 
-  it("slices the middle of a tall entry with hints above and hidden tail below", () => {
+  it("slices the middle of a tall entry with above and below hints outside the budget", () => {
     const entry = agent("a", "l0\nl1\nl2\nl3\nl4");
-    const layout = buildTranscriptLayout([entry], { columns: 20, maxRows: 3, offsetLines: 1 });
-    const visible = windowTranscriptByLines([entry], 3, 20, 1);
-    const expectedRows = visible.reduce((sum, item) => sum + entryLineCount(item, 20), 0);
-    expect(layout.rows).toHaveLength(expectedRows);
-    expect(layout.rows).toHaveLength(3);
-    expect(rowText(layout, 1)).toBe("  … 2 lines hidden");
-    expect(rowText(layout, 2)).toBe("l2");
-    expect(rowText(layout, 3)).toBe("l3");
-
+    const layout = buildTranscriptLayout([entry], { columns: 24, maxRows: 3, offsetLines: 1 });
+    expect(layout.rows).toHaveLength(5);
+    expect(rowText(layout, 1)).toBe("… 1 line hidden above");
+    expect(rowText(layout, 2)).toBe("l1");
+    expect(rowText(layout, 3)).toBe("l2");
+    expect(rowText(layout, 4)).toBe("l3");
+    expect(rowText(layout, 5)).toBe("… 1 line hidden below");
+    expect(screenToAnchor(layout, { row: 1, col: 1 })).toBeNull();
     expect(screenToAnchor(layout, { row: 2, col: 1 })).toEqual({
       entryIndex: 0,
       part: "text",
       partIndex: 0,
-      offset: 6,
+      offset: 3,
     });
-    expect(screenToAnchor(layout, { row: 3, col: 2 })).toEqual({
-      entryIndex: 0,
-      part: "text",
-      partIndex: 0,
-      offset: 10,
-    });
-    expect(selectionText(layout, { row: 2, col: 1 }, { row: 3, col: 2 })).toBe("l2\nl3");
+    expect(selectionText(layout, { row: 2, col: 1 }, { row: 4, col: 2 })).toBe("l1\nl2\nl3");
+    expect(screenToAnchor(layout, { row: 5, col: 1 })).toBeNull();
   });
 
-  it("truncates an expanded tool's output with an indented chrome hint", () => {
+  it("windows an expanded tool at display-row granularity with an indented body", () => {
     const tool: TuiEntry = {
       id: "t",
       kind: "tool_call",
@@ -409,21 +408,71 @@ describe("truncation", () => {
       outputLines: ["o1", "o2", "o3", "o4"],
       expanded: true,
     };
-    const layout = buildTranscriptLayout([tool], { columns: 20, maxRows: 3, offsetLines: 0 });
-    const visible = windowTranscriptByLines([tool], 3, 20, 0);
-    const expectedRows = visible.reduce((sum, item) => sum + entryLineCount(item, 20), 0);
-    expect(layout.rows).toHaveLength(expectedRows);
-    expect(layout.rows).toHaveLength(3);
-    expect(rowText(layout, 2)).toBe("    … 3 lines hidden");
-    expect(rowText(layout, 3)).toBe("    o4");
-    expect(screenToAnchor(layout, { row: 2, col: 1 })).toBeNull();
-    expect(screenToAnchor(layout, { row: 3, col: 5 })).toEqual({
+    const layout = buildTranscriptLayout([tool], { columns: 24, maxRows: 3, offsetLines: 0 });
+    const expanded = expandTranscriptRows([tool], { columns: 24 });
+    expect(expanded.rows.map((row) => row.text)).toEqual([
+      "◌ Calling run cmd ▾",
+      "    o1",
+      "    o2",
+      "    o3",
+      "    o4",
+    ]);
+    // Budget 3 at offset 0 shows the newest 3 rows (o2, o3, o4) plus the above hint.
+    expect(layout.rows).toHaveLength(4);
+    expect(rowText(layout, 1)).toBe("… 2 lines hidden above");
+    expect(rowText(layout, 2)).toBe("    o2");
+    expect(rowText(layout, 4)).toBe("    o4");
+    expect(screenToAnchor(layout, { row: 1, col: 1 })).toBeNull();
+    expect(screenToAnchor(layout, { row: 2, col: 5 })).toEqual({
       entryIndex: 0,
       part: "output",
-      partIndex: 3,
+      partIndex: 1,
       offset: 0,
     });
-    expect(selectionText(layout, { row: 3, col: 5 }, { row: 3, col: 6 })).toBe("o4");
+    expect(selectionText(layout, { row: 4, col: 5 }, { row: 4, col: 6 })).toBe("o4");
+  });
+
+  it("keeps the rendering layout and selection layout in lockstep across scrolling", () => {
+    const entry = agent("a", "中文长段落没有空格".repeat(6));
+    const columns = 12;
+    const maxRows = 3;
+    const expanded = expandTranscriptRows([entry], { columns });
+    for (let offset = 0; offset <= expanded.rows.length - maxRows; offset += 1) {
+      const window = windowDisplayRows(expanded.rows, maxRows, offset);
+      const layout = buildTranscriptLayout([entry], { columns, maxRows, offsetLines: offset });
+      const expectedTexts: string[] = [];
+      if (window.hiddenAbove > 0) expectedTexts.push(formatHiddenHint(window.hiddenAbove, "above", columns));
+      expectedTexts.push(...window.rows.map((row) => row.text));
+      if (window.hiddenBelow > 0) expectedTexts.push(formatHiddenHint(window.hiddenBelow, "below", columns));
+      expect(layout.rows.map((row) => row.cells.map((cell) => cell.char).join(""))).toEqual(expectedTexts);
+    }
+  });
+
+  it("copies full characters when selecting across wrapped rows in a scrolled window", () => {
+    const text = "abcdefghijklmnopqrstuvwxyz";
+    const entry = agent("a", text);
+    const columns = 10;
+    const expanded = expandTranscriptRows([entry], { columns });
+    expect(expanded.rows.map((row) => row.text)).toEqual([
+      "  abcdefgh",
+      "ijklmnopqr",
+      "stuvwxyz",
+    ]);
+    // Scrolled to offset 0 (budget 2): rows [ijklmnopqr, stuvwxyz] plus hint above.
+    const layout = buildTranscriptLayout([entry], { columns, maxRows: 2, offsetLines: 0 });
+    // Row 1 is the above hint; content starts at row 2.
+    const hint = layout.rows[0]!;
+    expect(hint.cells.every((cell) => cell.anchor === null)).toBe(true);
+    // Select from the first visible source character through the end of row 3.
+    expect(selectionText(layout, { row: 2, col: 1 }, { row: 3, col: 8 })).toBe("ijklmnopqrstuvwxyz");
+    // Selecting the middle of a wrapped row maps to the exact source offsets.
+    expect(screenToAnchor(layout, { row: 2, col: 4 })).toEqual({
+      entryIndex: 0,
+      part: "text",
+      partIndex: 0,
+      offset: 11,
+    });
+    expect(selectionText(layout, { row: 2, col: 4 }, { row: 3, col: 2 })).toBe("lmnopqrst");
   });
 });
 
@@ -571,21 +620,23 @@ describe("keyboard caret movement", () => {
       [agent("a", "0123456789abcdefghij")],
       { columns: 10, maxRows: 2, offsetLines: 0 },
     );
-    expect(rowText(clipped, 1)).toBe("  0123456…");
-    expect(moveRight(clipped, anchor(0, 6))).toEqual(anchor(0, 7));
-    expect(moveRight(clipped, anchor(0, 7))).toEqual(anchor(0, 7));
-    expect(moveLeft(clipped, anchor(0, 0))).toEqual(anchor(0, 0));
-    expect(entryStartAnchor(clipped, 0)).toEqual(anchor(0, 0));
-    expect(entryEndAnchor(clipped, 0)).toEqual(anchor(0, 7));
+    // Rows: hidden-above hint, "89abcdefgh", "ij" -> visible source range [8, 20).
+    expect(rowText(clipped, 1)).toBe(formatHiddenHint(1, "above", 10));
+    expect(moveRight(clipped, anchor(0, 8))).toEqual(anchor(0, 9));
+    expect(moveRight(clipped, anchor(0, 19))).toEqual(anchor(0, 20));
+    expect(moveRight(clipped, anchor(0, 20))).toEqual(anchor(0, 20));
+    expect(moveLeft(clipped, anchor(0, 8))).toEqual(anchor(0, 8));
+    expect(entryStartAnchor(clipped, 0)).toEqual(anchor(0, 8));
+    expect(entryEndAnchor(clipped, 0)).toEqual(anchor(0, 20));
 
     const headTruncated = buildTranscriptLayout(
       [agent("a", "line1\nline2\nline3\nline4")],
       { columns: 20, maxRows: 2, offsetLines: 0 },
     );
-    expect(entryStartAnchor(headTruncated, 0)).toEqual(anchor(0, 18));
+    expect(entryStartAnchor(headTruncated, 0)).toEqual(anchor(0, 12));
     expect(entryEndAnchor(headTruncated, 0)).toEqual(anchor(0, 23));
-    expect(moveLeft(headTruncated, anchor(0, 18))).toEqual(anchor(0, 18));
-    expect(selectionTextFromAnchors(headTruncated, anchor(0, 18), anchor(0, 23))).toBe("line4");
+    expect(moveLeft(headTruncated, anchor(0, 12))).toEqual(anchor(0, 12));
+    expect(selectionTextFromAnchors(headTruncated, anchor(0, 12), anchor(0, 23))).toBe("line3\nline4");
 
     const sliced = buildTranscriptLayout(
       [agent("a", "l0\nl1\nl2\nl3\nl4")],
@@ -707,19 +758,21 @@ describe("keyboard selection highlight", () => {
       [agent("a", "0123456789abcdefghij")],
       { columns: 10, maxRows: 2, offsetLines: 0 },
     );
-    const rows = selectionHighlightRows(clipped, anchor(0, 0), anchor(0, 7));
-    const cells = rows[0]!.cells;
-    expect(cells.at(-1)!.cell.anchor).toBeNull();
-    expect(cells.at(-1)!.selected).toBe(false);
-    expect(cells.filter((item) => item.selected).map((item) => item.cell.char).join("")).toBe("0123456");
+    const rows = selectionHighlightRows(clipped, anchor(0, 8), anchor(0, 12));
+    // Row 1 is the chrome hint: no anchors and never selected.
+    expect(rows[0]!.cells.every((item) => item.cell.anchor === null && !item.selected)).toBe(true);
+    expect(rows[1]!.cells.filter((item) => item.selected).map((item) => item.cell.char).join("")).toBe("89ab");
+    expect(rows[2]!.cells.every((item) => !item.selected)).toBe(true);
 
     const headTruncated = buildTranscriptLayout(
       [agent("a", "line1\nline2\nline3\nline4")],
       { columns: 20, maxRows: 2, offsetLines: 0 },
     );
-    const truncatedRows = selectionHighlightRows(headTruncated, anchor(0, 18), anchor(0, 23));
+    const truncatedRows = selectionHighlightRows(headTruncated, anchor(0, 12), anchor(0, 23));
     expect(truncatedRows[0]!.cells.every((item) => !item.selected)).toBe(true);
     expect(truncatedRows[1]!.cells.filter((item) => item.selected).map((item) => item.cell.char).join(""))
+      .toBe("line3");
+    expect(truncatedRows[2]!.cells.filter((item) => item.selected).map((item) => item.cell.char).join(""))
       .toBe("line4");
 
     const emptyLayout = buildTranscriptLayout(

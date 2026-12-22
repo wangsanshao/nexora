@@ -1,30 +1,27 @@
 /**
- * Transcript text selection: a pure, zero-dependency mirror of the TUI's
- * transcript layout (wrap / truncate / prefix / indent) that maps 1-based
- * screen coordinates in the transcript viewport to source-text offsets and
- * extracts the plain text covered by a mouse drag.
+ * Transcript text selection built on top of the shared display-row model
+ * (`transcript-rows.ts`). The same expanded row sequence that the TUI renders
+ * is windowed and mapped to source-text offsets here, so scroll slicing,
+ * soft-wrap boundaries and screen coordinates stay in exact lockstep with the
+ * rendered frame.
  *
- * This module must not import `app.tsx` (the surface will import this module
- * later, and a reverse import would create a cycle). The metric helpers below
- * intentionally duplicate `app.tsx`'s `wrappedLineCount` / `entryLineCount` /
- * `sliceLinesMiddle` / `truncateLines` and `status.ts`'s width / sanitize rules;
- * the tests lock them against `app.tsx`'s exported layout functions.
+ * This module must not import `app.tsx` (the surface imports this module and a
+ * reverse import would create a cycle).
  */
 
 import { MOUSE_BUTTON_LEFT, MOUSE_MOTION, type TuiMouseEvent } from "./mouse.js";
-import type { TuiEntry, ToolOutputStatus } from "./transcript.js";
+import type { TuiEntry } from "./transcript.js";
+import {
+  characterWidth,
+  expandTranscriptRows,
+  formatHiddenHint,
+  windowDisplayRows,
+  type DisplayRow,
+  type DisplaySourceSpan,
+  type TranscriptPart,
+} from "./transcript-rows.js";
 
-/** Prefix rendered before each text entry's first line (mirrors app.tsx). */
-const entryPrefixes: Readonly<Record<Exclude<TuiEntry["kind"], "tool_call">, string>> = Object.freeze({
-  user: "> ",
-  agent: "  ",
-  reasoning: "~ ",
-});
-
-/** Indent applied to diff details and expanded tool output lines (mirrors app.tsx). */
-const BODY_INDENT = "    ";
-
-export type SelectionPart = "text" | "details" | "output" | "summary";
+export type SelectionPart = TranscriptPart;
 
 /** 1-based coordinate inside the transcript viewport (row 1 = top visible row). */
 export interface SelectionPoint {
@@ -67,201 +64,17 @@ export interface TranscriptLayout {
 export interface TranscriptLayoutOptions {
   /** Transcript content width in columns (exclude the scrollbar column when shown). */
   readonly columns: number;
-  /** When set, window entries like `windowTranscriptByLines` at this row budget. */
+  /** When set, window display rows like the viewport at this row budget. */
   readonly maxRows?: number;
-  /** Rows scrolled up from the newest entry (only meaningful with `maxRows`). */
+  /** Display rows scrolled up from the newest row (only meaningful with `maxRows`). */
   readonly offsetLines?: number;
+  /** Mirror browse-mode focus prefixes in the layout. */
+  readonly toolFocusActive?: boolean;
+  readonly focusedEntryId?: string | null;
 }
 
 // ---------------------------------------------------------------------------
-// Display metrics (mirror of status.ts + app.tsx, kept local to avoid app import)
-// ---------------------------------------------------------------------------
-
-function isWide(codePoint: number): boolean {
-  return (
-    (codePoint >= 0x1100 && codePoint <= 0x115f) ||
-    (codePoint >= 0x2e80 && codePoint <= 0x303e) ||
-    (codePoint >= 0x3041 && codePoint <= 0x33ff) ||
-    (codePoint >= 0x3400 && codePoint <= 0x4dbf) ||
-    (codePoint >= 0x4e00 && codePoint <= 0x9fff) ||
-    (codePoint >= 0xa000 && codePoint <= 0xa4cf) ||
-    (codePoint >= 0xac00 && codePoint <= 0xd7a3) ||
-    (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
-    (codePoint >= 0xfe30 && codePoint <= 0xfe4f) ||
-    (codePoint >= 0xff00 && codePoint <= 0xff60) ||
-    (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
-    (codePoint >= 0x1f300 && codePoint <= 0x1f64f) ||
-    (codePoint >= 0x1f900 && codePoint <= 0x1f9ff) ||
-    (codePoint >= 0x20000 && codePoint <= 0x3fffd)
-  );
-}
-
-function characterWidth(character: string): number {
-  const codePoint = character.codePointAt(0) ?? 0;
-  if (codePoint === 0) return 0;
-  if (codePoint < 0x20 || (codePoint >= 0x7f && codePoint < 0xa0)) return 0;
-  if (codePoint >= 0x0300 && codePoint <= 0x036f) return 0;
-  return isWide(codePoint) ? 2 : 1;
-}
-
-function displayWidthOf(text: string): number {
-  let width = 0;
-  for (const character of text) width += characterWidth(character);
-  return width;
-}
-
-function isSanitizeRemoved(character: string): boolean {
-  const codePoint = character.codePointAt(0) ?? 0;
-  return (
-    (codePoint >= 0x00 && codePoint <= 0x08) ||
-    codePoint === 0x0b ||
-    codePoint === 0x0c ||
-    (codePoint >= 0x0e && codePoint <= 0x1f) ||
-    codePoint === 0x7f
-  );
-}
-
-/** Single-line truncation mirroring `truncateToColumns` (used for tool summaries). */
-function truncateToColumnsLocal(text: string, columns: number): string {
-  const limit = Math.max(0, Math.floor(columns));
-  if (limit === 0) return "";
-  const sanitized = Array.from(text).filter((character) => !isSanitizeRemoved(character));
-  let width = 0;
-  let out = "";
-  for (const character of sanitized) {
-    const next = width + characterWidth(character);
-    if (next > limit) {
-      if (limit <= 1) return "…";
-      let trimmedWidth = 0;
-      let trimmed = "";
-      for (const kept of Array.from(out)) {
-        const candidate = trimmedWidth + characterWidth(kept);
-        if (candidate > limit - 1) break;
-        trimmedWidth = candidate;
-        trimmed += kept;
-      }
-      return `${trimmed}…`;
-    }
-    width = next;
-    out += character;
-  }
-  return out;
-}
-
-/** Rows one hard line occupies after word wrapping at `width` (mirror of app.tsx). */
-function wrappedRowsForLine(line: string, width: number): number {
-  let rows = 1;
-  let rowLength = 0;
-  const words = line.split(" ");
-  for (let index = 0; index < words.length; index += 1) {
-    const word = words[index]!;
-    const wordWidth = displayWidthOf(word);
-    if (index > 0) {
-      if (rowLength >= width) {
-        rows += 1;
-        rowLength = 0;
-      }
-      rowLength += 1;
-    }
-    if (wordWidth > width) {
-      for (const grapheme of word) {
-        const glyphWidth = characterWidth(grapheme);
-        if (glyphWidth <= 0) continue;
-        if (rowLength > 0 && rowLength + glyphWidth > width) {
-          rows += 1;
-          rowLength = 0;
-        }
-        rowLength += glyphWidth;
-      }
-    } else if (wordWidth > 0 && rowLength > 0 && rowLength + wordWidth > width) {
-      rows += 1;
-      rowLength = wordWidth;
-    } else {
-      rowLength += wordWidth;
-    }
-  }
-  return rows;
-}
-
-/** Display rows `text` occupies after wrapping at `columns` (mirror of app.tsx). */
-function wrappedLineCount(text: string, columns: number): number {
-  const width = Math.max(1, Math.floor(columns));
-  let rows = 0;
-  for (const line of text.split("\n")) {
-    rows += wrappedRowsForLine(line, width);
-  }
-  return rows;
-}
-
-function textEntryPrefix(kind: TuiEntry["kind"]): string {
-  return kind === "tool_call" ? "" : entryPrefixes[kind];
-}
-
-function localEntryLineCount(entry: TuiEntry, columns: number): number {
-  if (entry.kind === "tool_call") {
-    let rows = 1;
-    if (entry.expanded === true) {
-      for (const detail of entry.details ?? []) rows += wrappedLineCount(`${BODY_INDENT}${detail}`, columns);
-      for (const output of entry.outputLines ?? []) rows += wrappedLineCount(`${BODY_INDENT}${output}`, columns);
-    }
-    return rows;
-  }
-  let rows = wrappedLineCount(`${entryPrefixes[entry.kind]}${entry.text}`, columns);
-  for (const detail of entry.details ?? []) rows += wrappedLineCount(`${BODY_INDENT}${detail}`, columns);
-  return rows;
-}
-
-// ---------------------------------------------------------------------------
-// Tool summary mirror
-// ---------------------------------------------------------------------------
-
-function toolStatusSymbolLocal(status: ToolOutputStatus | undefined): string {
-  switch (status) {
-    case "ok": return "✓";
-    case "error": return "✗";
-    case "cancelled":
-    case "denied":
-    case "uncertain": return "⊘";
-    case "unknown_tool": return "?";
-    default: return "◌";
-  }
-}
-
-function toolVerbLocal(status: ToolOutputStatus | undefined, command: boolean): string {
-  if (command) return status === undefined ? "Running" : "Ran";
-  return status === undefined ? "Calling" : "Called";
-}
-
-function toolSummarySuffixLocal(entry: TuiEntry): string {
-  const hidden = (entry.details?.length ?? 0) + (entry.outputLines?.length ?? 0);
-  if (hidden <= 0) return "";
-  if (entry.expanded === true) return "▾";
-  return `▸ … ${hidden} line${hidden === 1 ? "" : "s"}`;
-}
-
-/** Mirrors app.tsx's `toolSummaryLine` (without tool-focus prefix) + JSX assembly. */
-function toolSummaryLineText(entry: TuiEntry, columns: number): string {
-  const symbol = toolStatusSymbolLocal(entry.status);
-  const verb = toolVerbLocal(entry.status, entry.command === true);
-  const raw = entry.summary ?? "";
-  let summary = "";
-  if (raw.length > 0) {
-    const budget = Math.max(
-      0,
-      columns - displayWidthOf(symbol) - 1 - displayWidthOf(verb) - 1 - displayWidthOf(entry.title) - 1,
-    );
-    summary = truncateToColumnsLocal(raw, budget);
-  }
-  const suffix = toolSummarySuffixLocal(entry);
-  return `${symbol} ${verb} ${entry.title}${summary.length === 0 ? "" : ` ${summary}`}${suffix.length === 0 ? "" : ` ${suffix}`}`;
-}
-
-function truncationHint(hidden: number): string {
-  return `… ${hidden} line${hidden === 1 ? "" : "s"} hidden`;
-}
-
-// ---------------------------------------------------------------------------
-// Mapped layout model
+// Internal mapped layout model
 // ---------------------------------------------------------------------------
 
 interface AnchorLocation {
@@ -270,87 +83,12 @@ interface AnchorLocation {
   readonly partIndex: number;
 }
 
-interface SourceSpan extends AnchorLocation {
-  readonly offsetStart: number;
-  readonly offsetEnd: number;
-}
-
-interface RawUnit {
-  readonly char: string;
-  readonly width: number;
-  /** UTF-16 offset in the part source string; null for chrome (ellipsis). */
-  readonly offset: number | null;
-}
-
-interface BlockChar {
-  readonly char: string;
-  readonly width: number;
-  readonly source: SourceSpan | null;
-}
-
-interface SourceLineMeta {
-  readonly part: SelectionPart;
-  readonly partIndex: number;
-  readonly lineIndex: number;
-  readonly lineStart: number;
-  /** Whole original part string; offsets in spans index into this string. */
-  readonly sourceText: string;
-}
-
-interface BlockLine {
-  readonly chars: readonly BlockChar[];
-  readonly sourceLine: SourceLineMeta | null;
-}
-
-interface RenderBlock {
-  readonly prefix: string;
-  readonly lines: readonly BlockLine[];
-  /** Tool summary rows never wrap in app.tsx's height estimate (always one row). */
-  readonly singleRow: boolean;
-}
-
-interface SourceLineSpec {
-  readonly text: string;
-  readonly lineIndex: number;
-  readonly baseOffset: number;
-}
-
-interface DetailSpec {
-  readonly text: string;
-  readonly part: "details" | "output";
-  readonly partIndex: number;
-}
-
-interface PreparedEntry {
-  readonly index: number;
-  readonly entry: TuiEntry;
-  readonly textLines: readonly SourceLineSpec[];
-  readonly detailSpecs: readonly DetailSpec[];
-  readonly outputSpecs: readonly DetailSpec[];
-  readonly height: number;
-}
-
-interface RenderedLine {
-  readonly kind: "source" | "hint";
-  /** Present when kind === "source". */
-  readonly line: SourceLineSpec | null;
-  readonly clipLimit: number | undefined;
-  readonly text: string;
-}
-
-interface RenderedDetail {
-  readonly kind: "source" | "hint";
-  readonly spec: DetailSpec | null;
-  readonly clipLimit: number | undefined;
-  readonly text: string;
-}
-
 interface InternalGlyph {
   readonly char: string;
   readonly width: number;
   /** 0-based starting column. */
   readonly colStart: number;
-  readonly source: SourceSpan | null;
+  readonly source: DisplaySourceSpan | null;
   readonly chunkId: number | null;
 }
 
@@ -368,8 +106,8 @@ interface LayoutChunk {
   readonly partIndex: number;
   readonly partText: string;
   readonly lineStart: number;
-  readonly visibleStart: number;
-  readonly visibleEnd: number;
+  visibleStart: number;
+  visibleEnd: number;
   readonly rows: number[];
 }
 
@@ -382,735 +120,25 @@ interface InternalLayoutData {
 const internalLayouts = new WeakMap<TranscriptLayout, InternalLayoutData>();
 
 // ---------------------------------------------------------------------------
-// Text → mapped glyph units
-// ---------------------------------------------------------------------------
-
-function createRawUnits(text: string, baseOffset: number): RawUnit[] {
-  const units: RawUnit[] = [];
-  let offset = baseOffset;
-  for (const character of text) {
-    units.push({ char: character, width: characterWidth(character), offset });
-    offset += character.length;
-  }
-  return units;
-}
-
-function trimRawUnitsToWidth(units: readonly RawUnit[], limit: number): RawUnit[] {
-  const out: RawUnit[] = [];
-  let width = 0;
-  for (const unit of units) {
-    const next = width + unit.width;
-    if (next > limit) break;
-    width = next;
-    out.push(unit);
-  }
-  return out;
-}
-
-function ellipsisUnit(): RawUnit {
-  const char = "…";
-  return { char, width: characterWidth(char), offset: null };
-}
-
-/** Mapped equivalent of `truncateToColumns`, preserving source offsets. */
-function clipRawUnits(units: readonly RawUnit[], limit: number): RawUnit[] {
-  const max = Math.max(0, Math.floor(limit));
-  if (max === 0) return [];
-  const sanitized = units.filter((unit) => unit.offset !== null && !isSanitizeRemoved(unit.char));
-  const out: RawUnit[] = [];
-  let width = 0;
-  for (const unit of sanitized) {
-    const next = width + unit.width;
-    if (next > max) {
-      if (max <= 1) return [ellipsisUnit()];
-      return [...trimRawUnitsToWidth(out, max - 1), ellipsisUnit()];
-    }
-    width = next;
-    out.push(unit);
-  }
-  return out;
-}
-
-function splitUnitsByNewline(units: readonly RawUnit[], baseOffset: number): Array<{ units: RawUnit[]; lineStart: number }> {
-  const result: Array<{ units: RawUnit[]; lineStart: number }> = [];
-  let current: RawUnit[] = [];
-  let lineStart = baseOffset;
-  for (const unit of units) {
-    if (unit.char === "\n") {
-      result.push({ units: current, lineStart });
-      lineStart = (unit.offset ?? lineStart) + unit.char.length;
-      current = [];
-    } else {
-      current.push(unit);
-    }
-  }
-  result.push({ units: current, lineStart });
-  return result;
-}
-
-function unitsToBlockChars(units: readonly RawUnit[], location: AnchorLocation): BlockChar[] {
-  const out: BlockChar[] = [];
-  let pendingZeroStart: number | null = null;
-  for (const unit of units) {
-    if (unit.offset === null) {
-      out.push({ char: unit.char, width: unit.width, source: null });
-      continue;
-    }
-    const unitEnd = unit.offset + unit.char.length;
-    if (unit.width <= 0) {
-      // Zero-width source glyphs attach to the previous (or next) visible glyph
-      // so selecting that glyph still copies combining marks / controls.
-      const last = out[out.length - 1];
-      if (last !== undefined && last.source !== null) {
-        out[out.length - 1] = {
-          char: last.char,
-          width: last.width,
-          source: { ...last.source, offsetEnd: Math.max(last.source.offsetEnd, unitEnd) },
-        };
-      } else if (pendingZeroStart === null) {
-        pendingZeroStart = unit.offset;
-      }
-      continue;
-    }
-    const start = pendingZeroStart === null ? unit.offset : Math.min(pendingZeroStart, unit.offset);
-    pendingZeroStart = null;
-    out.push({
-      char: unit.char,
-      width: unit.width,
-      source: { ...location, offsetStart: start, offsetEnd: unitEnd },
-    });
-  }
-  return out;
-}
-
-function chromeChars(text: string): BlockChar[] {
-  return Array.from(text).map((char) => ({ char, width: characterWidth(char), source: null }));
-}
-
-function generatedLine(text: string): BlockLine {
-  return { chars: chromeChars(text), sourceLine: null };
-}
-
-function buildBlockLinesFromText(
-  text: string,
-  baseOffset: number,
-  location: AnchorLocation,
-  sourceText: string,
-  startLineIndex: number,
-  clipLimit: number | undefined,
-): BlockLine[] {
-  let units = createRawUnits(text, baseOffset);
-  if (clipLimit !== undefined) units = clipRawUnits(units, clipLimit);
-  return splitUnitsByNewline(units, baseOffset).map((part, index) => ({
-    chars: unitsToBlockChars(part.units, location),
-    sourceLine: {
-      part: location.part,
-      partIndex: location.partIndex,
-      lineIndex: startLineIndex + index,
-      lineStart: part.lineStart,
-      sourceText,
-    },
-  }));
-}
-
-function detailBlockFromText(
-  entryIndex: number,
-  spec: DetailSpec,
-  clipLimit: number | undefined,
-): RenderBlock {
-  const location: AnchorLocation = { entryIndex, part: spec.part, partIndex: spec.partIndex };
-  return {
-    prefix: BODY_INDENT,
-    lines: buildBlockLinesFromText(spec.text, 0, location, spec.text, 0, clipLimit),
-    singleRow: false,
-  };
-}
-
-function generatedHintBlock(prefix: string, hidden: number): RenderBlock {
-  return { prefix, lines: [generatedLine(truncationHint(hidden))], singleRow: false };
-}
-
-function renderedTextLinesToBlock(
-  entryIndex: number,
-  kind: TuiEntry["kind"],
-  entryText: string,
-  rendered: readonly RenderedLine[],
-): RenderBlock {
-  const location: AnchorLocation = { entryIndex, part: "text", partIndex: 0 };
-  const lines: BlockLine[] = rendered.map((item) => {
-    if (item.kind === "hint" || item.line === null) return generatedLine(item.text);
-    return buildBlockLinesFromText(
-      item.line.text,
-      item.line.baseOffset,
-      location,
-      entryText,
-      item.line.lineIndex,
-      item.clipLimit,
-    )[0]!;
-  });
-  return { prefix: textEntryPrefix(kind), lines, singleRow: false };
-}
-
-function sourceRenderedLines(lines: readonly SourceLineSpec[]): RenderedLine[] {
-  return lines.map((line) => ({ kind: "source", line, clipLimit: undefined, text: line.text }));
-}
-
-function sourceRenderedDetails(specs: readonly DetailSpec[]): RenderedDetail[] {
-  return specs.map((spec) => ({ kind: "source", spec, clipLimit: undefined, text: spec.text }));
-}
-
-function hintRenderedLine(hidden: number): RenderedLine {
-  return { kind: "hint", line: null, clipLimit: undefined, text: truncationHint(hidden) };
-}
-
-// ---------------------------------------------------------------------------
-// Entry preparation + truncation / slicing mirrors
-// ---------------------------------------------------------------------------
-
-function splitSourceLines(text: string): SourceLineSpec[] {
-  const lines: SourceLineSpec[] = [];
-  let offset = 0;
-  const parts = text.split("\n");
-  for (let index = 0; index < parts.length; index += 1) {
-    const line = parts[index]!;
-    lines.push({ text: line, lineIndex: index, baseOffset: offset });
-    offset += line.length + 1;
-  }
-  return lines;
-}
-
-function prepareEntry(entry: TuiEntry, index: number, columns: number): PreparedEntry {
-  if (entry.kind === "tool_call") {
-    const detailSpecs: DetailSpec[] = (entry.details ?? []).map((text, partIndex) => ({
-      text,
-      part: "details",
-      partIndex,
-    }));
-    const outputSpecs: DetailSpec[] = (entry.outputLines ?? []).map((text, partIndex) => ({
-      text,
-      part: "output",
-      partIndex,
-    }));
-    return {
-      index,
-      entry,
-      textLines: [],
-      detailSpecs,
-      outputSpecs,
-      height: localEntryLineCount(entry, columns),
-    };
-  }
-  const detailSpecs: DetailSpec[] = (entry.details ?? []).map((text, partIndex) => ({
-    text,
-    part: "details",
-    partIndex,
-  }));
-  return {
-    index,
-    entry,
-    textLines: splitSourceLines(entry.text),
-    detailSpecs,
-    outputSpecs: [],
-    height: localEntryLineCount(entry, columns),
-  };
-}
-
-function toolSummaryBlock(prepared: PreparedEntry, columns: number): RenderBlock {
-  const summaryText = toolSummaryLineText(prepared.entry, columns);
-  const location: AnchorLocation = { entryIndex: prepared.index, part: "summary", partIndex: 0 };
-  return {
-    prefix: "",
-    lines: buildBlockLinesFromText(summaryText, 0, location, summaryText, 0, undefined),
-    singleRow: true,
-  };
-}
-
-function originalContent(prepared: PreparedEntry, columns: number): RenderBlock[] {
-  if (prepared.entry.kind === "tool_call") {
-    const blocks: RenderBlock[] = [toolSummaryBlock(prepared, columns)];
-    if (prepared.entry.expanded === true) {
-      for (const spec of prepared.detailSpecs) blocks.push(detailBlockFromText(prepared.index, spec, undefined));
-      for (const spec of prepared.outputSpecs) blocks.push(detailBlockFromText(prepared.index, spec, undefined));
-    }
-    return blocks;
-  }
-  const blocks: RenderBlock[] = [
-    renderedTextLinesToBlock(prepared.index, prepared.entry.kind, prepared.entry.text, sourceRenderedLines(prepared.textLines)),
-  ];
-  for (const spec of prepared.detailSpecs) blocks.push(detailBlockFromText(prepared.index, spec, undefined));
-  return blocks;
-}
-
-/** Mirror of app.tsx's `truncateLines`, returning line metadata. */
-function truncateLinesMapped(
-  lines: readonly SourceLineSpec[],
-  indent: string,
-  columns: number,
-  maxRows: number,
-  tail: boolean,
-): { readonly lines: RenderedLine[]; readonly hidden: number } {
-  const budget = Math.max(0, Math.floor(maxRows));
-  if (lines.length === 0) return { lines: [], hidden: 0 };
-  let total = 0;
-  for (const line of lines) total += wrappedLineCount(`${indent}${line.text}`, columns);
-  if (total <= budget) return { lines: sourceRenderedLines(lines), hidden: 0 };
-
-  const width = Math.max(1, Math.floor(columns));
-  const indentCols = displayWidthOf(indent);
-  const kept: RenderedLine[] = [];
-  let used = 0;
-  const take = (line: SourceLineSpec): boolean => {
-    const cost = wrappedLineCount(`${indent}${line.text}`, columns);
-    if (cost <= budget - used) {
-      kept.push({ kind: "source", line, clipLimit: undefined, text: line.text });
-      used += cost;
-      return true;
-    }
-    const remaining = budget - used;
-    if (remaining <= 0) return false;
-    kept.push({
-      kind: "source",
-      line,
-      clipLimit: Math.max(0, remaining * width - indentCols),
-      text: line.text,
-    });
-    used = budget;
-    return true;
-  };
-
-  if (tail) {
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
-      if (!take(lines[index]!)) break;
-    }
-    kept.reverse();
-  } else {
-    for (let index = 0; index < lines.length; index += 1) {
-      if (!take(lines[index]!)) break;
-    }
-  }
-  return { lines: kept, hidden: lines.length - kept.length };
-}
-
-/** Mirror of app.tsx's `sliceLinesMiddle`, returning line metadata. */
-function sliceLinesMiddleMapped(
-  lines: readonly SourceLineSpec[],
-  indent: string,
-  columns: number,
-  skipRows: number,
-  keepRows: number,
-): { readonly lines: RenderedLine[]; readonly hiddenHead: number; readonly hiddenTail: number } {
-  const budget = Math.max(0, Math.floor(keepRows));
-  const skip = Math.max(0, Math.floor(skipRows));
-  const width = Math.max(1, Math.floor(columns));
-  const indentCols = displayWidthOf(indent);
-  const cost = (line: SourceLineSpec): number => wrappedLineCount(`${indent}${line.text}`, columns);
-
-  let start = 0;
-  let skipped = 0;
-  while (start < lines.length && skipped + cost(lines[start]!) <= skip) {
-    skipped += cost(lines[start]!);
-    start += 1;
-  }
-  const hiddenHead = start;
-
-  const kept: RenderedLine[] = [];
-  let used = 0;
-  let index = start;
-  for (; index < lines.length; index += 1) {
-    const line = lines[index]!;
-    const lineCost = cost(line);
-    if (lineCost <= budget - used) {
-      kept.push({ kind: "source", line, clipLimit: undefined, text: line.text });
-      used += lineCost;
-    } else {
-      const remaining = budget - used;
-      if (remaining <= 0) break;
-      kept.push({
-        kind: "source",
-        line,
-        clipLimit: Math.max(0, remaining * width - indentCols),
-        text: line.text,
-      });
-      used = budget;
-      index += 1;
-      break;
-    }
-  }
-  const hiddenTail = lines.length - index;
-  return { lines: kept, hiddenHead, hiddenTail };
-}
-
-/** Mirror of app.tsx's `truncateLines` for tool detail/output element arrays. */
-function truncateDetailsMapped(
-  specs: readonly DetailSpec[],
-  columns: number,
-  maxRows: number,
-  tail: boolean,
-): { readonly items: RenderedDetail[]; readonly hidden: number } {
-  const budget = Math.max(0, Math.floor(maxRows));
-  if (specs.length === 0) return { items: [], hidden: 0 };
-  let total = 0;
-  for (const spec of specs) total += wrappedLineCount(`${BODY_INDENT}${spec.text}`, columns);
-  if (total <= budget) return { items: sourceRenderedDetails(specs), hidden: 0 };
-
-  const width = Math.max(1, Math.floor(columns));
-  const indentCols = displayWidthOf(BODY_INDENT);
-  const kept: RenderedDetail[] = [];
-  let used = 0;
-  const take = (spec: DetailSpec): boolean => {
-    const cost = wrappedLineCount(`${BODY_INDENT}${spec.text}`, columns);
-    if (cost <= budget - used) {
-      kept.push({ kind: "source", spec, clipLimit: undefined, text: spec.text });
-      used += cost;
-      return true;
-    }
-    const remaining = budget - used;
-    if (remaining <= 0) return false;
-    kept.push({
-      kind: "source",
-      spec,
-      clipLimit: Math.max(0, remaining * width - indentCols),
-      text: spec.text,
-    });
-    used = budget;
-    return true;
-  };
-
-  if (tail) {
-    for (let index = specs.length - 1; index >= 0; index -= 1) {
-      if (!take(specs[index]!)) break;
-    }
-    kept.reverse();
-  } else {
-    for (let index = 0; index < specs.length; index += 1) {
-      if (!take(specs[index]!)) break;
-    }
-  }
-  return { items: kept, hidden: specs.length - kept.length };
-}
-
-function detailRowsOf(specs: readonly DetailSpec[], columns: number): number {
-  let rows = 0;
-  for (const spec of specs) rows += wrappedLineCount(`${BODY_INDENT}${spec.text}`, columns);
-  return rows;
-}
-
-/** Mirror of `truncateTextEntry`. */
-function truncateTextEntryContent(prepared: PreparedEntry, columns: number, budget: number): RenderBlock[] {
-  const prefix = textEntryPrefix(prepared.entry.kind);
-  const detailsRows = detailRowsOf(prepared.detailSpecs, columns);
-  const keepDetails = detailsRows < budget;
-  const textRows = keepDetails ? budget - detailsRows : budget;
-  const contentRows = Math.max(0, textRows - 1);
-  const truncated = truncateLinesMapped(prepared.textLines, prefix, columns, contentRows, true);
-  const rendered: RenderedLine[] =
-    truncated.hidden > 0 ? [hintRenderedLine(truncated.hidden), ...truncated.lines] : truncated.lines;
-  const blocks: RenderBlock[] = [
-    renderedTextLinesToBlock(prepared.index, prepared.entry.kind, prepared.entry.text, rendered),
-  ];
-  if (keepDetails) {
-    for (const spec of prepared.detailSpecs) blocks.push(detailBlockFromText(prepared.index, spec, undefined));
-  }
-  return blocks;
-}
-
-/** Mirror of `sliceTextEntryWindow`. */
-function sliceTextEntryWindowContent(
-  prepared: PreparedEntry,
-  columns: number,
-  headHidden: number,
-  visibleRows: number,
-): RenderBlock[] {
-  const prefix = textEntryPrefix(prepared.entry.kind);
-  const contentRows = Math.max(0, Math.floor(visibleRows) - 1);
-  let rendered: RenderedLine[];
-  if (headHidden > 0) {
-    const sliced = sliceLinesMiddleMapped(prepared.textLines, prefix, columns, headHidden + 1, contentRows);
-    rendered = [hintRenderedLine(sliced.hiddenHead), ...sliced.lines];
-  } else {
-    const sliced = sliceLinesMiddleMapped(prepared.textLines, prefix, columns, 0, contentRows);
-    rendered = [...sliced.lines, hintRenderedLine(sliced.hiddenTail)];
-  }
-  return [renderedTextLinesToBlock(prepared.index, prepared.entry.kind, prepared.entry.text, rendered)];
-}
-
-/** Mirror of `truncateExpandedTool`. */
-function truncateExpandedToolContent(prepared: PreparedEntry, columns: number, budget: number): RenderBlock[] {
-  const blocks: RenderBlock[] = [toolSummaryBlock(prepared, columns)];
-  if (budget <= 1) return blocks;
-  const bodyBudget = budget - 1;
-  const detailsRows = detailRowsOf(prepared.detailSpecs, columns);
-  const contentBudget = Math.max(0, bodyBudget - 1);
-  if (detailsRows <= contentBudget) {
-    const outBudget = contentBudget - detailsRows;
-    const out = truncateDetailsMapped(prepared.outputSpecs, columns, outBudget, true);
-    for (const spec of prepared.detailSpecs) blocks.push(detailBlockFromText(prepared.index, spec, undefined));
-    if (out.hidden > 0) blocks.push(generatedHintBlock(BODY_INDENT, out.hidden));
-    for (const item of out.items) {
-      if (item.kind === "hint" || item.spec === null) continue;
-      blocks.push(detailBlockFromText(prepared.index, item.spec, item.clipLimit));
-    }
-    return blocks;
-  }
-  const det = truncateDetailsMapped(prepared.detailSpecs, columns, contentBudget, false);
-  for (const item of det.items) {
-    if (item.kind === "hint" || item.spec === null) continue;
-    blocks.push(detailBlockFromText(prepared.index, item.spec, item.clipLimit));
-  }
-  if (det.hidden > 0) blocks.push(generatedHintBlock(BODY_INDENT, det.hidden));
-  return blocks;
-}
-
-/** Mirror of `truncateEntryToRows`. */
-function truncateEntryToRowsContent(prepared: PreparedEntry, columns: number, maxRows: number): RenderBlock[] {
-  const budget = Math.max(1, Math.floor(maxRows));
-  if (prepared.height <= budget) return originalContent(prepared, columns);
-  if (prepared.entry.kind === "tool_call") {
-    if (prepared.entry.expanded === true) return truncateExpandedToolContent(prepared, columns, budget);
-    return originalContent(prepared, columns);
-  }
-  return truncateTextEntryContent(prepared, columns, budget);
-}
-
-interface VisibleContent {
-  readonly index: number;
-  readonly blocks: readonly RenderBlock[];
-}
-
-/** Mirror of `windowTranscriptByLines`, keeping original entry indices. */
-function buildVisibleContents(
-  prepared: readonly PreparedEntry[],
-  columns: number,
-  maxRows: number | undefined,
-  offsetLines: number,
-): VisibleContent[] {
-  if (prepared.length === 0) return [];
-  if (maxRows === undefined) {
-    return prepared.map((item) => ({ index: item.index, blocks: originalContent(item, columns) }));
-  }
-  const budget = Math.max(1, Math.floor(maxRows));
-  let total = 0;
-  for (const item of prepared) total += item.height;
-  if (total <= budget) {
-    return prepared.map((item) => ({ index: item.index, blocks: originalContent(item, columns) }));
-  }
-  const maxOffset = Math.max(0, total - budget);
-  const offset = Math.max(0, Math.min(Math.floor(offsetLines), maxOffset));
-  const windowBottom = total - offset;
-  const windowTop = windowBottom - budget;
-
-  const result: VisibleContent[] = [];
-  let position = 0;
-  for (const item of prepared) {
-    const entryTop = position;
-    const entryBottom = position + item.height;
-    position = entryBottom;
-    if (entryBottom <= windowTop || entryTop >= windowBottom) continue;
-
-    const visibleTop = Math.max(entryTop, windowTop);
-    const visibleBottom = Math.min(entryBottom, windowBottom);
-    const visibleRows = visibleBottom - visibleTop;
-    const headHidden = visibleTop - entryTop;
-    const tailHidden = entryBottom - visibleBottom;
-
-    if (headHidden === 0 && tailHidden === 0) {
-      result.push({ index: item.index, blocks: originalContent(item, columns) });
-    } else if (item.entry.kind === "tool_call" && item.entry.expanded === true) {
-      result.push({ index: item.index, blocks: truncateEntryToRowsContent(item, columns, visibleRows) });
-    } else if (tailHidden === 0) {
-      result.push({ index: item.index, blocks: truncateEntryToRowsContent(item, columns, visibleRows) });
-    } else {
-      result.push({
-        index: item.index,
-        blocks: sliceTextEntryWindowContent(item, columns, headHidden, visibleRows),
-      });
-    }
-  }
-  return result;
-}
-
-// ---------------------------------------------------------------------------
-// Glyph wrapping (mirror of app.tsx's wrappedRowsForLine, with cell mapping)
-// ---------------------------------------------------------------------------
-
-interface RawGlyph {
-  readonly char: string;
-  readonly width: number;
-  readonly source: SourceSpan | null;
-  readonly chunkId: number | null;
-}
-
-interface PlacedGlyph extends RawGlyph {
-  readonly colStart: number;
-}
-
-function layoutGlyphs(glyphs: readonly RawGlyph[], width: number): PlacedGlyph[][] {
-  const rows: PlacedGlyph[][] = [[]];
-  let rowLength = 0;
-  const words: RawGlyph[][] = [[]];
-  const separators: RawGlyph[] = [];
-  for (const glyph of glyphs) {
-    if (glyph.char === " ") {
-      separators.push(glyph);
-      words.push([]);
-    } else {
-      words[words.length - 1]!.push(glyph);
-    }
-  }
-  const place = (glyph: RawGlyph, col: number): void => {
-    rows[rows.length - 1]!.push({ ...glyph, colStart: col });
-  };
-
-  for (let index = 0; index < words.length; index += 1) {
-    const word = words[index]!;
-    let wordWidth = 0;
-    for (const glyph of word) wordWidth += glyph.width;
-    if (index > 0) {
-      const separator = separators[index - 1]!;
-      if (rowLength >= width) {
-        rows.push([]);
-        rowLength = 0;
-      }
-      place(separator, rowLength);
-      rowLength += 1;
-    }
-    if (wordWidth > width) {
-      for (const glyph of word) {
-        if (glyph.width <= 0) continue;
-        if (rowLength > 0 && rowLength + glyph.width > width) {
-          rows.push([]);
-          rowLength = 0;
-        }
-        place(glyph, rowLength);
-        rowLength += glyph.width;
-      }
-    } else if (wordWidth > 0 && rowLength > 0 && rowLength + wordWidth > width) {
-      rows.push([]);
-      rowLength = wordWidth;
-      let col = 0;
-      for (const glyph of word) {
-        place(glyph, col);
-        col += glyph.width;
-      }
-    } else {
-      let col = rowLength;
-      for (const glyph of word) {
-        place(glyph, col);
-        col += glyph.width;
-      }
-      rowLength += wordWidth;
-    }
-  }
-  return rows;
-}
-
-function placeSingleRow(glyphs: readonly RawGlyph[]): PlacedGlyph[] {
-  let col = 0;
-  return glyphs.map((glyph) => {
-    const placed: PlacedGlyph = { ...glyph, colStart: col };
-    col += glyph.width;
-    return placed;
-  });
-}
-
-function renderContent(
-  entryIndex: number,
-  blocks: readonly RenderBlock[],
-  columns: number,
-  rows: InternalRow[],
-  chunks: LayoutChunk[],
-): void {
-  for (const block of blocks) {
-    const prefixGlyphs: RawGlyph[] = Array.from(block.prefix).map((char) => ({
-      char,
-      width: characterWidth(char),
-      source: null,
-      chunkId: null,
-    }));
-    for (let lineIndex = 0; lineIndex < block.lines.length; lineIndex += 1) {
-      const line = block.lines[lineIndex]!;
-      let chunk: LayoutChunk | null = null;
-      let chunkId: number | null = null;
-      if (line.sourceLine !== null) {
-        const meta = line.sourceLine;
-        let visibleStart: number | null = null;
-        let visibleEnd: number | null = null;
-        for (const cell of line.chars) {
-          if (cell.source === null) continue;
-          if (visibleStart === null || cell.source.offsetStart < visibleStart) visibleStart = cell.source.offsetStart;
-          if (visibleEnd === null || cell.source.offsetEnd > visibleEnd) visibleEnd = cell.source.offsetEnd;
-        }
-        chunkId = chunks.length;
-        chunk = {
-          id: chunkId,
-          entryIndex,
-          part: meta.part,
-          partIndex: meta.partIndex,
-          partText: meta.sourceText,
-          lineStart: meta.lineStart,
-          visibleStart: visibleStart ?? meta.lineStart,
-          visibleEnd: visibleEnd ?? meta.lineStart,
-          rows: [],
-        };
-        chunks.push(chunk);
-      }
-
-      const glyphUnits: RawGlyph[] = [];
-      if (lineIndex === 0) glyphUnits.push(...prefixGlyphs);
-      for (const cell of line.chars) {
-        glyphUnits.push({
-          char: cell.char,
-          width: cell.width,
-          source: cell.source,
-          chunkId: cell.source !== null ? chunkId : null,
-        });
-      }
-
-      const rowsForLine = block.singleRow ? [placeSingleRow(glyphUnits)] : layoutGlyphs(glyphUnits, columns);
-      let chunkRowAdded = false;
-      for (const placements of rowsForLine) {
-        const rowNumber = rows.length + 1;
-        const internalGlyphs: InternalGlyph[] = placements.map((placement) => ({
-          char: placement.char,
-          width: placement.width,
-          colStart: placement.colStart,
-          source: placement.source,
-          chunkId: placement.chunkId,
-        }));
-        rows.push({
-          row: rowNumber,
-          entryIndex,
-          glyphs: internalGlyphs,
-          fallbackAnchor: line.sourceLine === null
-            ? null
-            : {
-                entryIndex,
-                part: line.sourceLine.part,
-                partIndex: line.sourceLine.partIndex,
-                offset: line.sourceLine.lineStart,
-              },
-        });
-        if (chunk !== null && internalGlyphs.some((glyph) => glyph.chunkId === chunkId)) {
-          chunk.rows.push(rowNumber);
-          chunkRowAdded = true;
-        }
-      }
-      if (chunk !== null && !chunkRowAdded) {
-        const firstRowOfLine = rows.length - rowsForLine.length + 1;
-        if (firstRowOfLine >= 1) chunk.rows.push(firstRowOfLine);
-      }
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
 // Public layout + coordinate mapping API
 // ---------------------------------------------------------------------------
 
+function hintCells(text: string): InternalGlyph[] {
+  const glyphs: InternalGlyph[] = [];
+  let col = 0;
+  for (const character of text) {
+    const width = characterWidth(character);
+    glyphs.push({ char: character, width, colStart: col, source: null, chunkId: null });
+    col += width;
+  }
+  return glyphs;
+}
+
 /**
- * Builds the transcript layout for the visible viewport. Pass `maxRows` and
- * `offsetLines` to mirror `windowTranscriptByLines` (including truncation
- * notices and clipped lines); omit `maxRows` to lay out every entry unchanged.
+ * Builds the selection layout for the visible viewport from the shared
+ * display-row expansion. Pass `maxRows` and `offsetLines` to mirror the
+ * viewport window (including its edge hint rows as chrome); omit `maxRows` to
+ * lay out every entry unchanged.
  */
 export function buildTranscriptLayout(
   entries: readonly TuiEntry[],
@@ -1118,13 +146,99 @@ export function buildTranscriptLayout(
 ): TranscriptLayout {
   const rawColumns = Number.isFinite(options.columns) ? options.columns : 1;
   const columns = Math.max(1, Math.floor(rawColumns));
-  const prepared = entries.map((entry, index) => prepareEntry(entry, index, columns));
-  const contents = buildVisibleContents(prepared, columns, options.maxRows, options.offsetLines ?? 0);
+  const expanded = expandTranscriptRows(entries, {
+    columns,
+    toolFocusActive: options.toolFocusActive === true,
+    focusedEntryId: options.focusedEntryId ?? null,
+  });
+
+  let contentRows: readonly DisplayRow[] = expanded.rows;
+  let topHidden = 0;
+  let bottomHidden = 0;
+  if (options.maxRows !== undefined) {
+    const window = windowDisplayRows(expanded.rows, options.maxRows, options.offsetLines ?? 0);
+    contentRows = window.rows;
+    topHidden = window.hiddenAbove;
+    bottomHidden = window.hiddenBelow;
+  }
 
   const internalRows: InternalRow[] = [];
   const chunks: LayoutChunk[] = [];
-  for (const content of contents) {
-    renderContent(content.index, content.blocks, columns, internalRows, chunks);
+  const chunkByLine = new Map<number, LayoutChunk>();
+
+  const pushHintRow = (hidden: number, direction: "above" | "below"): void => {
+    if (hidden <= 0) return;
+    const text = formatHiddenHint(hidden, direction, columns);
+    const rowNumber = internalRows.length + 1;
+    internalRows.push({
+      row: rowNumber,
+      entryIndex: null,
+      glyphs: hintCells(text),
+      fallbackAnchor: null,
+    });
+  };
+
+  pushHintRow(topHidden, "above");
+
+  for (const row of contentRows) {
+    const lineMeta = expanded.lines[row.lineId];
+    const rowNumber = internalRows.length + 1;
+    let chunk = chunkByLine.get(row.lineId);
+    if (chunk === undefined && lineMeta !== undefined) {
+      chunk = {
+        id: chunks.length,
+        entryIndex: row.entryIndex,
+        part: row.part,
+        partIndex: row.partIndex,
+        partText: lineMeta.sourceText,
+        lineStart: lineMeta.lineStart,
+        visibleStart: Number.POSITIVE_INFINITY,
+        visibleEnd: Number.NEGATIVE_INFINITY,
+        rows: [],
+      };
+      chunks.push(chunk);
+      chunkByLine.set(row.lineId, chunk);
+    }
+
+    const glyphs: InternalGlyph[] = row.cells.map((cell) => ({
+      char: cell.char,
+      width: cell.width,
+      colStart: cell.colStart,
+      source: cell.source,
+      chunkId: cell.source !== null && chunk !== undefined ? chunk.id : null,
+    }));
+
+    if (chunk !== undefined) {
+      chunk.rows.push(rowNumber);
+      for (const glyph of glyphs) {
+        if (glyph.source === null) continue;
+        if (glyph.source.offsetStart < chunk.visibleStart) chunk.visibleStart = glyph.source.offsetStart;
+        if (glyph.source.offsetEnd > chunk.visibleEnd) chunk.visibleEnd = glyph.source.offsetEnd;
+      }
+    }
+
+    internalRows.push({
+      row: rowNumber,
+      entryIndex: row.entryIndex,
+      glyphs,
+      fallbackAnchor: lineMeta === undefined
+        ? null
+        : {
+            entryIndex: row.entryIndex,
+            part: row.part,
+            partIndex: row.partIndex,
+            offset: lineMeta.lineStart,
+          },
+    });
+  }
+
+  pushHintRow(bottomHidden, "below");
+
+  for (const chunk of chunks) {
+    if (!Number.isFinite(chunk.visibleStart)) {
+      chunk.visibleStart = chunk.lineStart;
+      chunk.visibleEnd = chunk.lineStart;
+    }
   }
 
   const rows: SelectionRow[] = internalRows.map((row) => ({
@@ -1150,7 +264,7 @@ export function buildTranscriptLayout(
   return layout;
 }
 
-function anchorStart(source: SourceSpan): SelectionAnchor {
+function anchorStart(source: DisplaySourceSpan): SelectionAnchor {
   return {
     entryIndex: source.entryIndex,
     part: source.part,
@@ -1159,7 +273,7 @@ function anchorStart(source: SourceSpan): SelectionAnchor {
   };
 }
 
-function anchorEnd(source: SourceSpan): SelectionAnchor {
+function anchorEnd(source: DisplaySourceSpan): SelectionAnchor {
   return {
     entryIndex: source.entryIndex,
     part: source.part,
@@ -1383,8 +497,8 @@ function graphemeEndOffsets(text: string): number[] {
 /**
  * Caret stops in reading order: grapheme boundaries of every visible source
  * range in the layout. Chrome (prefix/indent/ellipsis/hints) never produces a
- * stop, and text hidden by truncation is skipped. Empty source lines yield a
- * single stop at their line start so movement can cross them.
+ * stop, and text hidden by the viewport window is skipped. Empty source lines
+ * yield a single stop at their line start so movement can cross them.
  */
 function layoutCursorStops(layout: TranscriptLayout): readonly SelectionAnchor[] | null {
   const internal = internalLayouts.get(layout);
@@ -1418,7 +532,7 @@ function layoutCursorStops(layout: TranscriptLayout): readonly SelectionAnchor[]
 /**
  * Moves a caret one grapheme to the left in reading order. Returns null when
  * the layout has no navigable source text; at the first stop it returns that
- * stop (clamped). Chrome and truncated regions are skipped.
+ * stop (clamped). Chrome and off-screen regions are skipped.
  */
 export function moveLeft(layout: TranscriptLayout, anchor: SelectionAnchor): SelectionAnchor | null {
   const stops = layoutCursorStops(layout);
@@ -1433,7 +547,7 @@ export function moveLeft(layout: TranscriptLayout, anchor: SelectionAnchor): Sel
 /**
  * Moves a caret one grapheme to the right in reading order. Returns null when
  * the layout has no navigable source text; at the last stop it returns that
- * stop (clamped). Chrome and truncated regions are skipped.
+ * stop (clamped). Chrome and off-screen regions are skipped.
  */
 export function moveRight(layout: TranscriptLayout, anchor: SelectionAnchor): SelectionAnchor | null {
   const stops = layoutCursorStops(layout);
@@ -1480,7 +594,7 @@ export function entryEndAnchor(layout: TranscriptLayout, entryIndex: number): Se
  * Plain text covered by the half-open anchor range from `anchor` to `focus` in
  * reading order. Reverse ranges return the same text. Anchors are source
  * boundaries (as produced by screenToAnchor / moveLeft / moveRight); chunks
- * and unselected chrome/truncated text follow the same rules as selectionText:
+ * and unselected chrome/offscreen text follow the same rules as selectionText:
  * hard line breaks and entry/part boundaries become newlines, soft wraps do
  * not, and blank source lines spanned by the range contribute blank lines.
  */
@@ -1531,7 +645,7 @@ export function selectionTextFromAnchors(
 function sourceIsSelected(
   start: SelectionAnchor,
   end: SelectionAnchor,
-  source: SourceSpan,
+  source: DisplaySourceSpan,
 ): boolean {
   const glyphStart: SelectionAnchor = {
     entryIndex: source.entryIndex,
