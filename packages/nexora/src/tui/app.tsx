@@ -635,6 +635,7 @@ function chromeRowCount(
   if (view.attachments.length > 0) chromeRows += 1;
   if (view.bypass) chromeRows += 1; // persistent bypass warning line
   chromeRows += 3; // status line, status details, context line
+  if ((view.updateAvailable ?? null) !== null) chromeRows += 1;
   if (usageBar !== null) chromeRows += 1;
   if (usageLine !== null) chromeRows += 1;
   if (compactionLine !== null) chromeRows += 1;
@@ -1557,11 +1558,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     ? null
     : `New version ${updateAvailable.latestVersion} available · /update · nexora update · ${updateAvailable.installCommand}`;
   const baseStatusHint = view.running ? "Ctrl+C interrupts" : "Enter sends · Shift+Enter newline · Ctrl+V paste image · Ctrl+R resume · /model · /attach <path> · /help · Ctrl+G browse";
-  const statusHint = updateHint === null
-    ? baseStatusHint
-    : view.running
-      ? `${baseStatusHint} · ${updateHint}`
-      : `${updateHint} · ${baseStatusHint}`;
+  const statusHint = baseStatusHint;
   const skippedToolsHint = view.skippedTools.length === 0 ? [] : [`${view.skippedTools.length} tools skipped (snapshot limit)`];
   const statusLineText = modalStatus ?? [...skippedToolsHint, ...statusItems, statusHint].join(" · ");
 
@@ -2113,6 +2110,9 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       <Text {...paint(theme, view.running ? "accent" : view.approval !== null ? "warning" : theme.tone.chrome)}>
         {truncateToColumns(statusLineText, columns)}
       </Text>
+      {updateHint === null ? null : (
+        <Text {...paint(theme, "accent")}>{truncateToColumns(updateHint, columns)}</Text>
+      )}
       <Text {...paint(theme, theme.tone.chrome)}>
         {truncateToColumns(`status: ${view.status} · projection: ${view.projection ? "on" : "off"} · durability: ${view.durabilityTier}`, columns)}
       </Text>

@@ -3143,7 +3143,12 @@ describe("TuiApp", () => {
       expect(frame).toContain("nexora update");
       expect(frame).toContain("npm install -g @nexora-codeworks/nexora-code@latest");
       expect(frame).not.toContain("! New version");
-      for (const line of frame.split("\n")) expect(displayWidth(line)).toBeLessThanOrEqual(160);
+      const lines = frame.split("\n");
+      const statusLine = lines.find((line) => line.includes("Enter sends"));
+      expect(statusLine).toBeDefined();
+      expect(statusLine).not.toContain("New version");
+      expect(lines.find((line) => line.includes("New version"))).toContain("New version 1.4.0 available");
+      for (const line of lines) expect(displayWidth(line)).toBeLessThanOrEqual(160);
       instance.unmount();
     });
 

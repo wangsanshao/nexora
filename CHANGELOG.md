@@ -19,6 +19,7 @@
 
 - 更新 `--allow-web-search` 帮助文案、`docs/USER_GUIDE.md`、`README.md` 与 ADR-0058，说明按 provider 路由（deepseek 主动 API / tokenlink hosted server-side）及限制与费用提示。
 - 精简内置斜杠命令：移除与 `/attach` 等价的重复 `/mention` 别名（保留 `/image` 及 `@` 文件选择器），并在帮助/用户指南中同步。
+- 版本更新提示改为状态栏下方独立一行展示，不再与状态栏提示混排。
 
 ### Fixed
 
