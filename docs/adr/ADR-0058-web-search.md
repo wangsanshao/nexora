@@ -59,7 +59,7 @@ resolveWebSearch(当前 provider, 配置):
 | `openai`（openai-responses） | OpenAI `web_search` | server-side tool |
 | `anthropic`（anthropic-messages） | Claude `web_search` | server-side tool |
 | `deepseek`（openai-chat） | DeepSeek Search/Fetch API | 主动 API |
-| `tokenlink`（openai-responses） | Tokenlink hosted `web_search`（已确认，需 provider 配置 `webSearch.mode = "hosted"`） | server-side tool |
+| `tokenlink`（openai-responses） | Tokenlink hosted `web_search`（已确认，需 provider 配置 `webSearch.mode = "hosted"`；citations/独立 API 待核实） | server-side tool |
 | 未来 glm/step/qwen/本地模型 | 对应厂商 API 或兜底 | 主动 API / 兜底 |
 
 ### 4. 厂商原生搜索清单（2026-12-21 复核）
@@ -81,8 +81,9 @@ resolveWebSearch(当前 provider, 配置):
 | Kimi / Moonshot | ✅ | 独立 `/v1/tools/search(_pro)` + `/v1/tools/fetch`（¥0.01~0.015/次）；Responses `web_search`（¥0.03/次） |
 | Microsoft Copilot / Foundry | ✅ | Web IQ 独立 API `/v3/search/web`（$7/1,000）+ `/v3/browse`（$1/1,000）；Foundry Grounding with Bing（$14/1,000，结果不直出给应用）；消费端 Copilot 无公开 API |
 | Mistral | ✅（仅 Agents/Conversations API） | 内置 `web_search` / `web_search_premium`，**不支持 Chat Completions**；价格待核实，现有 provider kind 暂不适配 |
+| tokenlink（腾讯混元） | ✅（网关实测） | Responses API `tools:[{"type":"web_search"}]` 可执行搜索（返回 `web_search_call`）；非流式未见 `annotations`/`url_citation`，流式、`search_source`/`search_context_size` 透传、计费与独立 search/fetch API 待核实；详见 `docs/spikes/tokenlink-hunyuan-web-search.md` |
 
-兜底类（当前不做原生接入）：Cohere（v2 无内置搜索，v1 connector 已弃用）、Meta Llama（开源权重）、本地模型、第三方中转、tokenlink（腾讯混元，待核实）。
+兜底类（当前不做原生接入）：Cohere（v2 无内置搜索，v1 connector 已弃用）、Meta Llama（开源权重）、本地模型、第三方中转。腾讯混元系另有独立 search API「腾讯云 WSA 元宝搜索（SearchPro）」（无独立 fetch，计费口径待核实）与端到端「元宝联网问答 Agent」（非工具形态，计费待核实），见 `docs/spikes/tokenlink-hunyuan-web-search.md`。
 
 ### 5. 通用兜底
 
@@ -126,7 +127,7 @@ resolveWebSearch(当前 provider, 配置):
 - **成本**：厂商原生搜索各按各的计费（$0.75~$10/1000），且部分厂商结果按 input token 重复计费；需 per-turn 次数上限控制。
 - **安全面**：新增一个「不可信网页内容」进入 context 的通道，必须走来源标注 + 内容上限 + redaction。
 - **复杂度**：两种形态（server-side tool vs 主动 API）+ 多后端，抽象层要设计得当才能避免碎片化。
-- **tokenlink 待定**：腾讯混元是否有搜索 API 未确认，若无则归入兜底。
+- **tokenlink 待定项**：已确认（2026-12-22 实测）tokenlink 网关 `/openapi/v1/responses` 接受并执行 `tools:[{"type":"web_search"}]`，返回 `web_search_call` 与 `usage.tool_usage.web_search_call`；但非流式未返回结构化 citations（`annotations`），流式行为、搜索参数透传、网关计费/开通开关与独立 search/fetch API 仍待核实，详见 `docs/spikes/tokenlink-hunyuan-web-search.md`。
 
 ## 验证
 
@@ -141,6 +142,7 @@ resolveWebSearch(当前 provider, 配置):
 - **tokenlink hosted server-side 接入（2026-12-22）**：`tokenlink`（hy4 / hy4-flash）在 provider 配置 `webSearch: { mode: "hosted" }` 后，开启 `--allow-web-search` / 用户配置 `allowWebSearch: true` 时向响应请求的 `tools` 追加 `{"type":"web_search"}`，不注册本地 `web_search` / `web_fetch` 工具；未声明 hosted 的其他 provider 仍报 `web_search_unavailable_for_provider`。待确认/限制：非流式暂未返回 `annotations`（来源靠正文链接）；`search_source` / `search_context_size` 暂不透传；Phase 1 不支持 `web_fetch`；费用按 TokenHub 口径约 7/12 元/千次（需网关确认）；后续基于 `usage.tool_usage.web_search_call` 做预算控制与可观测性。
 - **contract tests**：`web-search-tool.test.ts` / `web-fetch-tool.test.ts` / `provider-runtime.test.ts` 覆盖路由选择、URL 约束、次数上限、来源标注与错误码映射，全部不真联网。
 - **全量调研（2026-12-21）**：`docs/spikes/web-search-vendors.md` 逐家核对官方文档，给出总表、A 类主动 API 优先顺序（Kimi、GLM → StepFun/Perplexity/Microsoft Web IQ）、B 类 server-side tool 排期（OpenAI、Anthropic → xAI、MiniMax、Qwen → Gemini；Mistral 暂缓）与不推荐接入项。
+- **tokenlink（腾讯混元）专项调研（2026-12-22）**：`docs/spikes/tokenlink-hunyuan-web-search.md` 核对 TokenHub 联网搜索（hy4/hy4-flash 支持 Responses `tools:[{"type":"web_search"}]`，7/12 元/千次）、混元旧版 `EnableEnhancement`/`SearchInfo`、WSA 元宝搜索 SearchPro 独立 API 与元宝联网问答 Agent，并最小化实测 tokenlink 网关已可执行 `web_search` server-side tool；接入建议为 tokenlink 走 B 类 `openai-responses` 扩展，模型无关检索走 WSA 适配器（`fetch` 缺独立端点）。
 
 尚未完成（因此维持 Proposed，未升 Accepted）：通用兜底（Tavily / Brave / SearXNG）、server-side tool 形态（OpenAI / Anthropic）与多 provider 路由。
 
@@ -148,6 +150,5 @@ resolveWebSearch(当前 provider, 配置):
 
 - 某厂商的搜索 API 形态/计费变化（尤其是 server-side tool 的声明格式）。
 - 新增 provider 时评估其搜索能力，决定归入「厂商原生」还是「兜底」。
-- tokenlink（腾讯混元）网关搜索能力/计费变化（已确认 hosted `web_search`，见下条）。
-- tokenlink hosted 搜索的 citations/annotations 返回、`search_source` / `search_context_size` 透传、计费口径（TokenHub 约 7/12 元/千次）与 `web_fetch` 缺失是否需要 Phase 2 补齐。
+- tokenlink（腾讯混元）网关搜索能力/计费变化（已确认 hosted `web_search`；citations/annotations 返回、`search_source` / `search_context_size` 透传、计费口径（TokenHub 约 7/12 元/千次）与 `web_fetch` 缺失是否需要 Phase 2 补齐，详见 `docs/spikes/tokenlink-hunyuan-web-search.md` 待核实清单）。
 - 浏览器自动化（browser use）需求出现时，独立 ADR。
