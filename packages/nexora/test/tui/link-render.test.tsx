@@ -34,6 +34,7 @@ function baseView(entries: readonly TuiEntry[]): TuiSessionView {
     mcpPanel: null,
     mcpLogin: null,
     skillPicker: null,
+    commandPicker: null,
     rulePanel: null,
     permissionsPicker: null,
     toolFocus: { active: false, id: null },

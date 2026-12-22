@@ -17,7 +17,7 @@ const names = (list: readonly SlashCommand[]): string[] => list.map((command) =>
 
 describe("slashSuggestions", () => {
   it("lists every command for a bare slash", () => {
-    expect(names(slashSuggestions("/"))).toEqual(["/model", "/attach", "/image", "/detach", "/paste-image", "/help", "/mcp", "/skill", "/rule", "/scroll-speed", "/permissions", "/update"]);
+    expect(names(slashSuggestions("/"))).toEqual(["/model", "/attach", "/image", "/detach", "/paste-image", "/help", "/mcp", "/skill", "/commands", "/rule", "/scroll-speed", "/permissions", "/update"]);
   });
 
   it("filters by prefix, ignoring case", () => {
@@ -133,5 +133,15 @@ describe("builtinSlashNames", () => {
       takesArgument: false,
     });
     expect(names(slashSuggestions("/up"))).toEqual(["/update"]);
+  });
+
+  it("registers /commands as a no-argument built-in that opens the command picker", () => {
+    expect(slashCommands.find((command) => command.name === "/commands")).toEqual({
+      name: "/commands",
+      description: "pick a custom command to insert",
+      takesArgument: false,
+    });
+    expect(builtinSlashNames).toContain("/commands");
+    expect(names(slashSuggestions("/com"))).toEqual(["/commands"]);
   });
 });

@@ -17,15 +17,17 @@ import {
 } from "./status.js";
 import type { TuiStatusItem } from "../application/config/schema.js";
 import type { TuiEntry } from "./transcript.js";
-import { stripImagePlaceholders, type TuiSessionView } from "./session.js";
+import { stripImagePlaceholders, type TuiCommandPickerItem, type TuiSessionView } from "./session.js";
 import {
   completeSlashCommand,
   formatSlashFooter,
   formatSlashRows,
   looksLikePath,
+  maxSlashRows,
   moveSlashIndex,
   parseSlashInput,
   slashCommands,
+  slashSourceTag,
   slashSuggestions,
   slashViewport,
   type SlashCommand,
@@ -317,6 +319,12 @@ export interface TuiSessionPort {
   closeSkillPicker?(): void;
   /** Returns the confirmed skill name so the composer can fill the `$name` sigil. */
   confirmSkillPicker?(): string | null | void;
+  /** `/commands` picker; optional so read-only render fakes stay small. */
+  openCommandPicker?(): boolean | void;
+  moveCommandPicker?(delta: number): boolean | void;
+  closeCommandPicker?(): void;
+  /** Returns the confirmed command name so the composer can fill `/<name> `. */
+  confirmCommandPicker?(): string | null | void;
   /** Read-only `/rule` panel; optional so read-only render fakes stay small. */
   openRulePanel?(): void;
   closeRulePanel?(): void;
@@ -554,6 +562,21 @@ function composerContentRows(
   return lines.reduce((sum, line) => sum + wrappedLineCount(line, contentWidth), 0);
 }
 
+/** Rows occupied by the `/commands` picker panel; mirrors the JSX below. */
+function commandPickerRowCount(picker: NonNullable<TuiSessionView["commandPicker"]>): number {
+  if (picker.items.length === 0) return 4; // title + 2 empty-state lines + hint
+  const { start, end } = slashViewport(picker.items.length, picker.index, maxSlashRows);
+  return 2 + (end - start) + (picker.items.length > maxSlashRows ? 1 : 0);
+}
+
+function formatCommandPickerRow(item: TuiCommandPickerItem, selected: boolean, columns: number): string {
+  const label = `/${item.name}${item.argumentHint === undefined ? "" : ` ${item.argumentHint}`}`;
+  return truncateToColumns(
+    `${selected ? ">" : " "} ${label}  ${slashSourceTag(item.source)}  ${item.description}`,
+    columns,
+  );
+}
+
 /**
  * Estimated fixed chrome rows: header, separator(s), any open modal, the
  * composer, slash suggestions, attachments and the status footer. This is the
@@ -580,6 +603,7 @@ function chromeRowCount(
   if (view.approval !== null) chromeRows += view.approval.target === null ? 2 : 3;
   else if (view.modelPicker !== null) chromeRows += view.modelPicker.items.length + 2;
   else if (view.skillPicker !== null) chromeRows += 2 + Math.max(1, view.skillPicker.items.length);
+  else if (view.commandPicker !== null) chromeRows += commandPickerRowCount(view.commandPicker);
   else if (view.help !== null) chromeRows += view.help.length + 1;
   else if (view.mcpPanel !== null) chromeRows += 2 + Math.max(1, view.mcpPanel.length);
   else if (view.rulePanel !== null) chromeRows += 2 + Math.max(1, view.rulePanel.length);
@@ -665,7 +689,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const [slashState, setSlashState] = useState<{ readonly text: string; readonly index: number; readonly dismissed: boolean }>(
     { text: "", index: 0, dismissed: false },
   );
-  const overlayOpen = view.modelPicker !== null || picker !== null || view.approval !== null || view.help !== null || view.mcpPanel !== null || view.skillPicker !== null || view.rulePanel !== null || view.permissionsPicker !== null;
+  const overlayOpen = view.modelPicker !== null || picker !== null || view.approval !== null || view.help !== null || view.mcpPanel !== null || view.skillPicker !== null || view.commandPicker !== null || view.rulePanel !== null || view.permissionsPicker !== null;
   const modalOpen = overlayOpen || view.toolFocus.active;
 
   // Keep the blink alive while the composer owns the keyboard: a modal hides the
@@ -1070,6 +1094,16 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
       else if (key.escape) session.closeSkillPicker?.();
       return;
     }
+    if (view.commandPicker) {
+      if (input === "j" || key.downArrow) session.moveCommandPicker?.(1);
+      else if (input === "k" || key.upArrow) session.moveCommandPicker?.(-1);
+      else if (key.return || input.includes("\r")) {
+        const name = session.confirmCommandPicker?.();
+        if (name) setComposer(fromText(`/${name} `));
+      }
+      else if (key.escape) session.closeCommandPicker?.();
+      return;
+    }
     if (view.permissionsPicker) {
       if (input === "j" || key.downArrow) session.movePermissionsPicker?.(1);
       else if (input === "k" || key.upArrow) session.movePermissionsPicker?.(-1);
@@ -1268,6 +1302,15 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           session.openSkillPicker?.();
           return;
         }
+        if (slash.name === "/commands") {
+          if (slash.rest.length > 0) {
+            keepInput("Usage: /commands");
+            return;
+          }
+          setComposer(EMPTY_COMPOSER);
+          session.openCommandPicker?.();
+          return;
+        }
         if (slash.name === "/rule") {
           if (slash.rest.length > 0) {
             keepInput("Usage: /rule");
@@ -1443,6 +1486,8 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
     ? "permissions · Enter selects"
     : view.skillPicker !== null
     ? "skill · Enter inserts"
+    : view.commandPicker !== null
+    ? "commands · Enter inserts"
     : view.modelPicker !== null
     ? "model picker · Enter switches the next Turn"
     : picker !== null
@@ -1632,6 +1677,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   if (view.approval !== null) composerBoxTopRow += view.approval.target === null ? 2 : 3;
   if (view.modelPicker !== null) composerBoxTopRow += view.modelPicker.items.length + 2;
   if (view.skillPicker !== null) composerBoxTopRow += 2 + Math.max(1, view.skillPicker.items.length);
+  if (view.commandPicker !== null) composerBoxTopRow += commandPickerRowCount(view.commandPicker);
   if (view.help !== null) composerBoxTopRow += view.help.length + 1;
   if (view.mcpPanel !== null) composerBoxTopRow += 2 + Math.max(1, view.mcpPanel.length);
   if (view.rulePanel !== null) composerBoxTopRow += 2 + Math.max(1, view.rulePanel.length);
@@ -1829,6 +1875,44 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           <Text {...paint(theme, theme.tone.chrome)}>
             {view.skillPicker.items.length === 0 ? "Esc closes" : "Enter insert · Esc cancel · j/k move"}
           </Text>
+        </Box>
+      )}
+      {view.commandPicker === null ? null : (
+        <Box flexDirection="column">
+          <Text bold {...paint(theme, theme.tone.header)}>{`commands · ${view.commandPicker.items.length} available`}</Text>
+          {view.commandPicker.items.length === 0 ? (
+            <>
+              <Text {...paint(theme, theme.tone.chrome)}>
+                {truncateToColumns("No custom commands found in ~/.nexora/commands or ~/.codex/prompts", columns)}
+              </Text>
+              <Text {...paint(theme, theme.tone.chrome)}>
+                {truncateToColumns("Run 'nexora commands list' for diagnostics", columns)}
+              </Text>
+            </>
+          ) : (() => {
+            const picker = view.commandPicker!;
+            const { start, end } = slashViewport(picker.items.length, picker.index, maxSlashRows);
+            const visible = picker.items.slice(start, end);
+            return (
+              <>
+                {visible.map((item, offset) => {
+                  const absolute = start + offset;
+                  return (
+                    <Text key={item.name} bold={absolute === picker.index}
+                      {...paint(theme, absolute === picker.index ? theme.tone.header : theme.tone.chrome)}>
+                      {formatCommandPickerRow(item, absolute === picker.index, columns)}
+                    </Text>
+                  );
+                })}
+                {picker.items.length <= maxSlashRows ? null : (
+                  <Text {...paint(theme, theme.tone.chrome)}>
+                    {truncateToColumns(`  ${start + 1}-${end} of ${picker.items.length}`, columns)}
+                  </Text>
+                )}
+              </>
+            );
+          })()}
+          <Text {...paint(theme, theme.tone.chrome)}>{"Enter insert · Esc cancel · j/k move"}</Text>
         </Box>
       )}
       {view.help === null ? null : (

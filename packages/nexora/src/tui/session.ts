@@ -17,7 +17,7 @@ import { copyImageInputs } from "../application/agent/image-input.js";
 import { createClipboardImageReader, type ClipboardImageOutcome } from "../adapters/images/clipboard-image-reader.js";
 import { createClipboardWriter, type ClipboardWriteOutcome } from "../adapters/terminal/clipboard-writer.js";
 import { ImageFileError, readImageFiles } from "../adapters/images/node-image-file-reader.js";
-import { emptyCommandCatalog as emptyCatalog } from "../application/commands/catalog.js";
+import { emptyCommandCatalog as emptyCatalog, type CommandLayer } from "../application/commands/catalog.js";
 import type { CommandRuntime } from "../application/commands/invoke.js";
 import type { PublicDraftEvent } from "../application/projection/public-draft-events.js";
 import { imageInputLimits } from "../domain/image-input.js";
@@ -88,6 +88,8 @@ export interface TuiSessionView {
   readonly mcpLogin: TuiMcpLoginState | null;
   /** `/skill` picker; null when closed. */
   readonly skillPicker: TuiSkillPickerState | null;
+  /** `/commands` picker over the available custom commands; null when closed. */
+  readonly commandPicker: TuiCommandPickerState | null;
   /** `/rule` panel snapshot; null when closed, an empty array is "no rules". */
   readonly rulePanel: readonly TuiRuleSummary[] | null;
   /** `/permissions` picker over the approval layer tiers; null when closed. */
@@ -147,6 +149,20 @@ export interface TuiRuleSummary {
 
 export interface TuiSkillPickerState {
   readonly items: readonly TuiSkillSummary[];
+  readonly index: number;
+}
+
+/** One discovered custom command, trimmed to what the `/commands` picker shows. */
+export interface TuiCommandPickerItem {
+  /** Command name without the leading slash. */
+  readonly name: string;
+  readonly description: string;
+  readonly source: CommandLayer;
+  readonly argumentHint?: string;
+}
+
+export interface TuiCommandPickerState {
+  readonly items: readonly TuiCommandPickerItem[];
   readonly index: number;
 }
 
@@ -580,6 +596,7 @@ export class TuiSession {
   readonly #skills: readonly TuiSkillSummary[];
   readonly #rules: readonly TuiRuleSummary[];
   #skillPicker: TuiSkillPickerState | null = null;
+  #commandPicker: TuiCommandPickerState | null = null;
   #rulePanel: readonly TuiRuleSummary[] | null = null;
   #permissionsPicker: TuiPermissionsPickerState | null = null;
   /** Tool entries the operator expanded this session, keyed by entry id. Never persisted. */
@@ -695,6 +712,7 @@ export class TuiSession {
       mcpPanel: this.#mcpPanel,
       mcpLogin: this.#mcpLogin,
       skillPicker: this.#skillPicker,
+      commandPicker: this.#commandPicker,
       rulePanel: this.#rulePanel,
       permissionsPicker: this.#permissionsPicker,
       toolFocus: { active: this.#toolFocusActive, id: this.#focusedToolId },
@@ -944,6 +962,59 @@ export class TuiSession {
     const item = picker?.items[picker.index];
     if (!item) return null;
     this.#skillPicker = null;
+    this.#notice = null;
+    this.#notify();
+    return item.name;
+  }
+
+  /**
+   * Opens the `/commands` picker over every usable custom command in catalog
+   * order. The runtime is refreshed first (rate-limited inside the runtime) so
+   * newly added files show up; without a runtime the picker opens empty so the
+   * surface can explain that nothing was found.
+   */
+  openCommandPicker(): boolean {
+    if (this.#closed) return false;
+    const runtime = this.#options.commands;
+    const commands = runtime === undefined ? [] : runtime.refresh().commands;
+    this.#commandPicker = {
+      items: commands.map((command) => ({
+        name: command.name,
+        description: command.description,
+        source: command.layer,
+        ...(command.argumentHint === undefined ? {} : { argumentHint: command.argumentHint }),
+      })),
+      index: 0,
+    };
+    this.#notice = null;
+    this.#notify();
+    return true;
+  }
+
+  moveCommandPicker(delta: number): boolean {
+    const picker = this.#commandPicker;
+    if (!picker || picker.items.length === 0) return false;
+    const index = Math.min(Math.max(picker.index + delta, 0), picker.items.length - 1);
+    this.#commandPicker = { items: picker.items, index };
+    this.#notify();
+    return true;
+  }
+
+  closeCommandPicker(): void {
+    if (!this.#commandPicker) return;
+    this.#commandPicker = null;
+    this.#notify();
+  }
+
+  /**
+   * Confirms the highlighted custom command and returns its bare name so the
+   * caller can insert `/<name> ` into the composer. Nothing is sent or run.
+   */
+  confirmCommandPicker(): string | null {
+    const picker = this.#commandPicker;
+    const item = picker?.items[picker.index];
+    if (!item) return null;
+    this.#commandPicker = null;
     this.#notice = null;
     this.#notify();
     return item.name;
@@ -1329,8 +1400,8 @@ export class TuiSession {
   /** True when a modal owns the keyboard, so focus mode must not start. */
   #modalOpen(view: TuiSessionView): boolean {
     return view.modelPicker !== null || view.picker !== null || view.approval !== null
-      || view.help !== null || view.mcpPanel !== null || view.skillPicker !== null || view.rulePanel !== null
-      || view.permissionsPicker !== null;
+      || view.help !== null || view.mcpPanel !== null || view.skillPicker !== null || view.commandPicker !== null
+      || view.rulePanel !== null || view.permissionsPicker !== null;
   }
 
   /**
