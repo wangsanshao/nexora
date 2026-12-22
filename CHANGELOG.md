@@ -18,10 +18,18 @@
 ### Changed
 
 - 更新 `--allow-web-search` 帮助文案、`docs/USER_GUIDE.md`、`README.md` 与 ADR-0058，说明按 provider 路由（deepseek 主动 API / tokenlink hosted server-side）及限制与费用提示。
+- 精简内置斜杠命令：移除与 `/attach` 等价的重复 `/mention` 别名（保留 `/image` 及 `@` 文件选择器），并在帮助/用户指南中同步。
 
 ### Fixed
 
 - **TUI 历史完整展示与显示行滚动**：去除 transcript 投影的 2000 字符单条截断与最后 50 条裁剪，历史消息、推理摘要、工具输入/输出与 `apply_patch` diff 完整保留（流式临时文本不再按 8000 字符截断）；展开工具卡片显示完整内容，折叠态保持单行摘要；视口改为按终端显示行滚动与切片，中文长段落折行后可连续滚动、无重复/跳行，隐藏提示使用真实显示行数；鼠标/键盘选择与复制与渲染共用同一显示行模型，`Shift+Y` 可复制完整对话。
+- **图片粘贴跨平台**：修复 Windows 下剪贴板图片路径识别（`path.isAbsolute`）与 `file://` 粘贴图片路径解析（含无盘符路径回退），并同步相关测试。
+- 加固 TUI/PTY 与图片相关测试的 Windows 兼容性（ConPTY 下跳过不可靠的 Ctrl+G PTY 用例）。
+
+### Docs
+
+- 新增 `docs/spikes/tokenlink-hunyuan-web-search.md`（tokenlink/腾讯混元联网搜索能力与接入方案调研），同步更新 `docs/spikes/web-search-vendors.md` 与 ADR-0058。
+- 同步 TUI 完整历史/显示行滚动、`/commands` picker、`/model` 持久化与输入区占位/候选文案相关用户指南、技术设计与 ADR 文档。
 
 ## [0.0.1-beta.3] - 2026-12-21
 
