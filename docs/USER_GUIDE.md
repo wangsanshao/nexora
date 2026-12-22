@@ -413,6 +413,9 @@ nexora tui --allow-model-network [--workspace <path>] [--cwd <path>] [--state-di
 | `Ctrl+K` | 删除到行尾 |
 | `Ctrl+U` | 删除行首到光标 |
 | `↑` / `↓` | 召回更旧/更新的已发送文本（多行时先移动光标；modal/picker/slash 候选等场景保持原行为） |
+| `Tab` | 接受并填入本地输入历史候选（ghost 后缀；无 modal/slash/`@` 浮层且输入前缀匹配历史时生效，不自动提交、光标移至末尾）；`/` 与 `@` 浮层内保持原有 `Tab` 确认行为 |
+| `Shift+Tab` | 切换审批绕过（等价 `/permissions` 的 Bypass approvals；不触发候选填入） |
+| `Esc` | 临时关闭输入历史候选（不修改已输入文本与历史）；modal/picker/浮层打开时保持各自取消行为 |
 | `Ctrl+V` | 从剪贴板粘贴图片（等价 `/paste-image`；在输入框光标处插入 `[Image #N]` 占位；modal/slash 候选/`@` 浮层打开时不触发） |
 | `@` | 打开文件选择器（行首或空白后触发）：选图片会附加，选其他文件插入 `@path`；`↑`/`↓` 选择、`Enter`/`Tab` 确认、`Esc` 取消 |
 | `Ctrl+G` | 进入/退出对话区浏览模式（`j`/`k` 或 `←` / `→` 移动焦点与选择光标，`Shift+←` / `Shift+→` 扩展选区，`Enter` 展开/折叠聚焦的工具卡片，`y` 复制当前条目，`Shift+Y` 复制完整对话，`Esc` 退出） |
@@ -449,6 +452,15 @@ nexora tui --allow-model-network [--workspace <path>] [--cwd <path>] [--state-di
 - 上限与去重：最多保留 100 条；单条超过 32K 字符会被截断；连续重复的发送内容只保留一条。
 - 隐私与清理：历史仅写入本地 `<stateDir>/tui-input-history.json`，不写入日志、遥测或协议 JSONL；要清理输入历史，删除该文件即可。
 - 以下场景 `↑` / `↓` 保持原有行为、不触发历史召回：`/model` 选择器等 modal/picker、slash 命令候选列表、工具聚焦/审批等占用方向键的交互态。
+
+**输入区占位与候选文案（ghost）**：
+
+- **空闲占位**：空闲且输入框为空时显示 `Ask nexora anything · @ reference resources · / commands & skills`；运行中仍显示 `working…`；modal/picker/slash 候选/`@` 浮层打开时隐藏，开始输入后也隐藏。
+- **候选展示（Phase 1）**：没有 modal/slash/`@` 浮层、且输入内容前缀匹配本地输入历史时，输入框显示弱化的 ghost 后缀候选；候选不是已输入文本，`Enter` 只提交用户实际输入，不会提交候选。
+- **`Tab` 填入**：`Tab`（不带 `Shift`）接受候选并把完整文本填入输入框（不自动提交，光标移到末尾）。
+- **`Esc` 临时关闭**：按 `Esc` 临时关闭当前候选，保留已输入文本与历史记录；继续编辑后若再次匹配可重新出现。
+- **优先级与不冲突**：`↑` / `↓` 历史召回、`Shift+Tab` 审批绕过、`/` 与 `@` 浮层既有 `Tab` 行为均保持不变；候选仅在无浮层的普通输入状态生效。
+- **范围**：候选仅属于本地展示层，不额外请求模型，也不改变任何协议。
 
 TUI 还支持：自定义命令（把 markdown 放进 `~/.nexora/commands/`，子目录变成 `:` 命名空间，如 `opsx/propose.md` → `/opsx:propose`；也可沿用 `~/.codex/prompts/*.md`，来源标注 `[user]`/`[codex]`，用 `nexora commands list` / `nexora commands show <name>` 只读查看）、底栏状态行（`tui.statusLine` 可配置字段）、语义化配色（`NO_COLOR`/`TERM=dumb`/非 TTY 自动退化为纯文本）。
 
