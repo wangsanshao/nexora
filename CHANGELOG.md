@@ -8,6 +8,7 @@
 
 ### Added
 
+- **TUI `/commands` 自定义命令选择器**：新增内置 `/commands` 打开 command picker，列出所有可用自定义命令（`~/.nexora/commands/**/*.md` + `~/.codex/prompts/*.md`；项目层不读取），显示命令名、来源 `[user]`/`[codex]`、description 与 argument-hint；支持 `j`/`k`/方向键、`Enter` 选择、`Esc` 取消。选中后仅把 `/${name} ` 动态插入输入框（不自动发送），补参数后回车走现有展开执行；每次打开调用一次 refresh（1s 节流），空目录显示空状态提示并指向 `nexora commands list`。
 - **联网搜索（tokenlink hosted server-side）**：`tokenlink` provider（hy4 / hy4-flash）新增可选的 `webSearch: { "mode": "hosted" }` 配置；开启 `--allow-web-search` 或用户配置 `allowWebSearch: true` 后，请求 `tools` 追加 `{"type":"web_search"}`，由服务端执行搜索，复用 `TOKENLINK_API_KEY`。hosted 模式不注册本地 `web_search`/`web_fetch`，Phase 1 不支持 `web_fetch`；未声明 hosted 的 provider 仍返回 `web_search_unavailable_for_provider`。
   - 已知限制：非流式响应暂未返回 `annotations`（来源依赖正文链接），`search_source`/`search_context_size` 暂不透传；费用按 TokenHub 口径约 7/12 元/千次（以网关确认为准），可用 `usage.tool_usage.web_search_call` 观测调用次数。
 

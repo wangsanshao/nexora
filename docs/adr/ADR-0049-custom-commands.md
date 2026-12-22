@@ -4,7 +4,7 @@
 
 Proposed
 
-阶段 0 与阶段 1 已实现并在本地 macOS 验证（纯函数核心、user 与 compat 两层发现、TUI 候选/`/help`、`nexora commands list|show`、真实 PTY 验收）。项目层、转录折叠（`origin`）、exec 与 app-server 入口属后续阶段，见"后续阶段"。进入 Accepted 前需要负责人确认下面"复审条件"中的几项产品取舍。
+阶段 0 与阶段 1 已实现并在本地 macOS 验证（纯函数核心、user 与 compat 两层发现、TUI 候选/`/help`/`/commands` 选择器、`nexora commands list|show`、真实 PTY 验收）。项目层、转录折叠（`origin`）、exec 与 app-server 入口属后续阶段，见"后续阶段"。进入 Accepted 前需要负责人确认下面"复审条件"中的几项产品取舍。
 
 编号说明：ADR-0048（MCP OAuth）由另一个未合入的分支占用，本文使用 0049。
 
@@ -117,6 +117,8 @@ Proposed
 **转录采用降级方案**：展开全文作为 `user_message` 的 `text`，沿用现有 2,000 字符的显示截断；notice 行提示 `/name expanded N KiB`（以及空占位符或未使用参数的数量）。**不改 journal、不改 jsonl/v1 与 app-server 协议、不加 `origin` 字段、不改 StepSnapshot。** 代价：resume 之后无法区分"命令展开"与"用户手敲"，转录里一条命令占满 2,000 字符。这一取舍在阶段 2 解除。
 
 新增内置 `/help`：列出内置命令、自定义命令与来源，以及被遮蔽、被跳过、含被忽略键的条目（只含名字与数量，不含路径）和 `~/.codex/prompts` 是否被读取。同时修复两个既有问题：`/model` 等内置命令按首个 token **精确**匹配（`/modelfoo` 不再被吞）；未知 `/xxx` 提示 `Unknown command /xxx`、保留输入、不发送，而含第二个 `/` 的文本（`/usr/bin/x`）仍是普通 prompt。
+
+新增内置 `/commands` 选择器：列出所有可用自定义命令（仅 user 与 compat 两层，仍不读取 project 层），显示命令名、来源 `[user]`/`[codex]`、description 与 argument-hint；`j`/`k`/方向键移动、`Enter` 选择、`Esc` 取消。选中后只把 `/${name} ` 动态插入 composer，不自动发送，用户补参数并回车后仍走既有的自定义命令展开与执行路径（不新增执行通道、不改安全决策、不新增协议字段）。每次打开调用一次 refresh（1s 节流）；空目录显示空状态提示并指向 `nexora commands list`。
 
 ### 8. CLI
 

@@ -492,6 +492,9 @@ nexora tui --allow-model-network --image docs/architecture.png
 
 把 markdown 文件放进 `~/.nexora/commands/`（子目录变成 `:` 命名空间，如 `opsx/propose.md` 即 `/opsx:propose`），或沿用 `~/.codex/prompts/*.md`；在 TUI 输入框键入 `/` 即可在候选里看到（`[user]`/`[codex]` 标注来源）。
 
+- `/commands` 打开自定义命令选择器（command picker）：列出所有可用自定义命令（user 层 `~/.nexora/commands/**/*.md` 与 compat 层 `~/.codex/prompts/*.md`；项目层 `.nexora/commands` 按 ADR-0049 不读取），显示命令名、来源 `[user]`/`[codex]`、description 与 argument-hint。用 `j`/`k` 或 `↑`/`↓` 移动，`Enter` 选择，`Esc` 取消。
+- 选中后把 `/${name} ` 动态插入输入框（composer），**不会自动发送**；用户补全参数后按回车，走现有自定义命令展开与执行流程。`/commands` 与直接输入 `/name args` 两种用法并存。
+- 每次打开 picker 会调用一次 refresh 重新扫描命令目录（1s 节流）。若命令目录为空，picker 显示空状态提示并指向 `nexora commands list` 查看诊断。
 - 选中后按参数展开，作为**一条普通用户消息**发给模型；它不改变权限、审批或沙箱，也不支持 `` !`cmd` ``、`@file` 或 `allowed-tools`。
 - 模板可用 `$ARGUMENTS`、`$1`…`$9`；**没有占位符时参数会追加在末尾**（`ARGUMENTS: ...`）。
 - `/help` 列出命令与来源；`nexora commands list` / `nexora commands show <name>` 只读查看。
