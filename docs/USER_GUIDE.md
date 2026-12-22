@@ -186,7 +186,7 @@ TUI 是交互式界面（需要 TTY），支持斜杠命令与模型切换。无
 - 缺失或非法：报 `CONFIG_INVALID`；
 - 高于当前支持版本：报 `CONFIG_SCHEMA_UNSUPPORTED`（含义是「升级 nexora」，不是改文件）。
 
-你的文件**不会被自动改写**。
+加载与解析配置不会改写你的文件；唯一的自动写回是 TUI 模型中 `/model` 切换成功后更新用户配置顶层 `model`（见 [3.4 模型切换](#34-模型切换)），只写用户层，不会修改项目配置。
 
 ### 3.2 配置分层
 
@@ -279,6 +279,35 @@ provider 配置字段：
 - 模型切换从**下一个 Turn** 生效，运行中的 Turn 不受影响。
 - 联网搜索按当前 provider 路由：`deepseek` 走主动 API 的 `web_search`/`web_fetch`；`tokenlink` 需在其 provider 配置声明 `webSearch: { "mode": "hosted" }` 才走服务端 hosted `web_search`（不支持 `web_fetch`）；切到其它未声明 hosted 的 provider 时，开启搜索会报 `web_search_unavailable_for_provider`。
 
+**TUI 切换持久化**：
+
+- 在 TUI 中通过 `/model` 选择器确认，或执行 `/model <id>` / `/model @provider <id>` 切换成功后，Nexora 会把顶层 `model: { provider, id }` 原子写回**用户配置** `~/.nexora/config.jsonc`（若已有 `~/.nexora/config.toml` 则写回其中的顶层 `model`）：
+  - 保留其它字段与注释（JSONC 只替换/插入顶层 `model`，不重排整个文件；TOML 仅替换/插入顶层 `model = { provider = "...", id = "..." }`，保留其余内容与注释）；写入前用完整配置 schema 校验合并后的文档，校验失败不覆盖原文件。
+  - 临时文件权限 `0600`（同目录创建、fsync 后 rename 覆盖；`~/.nexora` 不存在时创建为 `0700`）；用户配置不存在时创建最小合法配置（`schemaVersion: 1` + `model`）。
+  - 持久化只读写用户配置层，**不会修改项目配置** `<workspace>/.nexora/config.jsonc`，且项目配置本身也不允许声明 `model`。
+  - 仅成功切换时写入：`/model` 只打开选择器不写，未知模型或缺少凭据被拒绝时不写，`/provider` 不写。
+- 持久化后的顶层字段示例（`~/.nexora/config.jsonc`，其它字段与注释保持不变）：
+
+```jsonc
+{
+  "schemaVersion": 1,
+  // 其它配置与注释保持不变
+  "model": { "provider": "deepseek", "id": "deepseek-chat" },
+  "providers": {
+    "deepseek": {
+      "kind": "openai-chat",
+      "baseUrl": "https://api.deepseek.com/v1"
+    }
+  }
+}
+```
+
+- 下次启动时，在未被更高优先级覆盖的情况下自动使用该模型：
+  - 显式 CLI `--model <id>`、`-c model.provider=...` / `-c model.id=...`（或 `-c model=...`）优先于持久化的用户层默认值。
+  - 选中的 profile（`--profile <name>`、`-c profile=...` 或用户配置 `profile`）在同一 user 层内覆盖顶层 `model`；按既有分层规则，环境变量（`NEXORA_MODEL` / `NEXORA_PROVIDER`）与 CLI 仍高于 user 层。
+- 写入失败不影响当前会话：切换仍立即生效并用于下一个 Turn，notice 以 warning 提示未保存并带固定封闭错误码，格式为 `Success: model <provider> / <id> (not saved: <code>)`（如 `model_persist_write_failed`、`model_persist_unreadable`、`model_persist_invalid`、`model_persist_unsupported`、`model_persist_failed`；不含路径或配置内容）。原配置文件保持不动。
+- 使用 `config.toml` 时只有在能明确编辑顶层 `model` 且合并后通过完整配置校验时才写入；若结构有歧义或重复定义（如 `model.x`）、两种配置格式同时存在、配置校验失败或权限/符号链接不合法，会返回对应的固定错误码（如 `model_persist_unsupported` / `model_persist_invalid` / `model_persist_unreadable`）且不改写原文件；当前会话仍切换到新模型。
+
 ### 3.5 `config` 子命令
 
 ```bash
@@ -359,7 +388,7 @@ nexora tui --allow-model-network [--workspace <path>] [--cwd <path>] [--state-di
 
 | 命令 | 说明 |
 | --- | --- |
-| `/model` | 打开模型选择器（j/k 或方向键移动，Enter 切换，Esc 取消）；`/model <id>`、`/model @provider <id>` |
+| `/model` | 打开模型选择器（j/k 或方向键移动，Enter 切换，Esc 取消）；`/model <id>`、`/model @provider <id>`。成功切换后把顶层 `model` 持久化到用户配置（见 [3.4 模型切换](#34-模型切换)） |
 | `/provider` | 列出已配置的 provider |
 | `/attach <path>` | 附加图片 |
 | `/image <path>` | 附加图片（`/attach` 的别名） |

@@ -57,6 +57,12 @@ P7 落地 TUI 选择器：
 - 选择器数据由 `run-cli` 的 `buildTuiModels` 从配置展开：没有 `models` 清单的 provider 也会贡献当前模型，因此永远能看到"现在跑的是什么"。
 - 斜杠命令在提交前拦截，拼错的模型名不会作为 prompt 发给模型。
 
+P7 补充（TUI `/model` 持久化）：
+
+- `/model` 选择器确认或 `/model <id>` / `/model @provider <id>` 成功后，把顶层 `model: { provider, id }` 原子写回用户层配置（`~/.nexora/config.jsonc`；若已有 `config.toml` 则写其顶层 `model = { provider = "...", id = "..." }`）：同目录临时文件 `0600` + fsync + rename，splice 替换/插入 `model` 以保留其它字段、JSONC 注释与格式；写前用同一完整 schema 校验，校验失败不覆盖原文件；无文件时创建 `{ "schemaVersion": 1, "model": ... }` 最小配置。只读取/写用户层，不改项目配置（项目层本就不能声明 `model`）；`/model` 仅打开 picker、未知模型/缺凭据与 `/provider` 均不写。
+- 持久化值只是 user 层默认选择：下次启动按既有分层合并，CLI `--model` / `-c model...`、环境变量与选中的 profile 覆盖它；不改变 `--allow-model-network` 等 invocation 同意语义。
+- 失败降级：持久化失败不阻断当前会话切换（仍从下一个 Turn 使用新模型），TUI notice 以 warning 提示 `Success: model <provider> / <id> (not saved: <code>)`，错误码为固定封闭词表（`model_persist_invalid_selection` / `model_persist_unreadable` / `model_persist_invalid` / `model_persist_unsupported` / `model_persist_write_failed` / `model_persist_failed`）；`config.toml` 仅在顶层可安全 splice 时写入，无法安全编辑返回 `model_persist_unsupported` 且不修改原文件；错误不泄露路径或配置内容。
+
 P8 落地 per-provider 凭据：
 
 - `CredentialRef` 从字面量 `"openai"` 扩成 provider 名（`^[a-z][a-z0-9_-]{0,31}$`），`SafeCredentialProvider` 按 ref 读取 `<PROVIDER>_API_KEY`（`credentialEnvName`），并可被配置里的 `credential.env` 覆盖。
@@ -167,7 +173,7 @@ provider 在**每个 Turn** 解析，而不是在 `AgentClient.open` 时固化�
 
 ### TUI
 
-`/model` 唤起选择器（复用 resume picker），显示 provider/模型/能力徽标/密钥状态；`/model <id>`、`/model @provider <id>`、`/provider`；切换在下一个 Turn 生效；缺密钥的条目不可选。
+`/model` 唤起选择器（复用 resume picker），显示 provider/模型/能力徽标/密钥状态；`/model <id>`、`/model @provider <id>`、`/provider`；切换在下一个 Turn 生效；缺密钥的条目不可选。成功切换后把顶层 `model` 持久化到用户层配置（见 P7 补充）；持久化失败只提示未保存，不阻止当前会话切换，也不修改项目配置。
 
 ## 替代方案
 
