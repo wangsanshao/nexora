@@ -276,7 +276,7 @@ describe("running a command from the session", () => {
       expect(text).toMatch(/\/model\s+switch the model/u);
       expect(text).toMatch(/\/update\s+check for and install the latest version/u);
       expect(text).toMatch(/\/image\s+attach an image: \/image <path>/u);
-      expect(text).toMatch(/\/mention\s+attach an image: \/mention <path>/u);
+      expect(text).not.toContain("/mention");
       expect(text).toMatch(/\/review \[pr\]\s+\[user\] Review it/u);
       expect(text).toMatch(/\/same\s+\[user\]/u);
       expect(text).toContain("/model [user] hidden by built-in");

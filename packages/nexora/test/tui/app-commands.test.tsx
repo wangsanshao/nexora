@@ -141,7 +141,7 @@ describe("custom commands in the composer", () => {
     app.stdin.write("/");
     await flush();
     let frame = app.lastFrame() ?? "";
-    expect(frame).toContain("1-8 of 33");
+    expect(frame).toContain("1-8 of 32");
     expect(frame).toContain("> /model");
     expect(frame).not.toContain("/c19");
     const rowCount = (text: string): number => text.split("\n").filter((line) => /^[> ] \/\S/u.test(line)).length;
@@ -154,9 +154,9 @@ describe("custom commands in the composer", () => {
     }
     frame = app.lastFrame() ?? "";
     expect(rowCount(frame)).toBe(8);
-    expect(frame).toMatch(/\d+-\d+ of 33/u);
-    expect(frame).not.toContain("1-8 of 33");
-    expect(frame).toContain("> /c02");
+    expect(frame).toMatch(/\d+-\d+ of 32/u);
+    expect(frame).not.toContain("1-8 of 32");
+    expect(frame).toContain("> /c03");
     expect(frame).not.toContain("> /model");
     app.unmount();
   });

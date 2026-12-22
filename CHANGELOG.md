@@ -33,7 +33,7 @@
   - 剪贴板图片读取支持多格式兜底：macOS（`PNGf` 及 TIFF/JPEG/GIF/HEIC/BMP/JP2/PICT 与 file URL）、Linux（`wl-paste`/`xclip`）、Windows/WSL（PowerShell），并强化错误分类与失败回退。
   - 粘贴内容全为图片文件路径（绝对/相对/引号包裹/`file://`/多行）时自动 attach 为图片。
   - 输入框 `@` 触发文件选择器：选中图片会附加，选中其他文件插入 `@path`。
-  - 新增 `/image`、`/mention` 作为 `/attach` 的别名。
+  - 新增 `/image` 作为 `/attach` 的别名。
   - 新增 `nexora tui --image <path>` 启动参数（可重复），启动前校验图片与模型 `imageInput` 能力。
 - **apply_patch 扩展**：支持 `create` / `delete` / `move`（重命名）文件操作，延续既有原子性、回滚与 durability 门禁；TUI 的 apply_patch 卡片与参数摘要同步支持新操作（ADR-0060）。
 

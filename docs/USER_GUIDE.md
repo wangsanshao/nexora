@@ -360,7 +360,6 @@ nexora tui --allow-model-network [--workspace <path>] [--cwd <path>] [--state-di
 | `/provider` | 列出已配置的 provider |
 | `/attach <path>` | 附加图片 |
 | `/image <path>` | 附加图片（`/attach` 的别名） |
-| `/mention <path>` | 附加图片（`/attach` 的别名） |
 | `/detach` | 清空已附加图片（包括输入框中的 `[Image #N]` 占位） |
 | `/paste-image` | 从剪贴板附加图片（等价 `Ctrl+V`，在输入框光标处插入 `[Image #N]` 占位） |
 | `/help` | 列出命令及来源 |
@@ -404,7 +403,7 @@ nexora tui --allow-model-network [--workspace <path>] [--cwd <path>] [--state-di
 
 - 已发送的用户文本会记录到 `<stateDir>/tui-input-history.json`（默认 `~/.nexora/tui-input-history.json`，可用 `--state-dir` 改变位置），仅存于本机状态目录、为私有文件（权限 `0600`）。
 - 在输入框按 `↑` 召回更旧的一条、按 `↓` 召回更新的一条，继续按 `↓` 可回到当前草稿。多行输入时，光标不在第一行则 `↑` 先上移光标、不在最后一行则 `↓` 先下移光标，到达首/末行后才切换历史。
-- 记录范围：只保存已发送的文本；**不记录**以 `/` 开头的 slash 命令，也不保存图片 bytes 或附件。历史召回只恢复文本，不恢复附件，图片需重新用 `/attach`（或 `/image` / `/mention` / `/paste-image` / `@` 选择器）附加。
+- 记录范围：只保存已发送的文本；**不记录**以 `/` 开头的 slash 命令，也不保存图片 bytes 或附件。历史召回只恢复文本，不恢复附件，图片需重新用 `/attach`（或 `/image` / `/paste-image` / `@` 选择器）附加。
 - 上限与去重：最多保留 100 条；单条超过 32K 字符会被截断；连续重复的发送内容只保留一条。
 - 隐私与清理：历史仅写入本地 `<stateDir>/tui-input-history.json`，不写入日志、遥测或协议 JSONL；要清理输入历史，删除该文件即可。
 - 以下场景 `↑` / `↓` 保持原有行为、不触发历史召回：`/model` 选择器等 modal/picker、slash 命令候选列表、工具聚焦/审批等占用方向键的交互态。
@@ -436,7 +435,7 @@ nexora tui --allow-model-network --image docs/architecture.png
 
 **TUI 内的图片入口**：
 - `Ctrl+V` 或 `/paste-image`：从系统剪贴板附加图片。macOS 支持 `PNGf` 及 TIFF/JPEG/GIF/HEIC/BMP/JP2/PICT 等位图转换与 file URL；Linux 用 `wl-paste`/`xclip`；Windows/WSL 通过 PowerShell。粘贴成功后会在输入框光标处插入 `[Image #N]` 占位。
-- `/attach <path>`（别名 `/image <path>`、`/mention <path>`）：按路径附加图片。
+- `/attach <path>`（别名 `/image <path>`）：按路径附加图片。
 - `@` 文件选择器：在输入框行首或空白后输入 `@` 触发，实时过滤项目文件；选中图片文件会附加为图片，选中其他文件会在输入框插入 `@path`。
 - 粘贴图片文件路径：粘贴文本每行都是图片路径（绝对、相对 cwd、引号包裹、`file://`，可多行）时自动附加为图片，不插入路径文本；混有普通文本时按普通文本粘贴。
 - `[Image #N]` 占位是普通输入文本，可编辑/删除；删除或破坏占位会立即移除对应附件并重新编号，`/detach` 清空所有占位与附件；提交时清除占位文本并按剩余顺序发送附件（仅占位时可作为 image-only Turn 发送）。

@@ -1534,7 +1534,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           pasteImageAtCursor();
           return;
         }
-        if (slash.name === "/attach" || slash.name === "/image" || slash.name === "/mention") {
+        if (slash.name === "/attach" || slash.name === "/image") {
           if (slash.rest.length === 0) {
             keepInput(`Usage: ${slash.name} <path>`);
             return;

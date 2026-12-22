@@ -17,7 +17,7 @@ const names = (list: readonly SlashCommand[]): string[] => list.map((command) =>
 
 describe("slashSuggestions", () => {
   it("lists every command for a bare slash", () => {
-    expect(names(slashSuggestions("/"))).toEqual(["/model", "/attach", "/image", "/mention", "/detach", "/paste-image", "/help", "/mcp", "/skill", "/rule", "/scroll-speed", "/permissions", "/update"]);
+    expect(names(slashSuggestions("/"))).toEqual(["/model", "/attach", "/image", "/detach", "/paste-image", "/help", "/mcp", "/skill", "/rule", "/scroll-speed", "/permissions", "/update"]);
   });
 
   it("filters by prefix, ignoring case", () => {
@@ -40,13 +40,13 @@ describe("slashSuggestions", () => {
 
   it("reads from the table it is given", () => {
     const extra: SlashCommand = { name: "/mock", description: "x", takesArgument: false };
-    expect(names(slashSuggestions("/m", [...slashCommands, extra]))).toEqual(["/model", "/mention", "/mcp", "/mock"]);
+    expect(names(slashSuggestions("/m", [...slashCommands, extra]))).toEqual(["/model", "/mcp", "/mock"]);
   });
 });
 
 describe("completeSlashCommand", () => {
   it("leaves a space after commands that take an argument", () => {
-    const [model, attach, image, , detach] = slashCommands as readonly [SlashCommand, SlashCommand, SlashCommand, SlashCommand, SlashCommand];
+    const [model, attach, image, detach] = slashCommands as readonly [SlashCommand, SlashCommand, SlashCommand, SlashCommand];
     expect(completeSlashCommand(model)).toBe("/model ");
     expect(completeSlashCommand(attach)).toBe("/attach ");
     expect(completeSlashCommand(image)).toBe("/image ");
@@ -114,17 +114,15 @@ describe("builtinSlashNames", () => {
     expect(builtinSlashNames).toContain("/provider");
   });
 
-  it("registers /image and /mention as image aliases taking a path", () => {
-    for (const name of ["/image", "/mention"]) {
-      expect(slashCommands.find((command) => command.name === name)).toEqual({
-        name,
-        description: `attach an image: ${name} <path>`,
-        takesArgument: true,
-      });
-      expect(builtinSlashNames).toContain(name);
-    }
+  it("registers /image as an image alias taking a path", () => {
+    expect(slashCommands.find((command) => command.name === "/image")).toEqual({
+      name: "/image",
+      description: "attach an image: /image <path>",
+      takesArgument: true,
+    });
+    expect(builtinSlashNames).toContain("/image");
     expect(names(slashSuggestions("/im"))).toEqual(["/image"]);
-    expect(names(slashSuggestions("/ment"))).toEqual(["/mention"]);
+    expect(names(slashSuggestions("/ment"))).toEqual([]);
   });
 
   it("registers /update as a no-argument built-in with a description", () => {

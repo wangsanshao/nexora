@@ -716,7 +716,7 @@ describe("TuiApp", () => {
     app.unmount();
   });
 
-  it("attaches images via /image and /mention exactly like /attach", async () => {
+  it("attaches images via /image exactly like /attach", async () => {
     const session = new FakeSession(baseView());
     const app = render(<TuiApp session={session} onExit={() => undefined} />);
 
@@ -725,17 +725,11 @@ describe("TuiApp", () => {
     expect(session.attached).toEqual(["images/one.png"]);
     expect(session.submissions).toEqual([]);
     expect(app.lastFrame()).toContain("attachments: 1 image(s) · one.png");
-
-    app.stdin.write("/mention images/two.png\r");
-    await flush();
-    expect(session.attached).toEqual(["images/one.png", "images/two.png"]);
-    expect(session.submissions).toEqual([]);
-    expect(app.lastFrame()).toContain("attachments: 2 image(s) · one.png, two.png");
     app.unmount();
   });
 
-  it("explains /image and /mention without a path, keeping the input", async () => {
-    for (const command of ["/image", "/mention"]) {
+  it("explains /image without a path, keeping the input", async () => {
+    for (const command of ["/image"]) {
       const session = new FakeSession(baseView());
       const app = render(<TuiApp session={session} onExit={() => undefined} />);
       app.stdin.write(`${command}\u001b`);
@@ -750,8 +744,8 @@ describe("TuiApp", () => {
     }
   });
 
-  it("shows the attach error notice for /image and /mention, like /attach", async () => {
-    for (const command of ["/image", "/mention"]) {
+  it("shows the attach error notice for /image, like /attach", async () => {
+    for (const command of ["/image"]) {
       const session = new FakeSession(baseView());
       session.attachFailure = "Image could not be read";
       const app = render(<TuiApp session={session} onExit={() => undefined} />);
