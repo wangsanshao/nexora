@@ -45,12 +45,19 @@ import { ModelProviderError, type ModelProvider } from "../ports/model-provider.
 import type { TokenEstimator } from "../ports/token-estimator.js";
 import type { ToolDefinition } from "../application/tools/tool-registry.js";
 
+export interface OpenAiResponsesClientOptions {
+  readonly hostedWebSearch: boolean;
+}
+
 /** Internal composition seams; never populated from configuration or RPC input. */
 export interface ProviderRuntimeOverrides {
   readonly credentialProvider?: CredentialProvider;
   /** Test seam for the OS credential store; production uses the macOS helper. */
   readonly credentialFallback?: CredentialFallback;
-  readonly createOpenAiStreamClient?: (credentials: CredentialProvider) => OpenAiResponsesStreamClient;
+  readonly createOpenAiStreamClient?: (
+    credentials: CredentialProvider,
+    options: OpenAiResponsesClientOptions,
+  ) => OpenAiResponsesStreamClient;
   readonly createOpenAiChatStreamClient?: (credentials: CredentialProvider) => OpenAiChatStreamClient;
   readonly createAnthropicMessagesStreamClient?: (credentials: CredentialProvider) => AnthropicMessagesStreamClient;
 }
@@ -109,6 +116,7 @@ export async function createProviderRuntime(input: {
   assertNotAborted(input.signal);
   const effective = input.config.config;
   let provider: ModelProvider;
+  let hostedWebSearchActive = false;
   let resolveModelProvider: ProviderRuntime["resolveModelProvider"] = async (selection) => {
     if (selection.provider === "scripted") return input.scriptedProvider();
     throw protocolFailure("provider_kind_unavailable");
@@ -123,6 +131,11 @@ export async function createProviderRuntime(input: {
     }
     assertNotAborted(input.signal);
     const target = resolveTarget(effective.model?.provider ?? "openai", effective.modelName, effective.providers);
+    const hostedWebSearchFor = (resolved: ResolvedProviderTarget): boolean =>
+      input.allowWebSearch === true
+      && resolved.kind === "openai-responses"
+      && resolved.webSearch?.mode === "hosted";
+    hostedWebSearchActive = hostedWebSearchFor(target);
     const environment = input.environment ?? process.env;
     // Each provider owns its own environment variable and keychain item, so a
     // switch cannot silently reuse another provider's secret.
@@ -176,8 +189,13 @@ export async function createProviderRuntime(input: {
     const buildProvider = (resolved: ResolvedProviderTarget): ModelProvider => {
       const credentials = credentialsFor(resolved);
       if (resolved.kind === "openai-responses") {
-        const client = input.overrides?.createOpenAiStreamClient?.(credentials)
-          ?? new OpenAiResponsesSdkClient({ baseUrl: resolved.baseUrl, credentialProvider: credentials });
+        const hostedWebSearch = hostedWebSearchFor(resolved);
+        const client = input.overrides?.createOpenAiStreamClient?.(credentials, { hostedWebSearch })
+          ?? new OpenAiResponsesSdkClient({
+            baseUrl: resolved.baseUrl,
+            credentialProvider: credentials,
+            hostedWebSearch,
+          });
         return new OpenAiResponsesModelProvider({
           model: resolved.model,
           client,
@@ -254,19 +272,22 @@ export async function createProviderRuntime(input: {
   if (input.allowWebSearch === true) {
     // ADR-0058 决策 3：一期只有 DeepSeek 后端，路由简化为「deepseek provider
     // → DeepSeek 后端」，其余 provider 报可读错误，而不是静默回退到 DeepSeek。
-    if (effective.model?.provider !== "deepseek") {
+    if (effective.model?.provider === "deepseek") {
+      // Web search reuses the DeepSeek key (or `providers.deepseek.credential.env`)
+      // independently of the model provider: zero extra registration (ADR-0058).
+      const environment = input.environment ?? process.env;
+      const deepseekEntry = effective.providers?.["deepseek"];
+      const envName = deepseekEntry?.credential?.env ?? credentialEnvName("deepseek");
+      const credentialProvider = new SafeCredentialProvider({ env: environment, envNames: { deepseek: envName } });
+      const backend = new DeepSeekWebSearchBackend({ credentialProvider, credentialRef: "deepseek" });
+      const budget = new WebSearchBudget({ maxSearch: 5, maxFetch: 10 });
+      tools.register(createWebSearchTool({ backend, budget }));
+      tools.register(createWebFetchTool({ backend, budget }));
+    } else if (!hostedWebSearchActive) {
+      // Hosted web_search is enabled per provider through `webSearch.mode:
+      // "hosted"` and passed to the Responses client, so no local tools exist.
       throw protocolFailure("web_search_unavailable_for_provider");
     }
-    // Web search reuses the DeepSeek key (or `providers.deepseek.credential.env`)
-    // independently of the model provider: zero extra registration (ADR-0058).
-    const environment = input.environment ?? process.env;
-    const deepseekEntry = effective.providers?.["deepseek"];
-    const envName = deepseekEntry?.credential?.env ?? credentialEnvName("deepseek");
-    const credentialProvider = new SafeCredentialProvider({ env: environment, envNames: { deepseek: envName } });
-    const backend = new DeepSeekWebSearchBackend({ credentialProvider, credentialRef: "deepseek" });
-    const budget = new WebSearchBudget({ maxSearch: 5, maxFetch: 10 });
-    tools.register(createWebSearchTool({ backend, budget }));
-    tools.register(createWebFetchTool({ backend, budget }));
   }
   for (const tool of input.extraTools ?? []) tools.register(tool);
   assertNotAborted(input.signal);

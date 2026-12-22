@@ -18,6 +18,7 @@ import {
   type ProviderKind,
   type ProviderModelDescriptor,
   type ProviderRegistry,
+  type ProviderWebSearchConfig,
 } from "../model/provider-registry.js";
 import { MigrationError } from "../migration/migration-chain.js";
 import { applyConfigMigrations } from "./migrations.js";
@@ -365,6 +366,12 @@ const providersJsonSchema: JsonValue = {
       },
     },
     discovery: { type: "object", additionalProperties: false, required: ["enabled"], properties: { enabled: { type: "boolean" } } },
+    webSearch: {
+      type: "object",
+      additionalProperties: false,
+      required: ["mode"],
+      properties: { mode: { type: "string", enum: ["hosted"] } },
+    },
   },
 };
 
@@ -412,7 +419,7 @@ function parseProvidersField(value: unknown): ProviderRegistry {
 }
 
 function parseProviderEntry(entry: Record<string, unknown>): ProviderEntry {
-  const allowed = ["baseUrl", "credential", "discovery", "kind", "models"];
+  const allowed = ["baseUrl", "credential", "discovery", "kind", "models", "webSearch"];
   requireExactKeys(entry, allowed, true);
   const kind = entry["kind"];
   if (typeof kind !== "string" || !providerKinds.includes(kind as ProviderKind)) throw new ConfigError();
@@ -426,13 +433,25 @@ function parseProviderEntry(entry: Record<string, unknown>): ProviderEntry {
   const discovery = entry["discovery"] === undefined
     ? undefined
     : parseDiscovery(requireRecord(entry["discovery"]));
+  const webSearch = entry["webSearch"] === undefined
+    ? undefined
+    : parseProviderWebSearch(requireRecord(entry["webSearch"]), kind as ProviderKind);
   return freeze({
     kind: kind as ProviderKind,
     baseUrl,
     models,
     ...(credential === undefined ? {} : { credential }),
     ...(discovery === undefined ? {} : { discovery }),
+    ...(webSearch === undefined ? {} : { webSearch }),
   });
+}
+
+function parseProviderWebSearch(value: Record<string, unknown>, kind: ProviderKind): ProviderWebSearchConfig {
+  // Hosted web_search is a Responses API tool; other transports cannot carry it.
+  if (kind !== "openai-responses") throw new ConfigError();
+  requireExactKeys(value, ["mode"]);
+  if (value["mode"] !== "hosted") throw new ConfigError();
+  return freeze({ mode: "hosted" });
 }
 
 function parseProviderBaseUrl(value: unknown): string {

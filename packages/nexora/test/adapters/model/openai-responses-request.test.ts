@@ -248,6 +248,35 @@ describe("buildOpenAiResponsesBody", () => {
     expect(body.parallel_tool_calls).toBe(false);
   });
 
+  it("appends hosted web_search after function tools only when enabled", () => {
+    const request = build();
+    const plain = buildOpenAiResponsesBody(request);
+    expect(plain.tools).toEqual([
+      {
+        type: "function",
+        name: "read_file",
+        description: "Read a workspace file",
+        parameters: {
+          type: "object",
+          properties: { path: { type: "string" } },
+          required: ["path"],
+          additionalProperties: false,
+        },
+        strict: true,
+      },
+    ]);
+    expect(JSON.stringify(plain)).not.toContain('"web_search"');
+    expect(buildOpenAiResponsesBody(request, { hostedWebSearch: false }).tools).toEqual(plain.tools);
+
+    const hosted = buildOpenAiResponsesBody(request, { hostedWebSearch: true });
+    expect(hosted.tools).toEqual([
+      ...(plain.tools as readonly unknown[]),
+      { type: "web_search" },
+    ]);
+    expect(Object.keys(hosted)).toEqual(Object.keys(plain));
+    expect(JSON.stringify(hosted)).toBe(JSON.stringify(buildOpenAiResponsesBody(request, { hostedWebSearch: true })));
+  });
+
   it("accepts only allowlisted model parameters", () => {
     const body = buildOpenAiResponsesBody(
       build({

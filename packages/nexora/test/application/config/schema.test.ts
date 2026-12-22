@@ -172,6 +172,50 @@ describe("configuration schema", () => {
     expect(Object.isFrozen(parsed.providers)).toBe(true);
   });
 
+  it("accepts hosted webSearch only on openai-responses providers", () => {
+    const parsed = parseConfigPatch({
+      providers: {
+        tokenlink: {
+          kind: "openai-responses",
+          baseUrl: "https://tokenlink.woa.com/openapi/v1",
+          credential: { env: "TOKENLINK_API_KEY" },
+          models: [{ id: "hy4" }, { id: "hy4-flash" }],
+          webSearch: { mode: "hosted" },
+        },
+      },
+    });
+    expect(parsed.providers?.tokenlink?.webSearch).toEqual({ mode: "hosted" });
+    expect(parseConfigPatch(parsed)).toEqual(parsed);
+    expect(Object.isFrozen(parsed.providers?.tokenlink?.webSearch)).toBe(true);
+    expect(configSchema).toMatchObject({
+      properties: {
+        providers: {
+          properties: {
+            webSearch: {
+              type: "object",
+              additionalProperties: false,
+              required: ["mode"],
+              properties: { mode: { type: "string", enum: ["hosted"] } },
+            },
+          },
+        },
+      },
+    });
+
+    const base = { baseUrl: "https://example.invalid/v1", models: [] };
+    for (const provider of [
+      { ...base, kind: "openai-chat", webSearch: { mode: "hosted" } },
+      { ...base, kind: "anthropic-messages", webSearch: { mode: "hosted" } },
+      { ...base, kind: "openai-responses", webSearch: { mode: "local" } },
+      { ...base, kind: "openai-responses", webSearch: { mode: "hosted", extra: true } },
+      { ...base, kind: "openai-responses", webSearch: {} },
+      { ...base, kind: "openai-responses", webSearch: "hosted" },
+      { ...base, kind: "openai-responses", webSearch: null },
+    ]) {
+      expect(() => parseConfigPatch({ providers: { tokenlink: provider } })).toThrow(ConfigError);
+    }
+  });
+
   it("rejects provider documents that cannot be executed safely", () => {
     for (const providers of [
       {},

@@ -73,6 +73,24 @@ describe("provider registry", () => {
     expect(textOnly.capabilities.imageInput).toBe(false);
   });
 
+  it("passes hosted webSearch through resolution and prints it in the summary", () => {
+    const hosted: ProviderRegistry = {
+      tokenlink: {
+        kind: "openai-responses",
+        baseUrl: "https://tokenlink.woa.com/openapi/v1",
+        models: [{ id: "hy4" }],
+        webSearch: { mode: "hosted" },
+      },
+    };
+    expect(resolveProviderTarget(hosted, { provider: "tokenlink", model: "hy4" })).toMatchObject({
+      webSearch: { mode: "hosted" },
+    });
+    expect(summarizeProviderRegistry(hosted)).toEqual([
+      expect.objectContaining({ name: "tokenlink", webSearch: { mode: "hosted" } }),
+    ]);
+    expect(resolveProviderTarget(registry(), { provider: "openai", model: "gpt-5.1" })).not.toHaveProperty("webSearch");
+  });
+
   it("falls back to the built-in OpenAI entry and never prints base URLs", () => {
     const target = resolveProviderTarget(builtinProviders, { provider: "openai", model: "gpt-5.1" });
     expect(target.kind).toBe("openai-responses");

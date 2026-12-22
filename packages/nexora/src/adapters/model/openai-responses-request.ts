@@ -39,11 +39,17 @@ interface ReadParameters {
  * adapter transport classifies unknown errors as retryable, and a configuration
  * error must never be retried.
  */
-export function buildOpenAiResponsesBody(request: ModelRequest): JsonObject {
+export interface OpenAiResponsesBodyOptions {
+  /** Append the Responses API server-side `web_search` tool after function tools. */
+  readonly hostedWebSearch?: boolean;
+}
+
+export function buildOpenAiResponsesBody(request: ModelRequest, options: OpenAiResponsesBodyOptions = {}): JsonObject {
   const snapshot = request.snapshot;
   const model = snapshot.model;
   const parameters = readParameters(model.parameters, model.capabilities.reasoningSummaries);
-  const tools = model.capabilities.toolCalls ? buildTools(snapshot.tools.visibleSpecs) : [];
+  const tools: JsonValue[] = model.capabilities.toolCalls ? [...buildTools(snapshot.tools.visibleSpecs)] : [];
+  if (options.hostedWebSearch === true) tools.push({ type: "web_search" });
   const text = buildText(parameters, model.outputSchema);
 
   const body: Record<string, JsonValue> = {

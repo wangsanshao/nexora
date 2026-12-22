@@ -11,7 +11,7 @@ import { OpenAiResponsesSdkClient } from "../../src/adapters/model/openai-respon
 import type { OpenAiResponsesStreamClient } from "../../src/adapters/model/openai-responses-model-provider.js";
 import { createDefaultConfig, resolveConfig } from "../../src/application/config/resolver.js";
 import type { ConfigPatch } from "../../src/application/config/schema.js";
-import { createProviderRuntime, type ProviderRuntime } from "../../src/cli/provider-runtime.js";
+import { createProviderRuntime, type OpenAiResponsesClientOptions, type ProviderRuntime } from "../../src/cli/provider-runtime.js";
 import type { ToolDefinition } from "../../src/application/tools/tool-registry.js";
 import { createToolCallIntentV1 } from "../../src/domain/canonical-intent.js";
 import { samplingStepId, threadId, toolCallId, turnId } from "../../src/domain/model.js";
@@ -66,6 +66,21 @@ function deepseekWebSearchInput() {
   return { ...base, environment: { DEEPSEEK_API_KEY: secret } };
 }
 
+function tokenlinkHostedInput() {
+  return runtimeInput({
+    model: { provider: "tokenlink", id: "hy4" },
+    providers: {
+      tokenlink: {
+        kind: "openai-responses",
+        baseUrl: "https://tokenlink.woa.com/openapi/v1",
+        credential: { env: "TOKENLINK_API_KEY" },
+        models: [{ id: "hy4" }, { id: "hy4-flash" }],
+        webSearch: { mode: "hosted" },
+      },
+    },
+  });
+}
+
 function credentialSource(): CredentialProvider {
   return {
     status: vi.fn(() => ({ source: "injected", status: "available", keychain: "unavailable" }) as const),
@@ -74,7 +89,7 @@ function credentialSource(): CredentialProvider {
 }
 
 function clientFactory() {
-  return vi.fn((_credentials: CredentialProvider): OpenAiResponsesStreamClient => ({
+  return vi.fn((_credentials: CredentialProvider, _options?: OpenAiResponsesClientOptions): OpenAiResponsesStreamClient => ({
     async stream() {
       return { status: 200, requestId: null, retryAfterMs: null, events: (async function* () {})() };
     },
@@ -189,6 +204,49 @@ describe("createProviderRuntime", () => {
     expect(names).toContain("web_fetch");
     expect(enabled.tools.snapshot().resolve("web_search")).toMatchObject({ sideEffect: "read", backend: { kind: "web-search" } });
     expect(enabled.tools.snapshot().resolve("web_fetch")).toMatchObject({ sideEffect: "read", backend: { kind: "web-search" } });
+  });
+
+  it("enables hosted web_search for a hosted openai-responses provider only when --allow-web-search is granted", async () => {
+    const input = tokenlinkHostedInput();
+    const hostedSeam = clientFactory();
+    const hosted = await createProviderRuntime({
+      ...input,
+      allowWebSearch: true,
+      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: hostedSeam },
+    });
+    expect(hostedSeam).toHaveBeenCalledTimes(1);
+    expect(hostedSeam.mock.calls[0]?.[1]).toEqual({ hostedWebSearch: true });
+    const names = hosted.tools.snapshot().entries.map((entry) => entry.name);
+    expect(names).not.toContain("web_search");
+    expect(names).not.toContain("web_fetch");
+
+    const disabledSeam = clientFactory();
+    await createProviderRuntime({
+      ...input,
+      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: disabledSeam },
+    });
+    expect(disabledSeam).toHaveBeenCalledTimes(1);
+    expect(disabledSeam.mock.calls[0]?.[1]).toEqual({ hostedWebSearch: false });
+  });
+
+  it("rejects --allow-web-search for an openai-responses provider without declared hosted web search", async () => {
+    const input = runtimeInput({
+      model: { provider: "tokenlink", id: "hy4" },
+      providers: {
+        tokenlink: {
+          kind: "openai-responses",
+          baseUrl: "https://tokenlink.woa.com/openapi/v1",
+          credential: { env: "TOKENLINK_API_KEY" },
+          models: [{ id: "hy4" }],
+        },
+      },
+    });
+    await expectFailure(createProviderRuntime({
+      ...input,
+      allowWebSearch: true,
+      environment: { TOKENLINK_API_KEY: secret },
+      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
+    }), { kind: "protocol", code: "web_search_unavailable_for_provider", requestId: null });
   });
 
   it("rejects --allow-web-search for a non-deepseek provider with a readable error", async () => {
@@ -540,6 +598,47 @@ describe("createProviderRuntime", () => {
       expect(body.tools.map(({ name }) => name)).toEqual(["list_files", "read_file", "read_user_content", "search_text"]);
     }
     assertNoState(input);
+  });
+
+  it("passes hosted web_search to a provider selected through resolveModelProvider", async () => {
+    const input = runtimeInput({
+      model: { provider: "deepseek", id: "deepseek-chat" },
+      providers: {
+        deepseek: {
+          kind: "openai-chat",
+          baseUrl: "https://api.deepseek.example/v1",
+          credential: { env: "DEEPSEEK_API_KEY" },
+          models: [{ id: "deepseek-chat" }],
+        },
+        tokenlink: {
+          kind: "openai-responses",
+          baseUrl: "https://tokenlink.woa.com/openapi/v1",
+          credential: { env: "TOKENLINK_API_KEY" },
+          models: [{ id: "hy4" }],
+          webSearch: { mode: "hosted" },
+        },
+        plain: {
+          kind: "openai-responses",
+          baseUrl: "https://example.invalid/v1",
+          credential: { env: "PLAIN_API_KEY" },
+          models: [{ id: "plain-model" }],
+        },
+      },
+    });
+    const createOpenAiStreamClient = clientFactory();
+    const runtime = await createProviderRuntime({
+      ...input,
+      allowWebSearch: true,
+      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient },
+    });
+    expect(runtime.tools.snapshot().entries.map((entry) => entry.name)).toEqual(expect.arrayContaining(["web_search", "web_fetch"]));
+
+    const tokenlink = await runtime.resolveModelProvider({ provider: "tokenlink", id: "hy4" });
+    expect(tokenlink.id).toBe("openai");
+    expect(createOpenAiStreamClient.mock.calls[0]?.[1]).toEqual({ hostedWebSearch: true });
+
+    await runtime.resolveModelProvider({ provider: "plain", id: "plain-model" });
+    expect(createOpenAiStreamClient.mock.calls[1]?.[1]).toEqual({ hostedWebSearch: false });
   });
 
   it("builds a provider for a Turn that selects another model", async () => {
