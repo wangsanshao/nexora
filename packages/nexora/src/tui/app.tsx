@@ -74,6 +74,7 @@ import {
   type ComposerMouseOptions,
   type ComposerState,
 } from "./composer.js";
+import { composerSuggestion } from "./composer-suggestions.js";
 import { createTheme, diffTone, runningFrame, type TuiTheme, type TuiTone } from "./theme.js";
 import { wrapOsc8 } from "./linkify.js";
 import {
@@ -536,9 +537,15 @@ function displayRowOuterProps(
   };
 }
 
+/** Placeholder shown in an empty idle composer; shared with render tests. */
+export const COMPOSER_PLACEHOLDER_IDLE = "Ask nexora anything · @ reference resources · / commands & skills";
+
+/** Placeholder shown in an empty composer while a Turn is running. */
+export const COMPOSER_PLACEHOLDER_RUNNING = "working…";
+
 /** Placeholder hint shown in an empty composer. */
-function composerPlaceholder(running: boolean): string {
-  return running ? "working…" : "Ask nexora to do anything…";
+export function composerPlaceholder(running: boolean): string {
+  return running ? COMPOSER_PLACEHOLDER_RUNNING : COMPOSER_PLACEHOLDER_IDLE;
 }
 
 /**
@@ -546,7 +553,8 @@ function composerPlaceholder(running: boolean): string {
  * line carries the `> ` prompt and an empty composer shows the cursor glyph plus
  * the placeholder hint. The border (2 rows) is added by the caller; here we only
  * count content wrapped at the inner width (columns minus the 2 border columns
- * and the 2 `paddingX` columns).
+ * and the 2 `paddingX` columns). A ghost suggestion suffix joins the last line
+ * so long candidates stay inside the viewport budget too.
  */
 function composerContentRows(
   composer: ComposerState,
@@ -554,11 +562,18 @@ function composerContentRows(
   columns: number,
   modalOpen: boolean,
   running: boolean,
+  ghostSuffix: string,
 ): number {
   const contentWidth = Math.max(1, columns - 4);
-  const lines = composer.text.length === 0
-    ? [`> ${cursorGlyph}${modalOpen ? "" : ` ${composerPlaceholder(running)}`}`]
-    : composerLines(composer, cursorGlyph).map((line, index) => (index === 0 ? `> ${line}` : line));
+  let lines: readonly string[];
+  if (composer.text.length === 0) {
+    lines = [`> ${cursorGlyph}${modalOpen ? "" : ` ${composerPlaceholder(running)}`}`];
+  } else {
+    const rendered = composerLines(composer, cursorGlyph).map((line, index) => (index === 0 ? `> ${line}` : line));
+    lines = ghostSuffix.length === 0
+      ? rendered
+      : [...rendered.slice(0, -1), `${rendered[rendered.length - 1] ?? ""}${ghostSuffix}`];
+  }
   return lines.reduce((sum, line) => sum + wrappedLineCount(line, contentWidth), 0);
 }
 
@@ -596,6 +611,7 @@ function chromeRowCount(
   usageLine: string | null,
   compactionLine: string | null,
   mentionChromeRows: number,
+  composerGhost: string,
 ): number {
   let chromeRows = 2; // header + separator
   if (view.notice !== null) chromeRows += 1;
@@ -610,7 +626,7 @@ function chromeRowCount(
   else if (view.permissionsPicker !== null) chromeRows += 2 + Math.max(1, view.permissionsPicker.items.length);
   else if (view.picker !== null) chromeRows += view.picker.items.length + 2;
   // Composer: a bordered box (2 rows) plus its wrapped content.
-  chromeRows += 2 + composerContentRows(composer, composerCursorGlyph, columns, modalOpen, view.running);
+  chromeRows += 2 + composerContentRows(composer, composerCursorGlyph, columns, modalOpen, view.running, composerGhost);
   if (suggestions.length > 0) {
     chromeRows += formatSlashRows(suggestions, slashIndex, columns).length;
     if (formatSlashFooter(suggestions.length, slashIndex, columns) !== null) chromeRows += 1;
@@ -689,6 +705,9 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const [slashState, setSlashState] = useState<{ readonly text: string; readonly index: number; readonly dismissed: boolean }>(
     { text: "", index: 0, dismissed: false },
   );
+  // Esc hides the ghost suggestion for the current draft; any edit or cursor
+  // move changes the key and recomputes it.
+  const [suggestionDismissedKey, setSuggestionDismissedKey] = useState("");
   const overlayOpen = view.modelPicker !== null || picker !== null || view.approval !== null || view.help !== null || view.mcpPanel !== null || view.skillPicker !== null || view.commandPicker !== null || view.rulePanel !== null || view.permissionsPicker !== null;
   const modalOpen = overlayOpen || view.toolFocus.active;
 
@@ -727,6 +746,22 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const mentionIndex = mentionState.key === mentionKeyBase
     ? Math.min(mentionState.index, Math.max(0, mentionItems.length - 1))
     : 0;
+  const suggestionKey = `${composer.text}\u0000${composer.cursor}`;
+  const activeSuggestion = !modalOpen
+    && suggestions.length === 0
+    && !mentionActive
+    && suggestionDismissedKey !== suggestionKey
+    && composer.text.length > 0
+    ? composerSuggestion(composer, { history: session.inputHistoryEntries?.() ?? [] })
+    : null;
+  const ghostSuggestion = activeSuggestion !== null && activeSuggestion.ghost.length > 0
+    ? activeSuggestion
+    : null;
+
+  useEffect(() => {
+    setSuggestionDismissedKey((current) => (current === "" ? current : ""));
+  }, [suggestionKey]);
+
   const selectMentionItem = (item: MentionFile): void => {
     if (activeTrigger === null) return;
     setComposer(applyMentionChoice(composer, activeTrigger, item));
@@ -1185,6 +1220,16 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
         return;
       }
     }
+    if (key.escape && activeSuggestion !== null) {
+      setSuggestionDismissedKey(suggestionKey);
+      return;
+    }
+    if (key.tab && !key.shift && activeSuggestion !== null) {
+      // Accepting fills the complete candidate (multi-line included) and never
+      // submits; ghost text alone never enters the composer before Tab.
+      setComposer(fromText(activeSuggestion.text));
+      return;
+    }
     // Shift+Enter (kitty keyboard protocol) and Ctrl+J insert a newline rather
     // than submitting, matching the industry composer convention.
     if ((key.shift && key.return) || input === "\n") {
@@ -1527,6 +1572,10 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   const borderState = composerBorderState(view.approval !== null, modalOpen);
   const composerBorderTone: TuiTone = borderState === "approval" ? "warning" : borderState === "unfocused" ? "muted" : theme.tone.header;
   const composerCursorGlyph = modalOpen ? "" : cursorGlyph(now(), theme.color);
+  const composerGhost = ghostSuggestion?.ghost ?? "";
+  const composerRenderLines = composerText.length === 0
+    ? []
+    : composerSelectionLines(composer, composerCursorGlyph);
 
   // Viewport budgeting: expand every entry into display rows once and slice
   // that row array for the window of rows left after fixed chrome. Offset 0
@@ -1538,7 +1587,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   // indicator; the transcript wraps one column earlier so the two stay aligned.
   const showScrollbar = view.entries.length > 1;
   const transcriptColumns = showScrollbar ? Math.max(1, columns - 1) : columns;
-  const chromeRows = chromeRowCount(view, composer, composerCursorGlyph, modalOpen, suggestions, slashIndex, columns, usageBar, usageLine, compactionLine, mentionChromeRows);
+  const chromeRows = chromeRowCount(view, composer, composerCursorGlyph, modalOpen, suggestions, slashIndex, columns, usageBar, usageLine, compactionLine, mentionChromeRows, composerGhost);
   const toolFocusActive = view.toolFocus.active;
   const focusedEntryId = view.toolFocus.id;
   const transcriptExpansion = useMemo(
@@ -1658,7 +1707,7 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
   // composer's 1-based content row/col (content starts at terminal col 3 after
   // the border and one-column paddingX).
   const composerContentWidth = Math.max(1, columns - 4);
-  const composerRowCount = composerContentRows(composer, composerCursorGlyph, columns, modalOpen, view.running);
+  const composerRowCount = composerContentRows(composer, composerCursorGlyph, columns, modalOpen, view.running, composerGhost);
   const composerMouseOptions: ComposerMouseOptions = {
     columns: composerContentWidth,
     cursorGlyphWidth: displayWidth(composerCursorGlyph),
@@ -1998,12 +2047,15 @@ export function TuiApp({ session, onExit, onReady, columns: fixedColumns, status
           </Text>
         ) : (
           <Box flexDirection="column">
-            {composerSelectionLines(composer, composerCursorGlyph).map((line, index) => (
+            {composerRenderLines.map((line, index) => (
               <Text key={index}>
                 {index === 0 ? "> " : ""}
                 {line.segments.map((segment, segmentIndex) => (segment.selected
                   ? <Text key={`composer-seg-${index}-${segmentIndex}`} inverse>{segment.text}</Text>
                   : segment.text))}
+                {index === composerRenderLines.length - 1 && ghostSuggestion !== null ? (
+                  <Text {...paint(theme, "muted")} dimColor>{ghostSuggestion.ghost}</Text>
+                ) : null}
               </Text>
             ))}
           </Box>

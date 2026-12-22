@@ -11,6 +11,7 @@ import { createFakeReadFileTool } from "../../src/application/tools/fake-tools.j
 import { ToolRegistry } from "../../src/application/tools/tool-registry.js";
 import { threadId } from "../../src/domain/model.js";
 import type { ModelProvider, ModelRequest, ModelStreamEvent } from "../../src/ports/model-provider.js";
+import { COMPOSER_PLACEHOLDER_IDLE } from "../../src/tui/app.js";
 import { installCodexPromptSamples } from "../fixtures/command-home.js";
 import { renderScreen, stripAnsi } from "./render-harness.js";
 
@@ -235,7 +236,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
       await harness.waitFor((clean) => clean.includes("─".repeat(78)), "the 80-column frame");
       expect(harness.clean()).toContain("nexora v");
       expect(harness.clean()).toContain("thread-tui-");
-      expect(harness.clean()).toContain("Ask nexora to do anything");
+      expect(harness.clean()).toContain(COMPOSER_PLACEHOLDER_IDLE);
       expect(harness.clean()).toContain("ready · scripted-chat · Enter sends");
       expect(harness.raw()).toContain("\u001b[?25l");
       // The TUI owns a private screen so scrollback can not offset Ink's repaints.

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { render } from "ink-testing-library";
 
-import { TuiApp, type TuiSessionPort } from "../../src/tui/app.js";
+import { COMPOSER_PLACEHOLDER_IDLE, TuiApp, type TuiSessionPort } from "../../src/tui/app.js";
 import type { TuiCommandPickerItem, TuiSessionView } from "../../src/tui/session.js";
 import { slashCommands, type SlashCommand } from "../../src/tui/slash-commands.js";
 import { displayWidth } from "../../src/tui/status.js";
@@ -234,7 +234,7 @@ describe("custom commands in the composer", () => {
     await flush();
     expect(session.runs).toEqual(["/review 12"]);
     // Sent: the composer is empty and the command, not the raw line, was handed over.
-    expect(app.lastFrame()).toContain("Ask nexora to do anything");
+    expect(app.lastFrame()).toContain(COMPOSER_PLACEHOLDER_IDLE);
     expect(session.submissions).toEqual([]);
     app.unmount();
   });
@@ -420,7 +420,7 @@ describe("the /commands picker", () => {
     await flush();
     const frame = app.lastFrame() ?? "";
     expect(frame).not.toContain("commands · 2 available");
-    expect(frame).toContain("Ask nexora to do anything");
+    expect(frame).toContain(COMPOSER_PLACEHOLDER_IDLE);
     expect(session.runs).toEqual([]);
     expect(session.submissions).toEqual([]);
     app.unmount();

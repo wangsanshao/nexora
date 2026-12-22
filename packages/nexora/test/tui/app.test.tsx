@@ -3,8 +3,15 @@ import { getEventListeners } from "node:events";
 import { render } from "ink-testing-library";
 import { render as renderInk } from "ink";
 
-import { renderTui, TuiApp, type TuiSessionPort } from "../../src/tui/app.js";
-import { CURSOR_BLINK_HALF_PERIOD_MS } from "../../src/tui/composer.js";
+import {
+  COMPOSER_PLACEHOLDER_IDLE,
+  COMPOSER_PLACEHOLDER_RUNNING,
+  renderTui,
+  TuiApp,
+  wrappedLineCount,
+  type TuiSessionPort,
+} from "../../src/tui/app.js";
+import { CURSOR_BLINK_HALF_PERIOD_MS, CURSOR_BLOCK } from "../../src/tui/composer.js";
 import type { TuiSessionView, TuiPermissionTier, TuiRuleSummary, TuiSkillSummary } from "../../src/tui/session.js";
 import type { TuiMcpServerSummary } from "../../src/tui/mcp-panel.js";
 import type { TuiApprovalRequest } from "../../src/tui/approval-controller.js";
@@ -1437,22 +1444,60 @@ describe("TuiApp", () => {
       expect(stripAnsi(stdout.frames.at(-1) ?? "")).toContain("nexora · thread-tui-1");
     });
 
-    it("shows a placeholder when idle and no placeholder once typing", () => {
-      const idle = renderTerminal(baseView(), 100).stdout;
-      expect(stripAnsi(idle.frames.at(-1) ?? "")).toContain("Ask nexora to do anything");
+    it("shows the idle placeholder, the running placeholder and hides the placeholder once typing", async () => {
+      const idleRender = renderTerminal(baseView(), 100);
+      expect(stripAnsi(idleRender.stdout.frames.at(-1) ?? "")).toContain(COMPOSER_PLACEHOLDER_IDLE);
+      idleRender.instance.unmount();
       const running = renderTerminal(baseView({ running: true }), 100).stdout;
-      expect(stripAnsi(running.frames.at(-1) ?? "")).toContain("working…");
+      expect(stripAnsi(running.frames.at(-1) ?? "")).toContain(COMPOSER_PLACEHOLDER_RUNNING);
+
+      const session = new FakeSession(baseView());
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+      expect(app.lastFrame()).toContain(COMPOSER_PLACEHOLDER_IDLE);
+      app.stdin.write("x");
+      await flush();
+      expect(app.lastFrame()).not.toContain(COMPOSER_PLACEHOLDER_IDLE);
+      expect(app.lastFrame()).toContain("> x");
+      app.unmount();
+    });
+
+    it("counts wrapped placeholder rows in chrome metrics on a narrow terminal", async () => {
+      const session = new FakeSession(baseView());
+      const stdout = new FakeStdout(24);
+      const stdin = new FakeStdin();
+      const frames: TuiFrameMetrics[] = [];
+      const diagnostics: TuiRenderDiagnostics = {
+        config: () => undefined,
+        frame: (metrics) => { frames.push(metrics); },
+        resize: () => undefined,
+      };
+      const instance = renderInk(
+        <TuiApp session={session} onExit={() => undefined} diagnostics={diagnostics} />,
+        {
+          exitOnCtrlC: false,
+          interactive: true,
+          patchConsole: false,
+          stdin: stdin as unknown as NodeJS.ReadStream,
+          stdout: stdout as unknown as NodeJS.WriteStream,
+          stderr: new FakeStdout(24) as unknown as NodeJS.WriteStream,
+        },
+      );
+      await waitForFrame(() => frames.length > 0);
+      const placeholderRows = wrappedLineCount(`> ${CURSOR_BLOCK} ${COMPOSER_PLACEHOLDER_IDLE}`, 24 - 4);
+      expect(placeholderRows).toBeGreaterThan(1);
+      expect(frames.at(-1)!.chromeRows).toBe(8 + placeholderRows);
+      instance.unmount();
     });
 
     it("shows the cursor block in the empty composer (no colour = steady)", () => {
       const frame = stripAnsi(renderTerminal(baseView(), 100).stdout.frames.at(-1) ?? "");
-      expect(frame).toContain("> ▌ Ask nexora to do anything");
+      expect(frame).toContain(`> ▌ ${COMPOSER_PLACEHOLDER_IDLE}`);
     });
 
     it("hides the cursor and placeholder while a modal owns the keyboard", () => {
       const view = baseView({ approval: { title: "approval · apply_patch (write)", target: "src/a.ts" } as TuiApprovalRequest });
       const frame = stripAnsi(renderTerminal(view, 100).stdout.frames.at(-1) ?? "");
-      expect(frame).not.toContain("Ask nexora to do anything");
+      expect(frame).not.toContain(COMPOSER_PLACEHOLDER_IDLE);
       expect(frame).not.toContain("▌");
     });
   });
@@ -2248,6 +2293,188 @@ describe("TuiApp", () => {
     });
   });
 
+  describe("composer suggestions (ghost candidates)", () => {
+    const up = "\u001b[A";
+    const down = "\u001b[B";
+    const tab = "\t";
+
+    it("shows the ghost suffix and Tab fills the full candidate without submitting", async () => {
+      const session = new FakeSession(baseView());
+      session.historyEntries.push("hello world");
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("hel");
+      await flush();
+      let frame = stripAnsi(app.lastFrame() ?? "");
+      expect(frame).toContain("> hel▌lo world");
+      expect(session.submissions).toEqual([]);
+
+      app.stdin.write(tab);
+      await flush();
+      frame = stripAnsi(app.lastFrame() ?? "");
+      expect(frame).toContain("> hello world▌");
+      expect(frame).not.toContain("world▌lo world");
+      expect(session.submissions).toEqual([]);
+
+      app.stdin.write("\r");
+      await flush();
+      expect(session.submissions).toEqual(["hello world"]);
+      app.unmount();
+    });
+
+    it("submits only the typed prefix on Enter, never the ghost suffix", async () => {
+      const session = new FakeSession(baseView());
+      session.historyEntries.push("hello world");
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("hel");
+      await flush();
+      expect(stripAnsi(app.lastFrame() ?? "")).toContain("> hel▌lo world");
+      app.stdin.write("\r");
+      await flush();
+      expect(session.submissions).toEqual(["hel"]);
+      app.unmount();
+    });
+
+    it("accepts a multi-line candidate in full on Tab while showing a single-line ghost", async () => {
+      const session = new FakeSession(baseView());
+      session.historyEntries.push("line one\nline two");
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("lin");
+      await flush();
+      let frame = stripAnsi(app.lastFrame() ?? "");
+      expect(frame).toContain("> lin▌e one");
+      expect(frame).not.toContain("▌e one\n");
+
+      app.stdin.write(tab);
+      await flush();
+      frame = stripAnsi(app.lastFrame() ?? "");
+      expect(frame).toContain("> line one");
+      expect(frame).toContain("line two▌");
+      expect(session.submissions).toEqual([]);
+      app.unmount();
+    });
+
+    it("hides the ghost on Esc and recomputes it after editing or cursor movement", async () => {
+      const session = new FakeSession(baseView());
+      session.historyEntries.push("hello world");
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("hel");
+      await flush();
+      expect(stripAnsi(app.lastFrame() ?? "")).toContain("> hel▌lo world");
+      app.stdin.write("\u001b");
+      await flush();
+      let frame = stripAnsi(app.lastFrame() ?? "");
+      expect(frame).toContain("> hel▌");
+      expect(frame).not.toContain("lo world");
+
+      app.stdin.write("l");
+      await flush();
+      frame = stripAnsi(app.lastFrame() ?? "");
+      expect(frame).toContain("> hell▌o world");
+
+      app.stdin.write("\u001b");
+      await flush();
+      expect(stripAnsi(app.lastFrame() ?? "")).not.toContain("lo world");
+      app.stdin.write("\u001b[D"); // left: cursor leaves the end
+      await flush();
+      app.stdin.write("\u001b[C"); // right: cursor returns to the end
+      await flush();
+      expect(stripAnsi(app.lastFrame() ?? "")).toContain("> hell▌o world");
+      app.unmount();
+    });
+
+    it("keeps slash candidate Tab completion and hides the ghost while slash candidates are open", async () => {
+      const session = new FakeSession(baseView());
+      session.historyEntries.push("/model foo");
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("/mo");
+      await flush();
+      let frame = stripAnsi(app.lastFrame() ?? "");
+      expect(frame).toContain("> /model");
+      expect(frame).not.toContain("del foo");
+
+      app.stdin.write(tab);
+      await flush();
+      frame = stripAnsi(app.lastFrame() ?? "");
+      expect(frame).toContain("> /model ▌");
+      expect(frame).not.toContain("> /model foo▌");
+      expect(session.submissions).toEqual([]);
+      app.unmount();
+    });
+
+    it("keeps Shift+Tab bound to bypass when a ghost candidate is visible", async () => {
+      const session = new FakeSession(baseView());
+      session.historyEntries.push("hello world");
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("hel");
+      await flush();
+      app.stdin.write("\u001b[Z");
+      await flush();
+      expect(session.bypassToggles).toBe(1);
+      expect(session.view().bypass).toBe(true);
+      expect(session.submissions).toEqual([]);
+      expect(stripAnsi(app.lastFrame() ?? "")).toContain("> hel▌lo world");
+      app.unmount();
+    });
+
+    it("leaves Up/Down history recall unchanged while a ghost is visible", async () => {
+      const session = new FakeSession(baseView());
+      session.historyEntries.push("first prompt", "hello world");
+      const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+      app.stdin.write("hel");
+      await flush();
+      expect(stripAnsi(app.lastFrame() ?? "")).toContain("> hel▌lo world");
+
+      app.stdin.write(up);
+      await flush();
+      expect(stripAnsi(app.lastFrame() ?? "")).toContain("> hello world▌");
+      expect(stripAnsi(app.lastFrame() ?? "")).not.toContain("world▌lo");
+
+      app.stdin.write(down);
+      await flush();
+      expect(stripAnsi(app.lastFrame() ?? "")).toContain("> hel▌lo world");
+      expect(session.submissions).toEqual([]);
+      app.unmount();
+    });
+
+    it("wraps a long ghost candidate on a narrow terminal without overflowing the frame", async () => {
+      const session = new FakeSession(baseView());
+      session.historyEntries.push(`hola ${"mundo ".repeat(40).trim()}`);
+      const stdout = new FakeStdout(32);
+      stdout.rows = 24;
+      const stdin = new FakeStdin();
+      const instance = renderInk(
+        <TuiApp session={session} onExit={() => undefined} />,
+        {
+          debug: true,
+          exitOnCtrlC: false,
+          interactive: true,
+          patchConsole: false,
+          stdin: stdin as unknown as NodeJS.ReadStream,
+          stdout: stdout as unknown as NodeJS.WriteStream,
+          stderr: new FakeStdout(32) as unknown as NodeJS.WriteStream,
+        },
+      );
+      await waitForFrame(() => stdout.frames.length > 0);
+      await flush();
+      stdin.feed("hola ");
+      await waitForFrame(() => stdout.lastFrame().includes("mundo"));
+      await flush();
+      const frame = stdout.lastFrame();
+      expect(frame).toContain("hola");
+      expect(frame).toContain("mundo");
+      expect(frame.replace(/\n$/u, "").split("\n").length).toBeLessThanOrEqual(24);
+      for (const line of frame.split("\n")) expect(displayWidth(line)).toBeLessThanOrEqual(32);
+      expect(stdout.frames.some((raw) => raw.includes("\u001b[2J\u001b[3J\u001b[H"))).toBe(false);
+      instance.unmount();
+    });
+  });
   describe("composer selection and right-click copy", () => {
     const shiftLeft = "\u001b[1;2D";
     const shiftRight = "\u001b[1;2C";
@@ -2878,7 +3105,7 @@ describe("TuiApp", () => {
       await flush();
       expect(session.updateRuns).toBe(1);
       expect(session.submissions).toEqual([]);
-      expect(app.lastFrame()).toContain("Ask nexora to do anything");
+      expect(app.lastFrame()).toContain(COMPOSER_PLACEHOLDER_IDLE);
       expect(app.lastFrame()).toContain("! Updated to 9.9.9 — restart nexora to use it");
       app.unmount();
     });
