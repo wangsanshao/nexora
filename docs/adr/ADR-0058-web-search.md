@@ -59,7 +59,7 @@ resolveWebSearch(当前 provider, 配置):
 | `openai`（openai-responses） | OpenAI `web_search` | server-side tool |
 | `anthropic`（anthropic-messages） | Claude `web_search` | server-side tool |
 | `deepseek`（openai-chat） | DeepSeek Search/Fetch API | 主动 API |
-| `tokenlink`（openai-responses） | 待确认腾讯混元是否提供搜索，否则走兜底 | 待定 |
+| `tokenlink`（openai-responses） | Tokenlink hosted `web_search`（已确认，需 provider 配置 `webSearch.mode = "hosted"`） | server-side tool |
 | 未来 glm/step/qwen/本地模型 | 对应厂商 API 或兜底 | 主动 API / 兜底 |
 
 ### 4. 厂商原生搜索清单（2026-12-21 复核）
@@ -138,6 +138,7 @@ resolveWebSearch(当前 provider, 配置):
 - **开关**：`--allow-web-search` 为出站确认，可由 CLI flag 给出或由用户配置持久化（`allowWebSearch: true`，类比 `allowMcpNetwork`）；项目配置不能授予（`CONFIG_POLICY_VIOLATION`）。
 - **安全**：URL 约束（http/https、无内嵌凭据）、内容上限（正文/摘要截断）、来源标注（`[source: url]` / URL 回显）、成本上限（每轮 search≤5 / fetch≤10）、redaction（网页内容不进日志/遥测/公开 JSONL）。
 - **路由**：`resolveWebSearch` 一期简化为「deepseek provider → DeepSeek 后端」，其余 provider 报可读错误 `web_search_unavailable_for_provider`。
+- **tokenlink hosted server-side 接入（2026-12-22）**：`tokenlink`（hy4 / hy4-flash）在 provider 配置 `webSearch: { mode: "hosted" }` 后，开启 `--allow-web-search` / 用户配置 `allowWebSearch: true` 时向响应请求的 `tools` 追加 `{"type":"web_search"}`，不注册本地 `web_search` / `web_fetch` 工具；未声明 hosted 的其他 provider 仍报 `web_search_unavailable_for_provider`。待确认/限制：非流式暂未返回 `annotations`（来源靠正文链接）；`search_source` / `search_context_size` 暂不透传；Phase 1 不支持 `web_fetch`；费用按 TokenHub 口径约 7/12 元/千次（需网关确认）；后续基于 `usage.tool_usage.web_search_call` 做预算控制与可观测性。
 - **contract tests**：`web-search-tool.test.ts` / `web-fetch-tool.test.ts` / `provider-runtime.test.ts` 覆盖路由选择、URL 约束、次数上限、来源标注与错误码映射，全部不真联网。
 - **全量调研（2026-12-21）**：`docs/spikes/web-search-vendors.md` 逐家核对官方文档，给出总表、A 类主动 API 优先顺序（Kimi、GLM → StepFun/Perplexity/Microsoft Web IQ）、B 类 server-side tool 排期（OpenAI、Anthropic → xAI、MiniMax、Qwen → Gemini；Mistral 暂缓）与不推荐接入项。
 
@@ -147,5 +148,6 @@ resolveWebSearch(当前 provider, 配置):
 
 - 某厂商的搜索 API 形态/计费变化（尤其是 server-side tool 的声明格式）。
 - 新增 provider 时评估其搜索能力，决定归入「厂商原生」还是「兜底」。
-- tokenlink（腾讯混元）确认是否提供搜索 API。
+- tokenlink（腾讯混元）网关搜索能力/计费变化（已确认 hosted `web_search`，见下条）。
+- tokenlink hosted 搜索的 citations/annotations 返回、`search_source` / `search_context_size` 透传、计费口径（TokenHub 约 7/12 元/千次）与 `web_fetch` 缺失是否需要 Phase 2 补齐。
 - 浏览器自动化（browser use）需求出现时，独立 ADR。
