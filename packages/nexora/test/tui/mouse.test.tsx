@@ -339,11 +339,12 @@ describe("TuiApp mouse drag selection", () => {
 
   it("reserves the scrollbar column when mapping wrapped rows", async () => {
     // With two entries a one-column scrollbar shows, so content wraps at 9
-    // columns: row 1 is `  0123456`, row 2 starts with `7`.
+    // columns: row 1 is `  0123456`, row 2 starts with `7`. A taller terminal
+    // keeps that transcript visible while the wrapped placeholder fills chrome.
     const app = await mountMouseApp([
       agent("a", "0123456789"),
       agent("b", "x"),
-    ], { columns: 10 });
+    ], { columns: 10, rows: 40 });
     try {
       app.stdin.feed("\u001b[<0;1;4M");
       app.stdin.feed("\u001b[<0;1;4m");

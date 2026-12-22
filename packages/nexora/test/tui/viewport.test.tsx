@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { render as renderInk } from "ink";
 
-import { TuiApp, entryLineCount, wrappedLineCount } from "../../src/tui/app.js";
+import { COMPOSER_PLACEHOLDER_IDLE, TuiApp, entryLineCount, wrappedLineCount } from "../../src/tui/app.js";
 import {
   expandTranscriptRows,
   formatHiddenHint,
@@ -425,7 +425,7 @@ describe("transcript viewport virtualization", () => {
     // the composer/status footer remain below it.
     const content = stripAnsi(stdout.frames.find((frame) => stripAnsi(frame).includes("message-1")) ?? "");
     expect(content).toContain("message-1");
-    expect(content).toContain("Ask nexora");
+    expect(content).toContain(COMPOSER_PLACEHOLDER_IDLE);
 
     instance.unmount();
     await instance.waitUntilExit();

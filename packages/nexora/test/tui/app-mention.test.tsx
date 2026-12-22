@@ -94,7 +94,12 @@ class MentionFakeSession implements TuiSessionPort {
   readonly submissions: string[] = [];
   readonly attached: string[] = [];
   readonly notices: string[] = [];
+  readonly historyEntries: string[] = [];
   constructor(private readonly root: string) {}
+
+  inputHistoryEntries(): readonly string[] {
+    return [...this.historyEntries];
+  }
 
   mentionRoot(): string {
     return this.root;
@@ -217,6 +222,32 @@ describe("composer @ mention picker", () => {
     app.stdin.write(enter);
     await flush();
     expect(session.submissions).toEqual(["@src/lib/util.ts"]);
+    app.unmount();
+  });
+
+  it("keeps mention Tab completion and hides history ghosts while the mention picker is open", async () => {
+    const root = projectRoot();
+    const session = new MentionFakeSession(root);
+    session.historyEntries.push("@src/app.ts extra history suffix");
+    const app = render(<TuiApp session={session} onExit={() => undefined} />);
+
+    app.stdin.write("@src/");
+    await flush();
+    let frame = app.lastFrame() ?? "";
+    expect(frame).toContain("Enter attach/insert");
+    expect(frame).not.toContain("extra history suffix");
+    expect(frame).not.toContain("@src/▌app.ts");
+
+    app.stdin.write(tab);
+    await flush();
+    frame = app.lastFrame() ?? "";
+    expect(frame).toContain("> @src/app.ts");
+    expect(frame).not.toContain("> @src/app.ts extra");
+    expect(session.attached).toEqual([]);
+
+    app.stdin.write(enter);
+    await flush();
+    expect(session.submissions).toEqual(["@src/app.ts"]);
     app.unmount();
   });
 
