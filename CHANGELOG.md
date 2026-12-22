@@ -4,7 +4,7 @@
 
 > 说明：`docs/CHANGELOG.md` 是阶段 6/7 的**批次流水账**（按阶段分组，不含发布版本号），保留为开发过程历史；本文件只记录对外发布版本（npm `@nexora-codeworks/nexora-code`）的用户可见变更。
 
-## [Unreleased]
+## [0.0.1-beta.4] - 2026-12-22
 
 ### Added
 
