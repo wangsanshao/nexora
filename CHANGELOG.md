@@ -4,6 +4,17 @@
 
 > 说明：`docs/CHANGELOG.md` 是阶段 6/7 的**批次流水账**（按阶段分组，不含发布版本号），保留为开发过程历史；本文件只记录对外发布版本（npm `@nexora-codeworks/nexora-code`）的用户可见变更。
 
+## [Unreleased]
+
+### Added
+
+- **联网搜索（tokenlink hosted server-side）**：`tokenlink` provider（hy4 / hy4-flash）新增可选的 `webSearch: { "mode": "hosted" }` 配置；开启 `--allow-web-search` 或用户配置 `allowWebSearch: true` 后，请求 `tools` 追加 `{"type":"web_search"}`，由服务端执行搜索，复用 `TOKENLINK_API_KEY`。hosted 模式不注册本地 `web_search`/`web_fetch`，Phase 1 不支持 `web_fetch`；未声明 hosted 的 provider 仍返回 `web_search_unavailable_for_provider`。
+  - 已知限制：非流式响应暂未返回 `annotations`（来源依赖正文链接），`search_source`/`search_context_size` 暂不透传；费用按 TokenHub 口径约 7/12 元/千次（以网关确认为准），可用 `usage.tool_usage.web_search_call` 观测调用次数。
+
+### Changed
+
+- 更新 `--allow-web-search` 帮助文案、`docs/USER_GUIDE.md`、`README.md` 与 ADR-0058，说明按 provider 路由（deepseek 主动 API / tokenlink hosted server-side）及限制与费用提示。
+
 ## [0.0.1-beta.3] - 2026-12-21
 
 基于上一版本 `0.0.1-beta.2`（提交 `12d517c`）以来的 69 个提交归纳。

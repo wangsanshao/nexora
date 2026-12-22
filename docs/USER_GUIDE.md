@@ -248,6 +248,7 @@ provider 配置字段：
       "kind": "openai-responses",
       "baseUrl": "https://api.tokenlink.example/v1",
       "credential": { "env": "TOKENLINK_API_KEY" },
+      "webSearch": { "mode": "hosted" },
       "models": [{ "id": "hy4", "contextWindowTokens": 128000 }]
     }
   }
@@ -257,6 +258,7 @@ provider 配置字段：
 - `baseUrl`：必须 `https:`；`http:` 仅限 loopback（`localhost`/`127.0.0.1`/`::1`）；禁止 query/fragment/内嵌凭据。
 - `credential.env`：读该变量的 key（默认 `<PROVIDER>_API_KEY`，如 `DEEPSEEK_API_KEY`）；`credential.keychain` 指定 Keychain 条目（默认 `nexora:<name>`）。
 - `models[]`：可选清单（每 provider 最多 64 个模型），声明 `contextWindowTokens`、`maxOutputTokens`、`capabilities`（只能**收窄** kind 的能力）。不列出的模型 id 仍按 kind 默认能力解析，拼错模型名会以 provider 自己的错误暴露，而不是被配置校验藏起来。
+- `webSearch`：可选，provider 级联网搜索声明；目前支持 `{ "mode": "hosted" }`（如 tokenlink，启用 server-side hosted `web_search`，见 [5.7 联网搜索](#57-联网搜索web_search--web_fetch)）。不声明时该 provider 不启用 hosted 搜索。
 - 内置 provider：不写 `providers` 时，`openai` 指向 `https://api.openai.com/v1`（`openai-responses`）。
 - `config read` 打印 provider 时**不打印 baseUrl**（网关路径常含租户标识）。
 
@@ -275,6 +277,7 @@ provider 配置字段：
 - `--provider <scripted|openai>` 只接受这两个字面量，语义是「怎么到达模型」（scripted 假执行 vs 真实端点），**不是**「选择哪个配置好的 provider」。当 `model` 已经选了 `deepseek` 时，`--provider openai` 不会把它改名成 deepseek。
 - 选配置好的 provider 用 `model.provider`（或 `-c model.provider=...`、Codex 别名 `-c model_provider=...`）。
 - 模型切换从**下一个 Turn** 生效，运行中的 Turn 不受影响。
+- 联网搜索按当前 provider 路由：`deepseek` 走主动 API 的 `web_search`/`web_fetch`；`tokenlink` 需在其 provider 配置声明 `webSearch: { "mode": "hosted" }` 才走服务端 hosted `web_search`（不支持 `web_fetch`）；切到其它未声明 hosted 的 provider 时，开启搜索会报 `web_search_unavailable_for_provider`。
 
 ### 3.5 `config` 子命令
 
@@ -612,7 +615,14 @@ Nexora 是纯 Node 实现，**没有 OS 沙箱**：
 | `web_search` | 在网页索引中发现候选 URL，返回候选 + 标题 + 摘要 | 带来源标注（`[source: url]`）的结果列表 |
 | `web_fetch` | 抓取选中的具体页面（http/https），剥离样式转 Markdown | 带来源标注（URL 回显）的正文 |
 
-一期只有 **DeepSeek 后端**：`web_search`/`web_fetch` 复用模型已有的 `DEEPSEEK_API_KEY` 调 DeepSeek 官方 Search/Fetch API，**无需额外注册或额外 key**。其它 provider 一期报错（见下方错误码）。
+目前支持两条路由：
+
+| provider | 形态 | 暴露的工具 | 凭据 |
+| --- | --- | --- | --- |
+| `deepseek` | 主动 API（DeepSeek 官方 Search/Fetch API） | 本地 tool `web_search` / `web_fetch` | 复用 `DEEPSEEK_API_KEY` |
+| `tokenlink`（hy4 / hy4-flash） | server-side hosted `web_search`（需 provider 配置 `webSearch: { "mode": "hosted" }`） | 不注册本地工具，向模型请求 `tools` 追加 `{"type":"web_search"}`；**不支持 `web_fetch`** | 复用 `TOKENLINK_API_KEY` |
+
+其它 provider（或未声明 `webSearch.mode = "hosted"` 的 tokenlink）开启 `--allow-web-search` 时报 `web_search_unavailable_for_provider`。
 
 **用法**（deepseek 场景）：
 
@@ -638,29 +648,61 @@ export DEEPSEEK_API_KEY=sk-...
 nexora exec --allow-model-network --allow-web-search "查一下最新的 React 19 有哪些破坏性变更"
 ```
 
+**用法**（tokenlink 场景，hosted server-side 搜索）：
+
+```jsonc
+// ~/.nexora/config.jsonc
+{
+  "schemaVersion": 1,
+  "model": { "provider": "tokenlink", "id": "hy4" },
+  "providers": {
+    "tokenlink": {
+      "kind": "openai-responses",
+      "baseUrl": "https://api.tokenlink.example/v1",
+      "credential": { "env": "TOKENLINK_API_KEY" },
+      "webSearch": { "mode": "hosted" },
+      "models": [
+        { "id": "hy4", "contextWindowTokens": 128000 },
+        { "id": "hy4-flash", "contextWindowTokens": 128000 }
+      ]
+    }
+  }
+}
+```
+
+```bash
+export TOKENLINK_API_KEY=sk-...
+
+nexora exec --allow-model-network --allow-web-search "查一下最新的 React 19 有哪些破坏性变更"
+```
+
 开关与路由：
 
 - `--allow-web-search` 是出站确认：可由命令行 flag 给出，也可在用户配置 `~/.nexora/config.jsonc` 持久化 `allowWebSearch: true`（类比 `allowMcpNetwork`）；项目配置写它会被拒绝（`CONFIG_POLICY_VIOLATION`）。环境变量和项目 trust 不能代替。
-- 只对 `model.provider = "deepseek"` 生效。选了其它 provider 且给了 `--allow-web-search` 时，报 `web_search_unavailable_for_provider`（退出码 1），不会静默回退到 DeepSeek。
-- 一期无需额外的 `webSearch` 配置块，deepseek 自动路由；通用兜底（Tavily / Brave / SearXNG）留待后续实现（见 [ADR-0058](./adr/ADR-0058-web-search.md) 决策 5）。
+- 路由按当前 `model.provider` 决定，不会静默跨 provider 回退：
+  - `model.provider = "deepseek"`：自动走 DeepSeek 主动 API，无需 `webSearch` 配置块。
+  - `model.provider = "tokenlink"`：需在该 provider 配置显式声明 `webSearch: { "mode": "hosted" }`；开启开关后请求 `tools` 追加 `{"type":"web_search"}`，由服务端执行搜索，不注册本地 `web_search`/`web_fetch`，也不支持 `web_fetch`。
+  - 其它 provider，或 tokenlink 未声明 hosted：报 `web_search_unavailable_for_provider`（退出码 1）。
+- 通用兜底（Tavily / Brave / SearXNG）留待后续实现（见 [ADR-0058](./adr/ADR-0058-web-search.md) 决策 5）。
 
 成本与次数上限：
 
-- DeepSeek Search/Fetch 按 **$0.75/1000 成功请求**计费（复用模型 key，无额外订阅）。
-- 每次 Turn 有次数上限：`web_search` 最多 **5** 次、`web_fetch` 最多 **10** 次（两个工具共享同一份预算，按 invocation 计数）。超限时工具返回错误码，不会继续外呼刷账单。
+- DeepSeek Search/Fetch 按 **$0.75/1000 成功请求**计费（复用模型 key，无额外订阅）。每次 Turn 有次数上限：`web_search` 最多 **5** 次、`web_fetch` 最多 **10** 次（两个工具共享同一份预算，按 invocation 计数）。超限时工具返回错误码，不会继续外呼刷账单。
+- tokenlink hosted 搜索费用按 TokenHub 联网搜索口径约 **7 元/千次（hy4）/ 12 元/千次（hy4-flash）**（最终计费以网关确认为准），复用 `TOKENLINK_API_KEY`；调用次数可从响应的 `usage.tool_usage.web_search_call` 观测。
+- tokenlink hosted 模式暂未透传 `search_source` / `search_context_size` 等搜索参数。
 
 安全（ADR-0058 决策 6）：
 
 - `sideEffect` 归为 `read`（只读网页，不产生副作用），**不是** `network`；出站由独立 `--allow-web-search` 开关控制。
-- `web_fetch` 只接受 http/https 且无内嵌用户名/密码的 URL，复用 `bounded-fetch`（redirect error、credentials omit、超时）。
-- 搜索结果/正文有大小上限，超限截断；内容以「带来源引用」形式进入 context，不混入系统提示。
+- `web_fetch` 只接受 http/https 且无内嵌用户名/密码的 URL，复用 `bounded-fetch`（redirect error、credentials omit、超时）；tokenlink hosted 模式 Phase 1 不提供 `web_fetch`。
+- 搜索结果/正文有大小上限，超限截断；内容以「带来源引用」形式进入 context，不混入系统提示。tokenlink hosted 非流式响应暂未返回 `annotations`，来源依赖正文中的链接，需要人工核对引用。
 - 网页内容**不进**本地日志、遥测或公开 JSONL（redaction）。
 
 错误码：
 
 | 错误码 | 含义 |
 | --- | --- |
-| `web_search_unavailable_for_provider` | 选了非 deepseek provider，一期无对应搜索后端 |
+| `web_search_unavailable_for_provider` | 选了非 deepseek provider（或 tokenlink 未声明 `webSearch.mode = "hosted"`），无对应搜索后端 |
 | `web_search_credential_missing` | `DEEPSEEK_API_KEY` 缺失或不可用 |
 | `web_search_http_error` | DeepSeek API 返回非 2xx |
 | `web_search_invalid_response` | API 响应格式非法 |
