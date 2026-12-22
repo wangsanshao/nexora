@@ -423,7 +423,7 @@
 |---|---|---|
 | Meta Llama（开源权重）/ 本地模型（Ollama、vLLM 等） | 无 | 本身无厂商托管搜索，走通用兜底。 |
 | 第三方中转/网关（OpenRouter、各类代理） | 取决于上游 | 中转常不透传 hosted tool / citations，且 baseUrl 非官方端点时不保证原生搜索可用（参考社区实现惯例）；默认走兜底。 |
-| tokenlink（腾讯混元） | 待核实 | ADR-0058 遗留项；本次范围未要求，结论：**未核实**，接入前单独确认是否有独立搜索 API 或 server tool，否则归兜底。 |
+| tokenlink（腾讯混元） | Server-side tool（网关实测） | ADR-0058 遗留项，已调研：网关接受并执行 `tools:[{"type":"web_search"}]`（返回 `web_search_call`）；非流式未见 citations/annotations，独立 search/fetch API 未发现；腾讯侧另有 TokenHub 联网搜索、WSA 元宝搜索独立 API、元宝联网问答 Agent。详见 `docs/spikes/tokenlink-hunyuan-web-search.md`；citations 与计费待核实 |
 
 ---
 
@@ -446,7 +446,7 @@
 | Mistral | Server-side 工具（仅 Agents/Conversations API） | Agents `POST /v1/agents` + Conversations `POST /v1/conversations`，`tools:[{"type":"web_search"}]` / `web_search_premium`；`open_url`（待核实） | 复用 `MISTRAL_API_KEY` | 官方定价页未列，**待核实**（二手称 $30/1,000 calls） | **B-/不推荐当前接**（不支持 Chat Completions，需新 provider kind） |
 | Cohere | 无（v2） | 无；v1 `web-search` connector 已于 2025-09-15 弃用 | `COHERE_API_KEY` | 无搜索计费项 | **兜底**（当前不做） |
 | Meta Llama / 本地模型 / 第三方中转 | 无 / 不确定 | 无 | — | — | **兜底**（当前不做） |
-| tokenlink（腾讯混元） | 待核实 | 待核实 | — | — | **待核实**；未确认前归兜底 |
+| tokenlink（腾讯混元） | Server-side tool（已确认） | 网关 `https://tokenlink.woa.com/openapi/v1/responses` `tools:[{"type":"web_search"}]` 实测可用（返回 `web_search_call` + `usage.tool_usage.web_search_call`）；非流式未见 `annotations`；独立 search/fetch API 未见 | 复用 `TOKENLINK_API_KEY`（`openai-responses`） | 待网关确认（上游 TokenHub 口径轻量版 7 元/千次、标准版 12 元/千次） | **B**（复用 `openai-responses`，需扩请求/响应层；详见 `docs/spikes/tokenlink-hunyuan-web-search.md`） |
 
 ---
 
@@ -477,7 +477,7 @@
 
 ### 4.3 兜底类（列出即可，当前不做）
 
-- **Cohere**、**Meta Llama 开源权重 / 本地模型**、**第三方中转/网关**、以及未确认的 **tokenlink（腾讯混元）**。
+- **Cohere**、**Meta Llama 开源权重 / 本地模型**、**第三方中转/网关**。tokenlink（腾讯混元）已确认网关侧支持 Responses `web_search` server-side tool（见 `docs/spikes/tokenlink-hunyuan-web-search.md`），归入 B 类适配（不是兜底）；其 citations 透传与独立 search/fetch API 待核实。
 - 兜底候选：Tavily / Brave / SearXNG（ADR-0058 原方案）；**Perplexity Search API** 可作为新增兜底候选（如果希望补齐无原生搜索模型的体验，但同样缺 fetch）。
 
 ---
@@ -509,7 +509,7 @@
 - [ ] **Qwen**：Anthropic 兼容端点对 `web_search` 的稳定性和计费头要求；阿里云 AI 搜索开放平台独立联网搜索 API 是否与百炼同 key/同账号；英文查询触发搜索的改进状态。
 - [ ] **Kimi Responses `web_search` 完整响应 schema**（`web_search_call`/`annotations`/`search_content_types`）及国际站域名；旧 `$web_search` 下线后的兼容窗口。
 - [ ] **Google Gemini 免费额度/模型矩阵变化**（Gemini 3+ 共享 5,000 次/月，2026 年后是否调整）；Gemini OpenAI 兼容端点的未来支持计划。
-- [ ] **tokenlink（腾讯混元）**：是否提供独立搜索 API 或 server tool（本次未调研，ADR-0058 遗留）。
+- [x] **tokenlink（腾讯混元）**（2026-12-22 已调研，见 `docs/spikes/tokenlink-hunyuan-web-search.md`）：网关 Responses `tools:[{"type":"web_search"}]` 实测可执行搜索（返回 `web_search_call`/`usage.tool_usage.web_search_call`），归 B 类 server-side tool；待核实项：非流式未返回 `annotations`/`url_citation`、流式事件与 `search_source`/`search_context_size` 是否透传、网关计费与是否需开通插件、是否存在独立 search/fetch REST API。另记录腾讯侧 WSA 元宝搜索（独立 search API，计费口径冲突待核实）与元宝联网问答 Agent（端到端问答，计费待核实）。
 
 ---
 
@@ -561,3 +561,12 @@
 - Mistral Pricing: https://docs.mistral.ai/inference/pricing
 - Cohere Tool Use (v2): https://docs.cohere.com/v2/docs/tools
 - Cohere RAG Connectors（含弃用说明）: https://docs.cohere.com/docs/overview-rag-connectors
+- TokenHub 联网搜索: https://cloud.tencent.com/document/product/862/132358
+- TokenHub 模型价格（联网搜索轻量版 7 元/千次、标准版 12 元/千次）: https://cloud.tencent.com/document/product/862/130055
+- TokenHub 迁移指南: https://cloud.tencent.com/document/product/1823/131382
+- 混元 API 对话（EnableEnhancement/SearchInfo/Citation）: https://tengxunhunyuan.apifox.cn/6148232m0
+- 腾讯云元宝搜索 SearchPro: https://cloud.tencent.com/document/product/1806/121811
+- 腾讯云元宝搜索计费概述: https://cloud.tencent.com/document/product/1806/121798
+- 元宝搜索 AI 工具接入方式: https://cloud.tencent.com/document/product/1806/140541
+- 元宝联网问答 Agent 接口文档: https://cloud.tencent.com/document/product/1849/142342
+- tokenlink（腾讯混元）专项调研: `docs/spikes/tokenlink-hunyuan-web-search.md`
