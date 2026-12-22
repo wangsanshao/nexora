@@ -48,18 +48,19 @@ describe("previewToolOutput", () => {
     expect(previewToolOutput(null, "tool", false)).toEqual(["null"]);
   });
 
-  it("caps lines and appends +N lines when the output exceeds the budget", () => {
+  it("keeps every output line instead of clipping to a preview budget", () => {
     const six = "a\nb\nc\nd\ne\nf";
-    expect(previewToolOutput(six, "read_file", false)).toEqual(["a", "b", "c", "+3 lines"]);
-    expect(previewToolOutput(six, "node_exec", true)).toEqual(["a", "b", "c", "d", "e", "+1 lines"]);
-    expect(previewToolOutput(six, "apply_patch", false)).toEqual(["a", "b", "c", "d", "e", "+1 lines"]);
+    expect(previewToolOutput(six, "read_file", false)).toEqual(["a", "b", "c", "d", "e", "f"]);
+    expect(previewToolOutput(six, "node_exec", true)).toEqual(["a", "b", "c", "d", "e", "f"]);
+    expect(previewToolOutput(six, "apply_patch", false)).toEqual(["a", "b", "c", "d", "e", "f"]);
   });
 
-  it("clips a single line to 16 KiB without splitting code points", () => {
-    const lines = previewToolOutput("x".repeat(20_000), "read_file", false);
+  it("preserves a single long line in full without clipping at 16 KiB", () => {
+    const longLine = "x".repeat(20_000);
+    const lines = previewToolOutput(longLine, "read_file", false);
     expect(lines).toHaveLength(1);
-    expect(lines[0]).toContain("…");
-    expect(lines[0]!.length).toBe(16 * 1024 + 1);
+    expect(lines[0]).toBe(longLine);
+    expect(lines[0]).not.toContain("…");
   });
 
   it("returns no lines for an empty or unparsable output", () => {
