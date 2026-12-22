@@ -1,6 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { normalizeModelPersistCode } from "../application/config/model-selection.js";
 import type { AgentClient } from "../application/client/agent-client.js";
 import type { AgentStreamDelta } from "../application/agent/stream-delta.js";
 import {
@@ -222,6 +223,12 @@ export interface TuiSessionOptions {
     readonly current: { readonly provider: string; readonly id: string };
     readonly options: readonly TuiModelOption[];
   };
+  /**
+   * Persists a confirmed model switch to the user configuration. Absent keeps
+   * the switch session-only; a failure never throws or blocks the switch and
+   * is surfaced as a notice with a fixed code.
+   */
+  readonly persistModel?: (selection: { provider: string; id: string }) => { ok: true } | { ok: false; code: string };
   /**
    * Startup image paths (`--image`, repeatable). They seed the same pending
    * attachment set as `/attach` before the first Turn is submitted.
@@ -1621,6 +1628,20 @@ export class TuiSession {
     this.#notify();
   }
 
+  /** Builds the switch notice; a persistence failure keeps the switch and warns. */
+  #modelSwitchNotice(selection: { readonly provider: string; readonly id: string }): TuiNotice {
+    const base = `Success: model ${selection.provider} / ${selection.id}`;
+    const persist = this.#options.persistModel;
+    if (!persist) return { text: base, tone: "success" };
+    try {
+      const result = persist({ provider: selection.provider, id: selection.id });
+      if (result.ok) return { text: base, tone: "success" };
+      return { text: `${base} (not saved: ${normalizeModelPersistCode(result.code)})`, tone: "warning" };
+    } catch {
+      return { text: `${base} (not saved: model_persist_failed)`, tone: "warning" };
+    }
+  }
+
   /**
    * Confirms the highlighted row. The switch applies to the next Turn; the
    * running Turn is never changed mid-flight.
@@ -1634,9 +1655,10 @@ export class TuiSession {
       this.#notify();
       return false;
     }
-    this.#modelSelection = { provider: item.provider, id: item.id };
+    const selection = { provider: item.provider, id: item.id };
+    this.#modelSelection = selection;
     this.#modelPicker = null;
-    this.#notice = { text: `Success: model ${item.provider} / ${item.id}`, tone: "success" };
+    this.#notice = this.#modelSwitchNotice(selection);
     this.#notify();
     return true;
   }
@@ -1731,8 +1753,9 @@ export class TuiSession {
       this.#notify();
       return true;
     }
-    this.#modelSelection = { provider: providerPart, id: idPart };
-    this.#notice = { text: `Success: model ${providerPart} / ${idPart}`, tone: "success" };
+    const selection = { provider: providerPart, id: idPart };
+    this.#modelSelection = selection;
+    this.#notice = this.#modelSwitchNotice(selection);
     this.#notify();
     return true;
   }

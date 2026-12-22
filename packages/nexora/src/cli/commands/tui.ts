@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 
 import { ImageFileError, readImageFiles } from "../../adapters/images/node-image-file-reader.js";
+import { persistUserModelSelection } from "../../adapters/config/model-persist.js";
 import type { McpToolSource } from "../../adapters/mcp/stdio-mcp-tool-source.js";
 import { createFileCommandRuntime } from "../../adapters/commands/file-command-runtime.js";
 import { discoverSkills } from "../../adapters/context/skill-directory.js";
@@ -265,6 +266,7 @@ export async function runTuiCommand(args: readonly string[], io: CliIo, options:
       catalog: createCliThreadCatalog(parsed.stateRoot, io, options),
       openThread,
       ...(models === null ? {} : { models }),
+      persistModel: (selection) => persistUserModelSelection(selection, { homeDirectory }),
       welcome: {
         version: options.version ?? "0.0.0",
         directory: shortenHome(parsed.workspaceRoot, options.configuration?.homeDirectory ?? homedir()),

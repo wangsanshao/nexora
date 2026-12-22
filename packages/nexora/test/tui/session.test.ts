@@ -1559,6 +1559,105 @@ describe("TuiSession model switching", () => {
     }
   }, 30_000);
 
+  it("persists a picker switch once and keeps the success notice", async () => {
+    const client = await openClient(tempRoot());
+    const persistModel = vi.fn(() => ({ ok: true as const }));
+    const session = new TuiSession(client, { projection: false, models, persistModel });
+    try {
+      expect(session.openModelPicker()).toBe(true);
+      session.moveModelPicker(1);
+      expect(session.confirmModelPicker()).toBe(true);
+      expect(persistModel).toHaveBeenCalledTimes(1);
+      expect(persistModel).toHaveBeenCalledWith({ provider: "gateway", id: "chat-model" });
+      expect(session.view().model).toEqual({ provider: "gateway", id: "chat-model" });
+      expect(session.view().notice).toEqual({ text: "Success: model gateway / chat-model", tone: "success" });
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("persists both /model command forms and skips non-switching paths", async () => {
+    const client = await openClient(tempRoot());
+    const persistModel = vi.fn(() => ({ ok: true as const }));
+    const session = new TuiSession(client, { projection: false, models, persistModel });
+    try {
+      expect(session.applyModelCommand("/model")).toBe(true);
+      expect(session.applyModelCommand("/provider")).toBe(true);
+      expect(session.applyModelCommand("/model nope")).toBe(true);
+      expect(session.applyModelCommand("/model @locked paid-model")).toBe(true);
+      expect(session.applyModelCommand("/model @gateway")).toBe(true);
+      expect(persistModel).not.toHaveBeenCalled();
+
+      expect(session.applyModelCommand("/model @gateway chat-model")).toBe(true);
+      expect(persistModel).toHaveBeenCalledTimes(1);
+      expect(persistModel).toHaveBeenLastCalledWith({ provider: "gateway", id: "chat-model" });
+
+      expect(session.applyModelCommand("/model chat-model")).toBe(true);
+      expect(persistModel).toHaveBeenCalledTimes(2);
+      expect(persistModel).toHaveBeenLastCalledWith({ provider: "gateway", id: "chat-model" });
+      expect(session.view().model).toEqual({ provider: "gateway", id: "chat-model" });
+
+      expect(session.openModelPicker()).toBe(true);
+      session.moveModelPicker(2);
+      expect(session.confirmModelPicker()).toBe(false);
+      expect(persistModel).toHaveBeenCalledTimes(2);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("still switches and warns with a fixed code when persistence fails", async () => {
+    const client = await openClient(tempRoot());
+    const persistModel = vi.fn(() => ({ ok: false as const, code: "model_persist_write_failed" }));
+    const session = new TuiSession(client, { projection: false, models, persistModel });
+    try {
+      expect(session.applyModelCommand("/model @gateway chat-model")).toBe(true);
+      expect(session.view().model).toEqual({ provider: "gateway", id: "chat-model" });
+      expect(session.view().notice).toEqual({
+        text: "Success: model gateway / chat-model (not saved: model_persist_write_failed)",
+        tone: "warning",
+      });
+
+      expect(session.openModelPicker()).toBe(true);
+      expect(session.confirmModelPicker()).toBe(true);
+      expect(session.view().model).toEqual({ provider: "gateway", id: "chat-model" });
+      expect(session.view().notice?.tone).toBe("warning");
+      expect(persistModel).toHaveBeenCalledTimes(2);
+    } finally {
+      await session.close();
+    }
+  }, 30_000);
+
+  it("sanitizes persistence errors and never lets a throwing callback break the switch", async () => {
+    const client = await openClient(tempRoot());
+    const leaky = vi.fn(() => ({ ok: false as const, code: "/home/secret/config.jsonc" }));
+    const leakySession = new TuiSession(client, { projection: false, models, persistModel: leaky });
+    try {
+      expect(leakySession.applyModelCommand("/model @gateway chat-model")).toBe(true);
+      expect(leakySession.view().model).toEqual({ provider: "gateway", id: "chat-model" });
+      expect(leakySession.view().notice).toEqual({
+        text: "Success: model gateway / chat-model (not saved: model_persist_failed)",
+        tone: "warning",
+      });
+    } finally {
+      await leakySession.close();
+    }
+    const throwing = vi.fn(() => { throw new Error("/home/secret/config.jsonc"); });
+    const throwingSession = new TuiSession(client, { projection: false, models, persistModel: throwing });
+    try {
+      throwingSession.openModelPicker();
+      throwingSession.moveModelPicker(1);
+      expect(throwingSession.confirmModelPicker()).toBe(true);
+      expect(throwingSession.view().model).toEqual({ provider: "gateway", id: "chat-model" });
+      expect(throwingSession.view().notice).toEqual({
+        text: "Success: model gateway / chat-model (not saved: model_persist_failed)",
+        tone: "warning",
+      });
+    } finally {
+      await throwingSession.close();
+    }
+  }, 30_000);
+
   it("treats non-command text as a prompt", async () => {
     const client = await openClient(tempRoot());
     const session = new TuiSession(client, { projection: false, models });
