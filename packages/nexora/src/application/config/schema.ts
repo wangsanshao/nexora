@@ -14,8 +14,10 @@ import {
 import {
   glmSearchEngines,
   providerKinds,
+  stepfunSearchCategories,
   webSearchBackendIds,
   type GlmSearchEngine,
+  type StepFunSearchCategory,
   type ProviderCredentialConfig,
   type ProviderEntry,
   type ProviderKind,
@@ -387,6 +389,7 @@ const providersJsonSchema: JsonValue = {
             backend: { type: "string", enum: [...webSearchBackendIds] },
             baseUrl: { type: "string", maxLength: 2_048 },
             searchEngine: { type: "string", enum: [...glmSearchEngines] },
+            category: { type: "string", enum: [...stepfunSearchCategories] },
           },
         },
       ],
@@ -474,7 +477,7 @@ function parseProviderWebSearch(value: Record<string, unknown>, kind: ProviderKi
     return freeze({ mode: "hosted" });
   }
   if (mode === "active") {
-    requireExactKeys(value, ["mode", "backend", "baseUrl", "searchEngine"], true);
+    requireExactKeys(value, ["mode", "backend", "baseUrl", "searchEngine", "category"], true);
     const backend = value["backend"];
     if (typeof backend !== "string" || !(webSearchBackendIds as readonly string[]).includes(backend)) throw new ConfigError();
     const rawBaseUrl = value["baseUrl"];
@@ -484,11 +487,17 @@ function parseProviderWebSearch(value: Record<string, unknown>, kind: ProviderKi
       && (typeof rawSearchEngine !== "string" || !(glmSearchEngines as readonly string[]).includes(rawSearchEngine))) {
       throw new ConfigError();
     }
+    const rawCategory = value["category"];
+    if (rawCategory !== undefined
+      && (typeof rawCategory !== "string" || !(stepfunSearchCategories as readonly string[]).includes(rawCategory))) {
+      throw new ConfigError();
+    }
     return freeze({
       mode: "active",
       backend: backend as WebSearchBackendId,
       ...(baseUrl === undefined ? {} : { baseUrl }),
       ...(rawSearchEngine === undefined ? {} : { searchEngine: rawSearchEngine as GlmSearchEngine }),
+      ...(rawCategory === undefined ? {} : { category: rawCategory as StepFunSearchCategory }),
     });
   }
   throw new ConfigError();

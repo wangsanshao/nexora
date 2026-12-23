@@ -300,6 +300,7 @@ export async function createProviderRuntime(input: {
           credentialEnv: route.credentialEnv,
           ...(route.baseUrl === undefined ? {} : { baseUrl: route.baseUrl }),
           ...(route.searchEngine === undefined ? {} : { searchEngine: route.searchEngine }),
+          ...(route.category === undefined ? {} : { category: route.category }),
         },
         input.overrides?.webSearchBackendFactories,
       );

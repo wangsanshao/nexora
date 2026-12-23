@@ -147,6 +147,38 @@ describe("provider registry", () => {
     expect(JSON.stringify(summary)).not.toContain("api.z.ai");
   });
 
+  it("passes StepFun category through resolution and summary without leaking baseUrl", () => {
+    const active: ProviderRegistry = {
+      stepfun: {
+        kind: "openai-chat",
+        baseUrl: "https://api.stepfun.com/v1",
+        credential: { env: "STEP_API_KEY" },
+        models: [{ id: "step-2" }],
+        webSearch: {
+          mode: "active",
+          backend: "stepfun",
+          baseUrl: "https://api.stepfun.com",
+          category: "business",
+        },
+      },
+    };
+    const target = resolveProviderTarget(active, { provider: "stepfun", model: "step-2" });
+    expect(target.webSearch).toEqual({
+      mode: "active",
+      backend: "stepfun",
+      baseUrl: "https://api.stepfun.com",
+      category: "business",
+    });
+    const summary = summarizeProviderRegistry(active);
+    expect(summary).toEqual([
+      expect.objectContaining({
+        name: "stepfun",
+        webSearch: { mode: "active", backend: "stepfun", category: "business" },
+      }),
+    ]);
+    expect(JSON.stringify(summary)).not.toContain("api.stepfun.com");
+  });
+
   it("falls back to the built-in OpenAI entry and never prints base URLs", () => {
     const target = resolveProviderTarget(builtinProviders, { provider: "openai", model: "gpt-5.1" });
     expect(target.kind).toBe("openai-responses");
