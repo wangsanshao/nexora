@@ -4,7 +4,7 @@
 
 Proposed
 
-阶段 0 与阶段 1 已实现并在本地 macOS 验证（纯函数核心、user 与 compat 两层发现、TUI 候选/`/help`/`/commands` 选择器、`nexora commands list|show`、真实 PTY 验收）。项目层、转录折叠（`origin`）、exec 与 app-server 入口属后续阶段，见"后续阶段"。进入 Accepted 前需要负责人确认下面"复审条件"中的几项产品取舍。
+阶段 0 与阶段 1 已实现并在本地 macOS 验证（纯函数核心、user 与 compat 两层发现、TUI 候选/`/help`/`/commands` 选择器、`nexora commands list|show`、真实 PTY 验收）；`/commands` picker 已随 0.0.1-beta.4 发布。项目层、转录折叠（`origin`）、exec 与 app-server 入口属后续阶段，见"后续阶段"。进入 Accepted 前需要负责人确认下面"复审条件"中的几项产品取舍（compat 默认开启、项目层与 `origin` 等）。
 
 编号说明：ADR-0048（MCP OAuth）由另一个未合入的分支占用，本文使用 0049。
 

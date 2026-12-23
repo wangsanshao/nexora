@@ -4,6 +4,8 @@
 
 Proposed
 
+Phase 0 已实现并有定向测试覆盖（上限单一来源、预算计入、priority/key 排序、fragment role 契约与压缩链路）；保留 Proposed，待负责人确认后升 Accepted。
+
 ## 背景
 
 `StepSnapshot.context.fragments` 已经是一等公民：全文随 `samplingStep.started` 原子落盘，replay 时重新校验 `contentHash`，三个 Provider adapter 都把它们渲染在对话之前（ADR-0007、ADR-0013）。但当前唯一的写入者是 compaction summary。后续要往同一通道注入规则、技能元数据、项目指令（见 `ctx-nexora-audit` 审计，方案 C），而通道本身有五个"现有机制本该有"的缺口：

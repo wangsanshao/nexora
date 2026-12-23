@@ -297,7 +297,7 @@
 >
 > 已完成：OpenAI 真实传输、usage/retry/structured output/图片输入、六层 JSONC 配置与 CredentialProvider、产品入口统一、结构化日志、完整 doctor、OTel 遥测、协议 schema、Keychain、pack/provenance、Tier P 写工具、MCP 全套接入（stdio/HTTP/校验/白名单/policy/取消/断流恢复/catalog 刷新/配置迁入）、受控依赖集（逐批见 [CHANGELOG.md](./CHANGELOG.md)）。
 >
-> 剩余：Alpha 退出条件尚未正式验收（内部团队可持续用于真实仓库、无未解决 P0）；OS-crash/断电级 durability 证据部分落地（macOS APFS 已获 os-crash 档，见 ADR-0057；Linux 待 dm-flakey）；发布门槛留阶段 8。
+> 剩余：Alpha 退出条件尚未正式验收（内部团队可持续用于真实仓库、无未解决 P0）；OS-crash/断电级 durability 证据部分落地（macOS APFS 已获 os-crash 档，见 ADR-0057；Linux 待 dm-flakey，Windows 仍无目录同步原语）；真实厂商 live smoke 待补（OpenAI/Anthropic；Kimi/GLM/StepFun/MiniMax Beta 待测）；发布门槛留阶段 8。
 
 ### 目标
 
@@ -333,7 +333,7 @@
 
 > 状态：进行中（2026-11-05）
 >
-> 已完成：Responses 传输迁移到 SDK、配置 v3 + ProviderRegistry、per-Turn 模型解析、openai-chat 与 anthropic-messages 适配器、TUI `/model` 选择器、per-provider 凭据、可组合状态行、DeepSeek thinking 续接、MCP doctor、MCP OAuth 基础联调（ardot 腾讯 SSO + 本地 simple-auth，见 ADR-0048 联调记录）、DeepSeek live smoke（逐批见 [CHANGELOG.md](./CHANGELOG.md)）。
+> 已完成：Responses 传输迁移到 SDK、配置 v3 + ProviderRegistry、per-Turn 模型解析、openai-chat 与 anthropic-messages 适配器、TUI `/model` 选择器与持久化、per-provider 凭据、可组合状态行、DeepSeek thinking 续接、MCP doctor、MCP OAuth 基础联调（ardot 腾讯 SSO + 本地 simple-auth，见 ADR-0048 联调记录）、DeepSeek live smoke（逐批见 [CHANGELOG.md](./CHANGELOG.md)）；0.0.1-beta.4 已发布（后续版本需 bump + Release 预检）。
 >
 > 剩余：MCP OAuth 进阶场景未实测（refresh 轮换/撤销/并发/step-up，ADR-0048 仍 Proposed）；未对接真实第三方 MCP server；Beta 退出条件已形成验收证据（见 [STAGE_7_MCP_EXIT_EVIDENCE.md](./STAGE_7_MCP_EXIT_EVIDENCE.md)），journal/redaction 端到端与真实环境项仍为缺口。
 
@@ -360,7 +360,7 @@
 - MCP policy/approval。
 - output cap、cancel、故障隔离（不重连）与握手重试。
 - MCP doctor/status。
-- MCP OAuth（ADR-0048，Proposed）：**已在 loopback 假服务器上实现并通过测试，真实授权服务器与真实浏览器流程未验证**。HTTP 传输的授权码 + PKCE 授权，`nexora mcp login/logout <server>` 与运行时分离（`logout` 仅清除本地凭据，不撤销 token），token 文件 + 跨进程锁，固定码 `mcp_auth_required` / `mcp_scope_insufficient` / `mcp_oauth_failed`；`client_credentials`/`private_key_jwt` 与 Client ID Metadata Document 列为后续阶段。接受（Accepted）前需完成 ADR-0048「真实环境验收清单」并修订 ADR-0017 / TECHNICAL_DESIGN §14.2。
+- MCP OAuth（ADR-0048，Proposed）：**已在 loopback 假服务器上实现并通过测试，并完成基础真实联调（ardot 腾讯 SSO + 本地 simple-auth）；进阶真实环境场景（refresh 轮换/撤销/并发/step-up）仍未验证**。HTTP 传输的授权码 + PKCE 授权，`nexora mcp login/logout <server>` 与运行时分离（`logout` 仅清除本地凭据，不撤销 token），token 文件 + 跨进程锁，固定码 `mcp_auth_required` / `mcp_scope_insufficient` / `mcp_oauth_failed`；`client_credentials`/`private_key_jwt` 与 Client ID Metadata Document 列为后续阶段。接受（Accepted）前需完成 ADR-0048「真实环境验收清单」并修订 ADR-0017 / TECHNICAL_DESIGN §14.2。
 
 ### 退出条件
 
@@ -419,9 +419,9 @@
 
 > 状态：部分提前
 >
-> 已完成（提前）：第二 Provider 抽象已通过 openai-chat/anthropic-messages 适配器、多 Provider 配置与 TUI `/model` 选择器提前验证（见 [CHANGELOG.md](./CHANGELOG.md)）。
+> 已完成（提前）：第二 Provider 抽象已通过 openai-chat/anthropic-messages 适配器、多 Provider 配置与 TUI `/model` 选择器/持久化提前验证；并已提前落地 Web Search 多厂商（ADR-0058：DeepSeek legacy、tokenlink hosted、Kimi/GLM/StepFun active、MiniMax hosted Beta）、自定义命令 Phase 1（ADR-0049，含 `/commands` picker）、用户规则文件与 Skills Phase 1（ADR-0051/0052）、TUI 选择/复制/链接（ADR-0059）、完整历史/显示行滚动与输入区占位/ghost 候选（见 [CHANGELOG.md](./CHANGELOG.md)）。
 >
-> 剩余：Skills、out-of-process Plugins、native sandbox helper、PTY 与长进程 session tool、app-server daemon/HTTP、多 Agent、远程执行与云同步。
+> 剩余：out-of-process Plugins、native sandbox helper、PTY 与长进程 session tool、app-server daemon/HTTP、多 Agent、远程执行与云同步；Web Search 的 Qwen/WSA、通用兜底（Tavily/Brave/SearXNG）、hosted citations/`pause_turn` 与模型切换动态重路由。
 
 ### 建议顺序
 
@@ -452,7 +452,7 @@
 
 ## 阶段 10：Computer Use
 
-> 状态：未启动。设计见 [ADR-0061：受控单窗口 GUI 验证](./adr/ADR-0061-computer-use.md)（Proposed）。不阻塞 1.0。
+> 状态：未启动（2026-12-23 刚规划）。设计见 [ADR-0061：受控单窗口 GUI 验证](./adr/ADR-0061-computer-use.md)（Proposed）。不阻塞 1.0。
 
 ### 目标
 

@@ -4,6 +4,8 @@
 
 Proposed
 
+Phase 1 已实现并有定向测试覆盖（`~/.nexora/skills/<name>/SKILL.md` 目录常驻 + `$name` 显式注入、预算 fail closed、`AgentClient` 冻结）；保留 Proposed，待负责人确认后升 Accepted；项目层技能与隐式读文件仍留后续。
+
 ## 背景
 
 `StepSnapshot.context.fragments` 已是一等公民（ADR-0007/0013/0050），Phase 1 已通过 `ContextAssembler` 把用户层规则文件 `~/.nexora/AGENTS.md` 作为 Turn 级预解析并冻结的常驻 fragment 注入（ADR-0051）。本任务在同一个通道上接入**技能（Skills）**：一个技能是一份存放在用户目录里的 `SKILL.md`（含 frontmatter 的正文），它不像规则那样全文常驻，而是"目录常驻 + 正文按需注入"。

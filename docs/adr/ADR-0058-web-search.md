@@ -4,6 +4,8 @@
 
 Proposed
 
+**实现与验证更新（2026-12-23）**：多厂商路径已落地并通过不联网定向测试（`packages/nexora/test/adapters/web`、`test/application/web` 共 9 个测试文件 129 项通过）：DeepSeek legacy active、tokenlink hosted、Kimi/GLM active（search+fetch）、StepFun active（search-only）、MiniMax hosted（Beta，复用 `openai-responses` hosted 路径）。**仍维持 Proposed**：通用兜底（Tavily/Brave/SearXNG）、WSA 适配器、Qwen/Gemini 原生路径、hosted citations/annotations 与 `pause_turn` 续跑、模型切换时的动态工具后端重路由尚未实现或验证；需负责人确认收口范围后再升 Accepted。
+
 ## 背景
 
 Coding Agent 需要联网获取实时信息（最新 API 文档、依赖变更、错误排查、新闻/行情等时效性事实）。联网搜索的本质是两件独立的事：
