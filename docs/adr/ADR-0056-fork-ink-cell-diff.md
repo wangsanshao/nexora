@@ -4,6 +4,8 @@
 
 Proposed
 
+实现已合入：`pnpm-workspace.yaml` 的 `patchedDependencies` 启用 `patches/ink@7.1.1.patch`，`NEXORA_TUI_CELL_DIFF` 默认开、`=0` 回退 stock 行级 diff；`cell-diff.test.tsx`、`viewport.test.tsx`、`pty.test.ts` 等覆盖。保留 Proposed，待负责人确认后升 Accepted（复审条件含升级 Ink 重放 patch 与真实终端 CPU 观测）。
+
 ## 背景
 
 ADR-0054 曾得出结论「行级 diff + 视口虚拟化 + 备用屏已消除闪烁，不追平 ratatui 单元格级 diff（收益/成本不匹配）」。该结论在「只修闪烁」的语境下成立：整屏 erase 与 overflow `clearTerminal` 两个根因已被消除。

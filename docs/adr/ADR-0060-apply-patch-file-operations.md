@@ -4,7 +4,7 @@
 
 Proposed
 
-schema 契约已固定；核心实现与 TUI 卡片/参数摘要在并行任务中落地，合入并完成验证后转为 Accepted。
+schema 契约已固定，核心实现与 TUI 卡片/参数摘要已合入；2026-12-23 本地定向验证通过（`node-apply-patch-tool.test.ts` 41 项、`node-patch-temp-registry-ops.test.ts` 3 项），用户指南与 ADR 索引已同步四类操作。保留 Proposed，待负责人确认后转为 Accepted；Linux/Windows 目录同步与跨文件系统 move 等边界继续受 ADR-0031/0057 支持矩阵约束。
 
 ## 背景
 

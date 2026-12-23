@@ -4,6 +4,8 @@
 
 Proposed
 
+Phase 1 已实现并有定向测试覆盖（`~/.nexora/AGENTS.md` 与 `~/.nexora/rules/*.md`、Turn 级冻结、预算 fail closed、role=system 映射）；保留 Proposed，待负责人确认后升 Accepted；项目层规则仍留后续。
+
 ## 背景
 
 `StepSnapshot.context.fragments` 已经是一等公民（ADR-0007、ADR-0013、ADR-0050），Phase 0 补齐了通道的五项底层能力（运行时上限、fragment/工具规格计入预算、priority 排序、adapter role 契约、material 同步接入点）。但 `CapturedContextFragment` 目前仍只有 compaction summary 一个写入者。

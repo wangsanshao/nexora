@@ -2,7 +2,7 @@
 
 > 维护：每次合入后刷新。本文件是"当前在哪"的一页纸快照；路线图见 [ROADMAP.md](./ROADMAP.md)，变更历史见 [CHANGELOG.md](./CHANGELOG.md)，架构决策见 [ADR_INDEX.md](./ADR_INDEX.md)。
 
-> 更新时间：2026-12-23（仅补充阶段 10 规划，其余状态截至 2026-12-18）
+> 更新时间：2026-12-23（对齐 `main` `68d8e3e`；0.0.1-beta.4 已发布，之后合入多厂商 Web Search 与 ADR-0061 阶段 10 规划）
 
 ## 阶段矩阵
 
@@ -14,40 +14,49 @@
 | 3 生产工具、安全与取消 | 完成 | 无 |
 | 4 持久化、恢复与 Context 治理 | 完成 | 无 |
 | 5 产品 Surface | 完成 | 无 |
-| 6 OpenAI 完整化与运维 | 进行中 | Alpha 验收未开展（代码侧已就绪：fixture contract tests、doctor、macOS APFS os-crash 档均已落地） |
-| 7 MCP 扩展 | 进行中 | 1.0 标 experimental（不纳入 stable 兼容面）；MCP OAuth 基础联调已完成（ardot 腾讯 SSO + simple-auth），进阶场景（refresh 轮换/撤销/并发）待实测；未对接真实第三方 MCP server |
-| 8 稳定化与正式发布 | 未启动 | 全部交付与退出条件 |
-| 9 后续增强 | 部分提前 | Skills、Plugins、native sandbox、PTY、app-server daemon、多 Agent、远程执行 |
-| 10 Computer Use | 未启动 | [ADR-0061](./adr/ADR-0061-computer-use.md)（Proposed）：工具回图验证、macOS 单窗口操作、审批与故障恢复验收 |
+| 6 OpenAI 完整化与运维 | 进行中 | Alpha 验收未开展（代码侧已就绪：fixture contract tests、doctor、macOS APFS os-crash 档均已落地）；Linux/Windows durability 证据、真实厂商 live smoke（OpenAI/Anthropic）待补 |
+| 7 MCP 扩展 | 进行中 | 1.0 标 experimental（不纳入 stable 兼容面）；MCP OAuth 基础联调已完成（ardot 腾讯 SSO + simple-auth，ADR-0048），进阶场景（refresh 轮换/撤销/并发/step-up）待实测；未对接真实第三方 MCP server |
+| 8 稳定化与正式发布 | 未启动 | 全部交付与退出条件；0.0.1-beta.4 已在 npm 发布（Release workflow 失败为重复发布 E403，不是构建失败），后续版本需 bump 并做 Release 预检 |
+| 9 后续增强 | 部分提前 | 已提前落地：多 Provider（ADR-0045）、Web Search 多厂商（ADR-0058：DeepSeek legacy / tokenlink hosted / Kimi、GLM、StepFun active / MiniMax hosted Beta）、自定义命令 Phase 1（ADR-0049，含 `/commands` picker）、用户规则文件与 Skills Phase 1（ADR-0051/0052）、TUI 选择/复制/链接（ADR-0059）、TUI 完整历史/显示行滚动/`/model` 持久化/输入区占位与 ghost 候选；剩余：Plugins、native sandbox、PTY、app-server daemon、多 Agent、远程执行、WSA/Qwen/通用兜底 |
+| 10 Computer Use | 未启动（刚规划） | [ADR-0061](./adr/ADR-0061-computer-use.md)（Proposed，不阻塞 1.0）：工具回图验证、macOS 单窗口操作、审批与故障恢复验收 |
 
 ## 近期工作
 
-最近 10 条提交主题（`main`，非 merge）：
+最近代表性提交主题（`main`，非 merge，截至 `68d8e3e`）：
 
-1. fix(tui): keep reply tail on truncation and smooth line scroll
-2. fix(tui): stop frame overflow residual by tightening line-height estimate
-3. feat(tui): line-granular scroll aligned with Claude Code
-4. feat(tui): fork Ink render backend for cell-level diff
-5. docs(adr): add ADR-0055 TUI architecture positioning and cell-diff gap
-6. feat(tui): mouse/trackpad scroll and scrollbar indicator
-7. fix(tui): truncate oversized single entries to fit the viewport
-8. feat(tui): opt-in render diagnostics to locate scrollbar-jump root cause
-9. fix(tui): virtual scroll transcript history + keep entry on non-positive budget
-10. docs(adr): add ADR-0054 TUI anti-flicker rendering
+1. docs(web-search): document StepFun and MiniMax backends
+2. test(web-search): cover MiniMax hosted Responses web_search path
+3. feat(web-search): add StepFun active search backend
+4. docs(computer-use): propose ADR-0061 and plan stage 10
+5. docs(web-search): document Kimi and GLM active backends
+6. feat(web-search): add GLM active web search and reader backend
+7. feat(web-search): add Kimi active search and fetch backend
+8. feat(web-search): generalize multi-vendor routing and active backend base
+9. fix(tui): show update notice on its own line
+10. chore(release): bump version to 0.0.1-beta.4
+11. feat(tui): refine composer placeholder and add history ghost candidates
+12. fix(nexora): preserve full TUI history and tool content
+13. feat(tui): persist model switches to user config
+14. feat(tui): add /commands picker to insert custom commands
+15. feat(nexora): route hosted web_search for openai-responses providers
 
 ## 硬缺口（1.0 前必须）
 
-- **OS-crash/断电级 durability 证据**：macOS + APFS 已取得 `os-crash` 档（ADR-0057，F_FULLFSYNC 源码级证据 + SIGKILL 注入 harness）；Linux（ext4/xfs/btrfs）待 dm-flakey 证据，Windows 无目录同步原语仍为 `none`。`apply_patch` 之外的真实写副作用仍被拒绝。
-- **发布门槛**：license 决定、真实版本号、CHANGELOG、npm OIDC trusted publisher 绑定、SBOM 归档、npm 真实发布。
+- **OS-crash/断电级 durability 证据**：macOS + APFS 已取得 `os-crash` 档（ADR-0057 Accepted，F_FULLFSYNC 源码级证据 + SIGKILL 注入 harness）；Linux（ext4/xfs/btrfs）待 dm-flakey 证据，Windows 无目录同步原语仍为 `none`。`apply_patch` 之外的真实写副作用仍被拒绝。
+- **CI/发布现状**：`0.0.1-beta.4` 已在 npm 发布；最近一次 Release workflow 失败是重复发布导致 npm E403，不是构建失败。后续版本需先 bump 版本号并完成 Release 预检（版本/CHANGELOG/发布权限/SBOM/provenance 归档）。
 - **migration/rollback 演练**（阶段 8）：storage/config 升级与回滚流程未演练。
-- **package provenance 可验证**：`publishConfig.provenance` 已设置，但真实发布未执行。
+- **package provenance 与 SBOM 归档**：`publishConfig.provenance` 已设置且 beta.4 已发布，但可验证性与 SBOM 归档仍待确认/补齐。
 - **支持矩阵完整验证**：macOS/Linux/Windows 的 Node 22.13.1 最低版本 + 当前 LTS 完整矩阵未跑。
 - **MCP OAuth 真实环境验收**：ADR-0048 基础联调已完成（ardot 腾讯 SSO + 本地 simple-auth），进阶场景（refresh 轮换/撤销/并发/step-up）待实测，ADR 仍为 Proposed。
-- **真实厂商 live smoke**：DeepSeek 已验证通过；OpenAI/Anthropic 真实 API 未验证。
+- **真实厂商 live smoke**：DeepSeek 已验证通过，tokenlink hosted 网关已实测可执行 `web_search`（citations/参数透传/计费仍待核实）；Kimi、GLM、StepFun 与 MiniMax（Server Tools Beta）待真实 API 验证；OpenAI/Anthropic 真实 API 未验证。
+- **Web Search 剩余**：Qwen / WSA 后端（`wsa` 枚举已预留、适配器未实现，未实现时 fail closed）、通用兜底（Tavily / Brave / SearXNG）、hosted 形态 citations/annotations 与 `pause_turn` 多轮续跑（MiniMax Beta、tokenlink）、模型切换时的动态工具后端重路由与 hosted 参数透传（`search_source`/`search_context_size`）。
 
 ## 已知漂移（文档待同步项）
 
 - README 已精简为极简门面（定位 + 特性 + 安装 + 快速开始 + 文档导航），多 Provider 配置等用户使用细节迁移至 [USER_GUIDE.md](./USER_GUIDE.md)（§3.3 providers）。
-- 阶段 7 标题为「MCP 扩展」，但其批次 27-35 多为多 Provider/config 工作；MCP OAuth 仍在阶段 7 交付列表标注 Proposed（ADR-0048）。
+- 阶段 7 标题为「MCP 扩展」，但其批次 27-35 多为多 Provider/config 工作；MCP OAuth 仍在阶段 7 交付列表标注 Proposed（ADR-0048），基础真实联调已完成，进阶场景待补。
 - 原 ROADMAP 把"OS-crash 证据与发布门槛"记在阶段 6 剩余中，实际发布门槛属阶段 8 范畴，已在本次重构中归位。
 - 阶段 6/7 的"第 N 批"流水账与"本批本地验收"数字已迁出 ROADMAP，改由 CHANGELOG.md 维护，验收数字不再随 ROADMAP 更新。
+- ADR-0058（多厂商 Web Search）、ADR-0059（终端选择复制链接）、ADR-0060（apply_patch create/delete/move）实现与测试已落地，但状态仍为 Proposed，需负责人按各自验证/复审门槛确认后升 Accepted；ADR-0049/0050/0051/0052/0056 同样已实现但仍保留 Proposed（各有剩余范围或待确认取舍）。
+- Web Search 当前覆盖 active 多厂商（DeepSeek/Kimi/GLM/StepFun）+ hosted（tokenlink/MiniMax Beta）两条路径；Qwen/WSA/通用兜底与 hosted citations/`pause_turn`/动态重路由尚未实现，文档按此边界描述。
+- `[Unreleased]` 已累积多厂商 Web Search（Kimi/GLM/StepFun/MiniMax）与 ADR-0061 阶段 10 规划；下次发布需 bump 版本并更新 CHANGELOG（CHANGELOG.md 由发布任务维护，本快照不修改）。
