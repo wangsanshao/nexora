@@ -8,6 +8,7 @@ import { WebSearchBackendError, type WebSearchBackend } from "../../../src/ports
 function fakeBackend(overrides: Partial<WebSearchBackend> = {}): WebSearchBackend {
   return {
     available: true,
+    capabilities: { search: true, fetch: true },
     search: vi.fn(async () => ({
       results: [{ title: "Result", url: "https://example.com/a", snippet: "snippet", authority: 0.9 }],
     })),

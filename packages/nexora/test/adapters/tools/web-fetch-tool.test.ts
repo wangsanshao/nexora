@@ -8,6 +8,7 @@ import { type WebSearchBackend } from "../../../src/ports/web-search.js";
 function fakeBackend(overrides: Partial<WebSearchBackend> = {}): WebSearchBackend {
   return {
     available: true,
+    capabilities: { search: true, fetch: true },
     search: vi.fn(async () => ({ results: [] })),
     fetch: vi.fn(async () => ({ title: "Page", content: "markdown content" })),
     ...overrides,
@@ -43,6 +44,16 @@ describe("createWebFetchTool", () => {
       title: "Page",
       content: "markdown content",
     });
+  });
+
+  it("fails closed when the backend does not support fetch", async () => {
+    const { fetch: _fetch, ...searchOnly } = fakeBackend();
+    const tool = createWebFetchTool({
+      backend: { ...searchOnly, capabilities: { search: true, fetch: false } },
+      budget: new WebSearchBudget(),
+    });
+    await expect(tool.execute({ url: "https://example.com" }, { signal: signal() }))
+      .resolves.toEqual({ error: { code: "web_fetch_failed" } });
   });
 
   it("fails closed when the allow-web-search consent is absent", async () => {

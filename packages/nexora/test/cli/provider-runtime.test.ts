@@ -17,6 +17,8 @@ import { createToolCallIntentV1 } from "../../src/domain/canonical-intent.js";
 import { samplingStepId, threadId, toolCallId, turnId } from "../../src/domain/model.js";
 import { parseStepSnapshot, STORED_STEP_SNAPSHOT_LIMITS } from "../../src/domain/step-snapshot.js";
 import { CredentialProviderError, type CredentialProvider } from "../../src/ports/credential-provider.js";
+import type { WebSearchBackend } from "../../src/ports/web-search.js";
+import type { WebSearchBackendFactoryContext } from "../../src/adapters/web/search-backend-registry.js";
 import { createModelRequest, ModelProviderError, type ModelRequest, type ModelStreamEvent } from "../../src/ports/model-provider.js";
 import { expectFailure, providerFromValues, requestFixture } from "../application/agent/model-response-collector-fixture.js";
 import { startFakeSseServer, type FakeSseServer } from "../fakes/fake-sse-server.js";
@@ -28,6 +30,7 @@ let server: FakeSseServer | undefined;
 afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   await server?.close();
   server = undefined;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -247,6 +250,133 @@ describe("createProviderRuntime", () => {
       environment: { TOKENLINK_API_KEY: secret },
       overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
     }), { kind: "protocol", code: "web_search_unavailable_for_provider", requestId: null });
+  });
+
+  it("keeps the legacy deepseek route on its active API backend with the provider's credential env", async () => {
+    const input = runtimeInput({
+      model: { provider: "deepseek", id: "deepseek-chat" },
+      providers: {
+        deepseek: {
+          kind: "openai-chat",
+          baseUrl: "https://api.deepseek.example/v1",
+          credential: { env: "CUSTOM_DEEPSEEK_KEY" },
+          models: [{ id: "deepseek-chat" }],
+        },
+      },
+    });
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      results: [{ title: "Result", url: "https://example.com/a", snippet: "snippet" }],
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const runtime = await createProviderRuntime({
+      ...input,
+      allowWebSearch: true,
+      environment: { CUSTOM_DEEPSEEK_KEY: secret },
+    });
+    const names = runtime.tools.snapshot().entries.map((entry) => entry.name);
+    expect(names).toEqual(expect.arrayContaining(["web_search", "web_fetch"]));
+
+    const tool = runtime.tools.snapshot().resolve("web_search")!;
+    const output = await tool.execute(tool.input.parse({ query: "q", count: 1 }), { signal: input.signal });
+    expect(output).toMatchObject({ results: [{ title: "Result", url: "https://example.com/a", snippet: "snippet" }] });
+    const [url, init] = fetchMock.mock.calls[0]! as unknown as [string, RequestInit];
+    expect(url).toBe("https://api.deepseek.com/v1/tools/search");
+    expect(init.headers).toMatchObject({ authorization: `Bearer ${secret}` });
+  });
+
+  it("registers only web_search for an active search-only backend and uses the provider's credential env", async () => {
+    const input = runtimeInput({
+      model: { provider: "moonshot", id: "kimi-k2" },
+      providers: {
+        moonshot: {
+          kind: "openai-chat",
+          baseUrl: "https://api.moonshot.example/v1",
+          credential: { env: "MOONSHOT_KEY" },
+          models: [{ id: "kimi-k2" }],
+          webSearch: { mode: "active", backend: "kimi", baseUrl: "https://search.moonshot.example/v1" },
+        },
+      },
+    });
+    let capturedContext: WebSearchBackendFactoryContext | undefined;
+    let resolvedKey: string | undefined;
+    const searchOnlyBackend: WebSearchBackend = {
+      available: true,
+      capabilities: { search: true, fetch: false },
+      search: async (_query, _options, signal) => {
+        resolvedKey = await capturedContext!.credentialProvider.resolve(capturedContext!.credentialRef, signal);
+        return { results: [{ title: "Kimi", url: "https://example.com/kimi", snippet: "ok" }] };
+      },
+      // Even if present, `capabilities.fetch: false` must keep web_fetch unregistered.
+      fetch: async () => ({ title: "unused", content: "unused" }),
+    };
+
+    const runtime = await createProviderRuntime({
+      ...input,
+      allowWebSearch: true,
+      environment: { MOONSHOT_KEY: secret },
+      overrides: {
+        webSearchBackendFactories: {
+          kimi: (context) => {
+            capturedContext = context;
+            return searchOnlyBackend;
+          },
+        },
+      },
+    });
+
+    expect(capturedContext).toMatchObject({
+      credentialEnv: "MOONSHOT_KEY",
+      credentialRef: "moonshot",
+      baseUrl: "https://search.moonshot.example/v1",
+    });
+    const names = runtime.tools.snapshot().entries.map((entry) => entry.name);
+    expect(names).toContain("web_search");
+    expect(names).not.toContain("web_fetch");
+
+    const tool = runtime.tools.snapshot().resolve("web_search")!;
+    const output = await tool.execute(tool.input.parse({ query: "kimi pricing", count: 1 }), { signal: input.signal });
+    expect(output).toMatchObject({ results: [{ title: "Kimi", url: "https://example.com/kimi" }] });
+    expect(resolvedKey).toBe(secret);
+  });
+
+  it("fails closed for a configured active backend without a registered factory", async () => {
+    const input = runtimeInput({
+      model: { provider: "moonshot", id: "kimi-k2" },
+      providers: {
+        moonshot: {
+          kind: "openai-chat",
+          baseUrl: "https://api.moonshot.example/v1",
+          credential: { env: "MOONSHOT_KEY" },
+          models: [{ id: "kimi-k2" }],
+          webSearch: { mode: "active", backend: "kimi" },
+        },
+      },
+    });
+    await expectFailure(createProviderRuntime({
+      ...input,
+      allowWebSearch: true,
+      environment: { MOONSHOT_KEY: secret },
+    }), { kind: "protocol", code: "web_search_backend_unavailable", requestId: null });
+
+    // A provider named deepseek with an unimplemented explicit backend must not fall back either.
+    const explicit = runtimeInput({
+      model: { provider: "deepseek", id: "deepseek-chat" },
+      providers: {
+        deepseek: {
+          kind: "openai-chat",
+          baseUrl: "https://api.deepseek.example/v1",
+          credential: { env: "DEEPSEEK_API_KEY" },
+          models: [{ id: "deepseek-chat" }],
+          webSearch: { mode: "active", backend: "glm" },
+        },
+      },
+    });
+    await expectFailure(createProviderRuntime({
+      ...explicit,
+      allowWebSearch: true,
+      environment: { DEEPSEEK_API_KEY: secret },
+    }), { kind: "protocol", code: "web_search_backend_unavailable", requestId: null });
   });
 
   it("rejects --allow-web-search for a non-deepseek provider with a readable error", async () => {

@@ -55,6 +55,9 @@ export function createWebFetchTool(options: WebFetchToolOptions): ToolDefinition
     outputLimits: options.outputLimits ?? defaultOutputLimits,
     async execute(input, { signal }) {
       if (!allowWebSearch) return { error: { code: "web_search_network_not_allowed" } };
+      if (options.backend.capabilities.fetch !== true || typeof options.backend.fetch !== "function") {
+        return { error: { code: "web_fetch_failed" } };
+      }
       if (!options.budget.tryFetch()) return { error: { code: "web_fetch_limit_exceeded" } };
       try {
         const result = await options.backend.fetch(input.url, signal);

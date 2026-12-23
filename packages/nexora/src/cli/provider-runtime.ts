@@ -22,7 +22,7 @@ import { createNodeExecTool } from "../adapters/tools/node-exec-tool.js";
 import { createNodeReadFileTool } from "../adapters/tools/node-read-file-tool.js";
 import { createNodeReadUserContentTool } from "../adapters/tools/node-read-user-content-tool.js";
 import { createNodeSearchTextTool } from "../adapters/tools/node-search-text-tool.js";
-import { DeepSeekWebSearchBackend } from "../adapters/web/deepseek-web-search.js";
+import { createWebSearchBackend, type WebSearchBackendFactoryRegistry } from "../adapters/web/search-backend-registry.js";
 import { createWebSearchTool } from "../adapters/tools/web-search-tool.js";
 import { createWebFetchTool } from "../adapters/tools/web-fetch-tool.js";
 import { WebSearchBudget } from "../adapters/tools/web-search-common.js";
@@ -35,12 +35,13 @@ import {
   resolveProviderTarget,
   type ResolvedProviderTarget,
 } from "../application/model/provider-registry.js";
+import { resolveWebSearchRoute } from "../application/web/web-search-route.js";
 import { PolicyEngine } from "../application/tools/policy-engine.js";
 import { ProductionSideEffectSafetyGate, type SideEffectSafetyGate } from "../application/tools/side-effect-safety-gate.js";
 import type { DurabilityCapability } from "../domain/durability.js";
 import { ToolRegistry } from "../application/tools/tool-registry.js";
 import type { JsonObject } from "../domain/json-value.js";
-import { CredentialProviderError, credentialEnvName, type CredentialFallback, type CredentialProvider } from "../ports/credential-provider.js";
+import { CredentialProviderError, type CredentialFallback, type CredentialProvider } from "../ports/credential-provider.js";
 import { ModelProviderError, type ModelProvider } from "../ports/model-provider.js";
 import type { TokenEstimator } from "../ports/token-estimator.js";
 import type { ToolDefinition } from "../application/tools/tool-registry.js";
@@ -60,6 +61,8 @@ export interface ProviderRuntimeOverrides {
   ) => OpenAiResponsesStreamClient;
   readonly createOpenAiChatStreamClient?: (credentials: CredentialProvider) => OpenAiChatStreamClient;
   readonly createAnthropicMessagesStreamClient?: (credentials: CredentialProvider) => AnthropicMessagesStreamClient;
+  /** Test/extension seam for active web-search backend factories. */
+  readonly webSearchBackendFactories?: WebSearchBackendFactoryRegistry;
 }
 
 export interface ProviderRuntime {
@@ -116,6 +119,7 @@ export async function createProviderRuntime(input: {
   assertNotAborted(input.signal);
   const effective = input.config.config;
   let provider: ModelProvider;
+  let startupTarget: ResolvedProviderTarget | undefined;
   let hostedWebSearchActive = false;
   let resolveModelProvider: ProviderRuntime["resolveModelProvider"] = async (selection) => {
     if (selection.provider === "scripted") return input.scriptedProvider();
@@ -131,10 +135,10 @@ export async function createProviderRuntime(input: {
     }
     assertNotAborted(input.signal);
     const target = resolveTarget(effective.model?.provider ?? "openai", effective.modelName, effective.providers);
+    startupTarget = target;
     const hostedWebSearchFor = (resolved: ResolvedProviderTarget): boolean =>
       input.allowWebSearch === true
-      && resolved.kind === "openai-responses"
-      && resolved.webSearch?.mode === "hosted";
+      && resolveWebSearchRoute({ provider: resolved.provider, target: resolved }).kind === "hosted";
     hostedWebSearchActive = hostedWebSearchFor(target);
     const environment = input.environment ?? process.env;
     // Each provider owns its own environment variable and keychain item, so a
@@ -270,20 +274,42 @@ export async function createProviderRuntime(input: {
     }));
   }
   if (input.allowWebSearch === true) {
-    // ADR-0058 决策 3：一期只有 DeepSeek 后端，路由简化为「deepseek provider
-    // → DeepSeek 后端」，其余 provider 报可读错误，而不是静默回退到 DeepSeek。
-    if (effective.model?.provider === "deepseek") {
-      // Web search reuses the DeepSeek key (or `providers.deepseek.credential.env`)
-      // independently of the model provider: zero extra registration (ADR-0058).
+    // ADR-0058: routing is provider-agnostic. Active backends come from the
+    // provider's `webSearch` config (or the legacy `deepseek` default); the
+    // hosted tool stays server-side in the Responses client. An unknown or
+    // unimplemented backend fails closed rather than falling back to DeepSeek.
+    const searchProvider = startupTarget?.provider ?? effective.model?.provider;
+    const route = searchProvider === undefined
+      ? { kind: "unavailable" as const, reason: "no_web_search_config" as const }
+      : resolveWebSearchRoute({
+        provider: searchProvider,
+        ...(startupTarget !== undefined && startupTarget.provider === searchProvider ? { target: startupTarget } : {}),
+        ...(effective.providers === undefined ? {} : { providers: effective.providers }),
+      });
+    if (route.kind === "active") {
       const environment = input.environment ?? process.env;
-      const deepseekEntry = effective.providers?.["deepseek"];
-      const envName = deepseekEntry?.credential?.env ?? credentialEnvName("deepseek");
-      const credentialProvider = new SafeCredentialProvider({ env: environment, envNames: { deepseek: envName } });
-      const backend = new DeepSeekWebSearchBackend({ credentialProvider, credentialRef: "deepseek" });
+      const credentialProvider = new SafeCredentialProvider({
+        env: environment,
+        envNames: { [route.provider]: route.credentialEnv },
+      });
+      const backend = createWebSearchBackend(
+        route.backend,
+        {
+          credentialProvider,
+          credentialRef: route.provider,
+          credentialEnv: route.credentialEnv,
+          ...(route.baseUrl === undefined ? {} : { baseUrl: route.baseUrl }),
+        },
+        input.overrides?.webSearchBackendFactories,
+      );
+      if (backend === undefined) throw protocolFailure("web_search_backend_unavailable");
       const budget = new WebSearchBudget({ maxSearch: 5, maxFetch: 10 });
       tools.register(createWebSearchTool({ backend, budget }));
-      tools.register(createWebFetchTool({ backend, budget }));
-    } else if (!hostedWebSearchActive) {
+      // Only expose web_fetch when the backend can actually serve it.
+      if (backend.capabilities.fetch === true && typeof backend.fetch === "function") {
+        tools.register(createWebFetchTool({ backend, budget }));
+      }
+    } else if (!(route.kind === "hosted" && hostedWebSearchActive)) {
       // Hosted web_search is enabled per provider through `webSearch.mode:
       // "hosted"` and passed to the Responses client, so no local tools exist.
       throw protocolFailure("web_search_unavailable_for_provider");

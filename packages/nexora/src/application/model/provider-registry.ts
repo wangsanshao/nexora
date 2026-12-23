@@ -25,9 +25,28 @@ export interface ProviderModelDescriptor {
   readonly capabilities?: Partial<ModelCapabilities>;
 }
 
-export interface ProviderWebSearchConfig {
+/**
+ * Active web-search API backends. `kimi`, `glm`, `stepfun` and `wsa` are
+ * reserved ids for follow-up adapters; the runtime fails closed for an id that
+ * has no registered factory.
+ */
+export const webSearchBackendIds = Object.freeze(["deepseek", "kimi", "glm", "stepfun", "wsa"] as const);
+export type WebSearchBackendId = (typeof webSearchBackendIds)[number];
+
+/** Server-side hosted tool offered by the provider's own protocol. */
+export interface ProviderHostedWebSearchConfig {
   readonly mode: "hosted";
 }
+
+/** Active API backend nexora calls itself. */
+export interface ProviderActiveWebSearchConfig {
+  readonly mode: "active";
+  readonly backend: WebSearchBackendId;
+  /** Optional endpoint override; validated with the provider baseUrl rules. */
+  readonly baseUrl?: string;
+}
+
+export type ProviderWebSearchConfig = ProviderHostedWebSearchConfig | ProviderActiveWebSearchConfig;
 
 export interface ProviderEntry {
   readonly kind: ProviderKind;
@@ -168,8 +187,14 @@ export function summarizeProviderRegistry(registry: ProviderRegistry): readonly 
       ...(entry.credential?.keychain === undefined ? {} : { keychain: entry.credential.keychain }),
     },
     ...(entry.discovery === undefined ? {} : { discovery: entry.discovery }),
-    ...(entry.webSearch === undefined ? {} : { webSearch: entry.webSearch }),
+    ...(entry.webSearch === undefined ? {} : { webSearch: summarizeWebSearch(entry.webSearch) }),
   }));
+}
+
+/** Never prints base URLs, including an active backend's optional override. */
+function summarizeWebSearch(config: ProviderWebSearchConfig): Record<string, unknown> {
+  if (config.mode === "hosted") return { mode: "hosted" };
+  return { mode: "active", backend: config.backend };
 }
 
 /** A descriptor may disable a capability, never enable one the kind lacks. */
