@@ -340,7 +340,7 @@ describe("createProviderRuntime", () => {
     expect(resolvedKey).toBe(secret);
   });
 
-  it("fails closed for a configured active backend without a registered factory", async () => {
+  it("builds the registered kimi backend and exposes both web_search and web_fetch", async () => {
     const input = runtimeInput({
       model: { provider: "moonshot", id: "kimi-k2" },
       providers: {
@@ -350,6 +350,41 @@ describe("createProviderRuntime", () => {
           credential: { env: "MOONSHOT_KEY" },
           models: [{ id: "kimi-k2" }],
           webSearch: { mode: "active", backend: "kimi" },
+        },
+      },
+    });
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      search_results: [{ title: "Kimi", url: "https://example.com/kimi", snippet: "ok" }],
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const runtime = await createProviderRuntime({
+      ...input,
+      allowWebSearch: true,
+      environment: { MOONSHOT_KEY: secret },
+    });
+    const names = runtime.tools.snapshot().entries.map((entry) => entry.name);
+    expect(names).toEqual(expect.arrayContaining(["web_search", "web_fetch"]));
+
+    const tool = runtime.tools.snapshot().resolve("web_search")!;
+    const output = await tool.execute(tool.input.parse({ query: "kimi pricing", count: 1 }), { signal: input.signal });
+    expect(output).toMatchObject({ results: [{ title: "Kimi", url: "https://example.com/kimi", snippet: "ok" }] });
+    const [url, init] = fetchMock.mock.calls[0]! as unknown as [string, RequestInit];
+    expect(url).toBe("https://api.moonshot.cn/v1/tools/search");
+    expect(init.headers).toMatchObject({ authorization: `Bearer ${secret}` });
+    expect(JSON.parse(String(init.body))).toEqual({ text_query: "kimi pricing", limit: 1 });
+  });
+
+  it("fails closed for a configured active backend without a registered factory", async () => {
+    const input = runtimeInput({
+      model: { provider: "moonshot", id: "kimi-k2" },
+      providers: {
+        moonshot: {
+          kind: "openai-chat",
+          baseUrl: "https://api.moonshot.example/v1",
+          credential: { env: "MOONSHOT_KEY" },
+          models: [{ id: "kimi-k2" }],
+          webSearch: { mode: "active", backend: "stepfun" },
         },
       },
     });
