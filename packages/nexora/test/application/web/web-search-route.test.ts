@@ -90,6 +90,31 @@ describe("resolveWebSearchRoute", () => {
     });
   });
 
+  it("passes StepFun category and baseUrl through the active route", () => {
+    const providers: ProviderRegistry = {
+      stepfun: {
+        kind: "openai-chat",
+        baseUrl: "https://api.stepfun.com/v1",
+        credential: { env: "STEP_API_KEY" },
+        models: [],
+        webSearch: {
+          mode: "active",
+          backend: "stepfun",
+          baseUrl: "https://api.stepfun.com",
+          category: "research",
+        },
+      },
+    };
+    expect(resolveWebSearchRoute({ provider: "stepfun", providers })).toEqual({
+      kind: "active",
+      provider: "stepfun",
+      backend: "stepfun",
+      baseUrl: "https://api.stepfun.com",
+      category: "research",
+      credentialEnv: "STEP_API_KEY",
+    });
+  });
+
   it("prefers an explicit active config over the legacy deepseek default", () => {
     const providers: ProviderRegistry = {
       deepseek: {

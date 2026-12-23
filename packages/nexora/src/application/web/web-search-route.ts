@@ -11,6 +11,7 @@ import type {
   ProviderRegistry,
   ProviderWebSearchConfig,
   ResolvedProviderTarget,
+  StepFunSearchCategory,
   WebSearchBackendId,
 } from "../model/provider-registry.js";
 
@@ -25,6 +26,7 @@ export type WebSearchRoute =
     readonly backend: WebSearchBackendId;
     readonly baseUrl?: string;
     readonly searchEngine?: GlmSearchEngine;
+    readonly category?: StepFunSearchCategory;
     /** Environment variable holding this provider's credential. */
     readonly credentialEnv: string;
   }
@@ -55,6 +57,7 @@ export function resolveWebSearchRoute(input: WebSearchRouteInput): WebSearchRout
         backend: webSearch.backend,
         ...(webSearch.baseUrl === undefined ? {} : { baseUrl: webSearch.baseUrl }),
         ...(webSearch.searchEngine === undefined ? {} : { searchEngine: webSearch.searchEngine }),
+        ...(webSearch.category === undefined ? {} : { category: webSearch.category }),
         credentialEnv,
       };
     }

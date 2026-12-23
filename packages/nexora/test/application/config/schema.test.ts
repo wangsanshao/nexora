@@ -211,6 +211,10 @@ describe("configuration schema", () => {
                       type: "string",
                       enum: ["search_std", "search_pro", "search_pro_sogou", "search_pro_quark"],
                     },
+                    category: {
+                      type: "string",
+                      enum: ["programming", "research", "gov", "business"],
+                    },
                   },
                 },
               ],
@@ -266,6 +270,17 @@ describe("configuration schema", () => {
             searchEngine: "search_pro_quark",
           },
         },
+        stepfun: {
+          kind: "openai-chat",
+          baseUrl: "https://api.stepfun.com/v1",
+          models: [{ id: "step-2" }],
+          webSearch: {
+            mode: "active",
+            backend: "stepfun",
+            baseUrl: "https://api.stepfun.com/v1",
+            category: "programming",
+          },
+        },
       },
     });
     expect(parsed.providers?.deepseek?.webSearch).toEqual({ mode: "active", backend: "deepseek" });
@@ -285,6 +300,12 @@ describe("configuration schema", () => {
       baseUrl: "https://api.z.ai/api/paas/v4",
       searchEngine: "search_pro_quark",
     });
+    expect(parsed.providers?.stepfun?.webSearch).toEqual({
+      mode: "active",
+      backend: "stepfun",
+      baseUrl: "https://api.stepfun.com/v1",
+      category: "programming",
+    });
     expect(parseConfigPatch(parsed)).toEqual(parsed);
     expect(Object.isFrozen(parsed.providers?.moonshot?.webSearch)).toBe(true);
     expect(Object.isFrozen(parsed.providers?.zhipu?.webSearch)).toBe(true);
@@ -303,6 +324,23 @@ describe("configuration schema", () => {
         },
       });
       expect(parsed.providers?.zhipu?.webSearch).toEqual({ mode: "active", backend: "glm", searchEngine });
+      expect(parseConfigPatch(parsed)).toEqual(parsed);
+    }
+  });
+
+  it("accepts every documented StepFun category value", () => {
+    for (const category of ["programming", "research", "gov", "business"]) {
+      const parsed = parseConfigPatch({
+        providers: {
+          stepfun: {
+            kind: "openai-chat",
+            baseUrl: "https://api.stepfun.com/v1",
+            models: [],
+            webSearch: { mode: "active", backend: "stepfun", category },
+          },
+        },
+      });
+      expect(parsed.providers?.stepfun?.webSearch).toEqual({ mode: "active", backend: "stepfun", category });
       expect(parseConfigPatch(parsed)).toEqual(parsed);
     }
   });
@@ -327,8 +365,14 @@ describe("configuration schema", () => {
       { mode: "active", backend: "glm", searchEngine: 1 },
       { mode: "active", backend: "glm", searchEngine: null },
       { mode: "active", backend: "glm", searchEngine: "search_std", extra: true },
+      { mode: "active", backend: "stepfun", category: "programming", extra: true },
+      { mode: "active", backend: "stepfun", category: "unknown" },
+      { mode: "active", backend: "stepfun", category: "PROGRAMMING" },
+      { mode: "active", backend: "stepfun", category: 1 },
+      { mode: "active", backend: "stepfun", category: null },
       { mode: "hosted", backend: "deepseek" },
       { mode: "hosted", searchEngine: "search_std" },
+      { mode: "hosted", category: "programming" },
     ]) {
       expect(() => parseConfigPatch({ providers: { p: { ...base, webSearch } } })).toThrow(ConfigError);
     }

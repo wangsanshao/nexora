@@ -26,9 +26,8 @@ export interface ProviderModelDescriptor {
 }
 
 /**
- * Active web-search API backends. `kimi`, `stepfun` and `wsa` are reserved ids
- * for follow-up adapters; the runtime fails closed for an id that has no
- * registered factory.
+ * Active web-search API backends. `wsa` is a reserved id for a follow-up
+ * adapter; the runtime fails closed for an id that has no registered factory.
  */
 export const webSearchBackendIds = Object.freeze(["deepseek", "kimi", "glm", "stepfun", "wsa"] as const);
 export type WebSearchBackendId = (typeof webSearchBackendIds)[number];
@@ -41,6 +40,15 @@ export const glmSearchEngines = Object.freeze([
   "search_pro_quark",
 ] as const);
 export type GlmSearchEngine = (typeof glmSearchEngines)[number];
+
+/** StepFun search categories; omitted means all categories. */
+export const stepfunSearchCategories = Object.freeze([
+  "programming",
+  "research",
+  "gov",
+  "business",
+] as const);
+export type StepFunSearchCategory = (typeof stepfunSearchCategories)[number];
 
 /** Server-side hosted tool offered by the provider's own protocol. */
 export interface ProviderHostedWebSearchConfig {
@@ -55,6 +63,8 @@ export interface ProviderActiveWebSearchConfig {
   readonly baseUrl?: string;
   /** GLM search engine selection; defaults to `search_std` at the backend. */
   readonly searchEngine?: GlmSearchEngine;
+  /** StepFun search category; other backends ignore it. Omitted means all. */
+  readonly category?: StepFunSearchCategory;
 }
 
 export type ProviderWebSearchConfig = ProviderHostedWebSearchConfig | ProviderActiveWebSearchConfig;
@@ -208,7 +218,8 @@ function summarizeWebSearch(config: ProviderWebSearchConfig): Record<string, unk
   return {
     mode: "active",
     backend: config.backend,
-    ...(config.searchEngine === undefined ? {} : { searchEngine: config.searchEngine }),
+      ...(config.searchEngine === undefined ? {} : { searchEngine: config.searchEngine }),
+    ...(config.category === undefined ? {} : { category: config.category }),
   };
 }
 

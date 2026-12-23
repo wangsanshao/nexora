@@ -1,9 +1,14 @@
 import type { CredentialProvider } from "../../ports/credential-provider.js";
 import type { WebSearchBackend } from "../../ports/web-search.js";
-import type { GlmSearchEngine, WebSearchBackendId } from "../../application/model/provider-registry.js";
+import type {
+  GlmSearchEngine,
+  StepFunSearchCategory,
+  WebSearchBackendId,
+} from "../../application/model/provider-registry.js";
 import { DeepSeekWebSearchBackend } from "./deepseek-web-search.js";
 import { KimiWebSearchBackend } from "./kimi-web-search.js";
 import { GlmWebSearchBackend } from "./glm-web-search.js";
+import { StepfunWebSearchBackend } from "./stepfun-web-search.js";
 
 /**
  * Registration point for active web-search backend adapters.
@@ -19,6 +24,8 @@ export interface WebSearchBackendFactoryContext {
   readonly baseUrl?: string;
   /** Optional GLM engine override; other backends ignore it. */
   readonly searchEngine?: GlmSearchEngine;
+  /** Optional StepFun search category; other backends ignore it. */
+  readonly category?: StepFunSearchCategory;
 }
 
 export type WebSearchBackendFactory = (context: WebSearchBackendFactoryContext) => WebSearchBackend;
@@ -41,6 +48,12 @@ export const webSearchBackendFactories: WebSearchBackendFactoryRegistry = Object
     credentialRef: context.credentialRef,
     ...(context.baseUrl === undefined ? {} : { baseUrl: context.baseUrl }),
     ...(context.searchEngine === undefined ? {} : { searchEngine: context.searchEngine }),
+  }),
+  stepfun: (context) => new StepfunWebSearchBackend({
+    credentialProvider: context.credentialProvider,
+    credentialRef: context.credentialRef,
+    ...(context.baseUrl === undefined ? {} : { baseUrl: context.baseUrl }),
+    ...(context.category === undefined ? {} : { category: context.category }),
   }),
 });
 

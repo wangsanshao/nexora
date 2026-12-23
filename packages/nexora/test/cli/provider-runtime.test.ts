@@ -433,6 +433,67 @@ describe("createProviderRuntime", () => {
     expect(JSON.parse(String(init.body))).toEqual({ text_query: "kimi pricing", limit: 1 });
   });
 
+  it("builds the registered stepfun backend, registers only web_search, and passes baseUrl/category", async () => {
+    const input = runtimeInput({
+      model: { provider: "stepfun", id: "step-2" },
+      providers: {
+        stepfun: {
+          kind: "openai-chat",
+          baseUrl: "https://api.stepfun.example/v1",
+          credential: { env: "STEP_API_KEY" },
+          models: [{ id: "step-2" }],
+          webSearch: {
+            mode: "active",
+            backend: "stepfun",
+            baseUrl: "https://api.stepfun.example/v1",
+            category: "programming",
+          },
+        },
+      },
+    });
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      results: [{
+        url: "https://example.com/stepfun",
+        position: 1,
+        title: "StepFun",
+        time: "2026-12-01",
+        snippet: "stepfun snippet",
+        content: "stepfun content",
+      }],
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const runtime = await createProviderRuntime({
+      ...input,
+      allowWebSearch: true,
+      environment: { STEP_API_KEY: secret },
+    });
+    const names = runtime.tools.snapshot().entries.map((entry) => entry.name);
+    expect(names).toContain("web_search");
+    expect(names).not.toContain("web_fetch");
+
+    const tool = runtime.tools.snapshot().resolve("web_search")!;
+    const output = await tool.execute(tool.input.parse({ query: "stepfun pricing", count: 4 }), { signal: input.signal });
+    expect(output).toMatchObject({
+      results: [{
+        title: "StepFun",
+        url: "https://example.com/stepfun",
+        snippet: "stepfun snippet",
+        summary: "stepfun content",
+        date: "2026-12-01",
+      }],
+    });
+    const [url, init] = fetchMock.mock.calls[0]! as unknown as [string, RequestInit];
+    expect(url).toBe("https://api.stepfun.example/v1/search");
+    expect(init.method).toBe("POST");
+    expect(init.headers).toMatchObject({ authorization: `Bearer ${secret}` });
+    expect(JSON.parse(String(init.body))).toEqual({
+      query: "stepfun pricing",
+      n: 4,
+      category: "programming",
+    });
+  });
+
   it("fails closed for a configured active backend without a registered factory", async () => {
     const input = runtimeInput({
       model: { provider: "moonshot", id: "kimi-k2" },
@@ -442,7 +503,7 @@ describe("createProviderRuntime", () => {
           baseUrl: "https://api.moonshot.example/v1",
           credential: { env: "MOONSHOT_KEY" },
           models: [{ id: "kimi-k2" }],
-          webSearch: { mode: "active", backend: "stepfun" },
+          webSearch: { mode: "active", backend: "wsa" },
         },
       },
     });
@@ -461,7 +522,7 @@ describe("createProviderRuntime", () => {
           baseUrl: "https://api.deepseek.example/v1",
           credential: { env: "DEEPSEEK_API_KEY" },
           models: [{ id: "deepseek-chat" }],
-          webSearch: { mode: "active", backend: "stepfun" },
+          webSearch: { mode: "active", backend: "wsa" },
         },
       },
     });
