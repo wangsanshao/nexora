@@ -60,7 +60,8 @@ resolveWebSearch(当前 provider, 配置):
 | `anthropic`（anthropic-messages） | Claude `web_search` | server-side tool |
 | `deepseek`（openai-chat） | DeepSeek Search/Fetch API | 主动 API |
 | `tokenlink`（openai-responses） | Tokenlink hosted `web_search`（已确认，需 provider 配置 `webSearch.mode = "hosted"`；citations/独立 API 待核实） | server-side tool |
-| 未来 glm/step/qwen/本地模型 | 对应厂商 API 或兜底 | 主动 API / 兜底 |
+| `kimi` / `glm`（openai-chat 等） | 厂商主动 API（`webSearch: { mode: "active", backend: "kimi" \| "glm" }`） | 主动 API（search + fetch 成对） |
+| 未来 stepfun / wsa / qwen / 本地模型 | 对应厂商 API 或兜底（`stepfun`/`wsa` backend 枚举已预留，适配器待实现） | 主动 API / 兜底 |
 
 ### 4. 厂商原生搜索清单（2026-12-21 复核）
 
@@ -72,13 +73,13 @@ resolveWebSearch(当前 provider, 配置):
 | Anthropic | ✅ | `web_search_20250305` / `20260209` / `20260318`（Messages API server tool）+ `web_fetch`，$10/1,000 搜索 + token |
 | Google Gemini | ✅ | `google_search`（Interactions API grounding），Gemini 3+ 5,000 次/月免费（共享）后 $14/1,000 查询；另有 `url_context` |
 | DeepSeek | ✅ | 独立 `/v1/tools/search` + `/v1/tools/fetch`（5 元/1,000 成功请求，复用模型 key）；另有 server-side `deepseek_web_search` / `deepseek_read_url`（免费仅 token） |
-| GLM 智谱 | ✅ | 独立 `POST /paas/v4/web_search` + `/paas/v4/reader`；Chat 内置 `web_search`；¥0.01~0.05/次（Reader 单价待核实） |
+| GLM 智谱 | ✅ | 独立 `POST /paas/v4/web_search` + `/paas/v4/reader`（已接入 active 后端，可配置 `searchEngine`）；Chat 内置 `web_search`；¥0.01~0.05/次（Reader 单价待核实） |
 | MiniMax | ✅ | Server Tools `web_search`（Beta，Anthropic `web_search_20250305` / Responses `web_search`），¥0.03/次 |
 | Step 阶跃星辰 | ✅ | 独立 `POST /v1/search`（0.04 元/次）+ StepSearch MCP（含 `web_fetch`） |
 | Qwen 通义千问 | ✅ | Chat `enable_search` + Responses/Anthropic `web_search`（3~4 元/千次，前 2,000 次一次性免费，15 RPS） |
 | Perplexity | ✅ | 独立 `POST /search`（$5/1,000 标准、$1/1,000 fast）；Sonar/Agent 为答案引擎 |
 | xAI Grok | ✅ | Responses API `web_search`（$5/1,000 calls）；旧 Chat Completions live search 仍存在 |
-| Kimi / Moonshot | ✅ | 独立 `/v1/tools/search(_pro)` + `/v1/tools/fetch`（¥0.01~0.015/次）；Responses `web_search`（¥0.03/次） |
+| Kimi / Moonshot | ✅ | 独立 `/v1/tools/search(_pro)` + `/v1/tools/fetch`（已接入 active 后端；¥0.01~0.015/次）；Responses `web_search`（¥0.03/次） |
 | Microsoft Copilot / Foundry | ✅ | Web IQ 独立 API `/v3/search/web`（$7/1,000）+ `/v3/browse`（$1/1,000）；Foundry Grounding with Bing（$14/1,000，结果不直出给应用）；消费端 Copilot 无公开 API |
 | Mistral | ✅（仅 Agents/Conversations API） | 内置 `web_search` / `web_search_premium`，**不支持 Chat Completions**；价格待核实，现有 provider kind 暂不适配 |
 | tokenlink（腾讯混元） | ✅（网关实测） | Responses API `tools:[{"type":"web_search"}]` 可执行搜索（返回 `web_search_call`）；非流式未见 `annotations`/`url_citation`，流式、`search_source`/`search_context_size` 透传、计费与独立 search/fetch API 待核实；详见 `docs/spikes/tokenlink-hunyuan-web-search.md` |
@@ -138,13 +139,16 @@ resolveWebSearch(当前 provider, 配置):
 - **工具**：`web_search` / `web_fetch`（`sideEffect: "read"`）已注册进 tool registry，仅在 `--allow-web-search`（或用户配置 `allowWebSearch: true`）开启时暴露。
 - **开关**：`--allow-web-search` 为出站确认，可由 CLI flag 给出或由用户配置持久化（`allowWebSearch: true`，类比 `allowMcpNetwork`）；项目配置不能授予（`CONFIG_POLICY_VIOLATION`）。
 - **安全**：URL 约束（http/https、无内嵌凭据）、内容上限（正文/摘要截断）、来源标注（`[source: url]` / URL 回显）、成本上限（每轮 search≤5 / fetch≤10）、redaction（网页内容不进日志/遥测/公开 JSONL）。
-- **路由**：`resolveWebSearch` 一期简化为「deepseek provider → DeepSeek 后端」，其余 provider 报可读错误 `web_search_unavailable_for_provider`。
+- **路由**：`resolveWebSearch` 已改为纯路由 `application/web/web-search-route.ts`：支持 `active`（按 provider 配置的 `backend` 与凭据路由到主动 API）与 `hosted`（`openai-responses` + `webSearch.mode="hosted"`）；未声明/未实现时 fail-closed 报 `web_search_unavailable_for_provider` / `web_search_backend_unavailable`。`deepseek` provider 无 `webSearch` 时保持 legacy 自动路由。
+- **多厂商基础层（2026-12-23）**：`providers.<name>.webSearch` 支持 `{ mode: "active", backend: "deepseek"|"kimi"|"glm"|"stepfun"|"wsa", baseUrl?, searchEngine? }` 与既有 `{ mode: "hosted" }`；`WebSearchBackend` 增加 `capabilities: { search: true, fetch: boolean }`，search-only 后端不注册 `web_fetch`；抽取 `adapters/web/http-web-search.ts` 公共 HTTP/错误/截断 helper 与 `search-backend-registry.ts` 注册点，DeepSeek 适配器已完成重构且行为回归一致。
+- **Kimi 后端（2026-12-23）**：`kimi-web-search.ts` 接入 `POST /v1/tools/search`（`text_query`/`limit`）与 `POST /v1/tools/fetch`（Markdown），`capabilities.fetch=true`，复用 provider 凭据（`MOONSHOT_API_KEY`），默认 baseUrl `https://api.moonshot.cn`，支持 `webSearch.baseUrl` 覆盖。
+- **GLM 后端（2026-12-23）**：`glm-web-search.ts` 接入 `POST /web_search` + `/reader`，`capabilities.fetch=true`，支持可选 `searchEngine`（`search_std` 默认 / `search_pro` / `search_pro_sogou` / `search_pro_quark`），默认 baseUrl `https://open.bigmodel.cn/api/paas/v4`，支持 `webSearch.baseUrl` 覆盖；`search_result.content` 映射为 `snippet`。
 - **tokenlink hosted server-side 接入（2026-12-22）**：`tokenlink`（hy4 / hy4-flash）在 provider 配置 `webSearch: { mode: "hosted" }` 后，开启 `--allow-web-search` / 用户配置 `allowWebSearch: true` 时向响应请求的 `tools` 追加 `{"type":"web_search"}`，不注册本地 `web_search` / `web_fetch` 工具；未声明 hosted 的其他 provider 仍报 `web_search_unavailable_for_provider`。待确认/限制：非流式暂未返回 `annotations`（来源靠正文链接）；`search_source` / `search_context_size` 暂不透传；Phase 1 不支持 `web_fetch`；费用按 TokenHub 口径约 7/12 元/千次（需网关确认）；后续基于 `usage.tool_usage.web_search_call` 做预算控制与可观测性。
 - **contract tests**：`web-search-tool.test.ts` / `web-fetch-tool.test.ts` / `provider-runtime.test.ts` 覆盖路由选择、URL 约束、次数上限、来源标注与错误码映射，全部不真联网。
 - **全量调研（2026-12-21）**：`docs/spikes/web-search-vendors.md` 逐家核对官方文档，给出总表、A 类主动 API 优先顺序（Kimi、GLM → StepFun/Perplexity/Microsoft Web IQ）、B 类 server-side tool 排期（OpenAI、Anthropic → xAI、MiniMax、Qwen → Gemini；Mistral 暂缓）与不推荐接入项。
 - **tokenlink（腾讯混元）专项调研（2026-12-22）**：`docs/spikes/tokenlink-hunyuan-web-search.md` 核对 TokenHub 联网搜索（hy4/hy4-flash 支持 Responses `tools:[{"type":"web_search"}]`，7/12 元/千次）、混元旧版 `EnableEnhancement`/`SearchInfo`、WSA 元宝搜索 SearchPro 独立 API 与元宝联网问答 Agent，并最小化实测 tokenlink 网关已可执行 `web_search` server-side tool；接入建议为 tokenlink 走 B 类 `openai-responses` 扩展，模型无关检索走 WSA 适配器（`fetch` 缺独立端点）。
 
-尚未完成（因此维持 Proposed，未升 Accepted）：通用兜底（Tavily / Brave / SearXNG）、server-side tool 形态（OpenAI / Anthropic）与多 provider 路由。
+尚未完成（因此维持 Proposed，未升 Accepted）：通用兜底（Tavily / Brave / SearXNG）、active 后端的 StepFun / WSA（search-only 能力模型已支持，适配器未实现）、hosted/server-side tool 形态的 OpenAI / Anthropic / MiniMax / Qwen 及 Google Gemini（需新 provider kind）；模型切换时的动态工具后端重路由也留待后续评估。
 
 ## 复审条件
 

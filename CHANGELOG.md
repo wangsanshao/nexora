@@ -4,6 +4,15 @@
 
 > 说明：`docs/CHANGELOG.md` 是阶段 6/7 的**批次流水账**（按阶段分组，不含发布版本号），保留为开发过程历史；本文件只记录对外发布版本（npm `@nexora-codeworks/nexora-code`）的用户可见变更。
 
+## [Unreleased]
+
+### Added
+
+- **多厂商联网搜索基础层**：`providers.<name>.webSearch` 支持 `{ "mode": "active", "backend": "deepseek" | "kimi" | "glm" | "stepfun" | "wsa", "baseUrl"?, "searchEngine"? }` 与既有 `{ "mode": "hosted" }`；`WebSearchBackend` 增加 `capabilities`（search 必需、fetch 可选），search-only 后端不注册 `web_fetch`；路由抽为纯 `resolveWebSearchRoute` 并新增 active 后端注册表/公共 HTTP helper；`deepseek` provider 未配置 `webSearch` 时保持 legacy 自动路由。
+- **Kimi（Moonshot）主动搜索后端**：新增 `kimi-web-search.ts`，接入 `POST /v1/tools/search`（`text_query`/`limit`）与 `/v1/tools/fetch`（Markdown），复用 provider 凭据（如 `MOONSHOT_API_KEY`），默认 baseUrl `https://api.moonshot.cn`，可用 `webSearch.baseUrl` 覆盖。
+- **GLM 智谱主动搜索后端**：新增 `glm-web-search.ts`，接入 `POST /web_search` + `/reader`，支持可选 `searchEngine`（`search_std` 默认 / `search_pro` / `search_pro_sogou` / `search_pro_quark`），默认 baseUrl `https://open.bigmodel.cn/api/paas/v4`，可用 `webSearch.baseUrl` 覆盖。
+- 未实现 backend（如 `stepfun`/`wsa`）fail-closed 报 `web_search_backend_unavailable`，不回退 DeepSeek；同步更新 ADR-0058、厂商调研、用户指南与 `--allow-web-search` 帮助文案。
+
 ## [0.0.1-beta.4] - 2026-12-22
 
 ### Added

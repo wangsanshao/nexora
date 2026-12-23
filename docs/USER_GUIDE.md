@@ -258,7 +258,9 @@ provider 配置字段：
 - `baseUrl`：必须 `https:`；`http:` 仅限 loopback（`localhost`/`127.0.0.1`/`::1`）；禁止 query/fragment/内嵌凭据。
 - `credential.env`：读该变量的 key（默认 `<PROVIDER>_API_KEY`，如 `DEEPSEEK_API_KEY`）；`credential.keychain` 指定 Keychain 条目（默认 `nexora:<name>`）。
 - `models[]`：可选清单（每 provider 最多 64 个模型），声明 `contextWindowTokens`、`maxOutputTokens`、`capabilities`（只能**收窄** kind 的能力）。不列出的模型 id 仍按 kind 默认能力解析，拼错模型名会以 provider 自己的错误暴露，而不是被配置校验藏起来。
-- `webSearch`：可选，provider 级联网搜索声明；目前支持 `{ "mode": "hosted" }`（如 tokenlink，启用 server-side hosted `web_search`，见 [5.7 联网搜索](#57-联网搜索web_search--web_fetch)）。不声明时该 provider 不启用 hosted 搜索。
+- `webSearch`：可选，provider 级联网搜索声明，支持两种模式（详见 [5.7 联网搜索](#57-联网搜索web_search--web_fetch)）：
+  - `{ "mode": "hosted" }`：server-side hosted `web_search`（如 tokenlink，`openai-responses` provider）；
+  - `{ "mode": "active", "backend": "deepseek" | "kimi" | "glm" | "stepfun" | "wsa", "baseUrl"?: "...", "searchEngine"?: "..." }`：主动 API 后端，启用本地 `web_search` / `web_fetch` 工具（按后端能力决定是否暴露 `web_fetch`）；`deepseek` provider 未声明时仍自动走 DeepSeek 主动 API。`searchEngine` 目前仅 GLM 使用（`search_std` | `search_pro` | `search_pro_sogou` | `search_pro_quark`，默认 `search_std`）。
 - 内置 provider：不写 `providers` 时，`openai` 指向 `https://api.openai.com/v1`（`openai-responses`）。
 - `config read` 打印 provider 时**不打印 baseUrl**（网关路径常含租户标识）。
 
@@ -277,7 +279,7 @@ provider 配置字段：
 - `--provider <scripted|openai>` 只接受这两个字面量，语义是「怎么到达模型」（scripted 假执行 vs 真实端点），**不是**「选择哪个配置好的 provider」。当 `model` 已经选了 `deepseek` 时，`--provider openai` 不会把它改名成 deepseek。
 - 选配置好的 provider 用 `model.provider`（或 `-c model.provider=...`、Codex 别名 `-c model_provider=...`）。
 - 模型切换从**下一个 Turn** 生效，运行中的 Turn 不受影响。
-- 联网搜索按当前 provider 路由：`deepseek` 走主动 API 的 `web_search`/`web_fetch`；`tokenlink` 需在其 provider 配置声明 `webSearch: { "mode": "hosted" }` 才走服务端 hosted `web_search`（不支持 `web_fetch`）；切到其它未声明 hosted 的 provider 时，开启搜索会报 `web_search_unavailable_for_provider`。
+- 联网搜索按当前 provider 路由：`deepseek` 走主动 API（无需配置）；声明 `webSearch: { "mode": "active", "backend": "kimi" | "glm" }` 的 provider 走对应主动 API；`tokenlink` 等 `openai-responses` 需显式声明 `webSearch: { "mode": "hosted" }` 才走服务端 hosted `web_search`（不支持 `web_fetch`）；切到未声明搜索能力的 provider 时，开启搜索会报 `web_search_unavailable_for_provider`。
 
 **TUI 切换持久化**：
 
@@ -669,14 +671,16 @@ Nexora 是纯 Node 实现，**没有 OS 沙箱**：
 | `web_search` | 在网页索引中发现候选 URL，返回候选 + 标题 + 摘要 | 带来源标注（`[source: url]`）的结果列表 |
 | `web_fetch` | 抓取选中的具体页面（http/https），剥离样式转 Markdown | 带来源标注（URL 回显）的正文 |
 
-目前支持两条路由：
+目前支持以下路由（provider 可通过 `webSearch` 声明搜索能力）：
 
-| provider | 形态 | 暴露的工具 | 凭据 |
+| provider / 配置 | 形态 | 暴露的工具 | 凭据 |
 | --- | --- | --- | --- |
-| `deepseek` | 主动 API（DeepSeek 官方 Search/Fetch API） | 本地 tool `web_search` / `web_fetch` | 复用 `DEEPSEEK_API_KEY` |
-| `tokenlink`（hy4 / hy4-flash） | server-side hosted `web_search`（需 provider 配置 `webSearch: { "mode": "hosted" }`） | 不注册本地工具，向模型请求 `tools` 追加 `{"type":"web_search"}`；**不支持 `web_fetch`** | 复用 `TOKENLINK_API_KEY` |
+| `deepseek`（未声明 `webSearch` 时自动匹配） | 主动 API（DeepSeek 官方 Search/Fetch API） | 本地 tool `web_search` / `web_fetch` | 复用 `DEEPSEEK_API_KEY`（或 `providers.deepseek.credential.env`） |
+| 任意 provider + `webSearch: { "mode": "active", "backend": "kimi" }` | 主动 API（Kimi `POST /v1/tools/search` + `/v1/tools/fetch`） | 本地 tool `web_search` / `web_fetch` | 复用该 provider 的 credential（如 `MOONSHOT_API_KEY`） |
+| 任意 provider + `webSearch: { "mode": "active", "backend": "glm" }` | 主动 API（GLM `POST /web_search` + `/reader`） | 本地 tool `web_search` / `web_fetch` | 复用该 provider 的 credential（如 `ZHIPUAI_API_KEY` / `ZAI_API_KEY`） |
+| `tokenlink`（hy4 / hy4-flash 等，需 `openai-responses`） | server-side hosted `web_search`（需 provider 配置 `webSearch: { "mode": "hosted" }`） | 不注册本地工具，向模型请求 `tools` 追加 `{"type":"web_search"}`；**不支持 `web_fetch`** | 复用 `TOKENLINK_API_KEY` |
 
-其它 provider（或未声明 `webSearch.mode = "hosted"` 的 tokenlink）开启 `--allow-web-search` 时报 `web_search_unavailable_for_provider`。
+`webSearch` 的 `backend` 枚举预留了 `stepfun` / `wsa`，但对应适配器尚未实现；声明了未注册 backend 时运行时报 `web_search_backend_unavailable`（不会静默回退 DeepSeek）。其它未声明搜索能力的 provider（或 tokenlink 未声明 hosted）开启 `--allow-web-search` 时报 `web_search_unavailable_for_provider`。
 
 **用法**（deepseek 场景）：
 
@@ -701,6 +705,45 @@ export DEEPSEEK_API_KEY=sk-...
 # 每次 invocation 显式 --allow-web-search（或在用户配置持久化 allowWebSearch: true）
 nexora exec --allow-model-network --allow-web-search "查一下最新的 React 19 有哪些破坏性变更"
 ```
+
+**用法**（Kimi / GLM 主动 API 场景，按 provider 声明 `webSearch.mode = "active"`）：
+
+```jsonc
+// ~/.nexora/config.jsonc
+{
+  "schemaVersion": 1,
+  "model": { "provider": "kimi", "id": "<model-id>" },
+  "providers": {
+    "kimi": {
+      "kind": "openai-chat",
+      "baseUrl": "https://api.moonshot.cn/v1",
+      "credential": { "env": "MOONSHOT_API_KEY" },
+      "webSearch": { "mode": "active", "backend": "kimi" },
+      "models": [{ "id": "<model-id>" }]
+    },
+    "glm": {
+      "kind": "openai-chat",
+      "baseUrl": "https://open.bigmodel.cn/api/paas/v4",
+      "credential": { "env": "ZHIPUAI_API_KEY" },
+      "webSearch": {
+        "mode": "active",
+        "backend": "glm",
+        "searchEngine": "search_std"
+      },
+      "models": [{ "id": "<model-id>" }]
+    }
+  }
+}
+```
+
+```bash
+export MOONSHOT_API_KEY=...   # Kimi；GLM 使用 ZHIPUAI_API_KEY / ZAI_API_KEY
+nexora exec --allow-model-network --allow-web-search "查一下最新的 React 19 有哪些破坏性变更"
+```
+
+- Kimi backend 默认请求 `https://api.moonshot.cn/v1/tools/search` 与 `/v1/tools/fetch`，可用 `webSearch.baseUrl`（根地址如 `https://api.moonshot.cn`）覆盖；`web_fetch` 返回 Markdown。
+- GLM backend 默认 `https://open.bigmodel.cn/api/paas/v4/web_search` 与 `/reader`，可用 `webSearch.baseUrl` 覆盖（国际站如 `https://api.z.ai/api/paas/v4`）；`searchEngine` 可选 `search_std`（默认）/`search_pro`/`search_pro_sogou`/`search_pro_quark`。
+- `kimi` / `glm` provider 实际模型 id 与模型服务 baseUrl 请按各自账号配置；上面 `<model-id>` 只是占位。
 
 **用法**（tokenlink 场景，hosted server-side 搜索）：
 
@@ -734,14 +777,18 @@ nexora exec --allow-model-network --allow-web-search "查一下最新的 React 1
 
 - `--allow-web-search` 是出站确认：可由命令行 flag 给出，也可在用户配置 `~/.nexora/config.jsonc` 持久化 `allowWebSearch: true`（类比 `allowMcpNetwork`）；项目配置写它会被拒绝（`CONFIG_POLICY_VIOLATION`）。环境变量和项目 trust 不能代替。
 - 路由按当前 `model.provider` 决定，不会静默跨 provider 回退：
-  - `model.provider = "deepseek"`：自动走 DeepSeek 主动 API，无需 `webSearch` 配置块。
-  - `model.provider = "tokenlink"`：需在该 provider 配置显式声明 `webSearch: { "mode": "hosted" }`；开启开关后请求 `tools` 追加 `{"type":"web_search"}`，由服务端执行搜索，不注册本地 `web_search`/`web_fetch`，也不支持 `web_fetch`。
+  - `model.provider = "deepseek"` 且未配置 `webSearch`：自动走 DeepSeek 主动 API，无需 `webSearch` 配置块。
+  - 任意 provider 配置 `webSearch: { "mode": "active", "backend": "kimi" | "glm", ... }`（或旧配置 `deepseek` active）：走对应主动 API 后端，注册本地 `web_search`（及后端声明 `fetch` 时的 `web_fetch`）；凭证使用该 provider 的 `credential.env`（默认 `<PROVIDER>_API_KEY`）。
+  - `model.provider = "tokenlink"`（`openai-responses`）：需在该 provider 配置显式声明 `webSearch: { "mode": "hosted" }`；开启开关后请求 `tools` 追加 `{"type":"web_search"}`，由服务端执行搜索，不注册本地 `web_search`/`web_fetch`，也不支持 `web_fetch`。
+  - 声明了尚未实现的 `mode: "active"` backend（如 `stepfun`/`wsa`）：报 `web_search_backend_unavailable`（退出码 1），不会静默回退。
   - 其它 provider，或 tokenlink 未声明 hosted：报 `web_search_unavailable_for_provider`（退出码 1）。
 - 通用兜底（Tavily / Brave / SearXNG）留待后续实现（见 [ADR-0058](./adr/ADR-0058-web-search.md) 决策 5）。
 
 成本与次数上限：
 
 - DeepSeek Search/Fetch 按 **$0.75/1000 成功请求**计费（复用模型 key，无额外订阅）。每次 Turn 有次数上限：`web_search` 最多 **5** 次、`web_fetch` 最多 **10** 次（两个工具共享同一份预算，按 invocation 计数）。超限时工具返回错误码，不会继续外呼刷账单。
+- Kimi / Moonshot 主动 API：Basic Search ¥0.01/次、Search Pro ¥0.015/次、Fetch ¥0.01/次（按官方定价页口径，国际站不同，以账号账单为准）；复用 provider 的 `MOONSHOT_API_KEY`。
+- GLM 智谱主动 API：`search_std` ¥0.01/次、`search_pro` ¥0.03/次、`search_pro_sogou`/`search_pro_quark` ¥0.05/次；Web Reader `/reader` 单价未公开，按控制台账单为准；复用 provider 的 `ZHIPUAI_API_KEY` / `ZAI_API_KEY`。
 - tokenlink hosted 搜索费用按 TokenHub 联网搜索口径约 **7 元/千次（hy4）/ 12 元/千次（hy4-flash）**（最终计费以网关确认为准），复用 `TOKENLINK_API_KEY`；调用次数可从响应的 `usage.tool_usage.web_search_call` 观测。
 - tokenlink hosted 模式暂未透传 `search_source` / `search_context_size` 等搜索参数。
 
@@ -756,14 +803,15 @@ nexora exec --allow-model-network --allow-web-search "查一下最新的 React 1
 
 | 错误码 | 含义 |
 | --- | --- |
-| `web_search_unavailable_for_provider` | 选了非 deepseek provider（或 tokenlink 未声明 `webSearch.mode = "hosted"`），无对应搜索后端 |
-| `web_search_credential_missing` | `DEEPSEEK_API_KEY` 缺失或不可用 |
-| `web_search_http_error` | DeepSeek API 返回非 2xx |
-| `web_search_invalid_response` | API 响应格式非法 |
+| `web_search_unavailable_for_provider` | 当前 provider 未声明可用的搜索能力（如 tokenlink 未声明 `webSearch.mode = "hosted"`），或缺少对应搜索路由 |
+| `web_search_backend_unavailable` | provider 声明了 `webSearch.mode = "active"`，但对应 backend 尚未实现/未注册 |
+| `web_search_credential_missing` | 对应 provider 的搜索凭据缺失或不可用（如 `DEEPSEEK_API_KEY` / `MOONSHOT_API_KEY` / `ZHIPUAI_API_KEY`） |
+| `web_search_http_error` | 搜索/抓取 API 返回非 2xx |
+| `web_search_invalid_response` | 搜索/抓取 API 响应格式非法 |
 | `web_search_aborted` | 请求被取消或超时 |
 | `web_search_limit_exceeded` | 本轮 `web_search` 次数超上限（5 次） |
 | `web_fetch_limit_exceeded` | 本轮 `web_fetch` 次数超上限（10 次） |
-| `web_search_failed` / `web_fetch_failed` | 后端调用失败 |
+| `web_search_failed` / `web_fetch_failed` | 后端调用失败或网络错误 |
 
 ---
 

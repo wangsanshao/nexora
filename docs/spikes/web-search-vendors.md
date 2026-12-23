@@ -38,6 +38,8 @@
 
 ---
 
+> 实现状态（2026-12-23）：多厂商基础层（`webSearch.mode = "active"` 路由 + `WebSearchBackend.capabilities.fetch` + 公共 HTTP helper/registry）与 Kimi、GLM 主动 API 适配器已落地；StepFun/WSA、MiniMax/Qwen 等仍按下方顺序待实现，详见 ADR-0058 验证章节。
+
 ## 1. 调研口径与 nexora 抽象约束
 
 ### 1.1 现有抽象（不写代码，仅对齐约束）
