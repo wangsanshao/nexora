@@ -4,7 +4,7 @@
 
 > 说明：`docs/CHANGELOG.md` 是阶段 6/7 的**批次流水账**（按阶段分组，不含发布版本号），保留为开发过程历史；本文件只记录对外发布版本（npm `@nexora-codeworks/nexora-code`）的用户可见变更。
 
-## [Unreleased]
+## [0.0.1-beta.5] - 2026-12-23
 
 ### Added
 
@@ -14,6 +14,18 @@
 - **StepFun 阶跃星辰主动搜索后端**：新增 `stepfun-web-search.ts`，接入 `POST /v1/search`，支持可选严格枚举 `category`（`programming`/`research`/`gov`/`business`）；`capabilities={ search: true, fetch: false }`，仅注册 `web_search` 不注册 `web_fetch`；默认 baseUrl `https://api.stepfun.com`，支持 `webSearch.baseUrl` 覆盖。
 - **MiniMax hosted 搜索路径**：复用通用 `openai-responses` hosted `web_search`（`webSearch: { mode: "hosted" }`，如 `baseUrl: https://api.minimax.cn/v1` + `MINIMAX_API_KEY`）；mapper 显式安全忽略 `response.web_search_call.*` 生命周期事件并补充 MiniMax 形状测试；Server Tools 为 Beta，`pause_turn` 续跑/结构化 citations 仍待实测。
 - 未实现 backend（如 `wsa`）fail-closed 报 `web_search_backend_unavailable`，不回退 DeepSeek；同步更新 ADR-0058、厂商调研、用户指南与 `--allow-web-search` 帮助文案。
+
+### Changed
+
+- **CI/Release 加固**：CI 增加按 repo/branch 的 `concurrency`（main 不取消，superseded 分支/PR run 取消）；Release workflow 在安装/检查前增加 npm registry 版本预检（已发布 → `release_version_already_published`，registry 异常 → `release_registry_check_failed`），避免重复版本跑完 checks 才在 publish 报 E403；同步 `docs/RELEASE.md`。
+
+### Fixed
+
+- **TUI PTY 测试稳定性**：测试 harness 基于 Ink 同步帧标记（`\u001b[?2026h`/`\u001b[?2026l`）只渲染/等待完整帧，修复 macOS PTY 分块读取导致状态栏断言间歇性失败；无生产代码行为变化。
+
+### Docs
+
+- 刷新 `docs/STATUS.md`、`docs/ADR_INDEX.md`、`docs/ROADMAP.md` 与 ADR-0049/0050/0051/0052/0056/0058/0059/0060/0061 的实现/验证说明，使文档与 beta.4 之后的实现一致。
 
 ## [0.0.1-beta.4] - 2026-12-22
 
