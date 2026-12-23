@@ -26,12 +26,21 @@ export interface ProviderModelDescriptor {
 }
 
 /**
- * Active web-search API backends. `kimi`, `glm`, `stepfun` and `wsa` are
- * reserved ids for follow-up adapters; the runtime fails closed for an id that
- * has no registered factory.
+ * Active web-search API backends. `kimi`, `stepfun` and `wsa` are reserved ids
+ * for follow-up adapters; the runtime fails closed for an id that has no
+ * registered factory.
  */
 export const webSearchBackendIds = Object.freeze(["deepseek", "kimi", "glm", "stepfun", "wsa"] as const);
 export type WebSearchBackendId = (typeof webSearchBackendIds)[number];
+
+/** GLM web-search engines; `search_std` is the cheapest default. */
+export const glmSearchEngines = Object.freeze([
+  "search_std",
+  "search_pro",
+  "search_pro_sogou",
+  "search_pro_quark",
+] as const);
+export type GlmSearchEngine = (typeof glmSearchEngines)[number];
 
 /** Server-side hosted tool offered by the provider's own protocol. */
 export interface ProviderHostedWebSearchConfig {
@@ -44,6 +53,8 @@ export interface ProviderActiveWebSearchConfig {
   readonly backend: WebSearchBackendId;
   /** Optional endpoint override; validated with the provider baseUrl rules. */
   readonly baseUrl?: string;
+  /** GLM search engine selection; defaults to `search_std` at the backend. */
+  readonly searchEngine?: GlmSearchEngine;
 }
 
 export type ProviderWebSearchConfig = ProviderHostedWebSearchConfig | ProviderActiveWebSearchConfig;
@@ -194,7 +205,11 @@ export function summarizeProviderRegistry(registry: ProviderRegistry): readonly 
 /** Never prints base URLs, including an active backend's optional override. */
 function summarizeWebSearch(config: ProviderWebSearchConfig): Record<string, unknown> {
   if (config.mode === "hosted") return { mode: "hosted" };
-  return { mode: "active", backend: config.backend };
+  return {
+    mode: "active",
+    backend: config.backend,
+    ...(config.searchEngine === undefined ? {} : { searchEngine: config.searchEngine }),
+  };
 }
 
 /** A descriptor may disable a capability, never enable one the kind lacks. */

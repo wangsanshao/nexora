@@ -285,6 +285,64 @@ describe("createProviderRuntime", () => {
     expect(init.headers).toMatchObject({ authorization: `Bearer ${secret}` });
   });
 
+  it("builds the active GLM backend, registers web_search + web_fetch, and passes searchEngine/baseUrl", async () => {
+    const input = runtimeInput({
+      model: { provider: "zhipu", id: "glm-4.6" },
+      providers: {
+        zhipu: {
+          kind: "openai-chat",
+          baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+          credential: { env: "ZHIPU_API_KEY" },
+          models: [{ id: "glm-4.6" }],
+          webSearch: {
+            mode: "active",
+            backend: "glm",
+            baseUrl: "https://api.z.ai/api/paas/v4",
+            searchEngine: "search_pro",
+          },
+        },
+      },
+    });
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      search_result: [{
+        title: "GLM Result",
+        content: "snippet",
+        link: "https://example.com/glm",
+        media: "Zhipu",
+        publish_date: "2026-12-01",
+      }],
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const runtime = await createProviderRuntime({
+      ...input,
+      allowWebSearch: true,
+      environment: { ZHIPU_API_KEY: secret },
+    });
+    const names = runtime.tools.snapshot().entries.map((entry) => entry.name);
+    expect(names).toEqual(expect.arrayContaining(["web_search", "web_fetch"]));
+
+    const tool = runtime.tools.snapshot().resolve("web_search")!;
+    const output = await tool.execute(tool.input.parse({ query: "glm pricing", count: 2 }), { signal: input.signal });
+    expect(output).toMatchObject({
+      results: [{
+        title: "GLM Result",
+        url: "https://example.com/glm",
+        snippet: "snippet",
+        siteName: "Zhipu",
+        date: "2026-12-01",
+      }],
+    });
+    const [url, init] = fetchMock.mock.calls[0]! as unknown as [string, RequestInit];
+    expect(url).toBe("https://api.z.ai/api/paas/v4/web_search");
+    expect(init.headers).toMatchObject({ authorization: `Bearer ${secret}` });
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      search_query: "glm pricing",
+      search_engine: "search_pro",
+      count: 2,
+    });
+  });
+
   it("registers only web_search for an active search-only backend and uses the provider's credential env", async () => {
     const input = runtimeInput({
       model: { provider: "moonshot", id: "kimi-k2" },
@@ -368,7 +426,7 @@ describe("createProviderRuntime", () => {
           baseUrl: "https://api.deepseek.example/v1",
           credential: { env: "DEEPSEEK_API_KEY" },
           models: [{ id: "deepseek-chat" }],
-          webSearch: { mode: "active", backend: "glm" },
+          webSearch: { mode: "active", backend: "stepfun" },
         },
       },
     });
