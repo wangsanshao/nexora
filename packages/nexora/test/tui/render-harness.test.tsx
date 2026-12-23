@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Text, render as renderInk } from "ink";
 
-import { FakeStdin, FakeStdout, renderScreen, stripAnsi } from "./render-harness.js";
+import { FakeStdin, FakeStdout, completeFrameBytes, renderScreen, stripAnsi } from "./render-harness.js";
 
 const ESC = "\u001B";
 const BEL = "\u0007";
@@ -56,6 +56,20 @@ describe("renderScreen OSC handling", () => {
       `${ESC}[1m${link("https://example.com", "example")}${ESC}[0m` +
       `${ESC}[K\r\nsecond`;
     expect(renderScreen(bytes)).toBe("example\nsecond");
+  });
+});
+
+describe("completeFrameBytes", () => {
+  it("drops a trailing synchronized frame that has not been terminated yet", () => {
+    const first = `${ESC}[?2026hfirst${ESC}[?2026l`;
+    const partial = `${ESC}[?2026hstill painting`;
+    expect(completeFrameBytes(first + partial)).toBe(first);
+    expect(completeFrameBytes(`${ESC}[?2026hfirst`)).toBe("");
+  });
+
+  it("keeps a complete synchronized frame and unsynchronized streams unchanged", () => {
+    expect(completeFrameBytes(`${ESC}[?2026hready${ESC}[?2026l`)).toBe(`${ESC}[?2026hready${ESC}[?2026l`);
+    expect(completeFrameBytes("plain text")).toBe("plain text");
   });
 });
 
