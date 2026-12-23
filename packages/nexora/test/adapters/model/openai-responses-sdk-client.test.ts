@@ -126,6 +126,37 @@ describe("OpenAiResponsesSdkClient", () => {
     expect(fake.requests[1]?.body).not.toContain('"web_search"');
   });
 
+  it("passes MiniMax-shaped hosted web_search SSE events through untouched", async () => {
+    const fake = await start([
+      {
+        chunks: [
+          'data: {"type":"response.created","response":{"id":"resp-minimax"}}\n\n',
+          'data: {"type":"response.web_search_call.searching","item_id":"ws-1","output_index":0}\n\n',
+          'data: {"type":"response.output_item.done","output_index":0,"item":{"type":"web_search_call","id":"ws-1","status":"completed","action":{"type":"search","query":"nexora"}}}\n\n',
+          'data: {"type":"response.output_text.delta","item_id":"msg-1","delta":"answer"}\n\n',
+          'data: {"type":"response.output_text.annotation.added","item_id":"msg-1","annotation":{"type":"url_citation","url":"https://example.invalid","title":"Example"}}\n\n',
+          'data: {"type":"response.completed","response":{"id":"resp-minimax","status":"completed","usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6,"tool_usage":{"web_search_call":1}}}}\n\n',
+        ],
+      },
+    ]);
+
+    const response = await transport(fake.baseUrl, { hostedWebSearch: true }).stream(
+      requestFixture(),
+      new AbortController().signal,
+    );
+    const events = await collectEvents(response) as readonly { type: string }[];
+    expect(events.map((event) => event.type)).toEqual([
+      "response.created",
+      "response.web_search_call.searching",
+      "response.output_item.done",
+      "response.output_text.delta",
+      "response.output_text.annotation.added",
+      "response.completed",
+    ]);
+    const body = JSON.parse(fake.requests[0]?.body ?? "{}") as { tools: { type: string }[] };
+    expect(body.tools).toContainEqual({ type: "web_search" });
+  });
+
   it("falls back to alternate request id headers and drops unsafe values", async () => {
     const fake = await start([
       { headers: { "x-request-id": 'bad"value', "openai-request-id": "req-fallback" }, chunks: [] },

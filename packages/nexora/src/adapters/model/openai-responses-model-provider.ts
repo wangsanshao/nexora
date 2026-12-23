@@ -53,6 +53,9 @@ export const HANDLED_OPENAI_EVENT_TYPES = Object.freeze([
   "output_text.delta",
   "output_text.done",
   "response.output_text.annotation.added",
+  "response.web_search_call.in_progress",
+  "response.web_search_call.searching",
+  "response.web_search_call.completed",
   "response.reasoning_summary_text.delta",
   "response.reasoning_summary_text.done",
   "response.reasoning_summary_part.added",
@@ -171,6 +174,12 @@ export function mapOpenAiResponsesEvent(
     case "response.content_part.added":
     case "response.content_part.done":
     case "response.output_text.annotation.added":
+    // Server-side web search (hosted `web_search` tool) is executed by the
+    // provider, never by nexora's local tool runner, so its lifecycle events
+    // are safely ignored. The final text and usage still drive the response.
+    case "response.web_search_call.in_progress":
+    case "response.web_search_call.searching":
+    case "response.web_search_call.completed":
     case "response.reasoning_summary_part.added":
     case "response.reasoning_summary_part.done":
     case "response.function_call_arguments.done":

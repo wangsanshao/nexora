@@ -238,6 +238,32 @@ describe("configuration schema", () => {
     }
   });
 
+  it("accepts the MiniMax hosted Responses provider config with MINIMAX_API_KEY", () => {
+    const parsed = parseConfigPatch({
+      allowWebSearch: true,
+      model: { provider: "minimax", id: "MiniMax-M2.1" },
+      providers: {
+        minimax: {
+          kind: "openai-responses",
+          baseUrl: "https://api.minimax.cn/v1",
+          credential: { env: "MINIMAX_API_KEY" },
+          models: [{ id: "MiniMax-M2.1" }],
+          webSearch: { mode: "hosted" },
+        },
+      },
+    });
+    expect(parsed.allowWebSearch).toBe(true);
+    expect(parsed.model).toEqual({ provider: "minimax", id: "MiniMax-M2.1" });
+    expect(parsed.providers?.minimax).toMatchObject({
+      kind: "openai-responses",
+      baseUrl: "https://api.minimax.cn/v1",
+      credential: { env: "MINIMAX_API_KEY" },
+      models: [{ id: "MiniMax-M2.1" }],
+      webSearch: { mode: "hosted" },
+    });
+    expect(parseConfigPatch(parsed)).toEqual(parsed);
+  });
+
   it("accepts active webSearch with a reserved backend and optional baseUrl", () => {
     const parsed = parseConfigPatch({
       providers: {
