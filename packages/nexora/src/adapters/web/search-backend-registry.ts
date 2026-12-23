@@ -2,6 +2,7 @@ import type { CredentialProvider } from "../../ports/credential-provider.js";
 import type { WebSearchBackend } from "../../ports/web-search.js";
 import type { WebSearchBackendId } from "../../application/model/provider-registry.js";
 import { DeepSeekWebSearchBackend } from "./deepseek-web-search.js";
+import { KimiWebSearchBackend } from "./kimi-web-search.js";
 
 /**
  * Registration point for active web-search backend adapters.
@@ -23,6 +24,11 @@ export type WebSearchBackendFactoryRegistry = Readonly<Partial<Record<WebSearchB
 
 export const webSearchBackendFactories: WebSearchBackendFactoryRegistry = Object.freeze({
   deepseek: (context) => new DeepSeekWebSearchBackend({
+    credentialProvider: context.credentialProvider,
+    credentialRef: context.credentialRef,
+    ...(context.baseUrl === undefined ? {} : { baseUrl: context.baseUrl }),
+  }),
+  kimi: (context) => new KimiWebSearchBackend({
     credentialProvider: context.credentialProvider,
     credentialRef: context.credentialRef,
     ...(context.baseUrl === undefined ? {} : { baseUrl: context.baseUrl }),
