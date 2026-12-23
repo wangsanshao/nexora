@@ -72,6 +72,7 @@
 | [ADR-0058](./adr/ADR-0058-web-search.md) | 联网搜索能力架构——厂商原生优先 + 通用兜底 | Proposed | 9 | 三层架构（统一工具层 web_search/web_fetch + WebSearchBackend 抽象 + 厂商原生/通用兜底）；两种形态（server-side tool 走 OpenAI/Anthropic、主动 API 走 DeepSeek/GLM/Step/Qwen）；按 provider 路由，厂商有搜索用厂商（复用模型 key），无则兜底（Tavily/Brave/SearXNG）；sideEffect 归 read + `--allow-web-search` 开关（或用户配置 `allowWebSearch: true`）；安全（来源标注/URL 约束/成本上限/redaction）；一期已完成（抽象 + DeepSeek 后端 + 工具 + 开关 + 安全 + contract tests），兜底/多 provider 留后续 |
 | [ADR-0059](./adr/ADR-0059-terminal-text-selection-copy-and-links.md) | 终端文本选择、复制与链接打开 | Proposed | 9 | 零依赖补齐「选择/复制/链接打开」：复制双通道（系统命令优先 + OSC 52 兜底）；打开用 open/xdg-open/cmd start 且仅 http/https；选择两种交互都做（泛化 toolFocus 为覆盖全部 entry 的键盘浏览模式 + 复用 SGR 拖拽的鼠标逐字选择）；链接必做 linkify 高亮 + 键盘打开，OSC 8 终端可点击经 ansi-tokenize/string-width spike 验证后接入 |
 | [ADR-0060](./adr/ADR-0060-apply-patch-file-operations.md) | apply_patch 支持新建、删除、移动（重命名）文件 | Proposed | 3 | 在 `{ changes: [...] }` 内新增 `op: "create"`（目标不存在、无 expectedSha256）、`op: "delete"` / `op: "move"`（需 expectedSha256，move 带 destinationPath 且目标不存在）；父目录必须已存在、禁止逃出 workspace；原子性/回滚/durability 延续 ADR-0021/0031（非事务、best-effort 回滚、父目录 sync、三层显式开关与 metadata-loss 审批不变） |
+| [ADR-0061](./adr/ADR-0061-computer-use.md) | Computer Use：受控单窗口 GUI 验证 | Proposed | 10 | 默认关闭；先验证工具截图回传，再接 macOS 进程外 helper；完整响应后逐次审批，窗口与帧复检，不确定动作不重试，不引入实时执行 |
 
 ## 阶段 2 当前实施状态
 

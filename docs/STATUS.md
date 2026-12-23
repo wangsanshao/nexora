@@ -2,7 +2,7 @@
 
 > 维护：每次合入后刷新。本文件是"当前在哪"的一页纸快照；路线图见 [ROADMAP.md](./ROADMAP.md)，变更历史见 [CHANGELOG.md](./CHANGELOG.md)，架构决策见 [ADR_INDEX.md](./ADR_INDEX.md)。
 
-> 更新时间：2026-12-18
+> 更新时间：2026-12-23（仅补充阶段 10 规划，其余状态截至 2026-12-18）
 
 ## 阶段矩阵
 
@@ -18,6 +18,7 @@
 | 7 MCP 扩展 | 进行中 | 1.0 标 experimental（不纳入 stable 兼容面）；MCP OAuth 基础联调已完成（ardot 腾讯 SSO + simple-auth），进阶场景（refresh 轮换/撤销/并发）待实测；未对接真实第三方 MCP server |
 | 8 稳定化与正式发布 | 未启动 | 全部交付与退出条件 |
 | 9 后续增强 | 部分提前 | Skills、Plugins、native sandbox、PTY、app-server daemon、多 Agent、远程执行 |
+| 10 Computer Use | 未启动 | [ADR-0061](./adr/ADR-0061-computer-use.md)（Proposed）：工具回图验证、macOS 单窗口操作、审批与故障恢复验收 |
 
 ## 近期工作
 
