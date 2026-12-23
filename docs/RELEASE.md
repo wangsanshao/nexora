@@ -14,11 +14,23 @@
 | 跨平台 | GitHub Actions `check`（3 OS × 2 Node） | `pnpm check` 全绿，`spike:keychain --write-test` |
 | 安装/运行/卸载 smoke | `pnpm smoke:install` | 从本地 tarball 安装、跑 `--version`/`--help`/`config schema`、`npm uninstall` 后 bin 与包目录消失（支持矩阵"可复现"的本地证据） |
 | 发布 workflow 结构 | `pnpm verify:release-workflow`（在 `pnpm check` 内） | 仅 `workflow_dispatch`、`dist-tag` 输入（beta/latest）、顶层 `contents: read`、OIDC 仅限受保护 job、action 固定 SHA、无长期 token、npm ≥ 11.5.1、`--release` 门槛在 publish 之前 |
-| 发布请求 | `.github/workflows/release.yml` 内 `scripts/assert-release-request.mjs` | `confirm` 必须是 `publish`、版本与 `package.json` 一致、拒绝 `0.0.0` |
+| 发布请求与重复发布预检 | `.github/workflows/release.yml` 内 `scripts/assert-release-request.mjs` | `confirm` 必须是 `publish`、版本与 `package.json` 完全一致、拒绝 `0.0.0`；目标版本已存在于 npm registry 时以 `release_version_already_published` 提前失败，registry 查询失败以 `release_registry_check_failed` 失败 |
 
 `pnpm benchmark`（`scripts/benchmark.mjs`）不是发布门槛，而是阶段 8 的基线记录工具：它测量 journal append/读取、SQLite 投影与 context 压缩的吞吐，输出可复现的 JSON + 人类可读基线；TUI 渲染帧率因依赖真实终端而跳过。基线用于跨提交对比，不设性能目标。
 
 `pnpm check` 已包含 `verify:release-workflow` 与 `verify:pack`，所以默认 CI 每次都会跑元数据、打包与发布 workflow 结构门槛；`--release` 是发布前额外的一档，当前**预期失败**，因为版本仍是 `0.0.0` 且尚未选择 license。
+
+## 重复发布预检
+
+`release.yml` 的 `Validate the release request and check registry` 步骤在 `Install pnpm`、`Install dependencies`、`pnpm check` 与 `pnpm verify:pack -- --release` 之前运行 `node scripts/assert-release-request.mjs`：
+
+1. 本地校验 `confirm` 必须为 `publish`、`version` 是合法 semver 且不是 `0.0.0`，并且 `INPUT_VERSION` 与 `packages/nexora/package.json` 的 `version` 完全一致；
+2. 向 npm registry 查询目标版本（`https://registry.npmjs.org/@nexora-codeworks%2Fnexora-code/<version>`）：
+   - HTTP 404：版本尚未发布，继续后续安装、检查与发布；
+   - HTTP 200：版本已发布，立即输出固定错误码 `release_version_already_published` 并以非零退出，避免先跑完数分钟 checks 才在 `npm publish` 收到 E403；
+   - 其他 HTTP 状态或网络错误：输出固定错误码 `release_registry_check_failed` 并失败，不静默放行。
+
+查询使用 Node 内置 `fetch`，不发送任何 npm token 或 `Authorization` 头，错误信息也不会打印环境变量或凭证。要发布新内容必须提升 `packages/nexora/package.json` 的版本号后重新触发；不要用 `npm unpublish` 绕过。
 
 ## 仍需人工决定的事
 
@@ -36,7 +48,7 @@
    - 仅 `workflow_dispatch`，要求 `version`、`dist-tag` 与 `confirm=publish` 三个输入；
    - 顶层 `permissions: contents: read`，只有 `publish` job 额外申请 `id-token: write`；
    - 使用 `environment: npm-release`（需要人工批准，且作为 npm trusted publisher 的绑定目标）；
-   - action 固定到 commit SHA；发布前先跑 `pnpm check` 与 `pnpm verify:pack -- --release`；
+   - action 固定到 commit SHA；先运行 `scripts/assert-release-request.mjs` 校验输入并拒绝已发布版本（`release_version_already_published`），再跑 `pnpm check` 与 `pnpm verify:pack -- --release`；
    - 在 `packages/nexora` 内执行 `npm publish --provenance --access public --tag ${{ inputs.dist-tag }}`，不读取任何长期 token。
    仍需在 npmjs.com 完成 trusted publisher 绑定（仓库 + workflow 文件名 + environment），否则 OIDC 交换会被 registry 拒绝。
 3. **SBOM 归档**：workflow 目前只生成并打印 `.cache/release/*.sbom.cdx.json`；上传需要 `actions/upload-artifact` 的固定 SHA，未固定前刻意不启用（`verify:release-workflow` 会拒绝未固定 SHA 的 action）。
@@ -46,7 +58,7 @@
 可以在本地验证：
 
 - `pnpm verify:release-workflow`：workflow 的触发方式、权限、action 固定、npm 版本下限、发布门槛顺序。
-- `node scripts/assert-release-request.mjs` 的三条拒绝路径（错误 confirm、占位版本、版本不一致）。
+- `pnpm exec vitest run packages/nexora/test/scripts/assert-release-request.test.ts`：用 mock fetch 覆盖 confirm/版本/`0.0.0`/版本与 `package.json` 不一致/repository 拒绝，以及 `release_version_already_published`、`release_registry_check_failed` 和不发送/不泄露凭证的行为。
 - `pnpm verify:pack` 与 `pnpm verify:pack -- --release` 的差异。
 - `pnpm benchmark`：本机可复现的基线报告（`--json` 输出结构化数据，`--out` 落盘）。
 - `pnpm smoke:install`：本机从 tarball 安装、运行、卸载的完整流程，记录写到 `.cache/release/install-smoke-result.json`。
@@ -68,6 +80,8 @@
 workflow 内最终执行：
 
 ```bash
+# 校验输入并与 packages/nexora/package.json 比对，同时查询 registry 防止重复发布
+node scripts/assert-release-request.mjs
 pnpm install --frozen-lockfile
 pnpm check
 pnpm verify:pack -- --release
