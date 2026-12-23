@@ -13,12 +13,14 @@ import {
 } from "./codex-compat.js";
 import {
   providerKinds,
+  webSearchBackendIds,
   type ProviderCredentialConfig,
   type ProviderEntry,
   type ProviderKind,
   type ProviderModelDescriptor,
   type ProviderRegistry,
   type ProviderWebSearchConfig,
+  type WebSearchBackendId,
 } from "../model/provider-registry.js";
 import { MigrationError } from "../migration/migration-chain.js";
 import { applyConfigMigrations } from "./migrations.js";
@@ -367,10 +369,24 @@ const providersJsonSchema: JsonValue = {
     },
     discovery: { type: "object", additionalProperties: false, required: ["enabled"], properties: { enabled: { type: "boolean" } } },
     webSearch: {
-      type: "object",
-      additionalProperties: false,
-      required: ["mode"],
-      properties: { mode: { type: "string", enum: ["hosted"] } },
+      oneOf: [
+        {
+          type: "object",
+          additionalProperties: false,
+          required: ["mode"],
+          properties: { mode: { type: "string", enum: ["hosted"] } },
+        },
+        {
+          type: "object",
+          additionalProperties: false,
+          required: ["mode", "backend"],
+          properties: {
+            mode: { type: "string", enum: ["active"] },
+            backend: { type: "string", enum: [...webSearchBackendIds] },
+            baseUrl: { type: "string", maxLength: 2_048 },
+          },
+        },
+      ],
     },
   },
 };
@@ -447,11 +463,26 @@ function parseProviderEntry(entry: Record<string, unknown>): ProviderEntry {
 }
 
 function parseProviderWebSearch(value: Record<string, unknown>, kind: ProviderKind): ProviderWebSearchConfig {
-  // Hosted web_search is a Responses API tool; other transports cannot carry it.
-  if (kind !== "openai-responses") throw new ConfigError();
-  requireExactKeys(value, ["mode"]);
-  if (value["mode"] !== "hosted") throw new ConfigError();
-  return freeze({ mode: "hosted" });
+  const mode = value["mode"];
+  if (mode === "hosted") {
+    // Hosted web_search is a Responses API tool; other transports cannot carry it.
+    if (kind !== "openai-responses") throw new ConfigError();
+    requireExactKeys(value, ["mode"]);
+    return freeze({ mode: "hosted" });
+  }
+  if (mode === "active") {
+    requireExactKeys(value, ["mode", "backend", "baseUrl"], true);
+    const backend = value["backend"];
+    if (typeof backend !== "string" || !(webSearchBackendIds as readonly string[]).includes(backend)) throw new ConfigError();
+    const rawBaseUrl = value["baseUrl"];
+    const baseUrl = rawBaseUrl === undefined ? undefined : parseProviderBaseUrl(rawBaseUrl);
+    return freeze({
+      mode: "active",
+      backend: backend as WebSearchBackendId,
+      ...(baseUrl === undefined ? {} : { baseUrl }),
+    });
+  }
+  throw new ConfigError();
 }
 
 function parseProviderBaseUrl(value: unknown): string {

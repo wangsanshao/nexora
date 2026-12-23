@@ -192,10 +192,24 @@ describe("configuration schema", () => {
         providers: {
           properties: {
             webSearch: {
-              type: "object",
-              additionalProperties: false,
-              required: ["mode"],
-              properties: { mode: { type: "string", enum: ["hosted"] } },
+              oneOf: [
+                {
+                  type: "object",
+                  additionalProperties: false,
+                  required: ["mode"],
+                  properties: { mode: { type: "string", enum: ["hosted"] } },
+                },
+                {
+                  type: "object",
+                  additionalProperties: false,
+                  required: ["mode", "backend"],
+                  properties: {
+                    mode: { type: "string", enum: ["active"] },
+                    backend: { type: "string", enum: ["deepseek", "kimi", "glm", "stepfun", "wsa"] },
+                    baseUrl: { type: "string", maxLength: 2_048 },
+                  },
+                },
+              ],
             },
           },
         },
@@ -214,6 +228,81 @@ describe("configuration schema", () => {
     ]) {
       expect(() => parseConfigPatch({ providers: { tokenlink: provider } })).toThrow(ConfigError);
     }
+  });
+
+  it("accepts active webSearch with a reserved backend and optional baseUrl", () => {
+    const parsed = parseConfigPatch({
+      providers: {
+        deepseek: {
+          kind: "openai-chat",
+          baseUrl: "https://api.deepseek.com/v1",
+          models: [{ id: "deepseek-chat" }],
+          webSearch: { mode: "active", backend: "deepseek" },
+        },
+        moonshot: {
+          kind: "openai-chat",
+          baseUrl: "https://api.moonshot.cn/v1",
+          models: [{ id: "kimi-k2" }],
+          webSearch: { mode: "active", backend: "kimi", baseUrl: "https://api.moonshot.cn/web" },
+        },
+        "local-kimi": {
+          kind: "openai-chat",
+          baseUrl: "http://127.0.0.1:11434/v1",
+          models: [],
+          webSearch: { mode: "active", backend: "kimi", baseUrl: "http://127.0.0.1:9000/" },
+        },
+      },
+    });
+    expect(parsed.providers?.deepseek?.webSearch).toEqual({ mode: "active", backend: "deepseek" });
+    expect(parsed.providers?.moonshot?.webSearch).toEqual({
+      mode: "active",
+      backend: "kimi",
+      baseUrl: "https://api.moonshot.cn/web",
+    });
+    expect(parsed.providers?.["local-kimi"]?.webSearch).toEqual({
+      mode: "active",
+      backend: "kimi",
+      baseUrl: "http://127.0.0.1:9000/",
+    });
+    expect(parseConfigPatch(parsed)).toEqual(parsed);
+    expect(Object.isFrozen(parsed.providers?.moonshot?.webSearch)).toBe(true);
+  });
+
+  it("rejects invalid active webSearch mode, backend, baseUrl, and unknown fields", () => {
+    const base = { kind: "openai-chat", baseUrl: "https://example.invalid/v1", models: [] };
+    for (const webSearch of [
+      { mode: "active" },
+      { mode: "active", backend: "unknown" },
+      { mode: "active", backend: "Kimi" },
+      { mode: "active", backend: 1 },
+      { mode: "active", backend: "kimi", extra: true },
+      { mode: "active", backend: "kimi", baseUrl: "ftp://example.invalid/" },
+      { mode: "active", backend: "kimi", baseUrl: "https://user:pass@example.invalid/" },
+      { mode: "active", backend: "kimi", baseUrl: "https://example.invalid/?q=1" },
+      { mode: "active", backend: "kimi", baseUrl: "https://example.invalid/#hash" },
+      { mode: "active", backend: "kimi", baseUrl: "http://example.invalid/" },
+      { mode: "active", backend: "kimi", baseUrl: "" },
+      { mode: "active", backend: "kimi", baseUrl: null },
+      { mode: "hosted", backend: "deepseek" },
+    ]) {
+      expect(() => parseConfigPatch({ providers: { p: { ...base, webSearch } } })).toThrow(ConfigError);
+    }
+  });
+
+  it("keeps legacy deepseek provider configs without webSearch valid", () => {
+    const parsed = parseConfigPatch({
+      model: { provider: "deepseek", id: "deepseek-chat" },
+      providers: {
+        deepseek: {
+          kind: "openai-chat",
+          baseUrl: "https://api.deepseek.com/v1",
+          credential: { env: "DEEPSEEK_API_KEY" },
+          models: [{ id: "deepseek-chat" }],
+        },
+      },
+    });
+    expect(parsed.providers?.deepseek?.webSearch).toBeUndefined();
+    expect(parseConfigPatch(parsed)).toEqual(parsed);
   });
 
   it("rejects provider documents that cannot be executed safely", () => {

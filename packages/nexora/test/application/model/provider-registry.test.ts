@@ -91,6 +91,30 @@ describe("provider registry", () => {
     expect(resolveProviderTarget(registry(), { provider: "openai", model: "gpt-5.1" })).not.toHaveProperty("webSearch");
   });
 
+  it("passes active webSearch through resolution and hides its baseUrl from summaries", () => {
+    const active: ProviderRegistry = {
+      moonshot: {
+        kind: "openai-chat",
+        baseUrl: "https://api.moonshot.cn/v1",
+        credential: { env: "MOONSHOT_KEY" },
+        models: [{ id: "kimi-k2" }],
+        webSearch: { mode: "active", backend: "kimi", baseUrl: "https://search.moonshot.cn/v1" },
+      },
+    };
+    const target = resolveProviderTarget(active, { provider: "moonshot", model: "kimi-k2" });
+    expect(target.webSearch).toEqual({
+      mode: "active",
+      backend: "kimi",
+      baseUrl: "https://search.moonshot.cn/v1",
+    });
+    expect(target.credential.env).toBe("MOONSHOT_KEY");
+    const summary = summarizeProviderRegistry(active);
+    expect(summary).toEqual([
+      expect.objectContaining({ name: "moonshot", webSearch: { mode: "active", backend: "kimi" } }),
+    ]);
+    expect(JSON.stringify(summary)).not.toContain("search.moonshot.cn");
+  });
+
   it("falls back to the built-in OpenAI entry and never prints base URLs", () => {
     const target = resolveProviderTarget(builtinProviders, { provider: "openai", model: "gpt-5.1" });
     expect(target.kind).toBe("openai-responses");

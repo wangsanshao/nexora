@@ -62,9 +62,20 @@ export class WebSearchBackendError extends Error {
   }
 }
 
+/** What a backend can serve; `search` is always required, `fetch` is optional. */
+export interface WebSearchBackendCapabilities {
+  readonly search: true;
+  readonly fetch: boolean;
+}
+
 export interface WebSearchBackend {
   /** Whether the backend can serve requests at all (key present, endpoint reachable policy). */
   readonly available: boolean;
+  /**
+   * Capability declaration the runtime uses to decide which tools to register.
+   * A search-only backend sets `fetch: false` and may omit `fetch` entirely.
+   */
+  readonly capabilities: WebSearchBackendCapabilities;
   search(query: string, options: { readonly count: number }, signal: AbortSignal): Promise<WebSearchResponse>;
-  fetch(url: string, signal: AbortSignal): Promise<WebFetchResult>;
+  fetch?(url: string, signal: AbortSignal): Promise<WebFetchResult>;
 }

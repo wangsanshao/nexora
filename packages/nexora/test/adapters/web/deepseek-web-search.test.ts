@@ -132,4 +132,8 @@ describe("DeepSeekWebSearchBackend capability declaration", () => {
     });
     expect(missing.available).toBe(false);
   });
+
+  it("declares search and fetch capabilities", () => {
+    expect(backend().capabilities).toEqual({ search: true, fetch: true });
+  });
 });
