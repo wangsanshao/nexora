@@ -7,6 +7,7 @@
  */
 import { credentialEnvName } from "../../ports/credential-provider.js";
 import type {
+  GlmSearchEngine,
   ProviderRegistry,
   ProviderWebSearchConfig,
   ResolvedProviderTarget,
@@ -23,6 +24,7 @@ export type WebSearchRoute =
     readonly provider: string;
     readonly backend: WebSearchBackendId;
     readonly baseUrl?: string;
+    readonly searchEngine?: GlmSearchEngine;
     /** Environment variable holding this provider's credential. */
     readonly credentialEnv: string;
   }
@@ -52,6 +54,7 @@ export function resolveWebSearchRoute(input: WebSearchRouteInput): WebSearchRout
         provider: input.provider,
         backend: webSearch.backend,
         ...(webSearch.baseUrl === undefined ? {} : { baseUrl: webSearch.baseUrl }),
+        ...(webSearch.searchEngine === undefined ? {} : { searchEngine: webSearch.searchEngine }),
         credentialEnv,
       };
     }

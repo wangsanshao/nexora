@@ -299,6 +299,7 @@ export async function createProviderRuntime(input: {
           credentialRef: route.provider,
           credentialEnv: route.credentialEnv,
           ...(route.baseUrl === undefined ? {} : { baseUrl: route.baseUrl }),
+          ...(route.searchEngine === undefined ? {} : { searchEngine: route.searchEngine }),
         },
         input.overrides?.webSearchBackendFactories,
       );

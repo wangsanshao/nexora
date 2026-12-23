@@ -12,8 +12,10 @@ import {
   mcpServerKeyName,
 } from "./codex-compat.js";
 import {
+  glmSearchEngines,
   providerKinds,
   webSearchBackendIds,
+  type GlmSearchEngine,
   type ProviderCredentialConfig,
   type ProviderEntry,
   type ProviderKind,
@@ -384,6 +386,7 @@ const providersJsonSchema: JsonValue = {
             mode: { type: "string", enum: ["active"] },
             backend: { type: "string", enum: [...webSearchBackendIds] },
             baseUrl: { type: "string", maxLength: 2_048 },
+            searchEngine: { type: "string", enum: [...glmSearchEngines] },
           },
         },
       ],
@@ -471,15 +474,21 @@ function parseProviderWebSearch(value: Record<string, unknown>, kind: ProviderKi
     return freeze({ mode: "hosted" });
   }
   if (mode === "active") {
-    requireExactKeys(value, ["mode", "backend", "baseUrl"], true);
+    requireExactKeys(value, ["mode", "backend", "baseUrl", "searchEngine"], true);
     const backend = value["backend"];
     if (typeof backend !== "string" || !(webSearchBackendIds as readonly string[]).includes(backend)) throw new ConfigError();
     const rawBaseUrl = value["baseUrl"];
     const baseUrl = rawBaseUrl === undefined ? undefined : parseProviderBaseUrl(rawBaseUrl);
+    const rawSearchEngine = value["searchEngine"];
+    if (rawSearchEngine !== undefined
+      && (typeof rawSearchEngine !== "string" || !(glmSearchEngines as readonly string[]).includes(rawSearchEngine))) {
+      throw new ConfigError();
+    }
     return freeze({
       mode: "active",
       backend: backend as WebSearchBackendId,
       ...(baseUrl === undefined ? {} : { baseUrl }),
+      ...(rawSearchEngine === undefined ? {} : { searchEngine: rawSearchEngine as GlmSearchEngine }),
     });
   }
   throw new ConfigError();

@@ -66,6 +66,30 @@ describe("resolveWebSearchRoute", () => {
     });
   });
 
+  it("passes GLM searchEngine and baseUrl through the active route", () => {
+    const providers: ProviderRegistry = {
+      zhipu: {
+        kind: "openai-chat",
+        baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+        models: [],
+        webSearch: {
+          mode: "active",
+          backend: "glm",
+          baseUrl: "https://api.z.ai/api/paas/v4",
+          searchEngine: "search_pro",
+        },
+      },
+    };
+    expect(resolveWebSearchRoute({ provider: "zhipu", providers })).toEqual({
+      kind: "active",
+      provider: "zhipu",
+      backend: "glm",
+      baseUrl: "https://api.z.ai/api/paas/v4",
+      searchEngine: "search_pro",
+      credentialEnv: "ZHIPU_API_KEY",
+    });
+  });
+
   it("prefers an explicit active config over the legacy deepseek default", () => {
     const providers: ProviderRegistry = {
       deepseek: {

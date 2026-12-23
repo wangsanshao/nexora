@@ -115,6 +115,38 @@ describe("provider registry", () => {
     expect(JSON.stringify(summary)).not.toContain("search.moonshot.cn");
   });
 
+  it("passes GLM searchEngine through resolution and summary without leaking baseUrl", () => {
+    const active: ProviderRegistry = {
+      zhipu: {
+        kind: "openai-chat",
+        baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+        credential: { env: "ZHIPU_API_KEY" },
+        models: [{ id: "glm-4.6" }],
+        webSearch: {
+          mode: "active",
+          backend: "glm",
+          baseUrl: "https://api.z.ai/api/paas/v4",
+          searchEngine: "search_pro_sogou",
+        },
+      },
+    };
+    const target = resolveProviderTarget(active, { provider: "zhipu", model: "glm-4.6" });
+    expect(target.webSearch).toEqual({
+      mode: "active",
+      backend: "glm",
+      baseUrl: "https://api.z.ai/api/paas/v4",
+      searchEngine: "search_pro_sogou",
+    });
+    const summary = summarizeProviderRegistry(active);
+    expect(summary).toEqual([
+      expect.objectContaining({
+        name: "zhipu",
+        webSearch: { mode: "active", backend: "glm", searchEngine: "search_pro_sogou" },
+      }),
+    ]);
+    expect(JSON.stringify(summary)).not.toContain("api.z.ai");
+  });
+
   it("falls back to the built-in OpenAI entry and never prints base URLs", () => {
     const target = resolveProviderTarget(builtinProviders, { provider: "openai", model: "gpt-5.1" });
     expect(target.kind).toBe("openai-responses");

@@ -207,6 +207,10 @@ describe("configuration schema", () => {
                     mode: { type: "string", enum: ["active"] },
                     backend: { type: "string", enum: ["deepseek", "kimi", "glm", "stepfun", "wsa"] },
                     baseUrl: { type: "string", maxLength: 2_048 },
+                    searchEngine: {
+                      type: "string",
+                      enum: ["search_std", "search_pro", "search_pro_sogou", "search_pro_quark"],
+                    },
                   },
                 },
               ],
@@ -251,6 +255,17 @@ describe("configuration schema", () => {
           models: [],
           webSearch: { mode: "active", backend: "kimi", baseUrl: "http://127.0.0.1:9000/" },
         },
+        zhipu: {
+          kind: "openai-chat",
+          baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+          models: [{ id: "glm-4.6" }],
+          webSearch: {
+            mode: "active",
+            backend: "glm",
+            baseUrl: "https://api.z.ai/api/paas/v4",
+            searchEngine: "search_pro_quark",
+          },
+        },
       },
     });
     expect(parsed.providers?.deepseek?.webSearch).toEqual({ mode: "active", backend: "deepseek" });
@@ -264,8 +279,32 @@ describe("configuration schema", () => {
       backend: "kimi",
       baseUrl: "http://127.0.0.1:9000/",
     });
+    expect(parsed.providers?.zhipu?.webSearch).toEqual({
+      mode: "active",
+      backend: "glm",
+      baseUrl: "https://api.z.ai/api/paas/v4",
+      searchEngine: "search_pro_quark",
+    });
     expect(parseConfigPatch(parsed)).toEqual(parsed);
     expect(Object.isFrozen(parsed.providers?.moonshot?.webSearch)).toBe(true);
+    expect(Object.isFrozen(parsed.providers?.zhipu?.webSearch)).toBe(true);
+  });
+
+  it("accepts every documented GLM searchEngine value", () => {
+    for (const searchEngine of ["search_std", "search_pro", "search_pro_sogou", "search_pro_quark"]) {
+      const parsed = parseConfigPatch({
+        providers: {
+          zhipu: {
+            kind: "openai-chat",
+            baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+            models: [],
+            webSearch: { mode: "active", backend: "glm", searchEngine },
+          },
+        },
+      });
+      expect(parsed.providers?.zhipu?.webSearch).toEqual({ mode: "active", backend: "glm", searchEngine });
+      expect(parseConfigPatch(parsed)).toEqual(parsed);
+    }
   });
 
   it("rejects invalid active webSearch mode, backend, baseUrl, and unknown fields", () => {
@@ -283,7 +322,13 @@ describe("configuration schema", () => {
       { mode: "active", backend: "kimi", baseUrl: "http://example.invalid/" },
       { mode: "active", backend: "kimi", baseUrl: "" },
       { mode: "active", backend: "kimi", baseUrl: null },
+      { mode: "active", backend: "glm", searchEngine: "search_unknown" },
+      { mode: "active", backend: "glm", searchEngine: "SEARCH_STD" },
+      { mode: "active", backend: "glm", searchEngine: 1 },
+      { mode: "active", backend: "glm", searchEngine: null },
+      { mode: "active", backend: "glm", searchEngine: "search_std", extra: true },
       { mode: "hosted", backend: "deepseek" },
+      { mode: "hosted", searchEngine: "search_std" },
     ]) {
       expect(() => parseConfigPatch({ providers: { p: { ...base, webSearch } } })).toThrow(ConfigError);
     }

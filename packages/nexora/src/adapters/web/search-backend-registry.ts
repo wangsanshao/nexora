@@ -1,8 +1,9 @@
 import type { CredentialProvider } from "../../ports/credential-provider.js";
 import type { WebSearchBackend } from "../../ports/web-search.js";
-import type { WebSearchBackendId } from "../../application/model/provider-registry.js";
+import type { GlmSearchEngine, WebSearchBackendId } from "../../application/model/provider-registry.js";
 import { DeepSeekWebSearchBackend } from "./deepseek-web-search.js";
 import { KimiWebSearchBackend } from "./kimi-web-search.js";
+import { GlmWebSearchBackend } from "./glm-web-search.js";
 
 /**
  * Registration point for active web-search backend adapters.
@@ -16,6 +17,8 @@ export interface WebSearchBackendFactoryContext {
   readonly credentialRef: string;
   readonly credentialEnv: string;
   readonly baseUrl?: string;
+  /** Optional GLM engine override; other backends ignore it. */
+  readonly searchEngine?: GlmSearchEngine;
 }
 
 export type WebSearchBackendFactory = (context: WebSearchBackendFactoryContext) => WebSearchBackend;
@@ -32,6 +35,12 @@ export const webSearchBackendFactories: WebSearchBackendFactoryRegistry = Object
     credentialProvider: context.credentialProvider,
     credentialRef: context.credentialRef,
     ...(context.baseUrl === undefined ? {} : { baseUrl: context.baseUrl }),
+  }),
+  glm: (context) => new GlmWebSearchBackend({
+    credentialProvider: context.credentialProvider,
+    credentialRef: context.credentialRef,
+    ...(context.baseUrl === undefined ? {} : { baseUrl: context.baseUrl }),
+    ...(context.searchEngine === undefined ? {} : { searchEngine: context.searchEngine }),
   }),
 });
 
