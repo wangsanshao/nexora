@@ -350,6 +350,142 @@ describe("mapOpenAiResponsesEvent", () => {
     for (const event of events) expect(map(event)).toBeNull();
   });
 
+  it("safely ignores MiniMax-shaped web_search_call lifecycle, citations and message content annotations", () => {
+    const events: readonly OpenAiResponsesRawEvent[] = [
+      { type: "response.web_search_call.in_progress", item_id: "ws-minimax", output_index: 0 },
+      { type: "response.web_search_call.searching", item_id: "ws-minimax", output_index: 0 },
+      { type: "response.web_search_call.completed", item_id: "ws-minimax", output_index: 0 },
+      {
+        type: "response.output_item.added",
+        output_index: 0,
+        item: { type: "web_search_call", id: "ws-minimax", status: "in_progress" },
+      },
+      {
+        type: "response.output_item.done",
+        output_index: 0,
+        item: {
+          type: "web_search_call",
+          id: "ws-minimax",
+          status: "completed",
+          action: { type: "search", query: "MiniMax server tools web_search" },
+        },
+      },
+      {
+        type: "response.output_text.annotation.added",
+        item_id: "msg-minimax",
+        output_index: 1,
+        annotation: {
+          type: "url_citation",
+          url: "https://platform.minimax.cn/docs/guides/server-tools",
+          title: "Server Tools",
+          start_index: 0,
+          end_index: 6,
+        },
+      },
+      {
+        type: "response.output_item.done",
+        output_index: 1,
+        item: {
+          type: "message",
+          id: "msg-minimax",
+          status: "completed",
+          content: [
+            {
+              type: "output_text",
+              text: "answer",
+              annotations: [
+                {
+                  type: "url_citation",
+                  url: "https://platform.minimax.cn/docs/guides/server-tools",
+                  title: "Server Tools",
+                  start_index: 0,
+                  end_index: 6,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    ];
+    for (const event of events) expect(map(event)).toBeNull();
+    expect(HANDLED_OPENAI_EVENT_TYPES).toEqual(expect.arrayContaining([
+      "response.web_search_call.in_progress",
+      "response.web_search_call.searching",
+      "response.web_search_call.completed",
+      "response.output_text.annotation.added",
+    ]));
+  });
+
+  it("keeps readCompletedUsage tolerant of MiniMax tool_usage fields", () => {
+    expect(
+      map({
+        type: "response.completed",
+        response: {
+          id: "resp-minimax",
+          status: "completed",
+          usage: {
+            input_tokens: 21,
+            output_tokens: 9,
+            total_tokens: 30,
+            tool_usage: { web_search_call: { num_requests: 1 } },
+            x_tools: { web_search: { count: 1 } },
+          },
+        },
+      }),
+    ).toEqual([
+      {
+        type: "usage",
+        serviceTier: null,
+        usage: {
+          inputTokens: 21,
+          outputTokens: 9,
+          totalTokens: 30,
+          cachedInputTokens: null,
+          reasoningOutputTokens: null,
+        },
+      },
+      { type: "response.completed", responseId: "resp-minimax" },
+    ]);
+
+    // A provider that reports only tool usage (no token counters) must still
+    // complete rather than failing usage parsing.
+    expect(
+      map({
+        type: "response.completed",
+        response: {
+          id: "resp-minimax",
+          status: "completed",
+          usage: { tool_usage: { web_search_call: 1 } },
+        },
+      }),
+    ).toEqual({ type: "response.completed", responseId: "resp-minimax" });
+  });
+
+  it("treats pause_turn and incomplete terminations as terminal failures without continuation", () => {
+    expect(
+      map({
+        type: "response.incomplete",
+        response: { id: "resp-pause", incomplete_details: { reason: "pause_turn" } },
+      }),
+    ).toEqual({
+      type: "response.failed",
+      responseId: "resp-pause",
+      failure: { kind: "incomplete", reason: "pause_turn", requestId: "req-header" },
+    });
+    for (const status of ["incomplete", "pause_turn"]) {
+      expect(
+        map({
+          type: "response.completed",
+          response: { id: "resp-pause", status, incomplete_details: { reason: "pause_turn" } },
+        }),
+      ).toEqual({
+        type: "response.failed",
+        responseId: "resp-pause",
+        failure: { kind: "protocol", code: "unexpected_response_status", requestId: "req-header" },
+      });
+    }
+  });
+
   it("keeps the handled type list free of duplicates", () => {
     expect(new Set(HANDLED_OPENAI_EVENT_TYPES).size).toBe(HANDLED_OPENAI_EVENT_TYPES.length);
   });
@@ -501,6 +637,143 @@ describe("OpenAiResponsesModelProvider", () => {
     expect(collected).toContainEqual({ type: "output_text.done", providerItemId: "msg-1", text: "answer" });
     expect(collected).toContainEqual({ type: "response.completed", responseId: "resp-hy4" });
     expect(collected.some((event) => event.type === "tool_call.started" || event.type === "tool_call.done")).toBe(false);
+  });
+
+  it("streams a MiniMax-shaped hosted web_search response without dispatching a local tool call", async () => {
+    const provider = new OpenAiResponsesModelProvider({
+      model: "MiniMax-M2.1",
+      client: streamOf([
+        { type: "response.created", response: { id: "resp-minimax" } },
+        { type: "response.in_progress", response: { id: "resp-minimax" } },
+        {
+          type: "response.output_item.added",
+          output_index: 0,
+          item: { type: "web_search_call", id: "ws-minimax", status: "in_progress" },
+        },
+        { type: "response.web_search_call.in_progress", item_id: "ws-minimax", output_index: 0 },
+        { type: "response.web_search_call.searching", item_id: "ws-minimax", output_index: 0 },
+        { type: "response.web_search_call.completed", item_id: "ws-minimax", output_index: 0 },
+        {
+          type: "response.output_item.done",
+          output_index: 0,
+          item: {
+            type: "web_search_call",
+            id: "ws-minimax",
+            status: "completed",
+            action: { type: "search", query: "MiniMax server tools web_search" },
+          },
+        },
+        {
+          type: "response.output_item.added",
+          output_index: 1,
+          item: { type: "reasoning", id: "rs-minimax", summary: [] },
+        },
+        {
+          type: "response.output_item.done",
+          output_index: 1,
+          item: { type: "reasoning", id: "rs-minimax", summary: [{ type: "summary_text", text: "planned" }] },
+        },
+        { type: "response.output_item.added", output_index: 2, item: { type: "message", id: "msg-minimax" } },
+        { type: "response.output_text.delta", item_id: "msg-minimax", delta: "MiniMax " },
+        { type: "response.output_text.delta", item_id: "msg-minimax", delta: "answer" },
+        {
+          type: "response.output_text.annotation.added",
+          item_id: "msg-minimax",
+          annotation: {
+            type: "url_citation",
+            url: "https://platform.minimax.cn/docs/guides/server-tools",
+            title: "Server Tools",
+          },
+        },
+        { type: "response.output_text.done", item_id: "msg-minimax", text: "MiniMax answer" },
+        {
+          type: "response.output_item.done",
+          output_index: 2,
+          item: {
+            type: "message",
+            id: "msg-minimax",
+            status: "completed",
+            content: [
+              {
+                type: "output_text",
+                text: "MiniMax answer",
+                annotations: [
+                  {
+                    type: "url_citation",
+                    url: "https://platform.minimax.cn/docs/guides/server-tools",
+                    title: "Server Tools",
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          type: "response.completed",
+          response: {
+            id: "resp-minimax",
+            status: "completed",
+            usage: {
+              input_tokens: 18,
+              output_tokens: 6,
+              total_tokens: 24,
+              tool_usage: { web_search_call: 1 },
+            },
+          },
+        },
+      ]),
+    });
+    const collected: ModelStreamEvent[] = [];
+    for await (const event of provider.sample(openAiRequest(), new AbortController().signal)) collected.push(event);
+
+    expect(collected).toContainEqual({ type: "output_text.delta", providerItemId: "msg-minimax", delta: "MiniMax " });
+    expect(collected).toContainEqual({ type: "output_text.delta", providerItemId: "msg-minimax", delta: "answer" });
+    expect(collected).toContainEqual({ type: "output_text.done", providerItemId: "msg-minimax", text: "MiniMax answer" });
+    expect(collected).toContainEqual({
+      type: "usage",
+      serviceTier: null,
+      usage: {
+        inputTokens: 18,
+        outputTokens: 6,
+        totalTokens: 24,
+        cachedInputTokens: null,
+        reasoningOutputTokens: null,
+      },
+    });
+    expect(collected).toContainEqual({ type: "response.completed", responseId: "resp-minimax" });
+    expect(collected.some((event) => event.type === "tool_call.started" || event.type === "tool_call.done")).toBe(false);
+    expect(collected.some((event) => event.type === "provider_opaque_state")).toBe(false);
+  });
+
+  it("terminates on a MiniMax pause_turn incomplete response without attempting continuation", async () => {
+    const provider = new OpenAiResponsesModelProvider({
+      model: "MiniMax-M2.1",
+      client: streamOf([
+        { type: "response.created", response: { id: "resp-minimax-pause" } },
+        { type: "response.output_text.done", item_id: "msg-minimax", text: "partial" },
+        {
+          type: "response.incomplete",
+          response: {
+            id: "resp-minimax-pause",
+            status: "incomplete",
+            incomplete_details: { reason: "pause_turn" },
+          },
+        },
+      ]),
+    });
+
+    const error = await collectCompletedModelResponse({
+      provider,
+      request: openAiRequest(),
+      signal: new AbortController().signal,
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(ModelProviderError);
+    expect((error as ModelProviderError).failure).toEqual({
+      kind: "incomplete",
+      reason: "pause_turn",
+      requestId: null,
+    });
   });
 
   it("keeps opaque state per reasoning item when the request allows it", async () => {

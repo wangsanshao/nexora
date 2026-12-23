@@ -277,6 +277,27 @@ describe("buildOpenAiResponsesBody", () => {
     expect(JSON.stringify(hosted)).toBe(JSON.stringify(buildOpenAiResponsesBody(request, { hostedWebSearch: true })));
   });
 
+  it("builds the MiniMax hosted web_search request shape without provider-name hardcoding", () => {
+    const request = build({ model: { provider: "minimax", model: "MiniMax-M2.1" } });
+    const plain = buildOpenAiResponsesBody(request, { hostedWebSearch: false });
+    expect(plain.model).toBe("MiniMax-M2.1");
+    expect(plain.tools).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "function", name: "read_file" }),
+    ]));
+    expect(plain.tools).not.toEqual(expect.arrayContaining([{ type: "web_search" }]));
+    expect(JSON.stringify(plain)).not.toContain('"web_search"');
+
+    const hosted = buildOpenAiResponsesBody(request, { hostedWebSearch: true });
+    expect(hosted.tools).toEqual([
+      ...(plain.tools as readonly unknown[]),
+      { type: "web_search" },
+    ]);
+    expect(hosted.tools).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "function", name: "read_file" }),
+      { type: "web_search" },
+    ]));
+  });
+
   it("accepts only allowlisted model parameters", () => {
     const body = buildOpenAiResponsesBody(
       build({

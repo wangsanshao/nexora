@@ -84,6 +84,21 @@ function tokenlinkHostedInput() {
   });
 }
 
+function minimaxHostedInput() {
+  return runtimeInput({
+    model: { provider: "minimax", id: "MiniMax-M2.1" },
+    providers: {
+      minimax: {
+        kind: "openai-responses",
+        baseUrl: "https://api.minimax.cn/v1",
+        credential: { env: "MINIMAX_API_KEY" },
+        models: [{ id: "MiniMax-M2.1" }],
+        webSearch: { mode: "hosted" },
+      },
+    },
+  });
+}
+
 function credentialSource(): CredentialProvider {
   return {
     status: vi.fn(() => ({ source: "injected", status: "available", keychain: "unavailable" }) as const),
@@ -230,6 +245,123 @@ describe("createProviderRuntime", () => {
     });
     expect(disabledSeam).toHaveBeenCalledTimes(1);
     expect(disabledSeam.mock.calls[0]?.[1]).toEqual({ hostedWebSearch: false });
+  });
+
+  it("enables MiniMax hosted web_search through the generic openai-responses kind only with consent", async () => {
+    const input = minimaxHostedInput();
+    const hostedSeam = clientFactory();
+    const hosted = await createProviderRuntime({
+      ...input,
+      allowWebSearch: true,
+      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: hostedSeam },
+    });
+    expect(hostedSeam).toHaveBeenCalledTimes(1);
+    expect(hostedSeam.mock.calls[0]?.[1]).toEqual({ hostedWebSearch: true });
+    const hostedNames = hosted.tools.snapshot().entries.map((entry) => entry.name);
+    expect(hostedNames).not.toContain("web_search");
+    expect(hostedNames).not.toContain("web_fetch");
+    expect(await hosted.provider.resolveModel("MiniMax-M2.1")).toMatchObject({
+      provider: "openai",
+      model: "MiniMax-M2.1",
+    });
+
+    const disabledSeam = clientFactory();
+    const disabled = await createProviderRuntime({
+      ...input,
+      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: disabledSeam },
+    });
+    expect(disabledSeam).toHaveBeenCalledTimes(1);
+    expect(disabledSeam.mock.calls[0]?.[1]).toEqual({ hostedWebSearch: false });
+    const disabledNames = disabled.tools.snapshot().entries.map((entry) => entry.name);
+    expect(disabledNames).not.toContain("web_search");
+    expect(disabledNames).not.toContain("web_fetch");
+  });
+
+  it("rejects --allow-web-search for the MiniMax provider when hosted web_search is not declared", async () => {
+    const input = runtimeInput({
+      model: { provider: "minimax", id: "MiniMax-M2.1" },
+      providers: {
+        minimax: {
+          kind: "openai-responses",
+          baseUrl: "https://api.minimax.cn/v1",
+          credential: { env: "MINIMAX_API_KEY" },
+          models: [{ id: "MiniMax-M2.1" }],
+        },
+      },
+    });
+    await expectFailure(createProviderRuntime({
+      ...input,
+      allowWebSearch: true,
+      environment: { MINIMAX_API_KEY: secret },
+      overrides: { credentialProvider: credentialSource(), createOpenAiStreamClient: clientFactory() },
+    }), { kind: "protocol", code: "web_search_unavailable_for_provider", requestId: null });
+  });
+
+  it("sends the MiniMax hosted web_search body and MINIMAX_API_KEY only when consent is granted", async () => {
+    server = await startFakeSseServer([
+      {
+        chunks: [
+          'data: {"type":"response.created","response":{"id":"resp-minimax"}}\n\n',
+          'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"web_search_call","id":"ws-1","status":"in_progress"}}\n\n',
+          'data: {"type":"response.web_search_call.searching","item_id":"ws-1","output_index":0}\n\n',
+          'data: {"type":"response.web_search_call.completed","item_id":"ws-1","output_index":0}\n\n',
+          'data: {"type":"response.output_item.done","output_index":0,"item":{"type":"web_search_call","id":"ws-1","status":"completed","action":{"type":"search","query":"nexora"}}}\n\n',
+          'data: {"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg-1"}}\n\n',
+          'data: {"type":"response.output_text.delta","item_id":"msg-1","delta":"MiniMax ok"}\n\n',
+          'data: {"type":"response.output_text.annotation.added","item_id":"msg-1","annotation":{"type":"url_citation","url":"https://example.invalid","title":"Example"}}\n\n',
+          'data: {"type":"response.output_text.done","item_id":"msg-1","text":"MiniMax ok"}\n\n',
+          'data: {"type":"response.completed","response":{"id":"resp-minimax","status":"completed","usage":{"input_tokens":8,"output_tokens":3,"total_tokens":11,"tool_usage":{"web_search_call":1}}}}\n\n',
+        ],
+      },
+      {
+        chunks: [
+          'data: {"type":"response.created","response":{"id":"resp-minimax-plain"}}\n\n',
+          'data: {"type":"response.output_text.done","item_id":"msg-1","text":"MiniMax plain"}\n\n',
+          'data: {"type":"response.completed","response":{"id":"resp-minimax-plain","status":"completed"}}\n\n',
+        ],
+      },
+    ]);
+    const minimaxKey = "sk-minimax-fixture";
+    const input = runtimeInput({
+      model: { provider: "minimax", id: "MiniMax-M2.1" },
+      providers: {
+        minimax: {
+          kind: "openai-responses",
+          baseUrl: server.baseUrl,
+          credential: { env: "MINIMAX_API_KEY" },
+          models: [{ id: "MiniMax-M2.1" }],
+          webSearch: { mode: "hosted" },
+        },
+      },
+    });
+    const hosted = await createProviderRuntime({
+      ...input,
+      allowWebSearch: true,
+      environment: { MINIMAX_API_KEY: minimaxKey },
+    });
+    const hostedRequest = await modelRequest(hosted);
+    const hostedEvents = await events(hosted, hostedRequest);
+    expect(hostedEvents).toContainEqual({ type: "output_text.delta", providerItemId: "msg-1", delta: "MiniMax ok" });
+    expect(hostedEvents).toContainEqual({ type: "output_text.done", providerItemId: "msg-1", text: "MiniMax ok" });
+    expect(hostedEvents).toContainEqual({ type: "response.completed", responseId: "resp-minimax" });
+    expect(hostedEvents.some((event) => event.type === "tool_call.started" || event.type === "tool_call.done")).toBe(false);
+
+    const first = server.requests[0]!;
+    expect(first.url).toBe("/v1/responses");
+    expect(first.headers.authorization).toBe(`Bearer ${minimaxKey}`);
+    const hostedBody = JSON.parse(first.body) as { model: string; tools: { type: string; name?: string }[] };
+    expect(hostedBody.model).toBe("MiniMax-M2.1");
+    expect(hostedBody.tools).toContainEqual({ type: "web_search" });
+    expect(hostedBody.tools.some((tool) => tool.type === "function")).toBe(true);
+
+    const plain = await createProviderRuntime({
+      ...input,
+      environment: { MINIMAX_API_KEY: minimaxKey },
+    });
+    await events(plain, await modelRequest(plain));
+    const plainBody = JSON.parse(server.requests[1]!.body) as { tools: { type: string }[] };
+    expect(plainBody.tools.some((tool) => tool.type === "web_search")).toBe(false);
+    expect(plainBody.tools.some((tool) => tool.type === "function")).toBe(true);
   });
 
   it("rejects --allow-web-search for an openai-responses provider without declared hosted web search", async () => {
