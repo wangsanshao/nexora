@@ -8,6 +8,13 @@ on:
 permissions:
   contents: read
 
+# Cancel a superseded CI run for the same branch/PR instead of stacking full
+# matrices. Same-repo push and pull_request runs share a group so a branch push
+# does not start a duplicate run; main pushes finish so every commit is gated.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   check:
     name: ${{ matrix.os }} / Node ${{ matrix.node }}

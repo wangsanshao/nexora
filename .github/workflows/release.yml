@@ -49,7 +49,10 @@ jobs:
       - name: Install npm with trusted publishing support
         run: npm install --global npm@11.5.1
 
-      - name: Validate the release request
+      # Validates the inputs against packages/nexora/package.json and queries
+      # the npm registry. An already-published version fails here with
+      # release_version_already_published before checks or install run.
+      - name: Validate the release request and check registry
         env:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_CONFIRM: ${{ inputs.confirm }}
