@@ -11,7 +11,9 @@
 - **多厂商联网搜索基础层**：`providers.<name>.webSearch` 支持 `{ "mode": "active", "backend": "deepseek" | "kimi" | "glm" | "stepfun" | "wsa", "baseUrl"?, "searchEngine"? }` 与既有 `{ "mode": "hosted" }`；`WebSearchBackend` 增加 `capabilities`（search 必需、fetch 可选），search-only 后端不注册 `web_fetch`；路由抽为纯 `resolveWebSearchRoute` 并新增 active 后端注册表/公共 HTTP helper；`deepseek` provider 未配置 `webSearch` 时保持 legacy 自动路由。
 - **Kimi（Moonshot）主动搜索后端**：新增 `kimi-web-search.ts`，接入 `POST /v1/tools/search`（`text_query`/`limit`）与 `/v1/tools/fetch`（Markdown），复用 provider 凭据（如 `MOONSHOT_API_KEY`），默认 baseUrl `https://api.moonshot.cn`，可用 `webSearch.baseUrl` 覆盖。
 - **GLM 智谱主动搜索后端**：新增 `glm-web-search.ts`，接入 `POST /web_search` + `/reader`，支持可选 `searchEngine`（`search_std` 默认 / `search_pro` / `search_pro_sogou` / `search_pro_quark`），默认 baseUrl `https://open.bigmodel.cn/api/paas/v4`，可用 `webSearch.baseUrl` 覆盖。
-- 未实现 backend（如 `stepfun`/`wsa`）fail-closed 报 `web_search_backend_unavailable`，不回退 DeepSeek；同步更新 ADR-0058、厂商调研、用户指南与 `--allow-web-search` 帮助文案。
+- **StepFun 阶跃星辰主动搜索后端**：新增 `stepfun-web-search.ts`，接入 `POST /v1/search`，支持可选严格枚举 `category`（`programming`/`research`/`gov`/`business`）；`capabilities={ search: true, fetch: false }`，仅注册 `web_search` 不注册 `web_fetch`；默认 baseUrl `https://api.stepfun.com`，支持 `webSearch.baseUrl` 覆盖。
+- **MiniMax hosted 搜索路径**：复用通用 `openai-responses` hosted `web_search`（`webSearch: { mode: "hosted" }`，如 `baseUrl: https://api.minimax.cn/v1` + `MINIMAX_API_KEY`）；mapper 显式安全忽略 `response.web_search_call.*` 生命周期事件并补充 MiniMax 形状测试；Server Tools 为 Beta，`pause_turn` 续跑/结构化 citations 仍待实测。
+- 未实现 backend（如 `wsa`）fail-closed 报 `web_search_backend_unavailable`，不回退 DeepSeek；同步更新 ADR-0058、厂商调研、用户指南与 `--allow-web-search` 帮助文案。
 
 ## [0.0.1-beta.4] - 2026-12-22
 

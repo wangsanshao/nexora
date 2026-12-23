@@ -24,7 +24,7 @@ const optionsSection = `Options:
   --accept-process-crash-durability  Acknowledge the durability tier detected for the state directory (process-crash, or os-crash covering power loss) before write tools run
   --accept-metadata-loss  Acknowledge that file ACL/xattr/timestamps may change when applying a patch
   --allow-mcp-network  Permit MCP servers reached over HTTP(S) (or persist network_access: true in the user config)
-  --allow-web-search  Permit outbound web search: active APIs (deepseek legacy, or provider config webSearch: { mode: "active", backend: "kimi" | "glm" }; exposes web_search/web_fetch); hosted server-side web_search (tokenlink via webSearch: { mode: "hosted" }; exposes no local tools, no web_fetch); or persist allowWebSearch: true in the user config`;
+  --allow-web-search  Permit outbound web search: active APIs (deepseek legacy, or provider config webSearch: { mode: "active", backend: "kimi" | "glm" | "stepfun" }; exposes web_search, plus web_fetch when backend supports it); hosted server-side web_search (tokenlink/minimax via webSearch: { mode: "hosted" }; exposes no local tools, no web_fetch); or persist allowWebSearch: true in the user config`;
 
 const configSection = `Config:
   The user config (~/.nexora/config.jsonc or config.toml) may persist invocation consent
