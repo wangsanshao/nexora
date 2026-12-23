@@ -109,6 +109,25 @@ export function stripAnsi(value: string): string {
     .replace(/\u001B\[[0-9;?]*[ -/]*[@-~]/g, "");
 }
 
+const SYNC_FRAME_START = "\u001b[?2026h";
+const SYNC_FRAME_END = "\u001b[?2026l";
+
+/**
+ * Drops a trailing synchronized-output frame whose terminator has not arrived.
+ *
+ * Ink wraps every frame in BSU (\x1b[?2026h) / ESU (\x1b[?2026l). A PTY can
+ * deliver one frame in several reads, so rendering an arbitrary raw prefix can
+ * show a half-painted screen (for example the frame up to a border, before the
+ * status line bytes arrive). Callers that poll a live PTY stream should render
+ * only complete frames; streams without synchronization markers are returned
+ * unchanged.
+ */
+export function completeFrameBytes(bytes: string): string {
+  const start = bytes.lastIndexOf(SYNC_FRAME_START);
+  const end = bytes.lastIndexOf(SYNC_FRAME_END);
+  return start > end ? bytes.slice(0, start) : bytes;
+}
+
 /**
  * Reconstructs the visible screen text from a raw terminal byte stream.
  *

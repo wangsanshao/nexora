@@ -13,7 +13,7 @@ import { threadId } from "../../src/domain/model.js";
 import type { ModelProvider, ModelRequest, ModelStreamEvent } from "../../src/ports/model-provider.js";
 import { COMPOSER_PLACEHOLDER_IDLE } from "../../src/tui/app.js";
 import { installCodexPromptSamples } from "../fixtures/command-home.js";
-import { renderScreen, stripAnsi } from "./render-harness.js";
+import { completeFrameBytes, renderScreen, stripAnsi } from "./render-harness.js";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const cliPath = path.join(packageRoot, "dist", "bin", "nexora.js");
@@ -28,6 +28,40 @@ const cliBuilt = existsSync(cliPath);
  * Tests wait for this marker before writing, which removes the race.
  */
 const READY_MARKER = "\u001b[?2099h";
+
+const IDLE_STATUS_LINE = "ready · scripted-chat · Enter sends";
+
+/** The settled empty-session frame: welcome banner, composer and status lines. */
+function isIdleFrame(clean: string): boolean {
+  return clean.includes("nexora v")
+    && clean.includes("thread-tui-")
+    && clean.includes(COMPOSER_PLACEHOLDER_IDLE)
+    && clean.includes(IDLE_STATUS_LINE);
+}
+
+async function waitForInputReady(
+  output: () => string,
+  readExit: () => PtyExit | null,
+  timeoutMs = 25_000,
+): Promise<void> {
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
+  while (!output().includes(READY_MARKER)) {
+    if (readExit() !== null) {
+      throw new Error(`the CLI exited before the input-ready marker\n--- terminal output ---\n${renderScreen(completeFrameBytes(output()))}`);
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`timed out waiting for the input-ready marker after ${Date.now() - startedAt}ms\n--- terminal output ---\n${renderScreen(completeFrameBytes(output()))}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  // The marker is written from `onReady`, which Ink only runs after it has
+  // installed raw mode, but the raw-mode termios change and the readable
+  // listener are not yet observable to the pty master on Node 22 under CI
+  // load. Give the slave one extra settle tick so the first write can not
+  // still be read through the cooked terminal (the ICRNL CR→LF race).
+  await new Promise((resolve) => setTimeout(resolve, 50));
+}
 
 /** Emits one `read_file` call and then a final text, mirroring the scripted exec preview. */
 function focusSeedProvider(): ModelProvider {
@@ -129,23 +163,30 @@ interface PtyHarness {
   dispose(): void;
 }
 
-/**
- * Runs the built CLI inside a real pseudo-terminal.
- *
- * `CI` is removed from the environment on purpose: Ink treats any CI process as
- * non-interactive and then never paints frames or subscribes to resize, even
- * when the streams are TTYs.
- */
-function spawnTui(columns: number, configured = false, prepare?: (home: string) => void): PtyHarness {
-  const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-pty-"));
-  if (configured) {
-    mkdirSync(path.join(stateRoot, ".nexora"), { mode: 0o700 });
-    writeFileSync(path.join(stateRoot, ".nexora", "config.jsonc"), JSON.stringify({
-      schemaVersion: 1, modelParameters: { temperature: 0.37 }, retryPolicy: { maxAttempts: 1 },
-      contextBudget: { contextWindowTokens: 64_000 },
-    }), { mode: 0o600 });
+function waitForIdleFrame(harness: PtyHarness, label = "the idle frame"): Promise<void> {
+  return harness.waitFor(isIdleFrame, label);
+}
+
+/** Waits for a raw terminal protocol sequence that may trail the exit event. */
+async function waitForRawSequence(harness: PtyHarness, sequence: string, label: string): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (!harness.raw().includes(sequence)) {
+    if (Date.now() > deadline) {
+      throw new Error(`timed out waiting for ${label} in the raw terminal stream`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  prepare?.(stateRoot);
+}
+
+/**
+ * Environment for the built CLI under a PTY.
+ *
+ * `CI` is removed on purpose: Ink treats any CI process as non-interactive and
+ * then never paints frames or subscribes to resize, even when the streams are
+ * TTYs. The startup update check is disabled so no background request can
+ * repaint the frame while a test is asserting on it.
+ */
+function buildPtyEnv(stateRoot: string): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined) env[key] = value;
@@ -159,6 +200,23 @@ function spawnTui(columns: number, configured = false, prepare?: (home: string) 
   env["NEXORA_TUI_READY_MARKER"] = "1";
   // Keep the real CLI from touching the npm registry during PTY tests.
   env["NEXORA_DISABLE_UPDATE_CHECK"] = "1";
+  return env;
+}
+
+/**
+ * Runs the built CLI inside a real pseudo-terminal.
+ */
+function spawnTui(columns: number, configured = false, prepare?: (home: string) => void): PtyHarness {
+  const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-pty-"));
+  if (configured) {
+    mkdirSync(path.join(stateRoot, ".nexora"), { mode: 0o700 });
+    writeFileSync(path.join(stateRoot, ".nexora", "config.jsonc"), JSON.stringify({
+      schemaVersion: 1, modelParameters: { temperature: 0.37 }, retryPolicy: { maxAttempts: 1 },
+      contextBudget: { contextWindowTokens: 64_000 },
+    }), { mode: 0o600 });
+  }
+  prepare?.(stateRoot);
+  const env = buildPtyEnv(stateRoot);
 
   const term = spawnPty(process.execPath, [cliPath, "tui", "--state-dir", stateRoot], {
     name: "xterm-256color",
@@ -186,38 +244,24 @@ function spawnTui(columns: number, configured = false, prepare?: (home: string) 
     stateRoot,
     exited,
     raw: () => output,
-    clean: () => renderScreen(output),
+    // Only render complete synchronized frames: a PTY read can end mid-frame,
+    // and the partial prefix would otherwise show a half-painted screen.
+    clean: () => renderScreen(completeFrameBytes(output)),
     async waitFor(predicate, label, timeoutMs = 25_000) {
       const startedAt = Date.now();
       const deadline = startedAt + timeoutMs;
-      while (!predicate(renderScreen(output))) {
+      while (!predicate(renderScreen(completeFrameBytes(output)))) {
         if (readExit() !== null) {
-          throw new Error(`the CLI exited before ${label}\n--- terminal output ---\n${renderScreen(output)}`);
+          throw new Error(`the CLI exited before ${label}\n--- terminal output ---\n${renderScreen(completeFrameBytes(output))}`);
         }
         if (Date.now() > deadline) {
-          throw new Error(`timed out waiting for ${label} after ${Date.now() - startedAt}ms\n--- terminal output ---\n${renderScreen(output)}`);
+          throw new Error(`timed out waiting for ${label} after ${Date.now() - startedAt}ms\n--- terminal output ---\n${renderScreen(completeFrameBytes(output))}`);
         }
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
     },
-    async waitForReady(timeoutMs = 25_000) {
-      const startedAt = Date.now();
-      const deadline = startedAt + timeoutMs;
-      while (!output.includes(READY_MARKER)) {
-        if (readExit() !== null) {
-          throw new Error(`the CLI exited before the input-ready marker\n--- terminal output ---\n${renderScreen(output)}`);
-        }
-        if (Date.now() > deadline) {
-          throw new Error(`timed out waiting for the input-ready marker after ${Date.now() - startedAt}ms\n--- terminal output ---\n${renderScreen(output)}`);
-        }
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-      // The marker is written from `onReady`, which Ink only runs after it has
-      // installed raw mode, but the raw-mode termios change and the readable
-      // listener are not yet observable to the pty master on Node 22 under CI
-      // load. Give the slave one extra settle tick so the first write can not
-      // still be read through the cooked terminal (the ICRNL CR→LF race).
-      await new Promise((resolve) => setTimeout(resolve, 50));
+    waitForReady(timeoutMs = 25_000) {
+      return waitForInputReady(() => output, readExit, timeoutMs);
     },
     dispose() {
       if (readExit() === null) term.kill();
@@ -233,23 +277,30 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
   it("renders at 80 columns, repaints on resize and restores the cursor", async () => {
     const harness = spawnTui(80);
     try {
-      await harness.waitFor((clean) => clean.includes("─".repeat(78)), "the 80-column frame");
+      await harness.waitFor(
+        (clean) => isIdleFrame(clean) && clean.includes("─".repeat(78)),
+        "the complete 80-column idle frame",
+      );
       expect(harness.clean()).toContain("nexora v");
       expect(harness.clean()).toContain("thread-tui-");
       expect(harness.clean()).toContain(COMPOSER_PLACEHOLDER_IDLE);
-      expect(harness.clean()).toContain("ready · scripted-chat · Enter sends");
+      expect(harness.clean()).toContain(IDLE_STATUS_LINE);
       expect(harness.raw()).toContain("\u001b[?25l");
       // The TUI owns a private screen so scrollback can not offset Ink's repaints.
       expect(harness.raw()).toContain("\u001b[?1049h");
 
       harness.term.resize(120, 30);
       await harness.waitFor(
-        () => renderScreen(harness.raw()).includes("─".repeat(118)),
-        "the 120-column frame after resize",
+        (clean) => isIdleFrame(clean) && clean.includes("─".repeat(118)),
+        "the complete 120-column idle frame after resize",
       );
+      expect(harness.clean()).toContain(COMPOSER_PLACEHOLDER_IDLE);
+      expect(harness.clean()).toContain(IDLE_STATUS_LINE);
 
       const exit = await sendCtrlC(harness.term, harness.exited);
       expectCtrlCExit(exit);
+      await waitForRawSequence(harness, "\u001b[?25h", "the cursor restore sequence");
+      await waitForRawSequence(harness, "\u001b[?1049l", "the alternate-screen exit sequence");
       expect(harness.raw()).toContain("\u001b[?25h");
       expect(harness.raw()).toContain("\u001b[?1049l");
     } finally {
@@ -260,12 +311,15 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
   it("applies user configuration while accepting typed input and rendering the scripted reply", async () => {
     const harness = spawnTui(80, true);
     try {
-      await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
+      await waitForIdleFrame(harness);
 
       await harness.waitForReady();
       harness.term.write("hi\r");
       await harness.waitFor((clean) => clean.includes("Echo: hi"), "the agent reply");
-      await harness.waitFor((clean) => clean.includes("status: completed"), "the completed status");
+      await harness.waitFor(
+        (clean) => clean.includes("status: completed") && clean.includes("55.8k"),
+        "the completed status and context line",
+      );
       expect(harness.clean()).toContain("55.8k");
 
       const exit = await sendCtrlC(harness.term, harness.exited);
@@ -300,7 +354,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
       installCodexPromptSamples(prompts);
     });
     try {
-      await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
+      await waitForIdleFrame(harness);
 
       await harness.waitForReady();
       harness.term.write("/opsx-pro");
@@ -349,11 +403,16 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
       }), { mode: 0o600 });
     });
     try {
-      await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
+      await waitForIdleFrame(harness);
 
       await harness.waitForReady();
       harness.term.write("/mcp\r");
-      await harness.waitFor((clean) => clean.includes("• fake: connected"), "the /mcp panel");
+      await harness.waitFor(
+        (clean) => clean.includes("mcp · 1 server(s)")
+          && clean.includes("• fake: connected (6 tools)")
+          && clean.includes("Esc closes"),
+        "the complete /mcp panel",
+      );
       expect(harness.clean()).toContain("mcp · 1 server(s)");
       expect(harness.clean()).toContain("(6 tools)");
 
@@ -375,12 +434,15 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
       );
     });
     try {
-      await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
+      await waitForIdleFrame(harness);
 
       await harness.waitForReady();
       harness.term.write("/skill\r");
       await harness.waitFor((clean) => clean.includes("skill · 1 skill(s)"), "the skill picker header");
-      await harness.waitFor((clean) => clean.includes("pdf: Read PDF files"), "the skill candidate");
+      await harness.waitFor(
+        (clean) => clean.includes("> pdf: Read PDF files") && clean.includes("Enter insert"),
+        "the complete skill candidate row",
+      );
 
       harness.term.write("\r");
       await harness.waitFor((clean) => clean.includes("> $pdf"), "the $pdf mention in the composer");
@@ -401,11 +463,17 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
       writeFileSync(path.join(home, ".nexora", "rules", "naming.md"), "# Naming\n", { mode: 0o600 });
     });
     try {
-      await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
+      await waitForIdleFrame(harness);
 
       await harness.waitForReady();
       harness.term.write("/rule\r");
-      await harness.waitFor((clean) => clean.includes("rules · 2 file(s)"), "the rule panel header");
+      await harness.waitFor(
+        (clean) => clean.includes("rules · 2 file(s)")
+          && clean.includes("• code-style.md")
+          && clean.includes("• naming.md")
+          && clean.includes("Esc closes"),
+        "the complete rule panel",
+      );
       expect(harness.clean()).toContain("• code-style.md");
       expect(harness.clean()).toContain("• naming.md");
 
@@ -431,16 +499,24 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
   it.skipIf(process.platform === "win32")("toggles the approval bypass with a real Shift+Tab (ESC[Z) sequence", async () => {
     const harness = spawnTui(100);
     try {
-      await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
+      await waitForIdleFrame(harness);
       expect(harness.clean()).not.toContain("bypass — approvals auto-approved");
 
       await harness.waitForReady();
       harness.term.write("\u001b[Z"); // Shift+Tab
-      await harness.waitFor((clean) => clean.includes("bypass — approvals auto-approved"), "the bypass warning line");
+      await harness.waitFor(
+        (clean) => clean.includes("bypass — approvals auto-approved")
+          && clean.includes("! bypass ON — approvals auto-approved"),
+        "the bypass warning line and notice",
+      );
       expect(harness.clean()).toContain("! bypass ON — approvals auto-approved");
 
       harness.term.write("\u001b[Z"); // Shift+Tab again toggles back off
-      await harness.waitFor((clean) => !clean.includes("bypass — approvals auto-approved"), "the warning line cleared");
+      await harness.waitFor(
+        (clean) => !clean.includes("bypass — approvals auto-approved")
+          && clean.includes("! bypass OFF — approvals require confirmation"),
+        "the warning line cleared and the OFF notice shown",
+      );
       expect(harness.clean()).toContain("! bypass OFF — approvals require confirmation");
 
       expectCtrlCExit(await sendCtrlC(harness.term, harness.exited));
@@ -452,19 +528,33 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
   it("opens the /permissions picker over a real pty and selects Bypass approvals", async () => {
     const harness = spawnTui(100);
     try {
-      await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
+      await waitForIdleFrame(harness);
 
       await harness.waitForReady();
       harness.term.write("/permissions\r");
-      await harness.waitFor((clean) => clean.includes("permissions · 2 tier(s)"), "the permissions picker header");
+      await harness.waitFor(
+        (clean) => clean.includes("permissions · 2 tier(s)")
+          && clean.includes("> Ask for approval — risky tools queue for confirmation")
+          && clean.includes("  Bypass approvals — auto-approve every approval request")
+          && clean.includes("Enter select"),
+        "the complete permissions picker",
+      );
       expect(harness.clean()).toContain("> Ask for approval — risky tools queue for confirmation");
       expect(harness.clean()).toContain("  Bypass approvals — auto-approve every approval request");
 
       harness.term.write("j");
-      await harness.waitFor((clean) => clean.includes("> Bypass approvals"), "the bypass tier highlighted");
+      await harness.waitFor(
+        (clean) => clean.includes("> Bypass approvals — auto-approve every approval request")
+          && clean.includes("  Ask for approval — risky tools queue for confirmation"),
+        "the bypass tier highlighted",
+      );
 
       harness.term.write("\r");
-      await harness.waitFor((clean) => clean.includes("bypass — approvals auto-approved"), "the bypass warning line after selecting");
+      await harness.waitFor(
+        (clean) => clean.includes("bypass — approvals auto-approved")
+          && clean.includes("! bypass ON — approvals auto-approved"),
+        "the bypass warning line and notice after selecting",
+      );
       expect(harness.clean()).toContain("! bypass ON — approvals auto-approved");
 
       expectCtrlCExit(await sendCtrlC(harness.term, harness.exited));
@@ -478,16 +568,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
   // Ctrl+G focus behaviour is covered without a PTY by the TuiSession and app tests.
   it.skipIf(process.platform === "win32")("focuses, expands and exits a seeded tool entry with Ctrl+G/Enter/Esc", async () => {
     const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-pty-focus-"));
-    const env: Record<string, string> = {};
-    for (const [key, value] of Object.entries(process.env)) {
-      if (value !== undefined) env[key] = value;
-    }
-    delete env["CI"];
-    delete env["NEXORA_MODEL"];
-    env["HOME"] = stateRoot;
-    env["USERPROFILE"] = stateRoot;
-    env["FORCE_COLOR"] = "0";
-    env["NO_COLOR"] = "1";
+    const env = buildPtyEnv(stateRoot);
 
     // Seed a Thread carrying a read_file tool entry in-process (production
     // storage, no projection), then open that exact Thread in the TUI. F4 is
@@ -524,48 +605,53 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
         resolve(event);
       });
     });
-    const waitFor = async (predicate: (clean: string) => boolean, label: string): Promise<void> => {
+    const clean = (): string => renderScreen(completeFrameBytes(output));
+    const waitFor = async (predicate: (screen: string) => boolean, label: string): Promise<void> => {
       const startedAt = Date.now();
       const deadline = startedAt + 25_000;
-      while (!predicate(renderScreen(output))) {
+      while (!predicate(clean())) {
         if (exitRecord !== null) {
-          throw new Error(`the CLI exited before ${label}\n--- terminal output ---\n${renderScreen(output)}`);
+          throw new Error(`the CLI exited before ${label}\n--- terminal output ---\n${clean()}`);
         }
         if (Date.now() > deadline) {
-          throw new Error(`timed out waiting for ${label} after ${Date.now() - startedAt}ms\n--- terminal output ---\n${renderScreen(output)}`);
+          throw new Error(`timed out waiting for ${label} after ${Date.now() - startedAt}ms\n--- terminal output ---\n${clean()}`);
         }
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
     };
     try {
-      await waitFor((clean) => clean.includes("status: completed"), "the seeded transcript");
+      await waitFor((screen) => screen.includes("status: completed"), "the seeded transcript");
+      await waitForInputReady(() => output, () => exitRecord);
       // Folded by default: summary line plus disclosure suffix, output preview hidden.
-      expect(renderScreen(output)).toContain("✓ Called read_file prompt.txt");
-      expect(renderScreen(output)).toContain("▸ … 1 line");
-      expect(renderScreen(output)).not.toContain("    hello world");
+      expect(clean()).toContain("✓ Called read_file prompt.txt");
+      expect(clean()).toContain("▸ … 1 line");
+      expect(clean()).not.toContain("    hello world");
 
       term.write("\u0007"); // Ctrl+G enters browse mode on the first entry
-      await waitFor((clean) => clean.includes("browse · j/k"), "the browse footer");
-      expect(renderScreen(output)).toContain("› > hello world");
+      await waitFor((screen) => screen.includes("browse · j/k"), "the browse footer");
+      expect(clean()).toContain("› > hello world");
 
       // j/k move across all entry kinds; j reaches the tool entry, then j/k
       // wrap away and back so the tool is focused again.
       term.write("j");
-      await waitFor((clean) => clean.includes("› ✓ Called read_file prompt.txt"), "the focused tool entry");
+      await waitFor((screen) => screen.includes("› ✓ Called read_file prompt.txt"), "the focused tool entry");
       term.write("j");
       term.write("k");
       await new Promise((resolve) => setTimeout(resolve, 60));
-      expect(renderScreen(output)).toContain("› ✓ Called read_file prompt.txt");
+      expect(clean()).toContain("› ✓ Called read_file prompt.txt");
 
       term.write("\r"); // Enter expands the focused tool
-      await waitFor((clean) => clean.includes("    hello world"), "the expanded output preview");
-      expect(renderScreen(output)).toContain("▾");
+      await waitFor((screen) => screen.includes("    hello world"), "the expanded output preview");
+      expect(clean()).toContain("▾");
 
       // Esc exits focus. The exit is observed on the fresh frame that follows
       // the key, so the next Ctrl+C cannot merge with the pending Escape byte.
       const beforeEsc = output.length;
       term.write("\u001b");
-      await waitFor(() => stripAnsi(output.slice(beforeEsc)).includes("Enter sends"), "the idle footer after Esc");
+      await waitFor(
+        () => stripAnsi(completeFrameBytes(output).slice(beforeEsc)).includes("Enter sends"),
+        "the idle footer after Esc",
+      );
 
       expectCtrlCExit(await sendCtrlC(term, exited));
     } finally {
@@ -581,16 +667,7 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
   // with Esc`), so this is a ConPTY environment limit, not a nexora bug.
   it.skipIf(process.platform === "win32")("moves the cursor, edits in place, then focuses a tool with Ctrl+G", async () => {
     const stateRoot = mkdtempSync(path.join(tmpdir(), "nexora-pty-composer-"));
-    const env: Record<string, string> = {};
-    for (const [key, value] of Object.entries(process.env)) {
-      if (value !== undefined) env[key] = value;
-    }
-    delete env["CI"];
-    delete env["NEXORA_MODEL"];
-    env["HOME"] = stateRoot;
-    env["USERPROFILE"] = stateRoot;
-    env["FORCE_COLOR"] = "0";
-    env["NO_COLOR"] = "1";
+    const env = buildPtyEnv(stateRoot);
 
     const seedTools = new ToolRegistry();
     seedTools.register(createFakeReadFileTool({ files: { "prompt.txt": "hello world" } }));
@@ -624,40 +701,42 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
         resolve(event);
       });
     });
-    const waitFor = async (predicate: (clean: string) => boolean, label: string): Promise<void> => {
+    const clean = (): string => renderScreen(completeFrameBytes(output));
+    const waitFor = async (predicate: (screen: string) => boolean, label: string): Promise<void> => {
       const startedAt = Date.now();
       const deadline = startedAt + 25_000;
-      while (!predicate(renderScreen(output))) {
+      while (!predicate(clean())) {
         if (exitRecord !== null) {
-          throw new Error(`the CLI exited before ${label}\n--- terminal output ---\n${renderScreen(output)}`);
+          throw new Error(`the CLI exited before ${label}\n--- terminal output ---\n${clean()}`);
         }
         if (Date.now() > deadline) {
-          throw new Error(`timed out waiting for ${label} after ${Date.now() - startedAt}ms\n--- terminal output ---\n${renderScreen(output)}`);
+          throw new Error(`timed out waiting for ${label} after ${Date.now() - startedAt}ms\n--- terminal output ---\n${clean()}`);
         }
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
     };
     try {
-      await waitFor((clean) => clean.includes("status: completed"), "the seeded transcript");
+      await waitFor((screen) => screen.includes("status: completed"), "the seeded transcript");
+      await waitForInputReady(() => output, () => exitRecord);
 
       // Each key is sent and observed separately so the escape sequences never
       // coalesce into one chunk (a merged "\x1b[DX" would lose the "X").
       term.write("abc");
-      await waitFor((clean) => clean.includes("> abc▌"), "the typed text");
+      await waitFor((screen) => screen.includes("> abc▌"), "the typed text");
       term.write("\u001b[D"); // left arrow
-      await waitFor((clean) => clean.includes("> ab▌c"), "the cursor moved left");
+      await waitFor((screen) => screen.includes("> ab▌c"), "the cursor moved left");
       term.write("X");
-      await waitFor((clean) => clean.includes("> abX▌c"), "the middle insertion");
+      await waitFor((screen) => screen.includes("> abX▌c"), "the middle insertion");
       term.write("\u0005"); // Ctrl+E -> end of line
-      await waitFor((clean) => clean.includes("> abXc▌"), "the cursor at line end");
+      await waitFor((screen) => screen.includes("> abXc▌"), "the cursor at line end");
       term.write("Y");
-      await waitFor((clean) => clean.includes("> abXcY▌"), "the text typed at line end");
+      await waitFor((screen) => screen.includes("> abXcY▌"), "the text typed at line end");
 
       term.write("\u0007"); // Ctrl+G enters browse mode
-      await waitFor((clean) => clean.includes("browse · j/k"), "the browse footer");
-      expect(renderScreen(output)).toContain("› > hello world");
+      await waitFor((screen) => screen.includes("browse · j/k"), "the browse footer");
+      expect(clean()).toContain("› > hello world");
       term.write("j");
-      await waitFor((clean) => clean.includes("› ✓ Called read_file prompt.txt"), "the focused tool entry");
+      await waitFor((screen) => screen.includes("› ✓ Called read_file prompt.txt"), "the focused tool entry");
 
       expectCtrlCExit(await sendCtrlC(term, exited));
     } finally {
@@ -668,11 +747,15 @@ describe.skipIf(!cliBuilt)("TUI under a real PTY", { timeout: 30_000 }, () => {
   it("keeps an unknown slash command in the composer and sends nothing", async () => {
     const harness = spawnTui(100);
     try {
-      await harness.waitFor((clean) => clean.includes("ready · scripted-chat · Enter sends"), "the idle frame");
+      await waitForIdleFrame(harness);
 
       await harness.waitForReady();
       harness.term.write("/nosuchcommand hello\r");
-      await harness.waitFor((clean) => clean.includes("! Unknown command /nosuchcommand"), "the unknown-command notice");
+      await harness.waitFor(
+        (clean) => clean.includes("! Unknown command /nosuchcommand")
+          && clean.includes("> /nosuchcommand hello"),
+        "the unknown-command notice and retained composer line",
+      );
       expect(harness.clean()).toContain("> /nosuchcommand hello");
       expect(harness.clean()).not.toContain("Echo:");
       expectCtrlCExit(await sendCtrlC(harness.term, harness.exited));
