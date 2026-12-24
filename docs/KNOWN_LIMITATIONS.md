@@ -56,7 +56,7 @@
 
 | 限制 | 来源 | 说明 |
 | --- | --- | --- |
-| 配置格式仅 v1，无迁移 | ADR-0016 | 发布前只有 v1、不做迁移；`schemaVersion` 高于当前报 `CONFIG_SCHEMA_UNSUPPORTED`。 |
+| 配置格式仅 v1，无真实版本迁移 | ADR-0016、STAGE_8_MIGRATION_ROLLBACK | `schemaVersion` 一直为 1；beta.1～beta.5 仅新增可选字段（`webSearch`、`allowWebSearch`），未发生真实 schema 迁移。已落地内存 `MigrationChain` 框架与构造 fixture 的演练，但 `configMigrationChain` 为空；写盘级迁移与真实版本迁移未做，`schemaVersion` 高于当前报 `CONFIG_SCHEMA_UNSUPPORTED`。 |
 | Skills 仅用户层 | ADR-0052 | 项目层 Skills 需与项目 trust 绑定后实现，本期完全不读取；隐式调用（模型按描述读文件）留后续。 |
 | Skills 目录/正文有界 | ADR-0052 | 目录 8000 字符、单正文 8000 字节、256 技能、32 KiB/文件；超限裁剪/截断/跳过。 |
 | custom commands 仅 user/compat 层 | ADR-0049 | 项目层命令、`origin`、exec/app-server 入口留后续阶段。 |
@@ -72,7 +72,7 @@
 
 | 限制 | 来源 | 说明 |
 | --- | --- | --- |
-| migration/rollback 演练未做 | STATUS | storage/config 升级与回滚流程（阶段 8）未演练。 |
-| npm 真实发布未执行 | STATUS | OIDC trusted publisher 绑定、SBOM 归档、`publishConfig.provenance` 已设置但未真实发布；license 决定、真实版本号待定。 |
+| migration/rollback 仅内存演练，未做写盘迁移 | STATUS、STAGE_8_MIGRATION_ROLLBACK | 已用构造 v1→v2→v3 fixture 完成内存迁移/回滚/hash 完整性自动化演练；但 `configMigrationChain` 为空、`currentConfigSchemaVersion=1`，未做写盘级迁移与真实版本迁移。1.0 冻结后若改格式须升 v2、补真实迁移步骤与写盘级 backup/原子替换/回滚演练。 |
+| 1.0 正式发布与 SBOM/provenance 归档未完成 | STATUS | 0.0.1-beta.1～beta.5 已作为 prerelease 发布；1.0 正式版本号与 license 决定待定，`publishConfig.provenance` 可验证性与 SBOM 归档仍待确认/补齐。 |
 | 支持矩阵完整验证未跑 | STATUS | macOS/Linux/Windows 的 Node 22.13.1 最低版本 + 当前 LTS 完整矩阵未跑。 |
 | 真实厂商 live smoke 部分未验证 | STATUS | OpenAI/Anthropic 真实 API 未验证。 |
