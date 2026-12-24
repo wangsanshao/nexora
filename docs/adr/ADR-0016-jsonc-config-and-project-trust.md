@@ -10,7 +10,7 @@ Accepted
 
 已实现严格 JSONC 文档（当前 `schemaVersion: 1`）、六层合并（defaults/user/trusted project/env/CLI/per-turn）、逐叶 origin 与有效配置 hash；用户文件 `~/.nexora/config.jsonc`、项目文件 `<workspace>/.nexora/config.jsonc`，项目不搜索父目录；项目配置通过内容与 realpath 绑定的显式 hash 信任，变化后重新授权；项目不能设置 provider、`stateDir`、MCP server、凭据、endpoint 或提权。
 
-版本处理：项目尚未发布，磁盘文档只有一个版本 `schemaVersion: 1`（常量 `currentConfigSchemaVersion`，在 `application/config/schema.ts`），**不保留迁移机制**。发布前配置格式（含 Codex 兼容键、`profile`/`profiles`、模型参数与压缩阈值等）直接在 v1 上修改，不为内部迭代升版；只有出现“已发布格式必须变更”时才引入 v2，并在那时一并设计迁移。读取时：缺失或非整数版本 → `CONFIG_INVALID`；其他整数版本（无论更旧或更新）→ `CONFIG_SCHEMA_UNSUPPORTED`。不会改写你的文件。`CONFIG_SCHEMA_UNSUPPORTED` 与 `CONFIG_INVALID` 在错误码上分离。
+版本处理：0.0.1-beta.1～beta.5 已发布（2026-12-18～2026-12-23），但磁盘文档始终只有一个版本 `schemaVersion: 1`（常量 `currentConfigSchemaVersion`，在 `application/config/schema.ts`）；beta.1 之后仅新增可选字段（`webSearch`、`allowWebSearch`），未发生真实 schema 迁移。已落地内存迁移链框架（`MigrationChain` + config 接线，`configMigrationChain` 当前为空，见 `docs/STAGE_8_MIGRATION_ROLLBACK.md`），**写盘迁移仍未实现**。1.0 兼容面冻结前配置格式（含 Codex 兼容键、`profile`/`profiles`、模型参数与压缩阈值等）仍直接在 v1 上修改，不为内部迭代升版；1.0 冻结后若出现“已发布格式必须变更”，先升 v2 并同时提供前向迁移，写盘迁移另需满足下文三项条件。读取时：缺失或非整数版本 → `CONFIG_INVALID`；高于当前版本 → `CONFIG_SCHEMA_UNSUPPORTED`；低于当前版本 → 经 `applyConfigMigrations` 内存迁移，缺步骤报 `CONFIG_MIGRATION_MISSING`（fail-closed）；等于当前版本原样解析。不会改写你的文件。`CONFIG_SCHEMA_UNSUPPORTED`、`CONFIG_MIGRATION_MISSING` 与 `CONFIG_INVALID` 在错误码上分离。
 
 `config.toml`（与 Codex 同形的 TOML 配置）作为第二种磁盘格式并行支持，见下文“TOML 配置文件”一节：`adapters/config/toml.ts` 是零依赖的严格 TOML 1.0 解析器，发现、trust 与 `nexora config` 对两种格式使用同一套安全不变量。
 
@@ -24,7 +24,7 @@ Accepted
 
 ### 严格子集 + 逐层校验
 
-- 磁盘文档必须有正整数 `schemaVersion`，当前唯一版本为 `1`；其它版本报 `CONFIG_SCHEMA_UNSUPPORTED`，不做迁移。
+- 磁盘文档必须有正整数 `schemaVersion`，当前唯一版本为 `1`；更高版本报 `CONFIG_SCHEMA_UNSUPPORTED`，更低版本走内存迁移链（缺步骤报 `CONFIG_MIGRATION_MISSING`），不改写磁盘。
 - 字段是封闭集合：`provider`、`stateDir`、`modelName`、`modelParameters`、`retryPolicy`、`contextBudget`、`permissionProfile`、`approvalMode`、`mcp`、`model`、`providers`、`tui`，外加 Codex `config.toml` 同名别名（见下节）。
 - `tui.statusLine` 只是呈现偏好（底栏字段顺序），允许出现在用户与项目层，不影响任何执行行为；字段名是封闭枚举，拼错即 `CONFIG_INVALID`。
 - `model`（`{provider, id}`）是模型选择的正式表达，`provider`/`modelName` 保留为兼容别名，由 resolver 归一化为其投影。
@@ -75,11 +75,12 @@ Accepted
 - 可读但不受支持的整数版本 → `CONFIG_SCHEMA_UNSUPPORTED`（版本不认识）。
 - JSONC 语法错误 → `CONFIG_JSONC_INVALID`（仅在直接解析入口可见；文件加载边界统一收敛为 `CONFIG_INVALID`，但版本码例外保留）。
 
-### 发布前只有一个版本，不做迁移
+### 1.0 冻结前只有一个版本，不做真实迁移
 
-- 项目尚未发布，不存在需要兼容的旧用户文件。因此没有迁移注册表、没有内存迁移，也没有写盘迁移；曾经的 1 → 5 版本链已整体折叠为 v1。
-- 发布前对配置格式的改动直接作用于 v1，不升版。早期开发期写出的文件（版本号不是 1）会被拒绝，需要手动把 `schemaVersion` 改成 1 并核对字段。
-- 发布后若必须变更已发布格式：先升到 v2，同时提供前向迁移，并满足 durable backup、同目录原子替换、迁移后严格校验失败回滚三项条件才能启用写盘迁移。
+- 0.0.1-beta.1～beta.5 已发布，但 config `schemaVersion` 一直为 1；beta.1 之后仅新增可选字段（`webSearch`、`allowWebSearch`），未发生真实 schema 迁移，也不存在需要兼容的真实旧版本用户文件。
+- 已落地内存迁移链框架（`configMigrationChain` 当前为空）与构造 v1→v2→v3 fixture 的迁移/回滚/完整性演练（`STAGE_8_MIGRATION_ROLLBACK.md`）；没有真实版本迁移，也没有写盘迁移。
+- 1.0 冻结前对配置格式的改动仍直接作用于 v1，不升版。早期开发期写出的文件（版本号不是 1）会被拒绝，需要手动把 `schemaVersion` 改成 1 并核对字段。
+- 1.0 冻结后若必须变更已发布格式：先升到 v2，同时提供前向迁移，并满足 durable backup、同目录原子替换、迁移后严格校验失败回滚三项条件才能启用写盘迁移。
 - 项目配置文件永不自动改写：内容变化会使 trust hash 失效，任何修改应由用户在重新授权时显式完成。
 
 ## 替代方案
@@ -90,7 +91,7 @@ Accepted
 
 ### 自动把旧版本文件改写为新版本
 
-未采用。尚未发布，没有旧版本可迁移，而且隐式改写用户文件在失败时无法回滚；写盘迁移必须先具备备份/原子替换/回滚，且应由显式命令触发。
+未采用。beta 阶段 `schemaVersion` 一直为 1，没有真实旧版本可迁移，而且隐式改写用户文件在失败时无法回滚；写盘迁移必须先具备备份/原子替换/回滚，且应由显式命令触发。
 
 ### 项目配置直接生效
 
@@ -118,12 +119,12 @@ Accepted
 
 ## 后果
 
-- 新增字段必须同时更新 schema 与文档；发布前直接改 v1，不升版；版本号不是 1 的文件不会被静默容忍。
+- 新增字段必须同时更新 schema 与文档；1.0 冻结前直接改 v1，不升版；版本号不是 1 的文件不会被静默容忍。
 - 新增 Codex 别名必须同时更新 `docs/CODEX_CONFIG_ALIGNMENT.md` 与 `application/config/codex-compat.ts` 的封闭词表；`codex-compat.test.ts` 内置上游 108 键清单做对账，上游新增键会在复核时暴露。
-- 在文件加载边界（`adapters/config/config-files.ts`）只有 `CONFIG_SCHEMA_UNSUPPORTED` 被保留，其它 `ConfigError` 会收敛为通用错误；要让 `CONFIG_UNSUPPORTED_KEY` 对文件用户可见，该边界需同样放行这个码（尚未做，属 TOML 加载器的改动范围）。
-- 发布后若升版，旧版 Nexora 读到新文件会报 `CONFIG_SCHEMA_UNSUPPORTED` 而不是猜测；发布前不存在这种情况。
+- 在文件加载边界（`adapters/config/config-files.ts`）保留 `CONFIG_SCHEMA_UNSUPPORTED`、`CONFIG_MIGRATION_MISSING` 与 `CONFIG_UNSUPPORTED_KEY`，其它 `ConfigError` 会收敛为通用错误。
+- 1.0 冻结后若升版，旧版 Nexora 读到新文件会报 `CONFIG_SCHEMA_UNSUPPORTED` 而不是猜测。
 - `config read` 只输出 MCP 服务器的形状（名称、kind、readOnly、timeout、白名单、环境变量与 header 的**名称**），不输出命令行、URL 或任何值。
-- 没有迁移与写盘迁移能力；发布后需要时先补备份/原子替换/回滚实现与测试。
+- 已具备内存迁移链框架（当前为空）与构造 fixture 的演练，但没有真实版本迁移与写盘迁移能力；1.0 冻结后需要变更格式时先补真实 v2 迁移步骤、备份/原子替换/回滚实现与测试。
 - 项目配置的每次修改都需要重新 trust，这是刻意的摩擦。
 - Windows 的权限证据弱于 POSIX，文档与 doctor 不宣称对等。
 - 同一层不能再同时保留 `config.jsonc` 与 `config.toml`；迁移格式时必须先移走旧文件。
@@ -132,7 +133,7 @@ Accepted
 ## 验证
 
 1. `test/application/config/schema.test.ts`：版本缺失/非整数 → `CONFIG_INVALID`；`2`/`5`/`99` → `CONFIG_SCHEMA_UNSUPPORTED`；未知字段与秘密字段拒绝；`mcp` 块接受合法服务器、拒绝 MCP 文档同样拒绝的形状、可重复解析（分层每次 resolve 都会重解析）。
-2. `test/application/config/schema.test.ts` 的版本用例：只接受 v1，其他整数版本（更旧或更新）一律 `CONFIG_SCHEMA_UNSUPPORTED`；发布的 JSON schema 的 `schemaVersion` 为 `const: 1`。
+2. `test/application/config/schema.test.ts` 的版本用例：接受 v1；更高版本（`2`/`5`/`99`）报 `CONFIG_SCHEMA_UNSUPPORTED`；更低版本走内存迁移，缺步骤报 `CONFIG_MIGRATION_MISSING`；发布的 JSON schema 的 `schemaVersion` 为 `const: 1`。
 3. `test/adapters/config/config-files.test.ts`：分层、trust、权限、symlink、上限、版本码保留与不泄露内容。
 4. `test/cli-commands.test.ts`：v2 文件 → exit 2 + `CONFIG_SCHEMA_UNSUPPORTED` 且文件未被改写；v1 文件按 `schemaVersion: 1` 报告，磁盘内容保持不变。
 5. `test/application/config/codex-compat.test.ts`：108 键全覆盖且无重叠；每个不支持键抛 `CONFIG_UNSUPPORTED_KEY` 且不含值/键名泄露；`approval_policy` 各取值映射与 `never`/`granular` 拒绝；`model`/`model_provider`/`model_context_window` 的映射、冲突与项目层限制；`mcp_servers` 映射、排序稳定、`enabled`/`required`、不可表达字段、与 `mcp` 一致性、项目层拒绝、不冻结调用方输入；`tui.status_line` 别名与不支持的 `tui.*`。
@@ -147,7 +148,7 @@ Accepted
 
 ## 复审条件
 
-- 首次发布之后，需要变更已发布的配置格式（此时引入 v2 与迁移）。
+- 1.0 兼容面冻结之后，需要变更已发布的配置格式（此时引入真实 v2 与迁移步骤）。
 - 需要启用磁盘迁移（必须补充备份、原子替换、回滚与发布矩阵验证）。
 - 项目配置需要增加新的可设置字段，或需要放宽权限收紧规则。
 - Windows ACL 支持进入范围。

@@ -375,11 +375,11 @@
 
 ## 阶段 8：稳定化与正式发布
 
-> 状态：未启动
+> 状态：进行中（beta 阶段已发布）
 >
-> 已完成：无（前置的 pack/provenance/SBOM 与受控依赖集门槛已在阶段 6 落地）。
+> 已完成：0.0.1-beta.1～beta.5 已在 npm 发布（2026-12-18～2026-12-23）；兼容面盘点与 migration/rollback 内存演练已落地（[STAGE_8_COMPAT_FREEZE.md](./STAGE_8_COMPAT_FREEZE.md)、[STAGE_8_MIGRATION_ROLLBACK.md](./STAGE_8_MIGRATION_ROLLBACK.md)）；前置的 pack/provenance/SBOM 与受控依赖集门槛已在阶段 6 落地。
 >
-> 剩余：全部交付与退出条件（见下）。
+> 剩余：写盘级迁移与真实版本迁移（config `schemaVersion` 一直为 1，beta.1 之后仅新增可选字段 `webSearch`、`allowWebSearch`）、兼容面冻结决策项、发布和回滚流程、provenance 可验证性与 SBOM 归档、支持矩阵、benchmark baseline 及其余交付与退出条件（见下）。
 
 ### 目标
 
@@ -394,7 +394,7 @@
 - JSONL v1 stable。
 - CLI flags 和 exit codes stable。
 - app-server 继续保持 experimental，不纳入 1.0 稳定兼容面；后续通过独立 ADR 决定何时提升为 stable v1。
-- storage/config migration 和 rollback。
+- storage/config migration 和 rollback（已落地内存迁移链框架与构造 fixture 的 rollback 演练；写盘迁移与真实版本迁移未做）。
 - 对阶段 0 Threat Model 的 1.0 最终复审和安全评估。
 - Sandbox boundary 文档。
 - Recovery runbook。
@@ -406,7 +406,7 @@
 ### 退出条件
 
 - JSONL v1 stable：兼容面冻结，公开协议线不再变更。
-- storage/config migration 与 rollback 演练完成。
+- storage/config migration 与 rollback 演练完成（内存迁移/回滚/hash 完整性演练已完成；写盘级迁移与真实版本迁移仍为缺口）。
 - 发布和回滚流程就绪。
 - npm provenance 可验证，SBOM 归档完整。
 - 零未解决 P0/P1 durability、安全和协议问题。

@@ -6,7 +6,7 @@
 
 | 项 | 结论 | 主要证据 |
 | --- | --- | --- |
-| config 迁移链 | 已建立最小可用框架，当前链为空（发布前无旧数据）；`parseConfigDocument` 已接入 | `src/application/migration/migration-chain.ts`、`src/application/config/migrations.ts`、`src/application/config/schema.ts` |
+| config 迁移链 | 已建立最小可用框架，当前链为空（beta 阶段 `schemaVersion` 一直为 1，未发生真实 schema 迁移）；`parseConfigDocument` 已接入 | `src/application/migration/migration-chain.ts`、`src/application/config/migrations.ts`、`src/application/config/schema.ts` |
 | journal manifest 迁移 | 已有 v1→v2 就地升级（image 记录触发）；无正式回滚演练，属既有行为 | `src/adapters/persistence/segmented-thread-journal.ts` |
 | SQLite projection 迁移 | 已有 `PRAGMA user_version` 0→1 迁移，fail-closed | `src/adapters/persistence/sqlite-projection-core.ts` |
 | rollback 演练 | 已用「构造历史版本 fixture → 迁移 → 回滚 → 完整性验证」自动化测试完成 | `test/application/migration/migration-rollback-drill.test.ts` |
@@ -18,9 +18,9 @@
 
 ### 1.1 config schema 版本
 
-- 磁盘文档唯一版本 `schemaVersion: 1`，常量 `currentConfigSchemaVersion`（`src/application/config/schema.ts:957`）。
+- 磁盘文档唯一版本 `schemaVersion: 1`，常量 `currentConfigSchemaVersion`（`src/application/config/schema.ts:1042`）。
 - `parseConfigDocument` 原逻辑：缺失/非整数版本 → `CONFIG_INVALID`；其它整数版本（更旧或更新）→ `CONFIG_SCHEMA_UNSUPPORTED`，**没有迁移链**（原注释与 ADR-0016 明确「no migration chain: the format is edited in place」）。
-- ADR-0016 规定的版本演进规则：发布前只有一个版本、不做迁移；发布后若已发布格式必须变更，先升到 v2 并同时提供前向迁移，写盘迁移需满足 backup/原子替换/回滚三项条件。
+- ADR-0016 规定的版本演进规则：1.0 冻结前只有一个版本、不做真实迁移（beta.1～beta.5 已发布但 `schemaVersion` 一直为 1，beta.1 之后仅新增可选字段 `webSearch`、`allowWebSearch`）；1.0 冻结后若已发布格式必须变更，先升到 v2 并同时提供前向迁移，写盘迁移需满足 backup/原子替换/回滚三项条件。
 
 ### 1.2 journal manifest 版本
 
@@ -33,7 +33,7 @@
 
 ### 1.4 关键评估结论
 
-- **当前没有真实的旧版本数据可迁移**：config 是 v1 首个版本，journal 的 v2 是 image 扩展，projection 是 v1。发布前刻意不做迁移（直接演进最新）。
+- **当前没有真实的旧版本数据可迁移**：0.0.1-beta.1～beta.5 已发布，但 config `schemaVersion` 一直为 1，beta.1 之后仅新增可选字段（`webSearch`、`allowWebSearch`），未发生真实 schema 迁移；journal 的 v2 是 image 扩展，projection 是 v1。1.0 冻结前刻意不做真实迁移（直接演进 v1）。
 - 因此按任务约束，用**构造历史版本 fixture + 迁移到当前 + 回滚**的方式模拟，验证迁移与回滚不破坏旧数据。
 
 ---
@@ -56,7 +56,7 @@
 
 新增 `src/application/config/migrations.ts`：
 
-- `configMigrationChain`：config 磁盘文档的迁移注册点，**当前为空**（发布前无旧数据）。
+- `configMigrationChain`：config 磁盘文档的迁移注册点，**当前为空**（仅 v1，无真实旧版本数据）。
 - `applyConfigMigrations(document, fromVersion, currentVersion, chain?)`：config 层与框架之间的胶水，默认用 `configMigrationChain`，演练可注入自定义链。
 
 修改 `src/application/config/schema.ts`：
@@ -66,7 +66,7 @@
   - `version > current` → `CONFIG_SCHEMA_UNSUPPORTED`（升级 nexora）。
   - `version < current` → `applyConfigMigrations` 内存迁移；无路径 → `CONFIG_MIGRATION_MISSING`（fail-closed）。
   - `version === current` → 原样解析。
-- 如实说明：当前 `current = 1`，`version < current` 分支在真实数据下不可达（版本是正整数，不存在小于 1 的合法旧版本）；该分支是发布后第一个迁移的**接线点**，其正确性由演练测试通过 `applyConfigMigrations` 注入链验证。
+- 如实说明：当前 `current = 1`，`version < current` 分支在真实数据下不可达（版本是正整数，不存在小于 1 的合法旧版本）；该分支是 1.0 冻结后第一个真实迁移的**接线点**，其正确性由演练测试通过 `applyConfigMigrations` 注入链验证。
 
 修改 `src/adapters/config/config-files.ts`：`isPassthroughConfigError` 放行 `CONFIG_MIGRATION_MISSING`，让该码在文件加载边界不被折叠成 `CONFIG_INVALID`。
 
@@ -85,7 +85,7 @@
 
 演练文件：`test/application/migration/migration-rollback-drill.test.ts`。
 
-演练链模拟发布后 config 格式的两次真实演进（v1→v2→v3），每步可逆：
+演练链模拟 1.0 冻结后 config 格式的两次演进（v1→v2→v3），每步可逆：
 
 - **v1→v2**：legacy `provider` + `modelName` 折叠为 `model: { provider, id }`（对应 ADR-0045 的 model 选择形态）。
 - **v2→v3**：顶层 `service_tier` 折叠进 `modelParameters.service_tier`（对应 ADR-0047 的折叠）。
@@ -116,13 +116,13 @@ pnpm build && pnpm vitest run
 
 ## 5. 风险点与如实记录的缺口
 
-- **config 的 `< current` 分支当前不可达**（`current = 1`）。这是发布后第一个迁移的接线，不构成当前行为；演练通过 `applyConfigMigrations` 注入链证明其正确，而非通过真实磁盘数据触发。
+- **config 的 `< current` 分支当前不可达**（`current = 1`）。这是 1.0 冻结后第一个真实迁移的接线，不构成当前行为；演练通过 `applyConfigMigrations` 注入链证明其正确，而非通过真实磁盘数据触发。
 - **journal manifest 的 v1→v2 仍是写入时就地升级**，未纳入新框架，也无回滚演练；它属于既有行为，本阶段未改写存储（遵守「不重写存储」约束）。未来若 journal 需要更复杂的版本迁移，可复用 `MigrationChain` 做加载时迁移。
-- **未做写盘迁移**：符合 ADR-0016——写盘迁移必须先具备 backup/原子替换/回滚，且应由显式命令触发；本阶段只交付内存前向迁移与回滚演练。
-- **演练链是构造的**：发布前无真实旧数据，演练链的 v1→v2→v3 是对未来格式演进的合理模拟，不是已发布格式的历史。
+- **未做写盘迁移**：符合 ADR-0016——写盘迁移必须先具备 backup/原子替换/回滚，且应由显式命令触发；本阶段只交付内存前向迁移与回滚演练。1.0 冻结后若改格式须升 v2、补真实迁移步骤与写盘级 backup/原子替换/回滚演练。
+- **演练链是构造的**：beta 阶段未发生真实 schema 迁移，没有真实旧数据，演练链的 v1→v2→v3 是对 1.0 冻结后格式演进的合理模拟，不是已发布格式的历史。
 
 ## 6. 复审条件
 
-- 首次发布后需要变更已发布格式（引入真实 v2 与迁移步骤），届时把 `configMigrationChain` 从空链变为真实注册，并补充真实旧版本 fixture 的演练。
+- 1.0 冻结后需要变更已发布格式（引入真实 v2 与迁移步骤），届时把 `configMigrationChain` 从空链变为真实注册，并补充真实旧版本 fixture 的演练。
 - 需要启用磁盘迁移时，补齐 backup/原子替换/回滚与发布矩阵验证（ADR-0016 复审条件）。
 - journal/SQLite 需要加载时多版本迁移时，评估复用 `MigrationChain`。
